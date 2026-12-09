@@ -608,20 +608,22 @@ mod tests {
 
         // Unauthorized /run -> 401
         let resp = ureq::post(&format!("{base}/run"))
+            .content_type("application/json")
             .config()
             .http_status_as_error(false)
             .build()
-            .send_json(json!({"script": "mujoco_dice.py", "payload": {}}))
+            .send(json!({"script": "mujoco_dice.py", "payload": {}}).to_string())
             .unwrap();
         assert_eq!(resp.status(), 401);
 
         // Disallowed script -> 400
         let resp = ureq::post(&format!("{base}/run"))
             .header("Authorization", "Bearer secret-token")
+            .content_type("application/json")
             .config()
             .http_status_as_error(false)
             .build()
-            .send_json(json!({"script": "evil.py", "payload": {}}))
+            .send(json!({"script": "evil.py", "payload": {}}).to_string())
             .unwrap();
         assert_eq!(resp.status(), 400);
 
