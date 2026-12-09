@@ -23,15 +23,24 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::bootstrap::{RuntimeEnv, hidden_cmd};
 use crate::config::Config;
+use crate::hot_pool::HotPool;
 use crate::log;
 use crate::scripts;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+pub struct ReadyRuntime {
+    pub env: RuntimeEnv,
+    pub pool: Option<Arc<HotPool>>,
+    pub renderer: String,
+    pub encoder: String,
+}
+
+#[derive(Clone)]
 pub enum WorkerPhase {
     Bootstrapping(String),
-    Ready(RuntimeEnv),
+    Ready(ReadyRuntime),
     Error(String),
 }
 
@@ -75,6 +84,16 @@ impl WorkerState {
         }
     }
 
+    /// Kill any warm Python worker processes when shutting down.
+    pub fn shutdown_pool(&self) {
+        if let Ok(guard) = self.phase.read()
+            && let WorkerPhase::Ready(rt) = &*guard
+            && let Some(pool) = &rt.pool
+        {
+            pool.shutdown();
+        }
+    }
+
     /// Short status string for the system tray menu and tooltip.
     pub fn status_summary(&self) -> (StatusKind, String) {
         if self.paused.load(Ordering::Relaxed) {
@@ -85,7 +104,7 @@ impl WorkerState {
         match self.phase.read().ok().as_deref() {
             Some(WorkerPhase::Bootstrapping(msg)) => (StatusKind::Busy, msg.clone()),
             Some(WorkerPhase::Error(err)) => (StatusKind::Error, format!("Error: {err}")),
-            Some(WorkerPhase::Ready(_)) => {
+            Some(WorkerPhase::Ready(rt)) => {
                 if active > 0 {
                     (
                         StatusKind::Busy,
@@ -93,7 +112,10 @@ impl WorkerState {
                     )
                 } else {
                     let noun = if done == 1 { "render" } else { "renders" };
-                    (StatusKind::Ready, format!("Ready · {done} {noun}"))
+                    (
+                        StatusKind::Ready,
+                        format!("Ready ({} · {}) · {done} {noun}", rt.renderer, rt.encoder),
+                    )
                 }
             }
             None => (StatusKind::Error, "State lock poisoned".into()),
@@ -196,13 +218,16 @@ fn handle_health(state: &WorkerState, req: Request) {
     }
 
     match state.phase.read().ok().as_deref() {
-        Some(WorkerPhase::Ready(env)) => respond_json(
+        Some(WorkerPhase::Ready(rt)) => respond_json(
             req,
             200,
             &json!({
                 "ok": true,
                 "status": "ready",
-                "mujoco": env.mujoco_version,
+                "mujoco": rt.env.mujoco_version,
+                "renderer": rt.renderer,
+                "encoder": rt.encoder,
+                "hot_pool": rt.pool.is_some(),
                 "active": state.active_renders.load(Ordering::Relaxed),
                 "renders": state.completed_renders.load(Ordering::Relaxed),
             }),
@@ -236,8 +261,8 @@ fn handle_run(state: &WorkerState, mut req: Request) {
         return;
     }
 
-    let env = match state.phase.read().ok().as_deref() {
-        Some(WorkerPhase::Ready(env)) => env.clone(),
+    let rt = match state.phase.read().ok().as_deref() {
+        Some(WorkerPhase::Ready(rt)) => rt.clone(),
         Some(WorkerPhase::Bootstrapping(msg)) => {
             respond_json(
                 req,
@@ -309,7 +334,7 @@ fn handle_run(state: &WorkerState, mut req: Request) {
         return;
     }
 
-    let script_path = env.scripts_dir.join(&script_name);
+    let script_path = rt.env.scripts_dir.join(&script_name);
     if !script_path.exists() {
         respond_json(
             req,
@@ -333,7 +358,13 @@ fn handle_run(state: &WorkerState, mut req: Request) {
     let started = Instant::now();
     log::info(&format!("Starting render: {script_name}"));
 
-    let outcome = execute_script(&env, &script_path, &mut run_req, state.config.timeout_secs);
+    let outcome = execute_script(
+        &rt,
+        &script_name,
+        &script_path,
+        &mut run_req,
+        state.config.timeout_secs,
+    );
 
     state.active_renders.fetch_sub(1, Ordering::Relaxed);
     let elapsed_ms = started.elapsed().as_millis();
@@ -360,7 +391,8 @@ fn handle_run(state: &WorkerState, mut req: Request) {
 }
 
 fn execute_script(
-    env: &RuntimeEnv,
+    rt: &ReadyRuntime,
+    script_name: &str,
     script_path: &Path,
     run_req: &mut RunRequest,
     timeout_secs: u64,
@@ -415,8 +447,46 @@ fn execute_script(
         }
     }
 
-    let payload_bytes = serde_json::to_vec(&run_req.payload)
-        .map_err(|e| (500, format!("serialize payload: {e}")))?;
+    // Fast path: execute on a warm persistent Python worker in `HotPool`.
+    let result: Value = if let Some(pool) = &rt.pool {
+        pool.run(script_name, &run_req.payload, timeout_secs)
+            .map_err(|e| {
+                let status = if e.contains("timed out") { 504 } else { 502 };
+                (status, e)
+            })?
+    } else {
+        execute_cold_subprocess(&rt.env, script_path, &run_req.payload, timeout_secs)?
+    };
+
+    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let msg = result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("render failed")
+            .to_string();
+        return Err((200, msg));
+    }
+
+    let mut files = HashMap::new();
+    for (key, path) in out_paths {
+        if let Ok(bytes) = fs::read(&path)
+            && !bytes.is_empty()
+        {
+            files.insert(key, BASE64.encode(bytes));
+        }
+    }
+
+    Ok((result, files))
+}
+
+fn execute_cold_subprocess(
+    env: &RuntimeEnv,
+    script_path: &Path,
+    payload: &Value,
+    timeout_secs: u64,
+) -> Result<Value, (u16, String)> {
+    let payload_bytes =
+        serde_json::to_vec(payload).map_err(|e| (500, format!("serialize payload: {e}")))?;
 
     let mut cmd = hidden_cmd(&env.python_exe);
     cmd.arg(script_path)
@@ -424,7 +494,6 @@ fn execute_script(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Prepend `<data_dir>/tools` to PATH so bundled `ffmpeg.exe` is found.
     if let Some(extra_dir) = &env.extra_path_dir {
         let mut paths = vec![extra_dir.clone()];
         if let Some(existing) = std::env::var_os("PATH") {
@@ -439,7 +508,6 @@ fn execute_script(
         .spawn()
         .map_err(|e| (500, format!("spawn python failed: {e}")))?;
 
-    // Write JSON payload to stdin on a helper thread so large payloads never block.
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&payload_bytes);
         drop(stdin);
@@ -473,7 +541,7 @@ fn execute_script(
                     let _ = child.wait();
                     return Err((
                         504,
-                        format!("{} timed out after {timeout_secs}s", run_req.script),
+                        format!("{} timed out after {timeout_secs}s", script_path.display()),
                     ));
                 }
                 thread::sleep(Duration::from_millis(25));
@@ -487,37 +555,17 @@ fn execute_script(
     let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
-    let result: Value = serde_json::from_str(&stdout).map_err(|_| {
+    serde_json::from_str(&stdout).map_err(|_| {
         let detail = if !stderr.is_empty() { &stderr } else { &stdout };
         (
             502,
             format!(
                 "{} exited {}: {detail}",
-                run_req.script,
+                script_path.display(),
                 exit_status.code().unwrap_or(-1)
             ),
         )
-    })?;
-
-    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        let msg = result
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("render failed")
-            .to_string();
-        return Err((200, msg));
-    }
-
-    let mut files = HashMap::new();
-    for (key, path) in out_paths {
-        if let Ok(bytes) = fs::read(&path)
-            && !bytes.is_empty()
-        {
-            files.insert(key, BASE64.encode(bytes));
-        }
-    }
-
-    Ok((result, files))
+    })
 }
 
 fn respond_json(req: Request, status: u16, body: &Value) {
@@ -584,11 +632,16 @@ mod tests {
 
         // Ready -> 200
         assert_eq!(state.status_summary().0, StatusKind::Busy);
-        state.set_phase(WorkerPhase::Ready(RuntimeEnv {
-            python_exe: PathBuf::from("python3"),
-            scripts_dir: PathBuf::from("."),
-            extra_path_dir: None,
-            mujoco_version: "4.1.0".into(),
+        state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+            env: RuntimeEnv {
+                python_exe: PathBuf::from("python3"),
+                scripts_dir: PathBuf::from("."),
+                extra_path_dir: None,
+                mujoco_version: "4.1.0".into(),
+            },
+            pool: None,
+            renderer: "filament".into(),
+            encoder: "h264_amf".into(),
         }));
         assert_eq!(state.status_summary().0, StatusKind::Ready);
         let resp = ureq::get(&format!("{base}/health")).call().unwrap();

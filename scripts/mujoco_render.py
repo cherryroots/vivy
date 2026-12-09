@@ -27,21 +27,22 @@ import math
 import os
 import subprocess
 import sys
+from pathlib import Path
 
-# Configure headless OpenGL on Linux BEFORE importing mujoco.
-# On macOS, leave MUJOCO_GL unset so the native CGL backend is used.
-if sys.platform.startswith("linux"):
-    os.environ.setdefault("MUJOCO_GL", "osmesa")
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
+import mujoco_gpu  # noqa: E402
 import mujoco  # noqa: E402
 from PIL import Image  # noqa: E402
 
 MIN_DURATION = 0.5
 MAX_DURATION = 10.0
 MIN_FPS = 15
-MAX_FPS = 30
+MAX_FPS = 30 if mujoco_gpu.IS_OSMESA else 60
 MIN_DIM = 64
-MAX_DIM = 720
+MAX_DIM = 720 if mujoco_gpu.IS_OSMESA else 1280
 MAX_STEPS = 20_000
 
 
@@ -286,16 +287,7 @@ def render_simulation(req: dict) -> dict:
         str(fps),
         "-i",
         "-",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        *mujoco_gpu.ffmpeg_h264_args(crf=21),
         output_mp4,
     ]
 
@@ -308,7 +300,7 @@ def render_simulation(req: dict) -> dict:
 
     steps_taken = 0
     try:
-        with mujoco.Renderer(model, height=height, width=width) as renderer:
+        with mujoco_gpu.SceneRenderer(model, height=height, width=width) as renderer:
             for frame_idx in range(total_frames):
                 target_time = frame_idx / fps
                 while data.time < target_time - 1e-9 and steps_taken < MAX_STEPS:
@@ -322,8 +314,7 @@ def render_simulation(req: dict) -> dict:
                     progress = frame_idx / max(1, total_frames - 1)
                     camera.azimuth = base_azimuth + 360.0 * progress
 
-                renderer.update_scene(data, camera=camera)
-                rgb = renderer.render()
+                rgb = renderer.render_frame(data, camera=camera)
 
                 if keyframe_png and frame_idx == keyframe_idx:
                     Image.fromarray(rgb.copy()).save(keyframe_png)
@@ -356,6 +347,10 @@ def render_simulation(req: dict) -> dict:
         "frames": total_frames,
         "duration": round(total_frames / fps, 3),
     }
+
+
+def run_request(req: dict) -> dict:
+    return render_simulation(req)
 
 
 def main() -> int:

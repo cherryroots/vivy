@@ -17,19 +17,18 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# Configure headless OpenGL on Linux before importing mujoco.
-# On macOS, leave MUJOCO_GL unset so the native CGL backend is used.
-if sys.platform.startswith("linux"):
-    os.environ.setdefault("MUJOCO_GL", "osmesa")
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
+import mujoco_gpu
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-WIDTH = 640
-HEIGHT = 480
-IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
-FPS = 24 if IS_OSMESA else 30
+WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
+IS_OSMESA = mujoco_gpu.IS_OSMESA
+FPS = mujoco_gpu.gpu_fps(24, 60)
 TIMESTEP = 0.002
 RING_RADIUS = 2.6
 RING_HALF_THICKNESS = 0.18
@@ -812,16 +811,7 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
         str(FPS),
         "-i",
         "-",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        *mujoco_gpu.ffmpeg_h264_args(crf=21),
         str(output_mp4),
     ]
     proc = subprocess.Popen(
@@ -836,7 +826,7 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
     final_time = 0.0
 
     try:
-        with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
+        with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
             for frame_idx in range(max_frames):
                 t = data.time
                 final_time = t
@@ -847,8 +837,7 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
 
                 # Render current frame.
                 cam.azimuth = base_azimuth + t * 8.0
-                renderer.update_scene(data, camera=cam)
-                rgb = renderer.render().copy()
+                rgb = renderer.render_frame(data, camera=cam).copy()
 
                 # Determine HUD banner.
                 banner_text: str | None = None
@@ -1065,6 +1054,10 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
         "duration_secs": round(float(final_time), 2),
         "video_path": str(output_mp4),
     }
+
+
+def run_request(payload: dict[str, Any]) -> dict[str, Any]:
+    return run_match(payload)
 
 
 def main() -> None:

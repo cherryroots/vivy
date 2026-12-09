@@ -29,11 +29,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# Configure headless software OpenGL on Linux BEFORE importing mujoco.
-# On macOS, leave MUJOCO_GL unset so native CGL/OpenGL is used.
-if sys.platform.startswith("linux"):
-    os.environ.setdefault("MUJOCO_GL", "osmesa")
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
+import mujoco_gpu
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -41,10 +41,9 @@ from PIL import Image, ImageDraw, ImageFont
 VALID_SIDES = (2, 4, 6, 8, 10, 12, 20)
 MAX_DICE = 8
 
-WIDTH = 640
-HEIGHT = 480
-IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
-FPS = 24 if IS_OSMESA else 30
+WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
+IS_OSMESA = mujoco_gpu.IS_OSMESA
+FPS = mujoco_gpu.gpu_fps(24, 60)
 TIMESTEP = 0.002  # 500 Hz physics
 SETTLE_LIN_VEL = 0.025  # m/s
 SETTLE_ANG_VEL = 0.18  # rad/s
@@ -1023,16 +1022,7 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
         "-i",
         "-",
         "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        *mujoco_gpu.ffmpeg_h264_args(crf=21),
         str(out_path),
     ]
 
@@ -1050,11 +1040,10 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
     last_rgb: np.ndarray | None = None
 
     try:
-        with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
+        with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
             while data.time < MAX_SIM_SECONDS:
                 if data.time >= next_frame_t - 1e-9:
-                    renderer.update_scene(data, camera="tray_cam")
-                    rgb = renderer.render()
+                    rgb = renderer.render_frame(data, camera="tray_cam")
                     proc.stdin.write(rgb.tobytes())
                     last_rgb = rgb.copy()
                     next_frame_t += frame_dt
@@ -1082,8 +1071,7 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
             rolls = [read_resting_face(data, rec) for rec in die_records]
 
             # Render final settled frame with crisp HUD pill bar and hold ~0.8s
-            renderer.update_scene(data, camera="tray_cam")
-            final_rgb = renderer.render().copy()
+            final_rgb = renderer.render_frame(data, camera="tray_cam").copy()
             hud_rgb = _overlay_settled_hud(final_rgb, rolls)
 
             hold_frames = max(1, int(round(HOLD_SECONDS * FPS)))
@@ -1108,6 +1096,10 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
         "rolls": rolls,
         "video_path": str(out_path),
     }
+
+
+def run_request(payload: dict[str, Any]) -> dict[str, Any]:
+    return simulate_and_render(payload)
 
 
 def main() -> None:
