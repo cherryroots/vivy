@@ -4,15 +4,18 @@
 //! Nothing here knows about a specific feature, so both chat tools (like `simulate_physics`)
 //! and games can share the same runner.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
+use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tracing::{info, warn};
 
 use crate::util::env_key;
 
@@ -24,6 +27,17 @@ pub const MAX_VIDEO_BYTES: usize = 10 * 1024 * 1024;
 
 /// Default script timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+
+/// Fast connect timeout for optional Tailscale remote GPU worker before falling back to local VPS.
+const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Top-level payload keys whose values are local output file paths to transfer back from a remote worker.
+const REMOTE_OUTPUT_KEYS: [&str; 4] = [
+    "output_mp4",
+    "preview_png",
+    "keyframe_png",
+    "final_keyframe_png",
+];
 
 /// Default frame rate for `render_mjcf`.
 const DEFAULT_FPS: u32 = 30;
@@ -183,9 +197,158 @@ fn resolve_script_path(script_rel_path: &str) -> PathBuf {
     direct.to_path_buf()
 }
 
-/// Spawns a MuJoCo Python script, writes `payload` as JSON to stdin, enforces the runner's
-/// timeout (killing the child on timeout), and parses the JSON object printed to stdout.
+/// Spawns a MuJoCo Python script (trying the optional Tailscale remote GPU worker first
+/// when `VIVY_MUJOCO_REMOTE_URL` is configured, falling back seamlessly to local Python if
+/// the remote worker is offline, paused, or errors), writes `payload` as JSON to stdin,
+/// enforces the runner's timeout, and parses the JSON object printed to stdout.
 pub async fn run_script(
+    runner: &Runner,
+    script_rel_path: &str,
+    payload: &Value,
+) -> anyhow::Result<Value> {
+    if let Some(remote_url) = env_key("VIVY_MUJOCO_REMOTE_URL") {
+        let token = env_key("VIVY_MUJOCO_REMOTE_TOKEN");
+        match run_script_remote(
+            &remote_url,
+            token.as_deref(),
+            runner.timeout_secs,
+            script_rel_path,
+            payload,
+        )
+        .await
+        {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                info!(
+                    script = script_rel_path,
+                    "remote MuJoCo worker unavailable ({err:#}); falling back to local runner"
+                );
+            }
+        }
+    }
+    run_script_local(runner, script_rel_path, payload).await
+}
+
+/// Packs local input/output file paths in `payload`, sends the job to a remote MuJoCo GPU
+/// worker over HTTP (e.g. Tailscale), and writes returned base64 output files back to the
+/// caller's local paths.
+async fn run_script_remote(
+    base_url: &str,
+    token: Option<&str>,
+    timeout_secs: u64,
+    script_rel_path: &str,
+    payload: &Value,
+) -> anyhow::Result<Value> {
+    let script_name = Path::new(script_rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid script path '{script_rel_path}'"))?;
+
+    let (remote_payload, input_files, output_paths) = pack_remote_payload(payload).await?;
+    let output_keys: Vec<&String> = output_paths.keys().collect();
+    let body = json!({
+        "script": script_name,
+        "payload": remote_payload,
+        "input_files": input_files,
+        "output_keys": output_keys,
+    });
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(REMOTE_CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(timeout_secs.max(5)))
+        .build()
+        .context("building remote MuJoCo HTTP client")?;
+
+    let url = format!("{}/run", base_url.trim_end_matches('/'));
+    let mut req = client.post(&url).json(&body);
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = req.send().await.context("connecting to remote worker")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        bail!("remote worker returned HTTP {status}: {}", text.trim());
+    }
+
+    let parsed: Value = resp
+        .json()
+        .await
+        .context("parsing remote worker JSON response")?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("remote render failed");
+        bail!("{err}");
+    }
+
+    if let Some(files) = parsed.get("files").and_then(Value::as_object) {
+        for (key, local_path) in &output_paths {
+            if let Some(b64) = files.get(key).and_then(Value::as_str) {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .with_context(|| format!("decoding remote output '{key}'"))?;
+                tokio::fs::write(local_path, bytes)
+                    .await
+                    .with_context(|| format!("writing remote output '{key}'"))?;
+            }
+        }
+    }
+
+    let result = parsed
+        .get("result")
+        .cloned()
+        .ok_or_else(|| anyhow!("remote worker response missing 'result'"))?;
+    if let Some(err) = result.get("error").and_then(Value::as_str)
+        && result.get("ok").and_then(Value::as_bool) != Some(true)
+    {
+        warn!(script = script_name, "remote MuJoCo script error: {err}");
+        bail!("MuJoCo error: {err}");
+    }
+    Ok(result)
+}
+
+/// Extracts local input files (`fighters[*].avatar_png`) and top-level output paths from a
+/// script payload so the job can be shipped over HTTP and unpacked cleanly.
+async fn pack_remote_payload(
+    payload: &Value,
+) -> anyhow::Result<(Value, HashMap<String, String>, HashMap<String, PathBuf>)> {
+    let mut cloned = payload.clone();
+    let mut input_files = HashMap::new();
+    let mut output_paths = HashMap::new();
+
+    if let Some(obj) = cloned.as_object_mut() {
+        for key in REMOTE_OUTPUT_KEYS {
+            if let Some(path_str) = obj.get(key).and_then(Value::as_str)
+                && !path_str.trim().is_empty()
+            {
+                output_paths.insert(key.to_string(), PathBuf::from(path_str));
+            }
+        }
+        if let Some(fighters) = obj.get_mut("fighters").and_then(Value::as_array_mut) {
+            for (idx, fighter) in fighters.iter_mut().enumerate() {
+                if let Some(av_path) = fighter
+                    .get("avatar_png")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    && Path::new(&av_path).exists()
+                    && let Ok(bytes) = tokio::fs::read(&av_path).await
+                {
+                    let name = format!("avatar_{idx}.png");
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    input_files.insert(name.clone(), b64);
+                    fighter["avatar_png"] = json!(format!("@input:{name}"));
+                }
+            }
+        }
+    }
+
+    Ok((cloned, input_files, output_paths))
+}
+
+async fn run_script_local(
     runner: &Runner,
     script_rel_path: &str,
     payload: &Value,

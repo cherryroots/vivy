@@ -6,6 +6,8 @@
 //! - `hunger_games/`: `/games hungergames`, a battle royale between members that Vivy writes,
 //!   and `/games leaderboard`, its wins and kills
 //! - `sumo/`: `/games sumo`, 3D MuJoCo ragdoll sumo duel or battle royale
+//! - `pachinko/`: `/games pachinko`, 3D MuJoCo Japanese pachinko board (Components V2)
+//! - `jenga/`: `/games jenga`, 3D MuJoCo persistent wooden Jenga tower (Components V2)
 //! - `sources.rs`: which channels games may take quotes from
 //! - `quotes.rs`: reading channel history and cleaning messages into quotes
 //!
@@ -13,6 +15,8 @@
 //! game.
 
 mod hunger_games;
+mod jenga;
+mod pachinko;
 mod quotes;
 mod sources;
 mod sumo;
@@ -34,6 +38,10 @@ pub struct Settings {
     pub hunger_games: hunger_games::Settings,
     /// `[features.games.sumo]`
     pub sumo: sumo::Settings,
+    /// `[features.games.pachinko]`
+    pub pachinko: pachinko::Settings,
+    /// `[features.games.jenga]`
+    pub jenga: jenga::Settings,
 }
 
 pub struct Games;
@@ -67,6 +75,12 @@ impl Feature for Games {
         if let Some(action) = action.strip_prefix("sumo:") {
             return sumo::on_component(ctx, interaction, action).await;
         }
+        if let Some(action) = action.strip_prefix("pachinko:") {
+            return pachinko::on_component(ctx, interaction, action).await;
+        }
+        if let Some(action) = action.strip_prefix("jenga:") {
+            return jenga::on_component(ctx, interaction, action).await;
+        }
         Ok(())
     }
 }
@@ -89,6 +103,10 @@ pub enum GamesCommand {
     ResetLeaderboard(hunger_games::ResetLeaderboard),
     #[command(name = "sumo")]
     Sumo(sumo::Sumo),
+    #[command(name = "pachinko")]
+    Pachinko(pachinko::Pachinko),
+    #[command(name = "jenga")]
+    Jenga(jenga::Jenga),
 }
 
 pub fn games() -> Command {
@@ -105,6 +123,8 @@ async fn run(ctx: CommandCtx) -> Result<()> {
             hunger_games::reset_leaderboard(&ctx.ephemeral()).await
         }
         GamesCommand::Sumo(args) => sumo::sumo(&ctx, args).await,
+        GamesCommand::Pachinko(args) => pachinko::pachinko(&ctx, args).await,
+        GamesCommand::Jenga(args) => jenga::jenga(&ctx, args).await,
     }
 }
 

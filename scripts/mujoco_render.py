@@ -246,11 +246,17 @@ def render_simulation(req: dict) -> dict:
             f"increase <option timestep=\"...\"/> or shorten duration."
         )
 
-    # Ensure the offscreen framebuffer is large enough for the requested dimensions.
+    # Ensure the offscreen framebuffer is large enough for the requested dimensions
+    # and enable 4x MSAA anti-aliasing for crisp renders.
     if model.vis.global_.offwidth < width:
         model.vis.global_.offwidth = width
     if model.vis.global_.offheight < height:
         model.vis.global_.offheight = height
+    if os.environ.get("MUJOCO_GL") == "osmesa":
+        model.vis.quality.offsamples = 0
+        model.vis.quality.shadowsize = min(int(model.vis.quality.shadowsize), 1024)
+    else:
+        model.vis.quality.offsamples = max(int(model.vis.quality.offsamples), 4)
 
     # Clamp in case the backend still enforces smaller limits.
     width = clamp_even(min(width, int(model.vis.global_.offwidth)), MIN_DIM, MAX_DIM)
@@ -282,6 +288,10 @@ def render_simulation(req: dict) -> dict:
         "-",
         "-c:v",
         "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "20",
         "-pix_fmt",
         "yuv420p",
         "-movflags",

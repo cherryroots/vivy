@@ -28,7 +28,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 WIDTH = 640
 HEIGHT = 480
-FPS = 30
+IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
+FPS = 24 if IS_OSMESA else 30
 TIMESTEP = 0.002
 RING_RADIUS = 2.6
 RING_HALF_THICKNESS = 0.18
@@ -58,7 +59,7 @@ def normalize_color(raw: Any, index: int) -> list[float]:
 
 
 def make_dohyo_texture(size: int = 512) -> np.ndarray:
-    """Generates a warm clay/sand sumo dohyo top texture with white tawara border."""
+    """Generates a rich compacted clay/wood-grain sumo dohyo top texture with tawara border."""
     y, x = np.mgrid[0:size, 0:size].astype(np.float32)
     cx = (size - 1) * 0.5
     nx = (x - cx) / cx
@@ -66,42 +67,50 @@ def make_dohyo_texture(size: int = 512) -> np.ndarray:
     r = np.sqrt(nx * nx + ny * ny)
     theta = np.arctan2(ny, nx)
 
-    # Warm sand/clay base with subtle concentric grain and wood warmth.
-    grain = (
-        0.025 * np.sin(r * 52.0 + 0.4 * np.sin(theta * 7.0))
-        + 0.015 * np.cos(nx * 29.0) * np.sin(ny * 29.0)
+    # Richer multi-layer compacted clay + warm hinoki wood-grain undertones.
+    rng = np.random.default_rng(42)
+    clay_speckle = rng.normal(0.0, 0.018, size=(size, size)).astype(np.float32)
+    wood_grain = 0.022 * np.sin(ny * 44.0 + 1.8 * np.sin(nx * 5.0))
+    concentric = (
+        0.024 * np.sin(r * 58.0 + 0.5 * np.sin(theta * 7.0))
+        + 0.014 * np.cos(nx * 31.0) * np.sin(ny * 31.0)
     )
-    radial_shade = 1.0 - 0.10 * np.clip(r, 0.0, 1.0) ** 2
+    grain = concentric + wood_grain + clay_speckle
+    radial_shade = 1.0 - 0.13 * np.clip(r, 0.0, 1.0) ** 2
 
     base = np.zeros((size, size, 3), dtype=np.float32)
-    base[:, :, 0] = (0.83 + grain) * radial_shade
-    base[:, :, 1] = (0.69 + grain * 0.85) * radial_shade
-    base[:, :, 2] = (0.48 + grain * 0.65) * radial_shade
+    base[:, :, 0] = (0.72 + grain) * radial_shade
+    base[:, :, 1] = (0.56 + grain * 0.84) * radial_shade
+    base[:, :, 2] = (0.37 + grain * 0.62) * radial_shade
 
-    # Outer rim darkened slightly outside the tawara ring.
+    # Outer timber apron darkened with warm walnut/cedar wood grain outside the tawara ring.
     outer = r > 0.91
-    base[outer] *= np.array([0.72, 0.64, 0.55], dtype=np.float32)
+    apron_grain = 0.92 + 0.08 * np.sin(theta * 24.0 + r * 40.0)
+    base[outer, 0] *= 0.64 * apron_grain[outer]
+    base[outer, 1] *= 0.52 * apron_grain[outer]
+    base[outer, 2] *= 0.40 * apron_grain[outer]
 
-    # Crisp white tawara (straw bale) border ring around r = 0.86..0.92.
+    # Crisp woven straw-bale tawara border ring around r = 0.855..0.925.
     tawara = (r >= 0.855) & (r <= 0.925)
-    stripe = 0.92 + 0.08 * np.sin(theta * 36.0)
-    base[tawara, 0] = 0.96 * stripe[tawara]
-    base[tawara, 1] = 0.95 * stripe[tawara]
-    base[tawara, 2] = 0.92 * stripe[tawara]
+    stripe = 0.88 + 0.12 * np.sin(theta * 42.0)
+    bale_shade = 1.0 - 0.14 * np.abs((r - 0.89) / 0.035)
+    base[tawara, 0] = 0.96 * stripe[tawara] * bale_shade[tawara]
+    base[tawara, 1] = 0.93 * stripe[tawara] * bale_shade[tawara]
+    base[tawara, 2] = 0.86 * stripe[tawara] * bale_shade[tawara]
 
-    # Subtle inner danger band just inside the tawara.
+    # Subtle inner crimson danger band just inside the tawara.
     inner_ring = (r >= 0.835) & (r < 0.855)
-    base[inner_ring] = np.array([0.74, 0.30, 0.24], dtype=np.float32)
+    base[inner_ring] = np.array([0.76, 0.26, 0.20], dtype=np.float32)
 
     # Traditional white shikiri-sen starting lines near the center.
     line_y = np.abs(ny) < 0.18
     line_x = ((nx > -0.22) & (nx < -0.175)) | ((nx > 0.175) & (nx < 0.22))
     shikiri = line_y & line_x
-    base[shikiri] = np.array([0.95, 0.94, 0.90], dtype=np.float32)
+    base[shikiri] = np.array([0.96, 0.95, 0.91], dtype=np.float32)
 
     # Subtle center medallion ring.
     center_ring = (r >= 0.09) & (r <= 0.11)
-    base[center_ring] = np.array([0.76, 0.60, 0.40], dtype=np.float32)
+    base[center_ring] = np.array([0.74, 0.56, 0.36], dtype=np.float32)
 
     return np.clip(base * 255.0, 0, 255).astype(np.uint8)
 
@@ -201,64 +210,98 @@ def build_arena_spec(
 
     spec.default.joint.damping = jval(1.2)
 
-    # Visual settings: single visual config with crisp offscreen buffer & shadows.
+    # Visual settings: crisp 4x MSAA offscreen buffer & high-res shadows.
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
     spec.visual.global_.fovy = 42.0
     spec.visual.map.znear = 0.05
     spec.visual.map.zfar = 60.0
-    spec.visual.quality.shadowsize = 2048
-    spec.visual.headlight.ambient = [0.22, 0.22, 0.27]
-    spec.visual.headlight.diffuse = [0.25, 0.25, 0.28]
+    spec.visual.quality.offsamples = 0 if IS_OSMESA else 4
+    spec.visual.quality.shadowsize = 1024 if IS_OSMESA else 2048
+    spec.visual.headlight.ambient = [0.16, 0.16, 0.22]
+    spec.visual.headlight.diffuse = [0.18, 0.18, 0.22]
     spec.visual.headlight.specular = [0.12, 0.12, 0.14]
 
-    # Moody dark void skybox so the brightly lit wooden/clay dohyo pops.
+    # Dramatic arena twilight gradient skybox so the lit dohyo & fighters pop.
     sky = spec.add_texture(
         name="void_sky",
         type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
         builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
-        rgb1=[0.07, 0.08, 0.14],
-        rgb2=[0.02, 0.02, 0.04],
+        rgb1=[0.12, 0.14, 0.24],
+        rgb2=[0.03, 0.03, 0.07],
         width=256,
         height=256,
     )
     _ = sky
 
-    # Dramatic 3-point studio lighting + shadows.
+    # Warm overhead arena spotlight + soft front fill + cool rim light.
     spec.worldbody.add_light(
         name="key_light",
-        pos=[3.8, -3.5, 6.2],
-        dir=[-0.48, 0.45, -0.75],
-        diffuse=[0.78, 0.74, 0.68],
-        specular=[0.28, 0.26, 0.22],
+        pos=[2.6, -2.8, 7.0],
+        dir=[-0.34, 0.36, -0.87],
+        diffuse=[0.78, 0.72, 0.62],
+        specular=[0.46, 0.42, 0.34],
         castshadow=True,
     )
     spec.worldbody.add_light(
         name="fill_light",
-        pos=[-4.5, -2.5, 4.0],
-        dir=[0.65, 0.35, -0.65],
-        diffuse=[0.36, 0.44, 0.62],
-        specular=[0.08, 0.10, 0.15],
+        pos=[-4.2, -3.0, 4.2],
+        dir=[0.62, 0.42, -0.66],
+        diffuse=[0.38, 0.45, 0.58],
+        specular=[0.16, 0.19, 0.25],
         castshadow=False,
     )
     spec.worldbody.add_light(
         name="rim_light",
-        pos=[0.0, 5.2, 3.8],
+        pos=[0.0, 5.4, 4.0],
         dir=[0.0, -0.78, -0.62],
-        diffuse=[0.62, 0.38, 0.28],
-        specular=[0.25, 0.18, 0.14],
+        diffuse=[0.42, 0.58, 0.88],
+        specular=[0.45, 0.60, 0.85],
         castshadow=False,
     )
 
-    # Dohyo textures & materials.
+    # Dohyo & arena materials.
     dohyo_arr = make_dohyo_texture(512)
     add_rgb_texture(spec, "dohyo_tex", dohyo_arr)
     dohyo_mat = spec.add_material(name="dohyo_mat")
     dohyo_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "dohyo_tex"
-    dohyo_mat.specular = 0.12
-    dohyo_mat.shininess = 0.2
+    dohyo_mat.specular = 0.16
+    dohyo_mat.shininess = 0.26
     dohyo_mat.texuniform = False
     dohyo_mat.texrepeat = [1.0, 1.0]
+
+    spec.add_material(
+        name="pedestal_mat",
+        rgba=[0.18, 0.16, 0.22, 1.0],
+        specular=0.28,
+        shininess=0.38,
+    )
+    spec.add_material(
+        name="trim_mat",
+        rgba=[0.92, 0.70, 0.24, 1.0],
+        specular=0.92,
+        shininess=0.88,
+    )
+    spec.add_material(
+        name="lantern_mat",
+        rgba=[1.0, 0.62, 0.24, 1.0],
+        emission=0.45,
+        specular=0.5,
+        shininess=0.6,
+    )
+    spec.add_material(
+        name="boulder_mat",
+        rgba=[0.28, 0.26, 0.34, 1.0],
+        specular=0.82,
+        shininess=0.80,
+    )
+    spec.add_material(
+        name="magma_mat",
+        rgba=[1.0, 0.44, 0.14, 1.0],
+        emission=0.40,
+        specular=0.65,
+        shininess=0.72,
+    )
 
     # Raised circular sumo dohyo ring (top surface at z = 0.0).
     spec.worldbody.add_geom(
@@ -275,24 +318,24 @@ def build_arena_spec(
         type=mujoco.mjtGeom.mjGEOM_CYLINDER,
         pos=[0.0, 0.0, -0.52],
         size=[RING_RADIUS * 0.86, 0.16, 0.0],
-        rgba=[0.18, 0.16, 0.20, 1.0],
+        material="pedestal_mat",
         contype=0,
         conaffinity=0,
         mass=0.0,
     )
-    # Subtle glowing gold trim ring around the pedestal base (visual only).
+    # Metallic gold trim ring around the pedestal base (visual only).
     spec.worldbody.add_geom(
         name="dohyo_trim",
         type=mujoco.mjtGeom.mjGEOM_CYLINDER,
         pos=[0.0, 0.0, -0.365],
         size=[RING_RADIUS * 1.01, 0.025, 0.0],
-        rgba=[0.85, 0.62, 0.22, 1.0],
+        material="trim_mat",
         contype=0,
         conaffinity=0,
         mass=0.0,
     )
 
-    # Subtle decorative corner pillars floating in the void outside the ring (visual only).
+    # Subtle decorative corner pillars floating in the twilight outside the ring (visual only).
     for idx, angle_deg in enumerate([45, 135, 225, 315]):
         ang = math.radians(angle_deg)
         px = math.cos(ang) * 3.85
@@ -302,7 +345,7 @@ def build_arena_spec(
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
             pos=[px, py, -1.6],
             size=[0.14, 1.2, 0.0],
-            rgba=[0.14, 0.14, 0.20, 1.0],
+            material="pedestal_mat",
             contype=0,
             conaffinity=0,
             mass=0.0,
@@ -312,7 +355,7 @@ def build_arena_spec(
             type=mujoco.mjtGeom.mjGEOM_SPHERE,
             pos=[px, py, -0.32],
             size=[0.16, 0.0, 0.0],
-            rgba=[0.95, 0.55, 0.22, 1.0],
+            material="lantern_mat",
             contype=0,
             conaffinity=0,
             mass=0.0,
@@ -395,8 +438,8 @@ def build_arena_spec(
         add_rgb_texture(spec, tex_name, face_arr)
         face_mat = spec.add_material(name=f"face_mat_{i}")
         face_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = tex_name
-        face_mat.specular = 0.15
-        face_mat.shininess = 0.25
+        face_mat.specular = 0.22
+        face_mat.shininess = 0.35
         face_mat.texuniform = False
         face_mat.texrepeat = [1.0, 1.0]
 
@@ -601,16 +644,16 @@ def build_arena_spec(
                 name=f"{bname}_g",
                 type=mujoco.mjtGeom.mjGEOM_SPHERE,
                 size=[radius, 0.0, 0.0],
-                rgba=[0.26, 0.24, 0.29, 1.0],
+                material="boulder_mat",
                 mass=28.0 + b * 2.5,
                 friction=[0.45, 0.01, 0.001],
             )
-            # Glowing magma seam stripe on boulder for high contrast against the void.
+            # Glowing magma seam stripe on boulder for high contrast against the twilight arena.
             body.add_geom(
                 name=f"{bname}_band",
                 type=mujoco.mjtGeom.mjGEOM_CYLINDER,
                 size=[radius * 1.01, 0.045, 0.0],
-                rgba=[0.98, 0.42, 0.14, 1.0],
+                material="magma_mat",
                 contype=0,
                 conaffinity=0,
                 mass=0.0,
@@ -772,9 +815,9 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "fast",
         "-crf",
-        "23",
+        "20",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
