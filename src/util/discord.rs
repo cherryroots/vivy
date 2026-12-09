@@ -149,6 +149,13 @@ impl Draft {
         self.flags(MessageFlags::SUPPRESS_EMBEDS)
     }
 
+    /// Enables Discord Components V2 layout (`Container`, `TextDisplay`, `MediaGallery`,
+    /// `Separator`, and interactive `ActionRow`s inside a single card). Note: Components V2
+    /// messages cannot carry top-level `content` or `embeds`.
+    pub fn v2(self) -> Draft {
+        self.flags(MessageFlags::IS_COMPONENTS_V2)
+    }
+
     /// Sends it to `channel`.
     pub async fn send(&self, http: &Http, channel: ChannelId) -> anyhow::Result<Message> {
         let mut request = http.create_message(channel);
@@ -295,6 +302,63 @@ pub fn menu_row(menu: impl Into<SelectMenu>) -> Component {
     Component::ActionRow(ActionRow {
         id: None,
         components: vec![Component::SelectMenu(menu.into())],
+    })
+}
+
+/// Components V2 markdown text block.
+pub fn v2_text(content: impl Into<String>) -> Component {
+    Component::TextDisplay(twilight_model::channel::message::component::TextDisplay {
+        id: None,
+        content: content.into(),
+    })
+}
+
+/// Components V2 horizontal divider.
+pub fn v2_separator() -> Component {
+    Component::Separator(twilight_model::channel::message::component::Separator {
+        id: None,
+        divider: Some(true),
+        spacing: Some(twilight_model::channel::message::component::SeparatorSpacingSize::Small),
+    })
+}
+
+/// Components V2 media gallery showing one attached image/video (`"preview.png"` becomes
+/// `"attachment://preview.png"`) or URL.
+pub fn v2_media(filename_or_url: impl Into<String>, description: Option<String>) -> Component {
+    let raw = filename_or_url.into();
+    let url = if raw.starts_with("http://")
+        || raw.starts_with("https://")
+        || raw.starts_with("attachment://")
+    {
+        raw
+    } else {
+        format!("attachment://{raw}")
+    };
+    Component::MediaGallery(twilight_model::channel::message::component::MediaGallery {
+        id: None,
+        items: vec![
+            twilight_model::channel::message::component::MediaGalleryItem {
+                media: twilight_model::channel::message::component::UnfurledMediaItem {
+                    url,
+                    proxy_url: None,
+                    height: None,
+                    width: None,
+                    content_type: None,
+                },
+                description,
+                spoiler: None,
+            },
+        ],
+    })
+}
+
+/// Components V2 accent-colored card container holding text, media, separators, and rows.
+pub fn v2_container(accent_color: Option<u32>, components: Vec<Component>) -> Component {
+    Component::Container(twilight_model::channel::message::component::Container {
+        id: None,
+        accent_color: accent_color.map(Some),
+        spoiler: None,
+        components,
     })
 }
 
