@@ -274,6 +274,19 @@ monthly_pictures = 100
 # (0 for no limit per person).
 per_user_monthly_pictures = 20
 
+[features.physics]
+# Physics simulations & 3D dice: `/roll` slash command, `roll_physics_dice` chat tool, and
+# `simulate_physics` chat tool (MuJoCo MJCF scenes → MP4). Needs Python with `mujoco`,
+# `numpy`, and `pillow`, plus `ffmpeg` on PATH.
+enabled = true
+# Path to the Python executable (e.g. a virtualenv's bin/python). Left out, uses
+# `VIVY_MUJOCO_PYTHON` from the environment or `"python3"`.
+# python = "/path/to/venv/bin/python"
+# Maximum seconds a simulation render may run before being killed.
+timeout_secs = 60
+# Maximum simulation length Vivy can request, in seconds (capped at 10.0).
+max_duration_secs = 10.0
+
 [features.tinyfish]
 # Web search with TinyFish: chat's `tinyfish_search` and `tinyfish_fetch` tools, with every
 # provider, next to their own web tools. TinyFish reaches sites those often can't, like
@@ -346,6 +359,15 @@ victor_picture_quality = "high"
 # provider chats. When that provider's key isn't in .env, chat's provider writes them.
 # Its model and effort come from [ai.<provider>.jobs.hunger_games].
 provider = "openai"
+
+[features.games.sumo]
+# /games sumo: 3D MuJoCo ragdoll sumo duel or 2-8 player arena rumble.
+# How long a lobby stays open before timing out, in seconds.
+lobby_seconds = 120
+# Optional Python binary override (otherwise VIVY_MUJOCO_PYTHON or "python3").
+# python = "/path/to/venv/bin/python"
+# Maximum seconds to allow the MuJoCo simulation script to run.
+timeout_secs = 60
 
 [features.control_panel]
 # Channel with the status message the bot keeps up to date. The bot must be a member of it.

@@ -23,6 +23,8 @@ What Vivy does today, where each feature lives in the code, what happened to eac
 | [features/tinyfish.md](features/tinyfish.md) | Web search and reading pages with TinyFish |
 | [features/who-said-it.md](features/who-said-it.md) | Who said it?: the game, where quotes come from, why it isn't an Activity |
 | [features/hunger-games.md](features/hunger-games.md) | The Hunger Games: the Reaping, rounds Vivy writes, the rules that check them |
+| [features/sumo.md](features/sumo.md) | Ragdoll Sumo: 3D MuJoCo avatar ragdoll arena fights with sweeper and boulder hazards |
+| [features/physics.md](features/physics.md) | Physics: headless MuJoCo `simulate_physics` tool and 3D Physics Dice Tray (`/roll`, `roll_physics_dice`) |
 
 ## Features
 
@@ -39,7 +41,8 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 | Snails | `snails/` | Quietly notes every link and picture, so reposts can be found and counted | "Check Snail" (right-click a message → Apps), `/snails top`, `/snails reset`, `/snails backfill` |
 | Control panel | `control_panel/` | A status picture kept up to date in a channel | Watching the channel |
 | TinyFish | `tinyfish/` | Vivy searches the web and reads pages (Reddit too) with TinyFish, with any chat provider | The `tinyfish_search` and `tinyfish_fetch` chat tools |
-| Games | `games/` | `/games` and its games: who said it? (`who_said_it/`), where everyone in a channel guesses who wrote old messages from it, another public channel or the whole server; and the Hunger Games (`hunger_games/`), a battle royale between members that Vivy writes as the Gamemaker | `/games whosaidit`, `/games hungergames`, `/games leaderboard`, their buttons |
+| Games | `games/` | `/games` and its games: who said it? (`who_said_it/`), Hunger Games (`hunger_games/`), and 3D MuJoCo Ragdoll Sumo (`sumo/`) | `/games whosaidit`, `/games hungergames`, `/games sumo`, `/games leaderboard`, their buttons |
+| Physics | `physics/` | Headless MuJoCo physics simulations (`simulate_physics`) and 3D Physics Dice Tray (`/roll`, `roll_physics_dice`) | `/roll`, `simulate_physics` and `roll_physics_dice` chat tools |
 
 Not features, but parts of the core everyone uses: the **log channel** (`src/core/logging.rs`), the **AI providers** (`src/ai/`), and the **shared helpers** (`src/util/`).
 
@@ -311,7 +314,8 @@ The port went in stages, one pull request each, all merged into `main`.
 | #199 | | Games cleanup: move shared `sources.rs`, `quotes.rs` (`Person`, `Quote`, `QuoteRules`), `COLOR` and `escape` up from `games/who_said_it/` into `games/` so `hunger_games` no longer imports from sibling `who_said_it`; remove `games/herself.rs` (moving `NoTools` to `hunger_games/writer.rs` and deduplicating memory-tool lookup in `hunger_games/notes.rs`). |
 | #200 | | Chat: `react_to_message` can react to (or remove Vivy's reactions from) a linked message in any other channel of the same server where `[features.chat]` is allowed, using the same `util::message_links::why_not_readable` check as `get_message` (still refusing other servers, DMs, and chat-denied channels/threads). |
 | #201 | | Chat & AI: trim chime-in tools down to `memory`, `get_message`, and a new `describe_server_emoji` tool (looks up the full long description of 1–10 specific server emoji by name so Vivy can verify whether an emote fits), and disable built-in web tools (`web: false`) on `Job::builtin("chime")`, dropping `google_search`, `url_context`, `tool_search`, and 12 unused bot tools from every chime-in request. |
-| | | Gemini & chat: add `Part::System` for trusted per-turn context and instructions (`<context>`, voice-reply notes, and chime-in instructions) so Gemini sends them as a single `system_input` step directly before `user_input` (Interactions API `v1beta`, keeping prompt caching intact while giving trusted context system-level authority; Claude and OpenAI keep sending plain text). Move `<vivy_self>` and the server's compact emoji list into the chime system prompt, re-enable Gemini starter interactions for `chime` so both read-only and react chimes share one cached prefix under Gemini 4's 12-hour SSD implicit cache, and include `read_recent_messages`, `search_messages`, and `get_user_info` in `UNPROMPTED_TOOLS` (6 tools total, staying below `DEFER_FROM = 8`). |
+| #202 | | Gemini & chat: add `Part::System` for trusted per-turn context and instructions (`<context>`, voice-reply notes, and chime-in instructions) so Gemini sends them as a single `system_input` step directly before `user_input` (Interactions API `v1beta`, keeping prompt caching intact while giving trusted context system-level authority; Claude and OpenAI keep sending plain text). Move `<vivy_self>` and the server's compact emoji list into the chime system prompt, re-enable Gemini starter interactions for `chime` so both read-only and react chimes share one cached prefix under Gemini 4's 12-hour SSD implicit cache, and include `read_recent_messages`, `search_messages`, and `get_user_info` in `UNPROMPTED_TOOLS` (6 tools total, staying below `DEFER_FROM = 8`). |
+| | | MuJoCo Physics Suite: shared headless MuJoCo runner (`src/util/mujoco.rs`, `scripts/mujoco_render.py` with `MUJOCO_GL=osmesa` on Linux, MJCF XML safety validation, concurrency/timeout/step caps); `physics/` feature with `simulate_physics` chat tool, `/roll` slash command and `roll_physics_dice` chat tool (`scripts/mujoco_dice.py` 3D wooden felt dice tray with d2–d20 meshes and quaternion resting-face readout); and `/games sumo` 3D Ragdoll Sumo arena (`src/features/games/sumo/`, `scripts/mujoco_sumo.py` with Discord avatar textures, sweeper bar & boulder hazards, instant 1v1 duels or 2–8 player lobbies). |
 
 ## Not built yet
 

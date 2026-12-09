@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Headless MuJoCo MJCF simulator and MP4 renderer for Vivy.
+
+Reads a single JSON object from stdin:
+  {
+    "mjcf": "<xml>",
+    "output_mp4": "/path/to/out.mp4",
+    "duration": 5.0,
+    "fps": 30,
+    "width": 640,
+    "height": 480,
+    "camera": null,
+    "initial_velocities": [],
+    "controls": [],
+    "keyframe_png": null,
+    "final_keyframe_png": null
+  }
+
+Writes a single JSON object to stdout:
+  {"ok": true, "video_path": "...", "frames": 150, "duration": 5.0}
+or on error:
+  {"ok": false, "error": "..."}
+"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+
+# Configure headless OpenGL on Linux BEFORE importing mujoco.
+# On macOS, leave MUJOCO_GL unset so the native CGL backend is used.
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("MUJOCO_GL", "osmesa")
+
+import mujoco  # noqa: E402
+from PIL import Image  # noqa: E402
+
+MIN_DURATION = 0.5
+MAX_DURATION = 10.0
+MIN_FPS = 15
+MAX_FPS = 30
+MIN_DIM = 64
+MAX_DIM = 720
+MAX_STEPS = 20_000
+
+
+def clamp_even(value: int, low: int, high: int) -> int:
+    clamped = max(low, min(high, int(value)))
+    # libx264 with yuv420p requires even width and height.
+    return clamped - (clamped % 2)
+
+
+def make_default_camera(model: mujoco.MjModel) -> mujoco.MjvCamera:
+    cam = mujoco.MjvCamera()
+    mujoco.mjv_defaultCamera(cam)
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    cam.lookat[:] = model.stat.center
+    extent = float(model.stat.extent)
+    if not math.isfinite(extent) or extent <= 0.0:
+        extent = 2.0
+    cam.distance = max(extent * 1.8, 1.5)
+    cam.azimuth = 135.0
+    cam.elevation = -25.0
+    return cam
+
+
+def resolve_camera(model: mujoco.MjModel, camera_name: str | None):
+    """Returns `(camera, mode)` where `mode` is `'static'` or `'orbit'`."""
+    if camera_name:
+        if camera_name.lower() == "orbit":
+            return make_default_camera(model), "orbit"
+        if camera_name.lower().startswith("track:"):
+            body_name = camera_name.split(":", 1)[1].strip()
+            try:
+                body = model.body(body_name)
+            except KeyError as exc:
+                available = [model.body(i).name for i in range(1, model.nbody) if model.body(i).name]
+                hint = f" (available bodies: {', '.join(available[:12])})" if available else ""
+                raise ValueError(f"Unknown body {body_name!r} for track camera{hint}") from exc
+            cam = make_default_camera(model)
+            cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+            cam.trackbodyid = body.id
+            cam.distance = max(min(cam.distance, 3.5), 1.6)
+            return cam, "static"
+        try:
+            # Named access verifies the camera exists without using mj_name2id.
+            model.camera(camera_name)
+        except KeyError as exc:
+            available = [model.camera(i).name for i in range(model.ncam)]
+            hint = f" (available: {', '.join(available)})" if available else " (model has no named cameras)"
+            raise ValueError(f"Unknown camera {camera_name!r}{hint}") from exc
+        return camera_name, "static"
+    if model.ncam > 0:
+        return 0, "static"
+    return make_default_camera(model), "static"
+
+
+def apply_initial_velocities(model: mujoco.MjModel, data: mujoco.MjData, specs: list) -> None:
+    for item in specs:
+        if not isinstance(item, dict):
+            raise ValueError("Each entry in 'initial_velocities' must be an object")
+        body_name = item.get("body")
+        joint_name = item.get("joint")
+        if body_name:
+            try:
+                body = model.body(str(body_name))
+            except KeyError as exc:
+                raise ValueError(f"Unknown body {body_name!r} in initial_velocities") from exc
+            jnt_adr = int(body.jntadr[0]) if hasattr(body.jntadr, "__len__") else int(body.jntadr)
+            jnt_num = int(body.jntnum[0]) if hasattr(body.jntnum, "__len__") else int(body.jntnum)
+            free_jnt = None
+            for j in range(jnt_adr, jnt_adr + jnt_num):
+                if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
+                    free_jnt = j
+                    break
+            if free_jnt is None:
+                raise ValueError(f"Body {body_name!r} has no <freejoint/> for initial_velocities")
+            dof = int(model.jnt_dofadr[free_jnt])
+            linear = item.get("linear")
+            if linear is not None:
+                if not isinstance(linear, list) or len(linear) != 3:
+                    raise ValueError(f"'linear' for {body_name!r} must be [vx, vy, vz]")
+                data.qvel[dof : dof + 3] = [float(v) for v in linear]
+            angular = item.get("angular")
+            if angular is not None:
+                if not isinstance(angular, list) or len(angular) != 3:
+                    raise ValueError(f"'angular' for {body_name!r} must be [wx, wy, wz]")
+                data.qvel[dof + 3 : dof + 6] = [float(v) for v in angular]
+        elif joint_name:
+            try:
+                jnt = model.joint(str(joint_name))
+            except KeyError as exc:
+                raise ValueError(f"Unknown joint {joint_name!r} in initial_velocities") from exc
+            dof = int(jnt.dofadr[0]) if hasattr(jnt.dofadr, "__len__") else int(jnt.dofadr)
+            vel = float(item.get("velocity", 0.0))
+            if not math.isfinite(vel):
+                raise ValueError(f"Non-finite velocity for joint {joint_name!r}")
+            data.qvel[dof] = vel
+        else:
+            raise ValueError("Each entry in 'initial_velocities' must specify 'body' or 'joint'")
+
+
+def parse_controls(model: mujoco.MjModel, specs: list, duration: float) -> list[dict]:
+    parsed: list[dict] = []
+    for item in specs:
+        if not isinstance(item, dict):
+            raise ValueError("Each entry in 'controls' must be an object")
+        act_name = item.get("actuator")
+        if not isinstance(act_name, str) or not act_name.strip():
+            raise ValueError("Each control entry must specify 'actuator'")
+        try:
+            act = model.actuator(act_name.strip())
+        except KeyError as exc:
+            available = [model.actuator(i).name for i in range(model.nu)]
+            hint = f" (available: {', '.join(available)})" if available else " (model has no actuators)"
+            raise ValueError(f"Unknown actuator {act_name!r}{hint}") from exc
+        start = float(item.get("start", 0.0))
+        end = float(item.get("end", duration))
+        value = float(item.get("value", 0.0))
+        amp = float(item.get("amp", 0.0))
+        freq = float(item.get("freq", 1.0))
+        phase = float(item.get("phase", 0.0))
+        for label, num in (("start", start), ("end", end), ("value", value), ("amp", amp), ("freq", freq), ("phase", phase)):
+            if not math.isfinite(num):
+                raise ValueError(f"Non-finite {label} for actuator {act_name!r}")
+        parsed.append({
+            "id": int(act.id),
+            "start": start,
+            "end": end,
+            "value": value,
+            "amp": amp,
+            "freq": freq,
+            "phase": phase,
+        })
+    return parsed
+
+
+def apply_controls(data: mujoco.MjData, controls: list[dict]) -> None:
+    if not controls:
+        return
+    data.ctrl[:] = 0.0
+    t = float(data.time)
+    for c in controls:
+        if c["start"] <= t <= c["end"]:
+            val = c["value"]
+            if c["amp"] != 0.0:
+                val += c["amp"] * math.sin(2.0 * math.pi * c["freq"] * (t - c["start"]) + c["phase"])
+            data.ctrl[c["id"]] = val
+
+
+def render_simulation(req: dict) -> dict:
+    mjcf = req.get("mjcf")
+    if not isinstance(mjcf, str) or not mjcf.strip():
+        raise ValueError("Missing or empty 'mjcf' XML string")
+
+    output_mp4 = req.get("output_mp4")
+    if not isinstance(output_mp4, str) or not output_mp4.strip():
+        raise ValueError("Missing or empty 'output_mp4' path")
+
+    duration = float(req.get("duration", 5.0))
+    if not math.isfinite(duration):
+        raise ValueError("Invalid non-finite 'duration'")
+    duration = max(MIN_DURATION, min(MAX_DURATION, duration))
+
+    fps = int(req.get("fps", 30))
+    fps = max(MIN_FPS, min(MAX_FPS, fps))
+
+    width = clamp_even(req.get("width", 640), MIN_DIM, MAX_DIM)
+    height = clamp_even(req.get("height", 480), MIN_DIM, MAX_DIM)
+
+    camera_name = req.get("camera")
+    if camera_name is not None:
+        camera_name = str(camera_name).strip() or None
+
+    keyframe_png = req.get("keyframe_png")
+    if keyframe_png is not None:
+        keyframe_png = str(keyframe_png).strip() or None
+
+    final_keyframe_png = req.get("final_keyframe_png")
+    if final_keyframe_png is not None:
+        final_keyframe_png = str(final_keyframe_png).strip() or None
+
+    init_vels = req.get("initial_velocities") or []
+    if not isinstance(init_vels, list):
+        raise ValueError("'initial_velocities' must be a list")
+
+    control_specs = req.get("controls") or []
+    if not isinstance(control_specs, list):
+        raise ValueError("'controls' must be a list")
+
+    model = mujoco.MjModel.from_xml_string(mjcf)
+    data = mujoco.MjData(model)
+
+    apply_initial_velocities(model, data, init_vels)
+    controls = parse_controls(model, control_specs, duration)
+
+    timestep = float(model.opt.timestep)
+    if not math.isfinite(timestep) or timestep <= 0.0:
+        raise ValueError(f"Invalid model timestep: {timestep}")
+
+    estimated_steps = math.ceil(duration / timestep)
+    if estimated_steps > MAX_STEPS:
+        raise ValueError(
+            f"Simulation requires {estimated_steps} physics steps (cap is {MAX_STEPS}); "
+            f"increase <option timestep=\"...\"/> or shorten duration."
+        )
+
+    # Ensure the offscreen framebuffer is large enough for the requested dimensions.
+    if model.vis.global_.offwidth < width:
+        model.vis.global_.offwidth = width
+    if model.vis.global_.offheight < height:
+        model.vis.global_.offheight = height
+
+    # Clamp in case the backend still enforces smaller limits.
+    width = clamp_even(min(width, int(model.vis.global_.offwidth)), MIN_DIM, MAX_DIM)
+    height = clamp_even(min(height, int(model.vis.global_.offheight)), MIN_DIM, MAX_DIM)
+
+    camera, camera_mode = resolve_camera(model, camera_name)
+    base_azimuth = float(camera.azimuth) if camera_mode == "orbit" else 0.0
+    apply_controls(data, controls)
+    mujoco.mj_forward(model, data)
+
+    total_frames = max(1, int(round(duration * fps)))
+    keyframe_idx = min(total_frames - 1, max(0, int(total_frames * 0.4)))
+
+    ffmpeg_cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        output_mp4,
+    ]
+
+    proc = subprocess.Popen(
+        ffmpeg_cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    steps_taken = 0
+    try:
+        with mujoco.Renderer(model, height=height, width=width) as renderer:
+            for frame_idx in range(total_frames):
+                target_time = frame_idx / fps
+                while data.time < target_time - 1e-9 and steps_taken < MAX_STEPS:
+                    apply_controls(data, controls)
+                    mujoco.mj_step(model, data)
+                    steps_taken += 1
+                    if not math.isfinite(float(data.time)):
+                        raise ValueError("Simulation diverged (non-finite time)")
+
+                if camera_mode == "orbit":
+                    progress = frame_idx / max(1, total_frames - 1)
+                    camera.azimuth = base_azimuth + 360.0 * progress
+
+                renderer.update_scene(data, camera=camera)
+                rgb = renderer.render()
+
+                if keyframe_png and frame_idx == keyframe_idx:
+                    Image.fromarray(rgb.copy()).save(keyframe_png)
+                if final_keyframe_png and frame_idx == total_frames - 1:
+                    Image.fromarray(rgb.copy()).save(final_keyframe_png)
+
+                assert proc.stdin is not None
+                proc.stdin.write(rgb.tobytes())
+    except BaseException:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        proc.kill()
+        proc.wait()
+        raise
+
+    assert proc.stdin is not None
+    proc.stdin.close()
+    stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+    returncode = proc.wait()
+    if returncode != 0:
+        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg exited with status {returncode}: {err_msg}")
+
+    return {
+        "ok": True,
+        "video_path": output_mp4,
+        "frames": total_frames,
+        "duration": round(total_frames / fps, 3),
+    }
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            raise ValueError("Empty stdin; expected JSON payload")
+        req = json.loads(raw)
+        if not isinstance(req, dict):
+            raise ValueError("Expected a JSON object on stdin")
+        result = render_simulation(req)
+        sys.stdout.write(json.dumps(result) + "\n")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

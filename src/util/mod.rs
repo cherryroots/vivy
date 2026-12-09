@@ -7,6 +7,7 @@ pub mod frames;
 pub mod http;
 pub mod media;
 pub mod message_links;
+pub mod mujoco;
 pub mod people;
 pub mod reply;
 pub mod search;
