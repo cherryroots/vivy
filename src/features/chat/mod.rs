@@ -601,7 +601,7 @@ fn add_context(input: &mut Input, texts: &[String]) {
         Input::After { new, .. } => new,
     };
     if let (Some(question), Some(block)) = (turns.last_mut(), history::context_block(texts)) {
-        question.parts.insert(0, Part::Text(block));
+        question.parts.insert(0, Part::System(block));
     }
 }
 

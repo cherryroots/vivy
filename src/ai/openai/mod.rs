@@ -386,10 +386,10 @@ fn input_items(turns: &[Turn], uploads: &[Option<String>], code: bool) -> Vec<Va
         let mut content = Vec::new();
         for part in &turn.parts {
             match (part, turn.role) {
-                (Part::Text(text), Role::User) => {
+                (Part::Text(text) | Part::System(text), Role::User) => {
                     content.push(json!({"type": "input_text", "text": text}));
                 }
-                (Part::Text(text), Role::Assistant) => {
+                (Part::Text(text) | Part::System(text), Role::Assistant) => {
                     content.push(json!({"type": "output_text", "text": text}));
                 }
                 (Part::Image(image), _) => {

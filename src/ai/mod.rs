@@ -41,6 +41,11 @@ pub enum Role {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
     Text(String),
+    /// Trusted per-turn context or instructions (such as `<context>` or chime-in rules)
+    /// that accompany a user turn. Providers that support mid-conversation system steps
+    /// (Gemini's `system_input`) send this at system authority without breaking the prompt
+    /// cache; others send it as plain text in the turn.
+    System(String),
     Image(ModelImage),
     /// A file someone attached that isn't a picture or video: a PDF, a spreadsheet, a zip...
     File(ModelFile),

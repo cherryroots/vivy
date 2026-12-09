@@ -56,8 +56,10 @@ pub fn to_messages(
         let mut content = Vec::new();
         for part in &turn.parts {
             match part {
-                Part::Text(text) if text.trim().is_empty() => {}
-                Part::Text(text) => content.push(json!({"type": "text", "text": text})),
+                Part::Text(text) | Part::System(text) if text.trim().is_empty() => {}
+                Part::Text(text) | Part::System(text) => {
+                    content.push(json!({"type": "text", "text": text}));
+                }
                 Part::Image(image) => {
                     content.extend(image_blocks(image, uploaded, code_execution));
                     remember(

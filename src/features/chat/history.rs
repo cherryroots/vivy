@@ -358,7 +358,7 @@ async fn to_model_turns(
             })
             .collect();
         if let Some(block) = context_block(&context) {
-            parts.push(Part::Text(block));
+            parts.push(Part::System(block));
         }
         for part in &turn.parts {
             match part {
@@ -383,7 +383,7 @@ async fn to_model_turns(
                 .iter()
                 .any(|p| matches!(p, StoredPart::Audio { .. }));
             if let Some(note) = voice_reply_note(is_voice_turn, hears_audio, voice_available) {
-                parts.push(Part::Text(note.into()));
+                parts.push(Part::System(note.into()));
             }
         }
         if let Some(links) = youtube.get(&turn.id) {

@@ -403,9 +403,10 @@ impl Gemini {
 }
 
 /// Whether a request should create/continue a cached starter interaction.
-/// Chime-ins are spaced well over 5 minutes apart, so a chime starter would expire cold.
+/// Both chat and chime-ins benefit now that Gemini 4 persists evicted implicit caches
+/// to SSD for up to 12 hours.
 fn should_use_starter(request: &ChatRequest, new_conversation: bool) -> bool {
-    new_conversation && !request.tools.is_empty() && request.job != "chime"
+    new_conversation && !request.tools.is_empty()
 }
 
 /// The thinking level `model` takes for `wanted`. Only Neon and Hydrogen think at "xhigh";
@@ -589,12 +590,20 @@ fn input_steps(
     config: &GeminiConfig,
     names: &HashMap<String, String>,
 ) -> Vec<Value> {
+    let has_tool_results = turns.iter().any(|turn| {
+        turn.parts
+            .iter()
+            .any(|part| matches!(part, Part::ToolResult { .. }))
+    });
     let mut uploads = uploads.iter();
     let mut steps = Vec::new();
     for turn in turns {
+        let mut system = Vec::new();
         let mut content = Vec::new();
         for part in &turn.parts {
             match part {
+                Part::System(text) if text.trim().is_empty() => {}
+                Part::System(text) => system.push(text.as_str()),
                 Part::Text(text) if text.trim().is_empty() => {}
                 Part::Text(text) => content.push(json!({"type": "text", "text": text})),
                 Part::Image(picture) => content.push(image(picture)),
@@ -703,6 +712,21 @@ fn input_steps(
                 }
                 // Gemini keeps its own answers; the turn's text is enough.
                 Part::Native { .. } => {}
+            }
+        }
+        // Gemini's `system_input` must sit directly before a `user_input` step, at most
+        // once per turn, and never in the same request as `function_result`. If any of
+        // those don't hold, fall back to plain text inside the turn so the API never
+        // rejects the request with HTTP 400.
+        if !system.is_empty() {
+            let joined = system.join("\n\n");
+            if turn.role == Role::User && !content.is_empty() && !has_tool_results {
+                steps.push(json!({
+                    "type": "system_input",
+                    "content": [{"type": "text", "text": joined}],
+                }));
+            } else {
+                content.insert(0, json!({"type": "text", "text": joined}));
             }
         }
         if !content.is_empty() {
@@ -1283,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_starter_for_chime_job() {
+    fn uses_starter_for_chat_and_chime_with_tools() {
         let tool = ToolDef {
             name: "memory",
             description: "Memory.",
@@ -1303,7 +1327,8 @@ mod tests {
             false
         ));
         assert!(!should_use_starter(&make("chat", Vec::new()), true));
-        assert!(!should_use_starter(&make("chime", vec![tool]), true));
+        assert!(should_use_starter(&make("chime", vec![tool]), true));
+        assert!(!should_use_starter(&make("chime", Vec::new()), true));
     }
 
     #[test]
@@ -2056,6 +2081,93 @@ mod tests {
         assert_eq!(
             collector.steps[1]["content"],
             json!([{"type": "text", "text": "Hello!"}])
+        );
+    }
+
+    #[test]
+    fn system_parts_become_system_input_before_user_input() {
+        let config = GeminiConfig::default();
+        let names = HashMap::new();
+        let turns = vec![Turn {
+            role: Role::User,
+            parts: vec![
+                Part::System("<context>\n<vivy_mood>chill</vivy_mood>\n</context>".into()),
+                Part::Text("<user name=\"Cherry\" id=\"1\">hi</user>".into()),
+                Part::System("Reply with a voice message.".into()),
+            ],
+        }];
+        let steps = input_steps(&turns, &[], &config, &names);
+        assert_eq!(
+            steps,
+            vec![
+                json!({
+                    "type": "system_input",
+                    "content": [{
+                        "type": "text",
+                        "text": "<context>\n<vivy_mood>chill</vivy_mood>\n</context>\n\nReply with a voice message."
+                    }]
+                }),
+                json!({
+                    "type": "user_input",
+                    "content": [{
+                        "type": "text",
+                        "text": "<user name=\"Cherry\" id=\"1\">hi</user>"
+                    }]
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_parts_fall_back_when_lone_or_next_to_tool_results() {
+        let config = GeminiConfig::default();
+        let names = HashMap::new();
+
+        // Lone system part with no user content must not emit a standalone system_input.
+        let lone = vec![Turn {
+            role: Role::User,
+            parts: vec![Part::System("Only system text".into())],
+        }];
+        let lone_steps = input_steps(&lone, &[], &config, &names);
+        assert_eq!(
+            lone_steps,
+            vec![json!({
+                "type": "user_input",
+                "content": [{"type": "text", "text": "Only system text"}]
+            })]
+        );
+
+        // Request containing a function_result must not emit system_input.
+        let with_tool = vec![
+            Turn {
+                role: Role::User,
+                parts: vec![Part::ToolResult {
+                    call_id: "c1".into(),
+                    output: "ok".into(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                }],
+            },
+            Turn {
+                role: Role::User,
+                parts: vec![
+                    Part::System("Rule".into()),
+                    Part::Text("Next question".into()),
+                ],
+            },
+        ];
+        let tool_steps = input_steps(&with_tool, &[], &config, &names);
+        assert!(tool_steps.iter().all(|s| s["type"] != "system_input"));
+        assert_eq!(tool_steps[0]["type"], "function_result");
+        assert_eq!(
+            tool_steps[1],
+            json!({
+                "type": "user_input",
+                "content": [
+                    {"type": "text", "text": "Rule"},
+                    {"type": "text", "text": "Next question"},
+                ]
+            })
         );
     }
 }

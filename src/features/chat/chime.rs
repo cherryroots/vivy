@@ -47,13 +47,24 @@ const READ_MESSAGES: u16 = 15;
 /// Rounds of tool calls (saving to memory) before she has to decide.
 const MAX_ROUNDS: usize = 6;
 
-/// The lean set of tools she may use when nobody asked. Kept small so chime-ins stay
-/// cheap (no web search, no `tool_search` overhead):
+/// The lean set of tools she may use when nobody asked (6 tools — below Gemini's
+/// `DEFER_FROM = 8` threshold so `tool_search` stays off, while the schemas ride inside
+/// the 12-hour cached chime starter):
 /// - `memory`: save lasting notes about the server, its people or herself.
 /// - `get_message`: open a linked message or inspect its attachments/pictures.
+/// - `read_recent_messages`: scroll further up when 15 messages aren't enough context.
+/// - `search_messages`: look up an in-joke or running bit in server history.
+/// - `get_user_info`: check a member's roles or current Discord activity.
 /// - `describe_server_emoji`: check the full description of specific custom emoji before
-///   reacting, since the chime-in prompt only includes short glosses.
-const UNPROMPTED_TOOLS: &[&str] = &["memory", "get_message", emoji::DESCRIBE_TOOL];
+///   reacting, since the chime-in starter only includes short glosses.
+const UNPROMPTED_TOOLS: &[&str] = &[
+    "memory",
+    "get_message",
+    "read_recent_messages",
+    "search_messages",
+    "get_user_info",
+    emoji::DESCRIBE_TOOL,
+];
 
 /// `[features.chat]` settings: reading along, and some limits on answers.
 #[derive(Debug, Clone, Deserialize)]
@@ -155,11 +166,7 @@ impl Chime {
             posted: Default::default(),
         };
         let allowed = self.settings(ctx).allowed(fastrand::f64());
-        let mut instructions = format!("{READ_ALONG}{}", allowed_instructions(allowed));
-        // When she may react, the server's own emoji are hers to pick from too.
-        if allowed == Allowed::React {
-            instructions.push_str(&emoji::for_chime_in(ctx, asker.guild).await);
-        }
+        let instructions = format!("{READ_ALONG}{}", allowed_instructions(allowed));
         read_and_react(ctx, &asker, msg, &instructions, allowed).await
     }
 
@@ -213,24 +220,31 @@ async fn read_and_react(
     let started_at = Utc::now().timestamp();
     let provider = ctx.ai.chat().context("chat has no model")?;
     let transcript = read_along(ctx, asker.guild, asker.channel, last).await?;
-    let context = strip_faces_context(answer::context_for(ctx, asker, true).await);
-    // The features' context, the transcript, then what she's asked. No pictures: they cost
-    // more tokens than they were worth here. Message lines name attachments, and
-    // `get_message` shows them if she wants to look.
+    let raw_context = strip_faces_context(answer::context_for(ctx, asker, true).await);
+    // Move `<vivy_self>` and the server's compact emoji list into the system prompt so
+    // read-only and react chimes share one static prefix (~3.6k tokens) that stays cached
+    // across quiet hours via Gemini's 12-hour durable SSD cache and starter interaction.
+    let (vivy_self, context) = extract_vivy_self(raw_context);
+    let server_emoji = emoji::for_chime_in(ctx, asker.guild).await;
+    let system = chime_system_prompt(vivy_self.as_deref(), &server_emoji);
+    // The dynamic context (`<vivy_mood>`, `<memory_files>`, `<asker_about>`), the
+    // transcript, then what she's asked. No pictures: they cost more tokens than they
+    // were worth here. Message lines name attachments, and `get_message` shows them if
+    // she wants to look.
     let mut parts: Vec<Part> = history::context_block(&context)
         .into_iter()
-        .map(Part::Text)
+        .map(Part::System)
         .collect();
     parts.push(Part::Text(transcript.clone()));
     let mut stored = vec![StoredPart::Text { text: transcript }];
     let instructions = instructions.to_string();
-    parts.push(Part::Text(instructions.clone()));
+    parts.push(Part::System(instructions.clone()));
     stored.push(StoredPart::Text { text: instructions });
     // Only send the tools chime-ins may use (`UNPROMPTED_TOOLS`), keeping the request lean.
     let (all_tools, owners) = answer::tools_for(ctx, asker);
     let tools = chime_tools(all_tools);
     let request = ChatRequest {
-        system: CHIME_PROMPT.to_string(),
+        system,
         input: Input::Full(vec![Turn {
             role: Role::User,
             parts,
@@ -377,6 +391,52 @@ fn chime_tools(tools: Vec<ToolDef>) -> Vec<ToolDef> {
         .collect()
 }
 
+/// Pulls the static `<vivy_self>...</vivy_self>` block out of feature context so it can
+/// live in the chime system prompt (cached in the starter) instead of repeating in each
+/// turn's dynamic `<context>`.
+fn extract_vivy_self(context: Vec<String>) -> (Option<String>, Vec<String>) {
+    let mut vivy_self = None;
+    let mut rest = Vec::with_capacity(context.len());
+    for block in context {
+        if vivy_self.is_none()
+            && let Some(start) = block.find("<vivy_self>")
+            && let Some(rel_end) = block[start..].find("</vivy_self>")
+        {
+            let end = start + rel_end + "</vivy_self>".len();
+            vivy_self = Some(block[start..end].to_string());
+            let before = block[..start].trim_end();
+            let after = block[end..].trim_start();
+            let remaining = match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => after.to_string(),
+                (false, true) => before.to_string(),
+                (false, false) => format!("{before}\n\n{after}"),
+            };
+            if !remaining.is_empty() {
+                rest.push(remaining);
+            }
+            continue;
+        }
+        rest.push(block);
+    }
+    (vivy_self, rest)
+}
+
+/// Builds the static chime-in system prompt: `chime_prompt.md`, plus the server's
+/// `<vivy_self>` and compact emoji list when present. Shared by read-only and react rolls
+/// so both reuse one starter interaction per server.
+fn chime_system_prompt(vivy_self: Option<&str>, server_emoji: &str) -> String {
+    let mut system = CHIME_PROMPT.trim_end().to_string();
+    if let Some(self_block) = vivy_self.filter(|s| !s.trim().is_empty()) {
+        system.push_str("\n\n");
+        system.push_str(self_block);
+    }
+    if !server_emoji.is_empty() {
+        system.push_str(server_emoji);
+    }
+    system
+}
+
 /// Drops the `Your faces (for set_mood …)` line from feature context, since chime-ins
 /// don't have `set_mood`. Keeps `<vivy_self>`, `<vivy_mood>`, `<memory_files>`, and
 /// `<asker_about>` intact.
@@ -519,16 +579,28 @@ mod tests {
             def("set_mood"),
             def("create_reminder"),
             def("get_message"),
+            def("read_recent_messages"),
+            def("search_messages"),
+            def("get_user_info"),
             def("draw_picture"),
             def("list_server_emoji"),
             def("describe_server_emoji"),
             def("react_to_message"),
-            def("search_messages"),
             def("tinyfish_search"),
         ];
         let filtered = chime_tools(all);
         let names: Vec<&str> = filtered.iter().map(|t| t.name).collect();
-        assert_eq!(names, ["memory", "get_message", "describe_server_emoji"]);
+        assert_eq!(
+            names,
+            [
+                "memory",
+                "get_message",
+                "read_recent_messages",
+                "search_messages",
+                "get_user_info",
+                "describe_server_emoji"
+            ]
+        );
     }
 
     #[test]
@@ -559,5 +631,29 @@ mod tests {
         assert!(!CHIME_PROMPT.contains("owner=\"true\""));
         assert!(!CHIME_PROMPT.contains("sandbox:"));
         assert!(!CHIME_PROMPT.contains("json.loads"));
+    }
+
+    #[test]
+    fn extract_vivy_self_moves_self_block_out_of_dynamic_context() {
+        let context = vec![
+            "<vivy_self>\n# /memories/vivy/personality.md\ndry humor\n</vivy_self>\n\n\
+             <vivy_mood>chill</vivy_mood>\n\n\
+             <memory_files>/memories/vivy/personality.md</memory_files>"
+                .to_string(),
+        ];
+        let (self_block, rest) = extract_vivy_self(context);
+        assert_eq!(
+            self_block.as_deref(),
+            Some("<vivy_self>\n# /memories/vivy/personality.md\ndry humor\n</vivy_self>")
+        );
+        assert_eq!(rest.len(), 1);
+        assert!(!rest[0].contains("<vivy_self>"));
+        assert!(rest[0].contains("<vivy_mood>chill</vivy_mood>"));
+        assert!(rest[0].contains("<memory_files>"));
+
+        let prompt = chime_system_prompt(self_block.as_deref(), "\n\n:pog: surprised hype");
+        assert!(prompt.starts_with("You are **Vivy**, a Discord bot."));
+        assert!(prompt.contains("<vivy_self>"));
+        assert!(prompt.ends_with(":pog: surprised hype"));
     }
 }
