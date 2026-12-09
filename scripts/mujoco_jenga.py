@@ -250,7 +250,7 @@ def build_spec(
     wood_cls.geom.size = [BLOCK_L / 2.0, BLOCK_W / 2.0, BLOCK_H / 2.0]
     wood_cls.geom.density = BLOCK_DENSITY
     wood_cls.geom.condim = 4
-    wood_cls.geom.friction = [0.36, 0.005, 0.0005]
+    wood_cls.geom.friction = [0.26, 0.005, 0.0005]
     wood_cls.geom.solref = [0.004, 1.0]
     wood_cls.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
@@ -599,8 +599,10 @@ def run_pull(req: dict) -> dict:
     # Determine pull direction along target block's local +X axis, oriented toward the camera
     target_body = data.body(t_id)
     local_x = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    local_z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     world_axis = np.zeros(3, dtype=np.float64)
     mujoco.mju_rotVecQuat(world_axis, local_x, target_body.xquat)
+    start_x_axis = world_axis.copy()
     world_axis[2] = 0.0
     norm = float(np.linalg.norm(world_axis))
     if norm < 1e-6:
@@ -624,15 +626,21 @@ def run_pull(req: dict) -> dict:
     target_body_id = int(model.body(t_id).id)
     target_jnt_name = f"{t_id}_jnt"
     start_pos = target_body.xpos.copy()
+    block_mass = float(model.body_mass[target_body_id])
+    gravity_mag = abs(float(model.opt.gravity[2]))
+    block_weight = block_mass * gravity_mag
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
-    # Phase timing: 0.20s lead-in -> up to 1.65s pull -> 2.30s settle (total ~3.8-4.2s)
+    # Phase timing: 0.20s lead-in -> up to 2.40s full pull -> 2.20s carry-off & settle
     lead_in_time = 0.20
-    max_pull_time = 1.65
-    settle_duration = 2.30
-    clear_distance = BLOCK_L * 1.18  # clear of the 0.30m tower width
+    max_pull_time = 2.40
+    settle_duration = 2.20
+    # Pull until trailing edge is 0.65 * BLOCK_L clear of the tower face (1.65 * BLOCK_L from start center)
+    clear_distance = BLOCK_L * 1.65
 
-    pulled_clear = False
+    phase = "lead_in"  # "lead_in" -> "pull" -> "carry" (or "settle" if jammed)
     clear_time: float | None = None
+    pull_int = 0.0
     total_sim_end = lead_in_time + max_pull_time + settle_duration
 
     ffmpeg_cmd = [
@@ -668,7 +676,11 @@ def run_pull(req: dict) -> dict:
     )
 
     saved_keyframe = False
+    fallback_keyframe_rgb: np.ndarray | None = None
     frame_idx = 0
+    cur_x_buf = np.zeros(3, dtype=np.float64)
+    cur_z_buf = np.zeros(3, dtype=np.float64)
+    ang_vel_world = np.zeros(3, dtype=np.float64)
 
     try:
         with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
@@ -682,64 +694,160 @@ def run_pull(req: dict) -> dict:
                     data.xfrc_applied[target_body_id, :] = 0.0
 
                     t = float(data.time)
-                    if not pulled_clear and t >= lead_in_time:
+                    if phase == "lead_in" and t >= lead_in_time:
+                        phase = "pull"
+
+                    if phase == "pull":
                         pull_elapsed = t - lead_in_time
                         cur_pos = target_body.xpos
                         disp = cur_pos - start_pos
                         dist_along = float(np.dot(disp, world_axis))
 
-                        if dist_along >= clear_distance or pull_elapsed >= max_pull_time:
-                            pulled_clear = True
+                        if dist_along >= clear_distance:
+                            phase = "carry"
                             clear_time = t
                             total_sim_end = min(total_sim_end, clear_time + settle_duration)
-                            # Remove pulled block cleanly below tabletop so it no longer collides
-                            data.joint(target_jnt_name).qpos[:3] = [0.0, 0.0, -10.0]
-                            data.joint(target_jnt_name).qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
-                            data.joint(target_jnt_name).qvel[:] = 0.0
+                        elif pull_elapsed >= max_pull_time:
+                            # Block stayed jammed or tower collapsed around it: release without vanishing
+                            phase = "settle"
+                            clear_time = t
+                            total_sim_end = min(total_sim_end, clear_time + settle_duration)
+
+                    if phase == "pull":
+                        pull_elapsed = t - lead_in_time
+                        cur_pos = target_body.xpos
+                        disp = cur_pos - start_pos
+                        dist_along = float(np.dot(disp, world_axis))
+                        lat_err = float(np.dot(disp, lat_axis))
+
+                        jnt_qvel = data.joint(target_jnt_name).qvel
+                        vel = jnt_qvel[:3]
+                        v_along = float(np.dot(vel, world_axis))
+                        v_lat = float(np.dot(vel, lat_axis))
+                        v_z = float(vel[2])
+
+                        # Smooth PI velocity-controlled pull force along the block's long axis.
+                        # Real MuJoCo contact & friction stay active the entire way out; the
+                        # integral term ramps force smoothly to overcome static friction on
+                        # lower/tighter rows without teleporting or abrupt jumps.
+                        ramp = min(1.0, pull_elapsed / 0.25)
+                        v_target = 0.38 * ramp
+                        v_err = v_target - v_along
+                        if v_err >= 0.0:
+                            pull_int = min(1.2, pull_int + v_err * TIMESTEP)
                         else:
-                            # Smooth velocity-controlled pull force along the block's long axis
-                            ramp = min(1.0, pull_elapsed / 0.25)
-                            v_target = 0.34 * ramp
-                            vel = data.joint(target_jnt_name).qvel[:3]
-                            v_along = float(np.dot(vel, world_axis))
-                            v_lat = float(np.dot(vel, lat_axis))
+                            pull_int = max(0.0, pull_int + 2.5 * v_err * TIMESTEP)
+                        f_pull = max(0.0, min(220.0, 320.0 * v_err + 240.0 * pull_int))
 
-                            # Proportional pull force + gentle lateral stabilization (like fingers)
-                            f_pull = max(0.0, min(90.0, 260.0 * (v_target - v_along)))
-                            f_lat = max(-18.0, min(18.0, -40.0 * v_lat))
+                        # Gentle lateral finger guidance to keep the block sliding straight
+                        f_lat = max(-22.0, min(22.0, -55.0 * v_lat - 120.0 * lat_err))
 
-                            force_world = world_axis * f_pull + lat_axis * f_lat
-                            data.xfrc_applied[target_body_id, 0:3] = force_world
+                        # Smoothly blend in finger weight-support once the block starts exiting
+                        # the tower footprint so it slides straight out horizontally instead of
+                        # nose-diving while still keeping full contact friction inside the tower.
+                        support_blend = min(
+                            1.0,
+                            max(0.0, (dist_along - 0.20 * BLOCK_L) / (0.40 * BLOCK_L)),
+                        )
+                        z_err = float(cur_pos[2] - start_pos[2])
+                        f_z = support_blend * (block_weight - 22.0 * v_z - 90.0 * z_err)
+                        f_z = max(0.0, min(block_weight * 1.45, f_z))
 
-                    elif pulled_clear:
-                        # Keep removed block parked out of the scene
-                        data.joint(target_jnt_name).qpos[:3] = [0.0, 0.0, -10.0]
-                        data.joint(target_jnt_name).qvel[:] = 0.0
+                        force_world = world_axis * f_pull + lat_axis * f_lat + world_up * f_z
+                        data.xfrc_applied[target_body_id, 0:3] = force_world
+
+                        if support_blend > 0.0:
+                            mujoco.mju_rotVecQuat(cur_z_buf, local_z, target_body.xquat)
+                            mujoco.mju_rotVecQuat(cur_x_buf, local_x, target_body.xquat)
+                            mujoco.mju_rotVecQuat(ang_vel_world, jnt_qvel[3:6], target_body.xquat)
+                            tilt_err = np.cross(cur_z_buf, world_up)
+                            yaw_err = np.cross(cur_x_buf, start_x_axis)
+                            torque_world = support_blend * (
+                                3.5 * tilt_err
+                                + 2.0 * np.array([0.0, 0.0, float(yaw_err[2])], dtype=np.float64)
+                                - 0.35 * ang_vel_world
+                            )
+                            data.xfrc_applied[target_body_id, 3:6] = np.clip(
+                                torque_world, -2.5, 2.5
+                            )
+
+                    elif phase == "carry":
+                        assert clear_time is not None
+                        carry_elapsed = t - clear_time
+                        cur_pos = target_body.xpos
+                        disp = cur_pos - start_pos
+                        dist_along = float(np.dot(disp, world_axis))
+                        lat_err = float(np.dot(disp, lat_axis))
+
+                        jnt_qvel = data.joint(target_jnt_name).qvel
+                        vel = jnt_qvel[:3]
+                        v_along = float(np.dot(vel, world_axis))
+                        v_lat = float(np.dot(vel, lat_axis))
+                        v_z = float(vel[2])
+
+                        # Smoothly lift and carry the freed block away and out of frame
+                        # without teleporting or abruptly vanishing it.
+                        if dist_along < 2.2 and float(cur_pos[2]) < 1.8:
+                            carry_ramp = min(1.0, carry_elapsed / 0.30)
+                            v_along_target = 0.36 + 0.54 * carry_ramp
+                            v_z_target = 0.55 * carry_ramp
+                            f_pull = max(-30.0, min(80.0, 140.0 * (v_along_target - v_along)))
+                            f_lat = max(-20.0, min(20.0, -45.0 * v_lat - 60.0 * lat_err))
+                            f_z = max(
+                                0.0,
+                                min(block_weight * 2.5, block_weight + 45.0 * (v_z_target - v_z)),
+                            )
+                        else:
+                            # Already far outside camera view: hold gently in place
+                            f_pull = max(-20.0, min(20.0, -35.0 * v_along))
+                            f_lat = max(-20.0, min(20.0, -35.0 * v_lat))
+                            f_z = max(0.0, min(block_weight * 2.0, block_weight - 35.0 * v_z))
+
+                        force_world = world_axis * f_pull + lat_axis * f_lat + world_up * f_z
+                        data.xfrc_applied[target_body_id, 0:3] = force_world
+
+                        mujoco.mju_rotVecQuat(cur_z_buf, local_z, target_body.xquat)
+                        mujoco.mju_rotVecQuat(cur_x_buf, local_x, target_body.xquat)
+                        mujoco.mju_rotVecQuat(ang_vel_world, jnt_qvel[3:6], target_body.xquat)
+                        tilt_err = np.cross(cur_z_buf, world_up)
+                        yaw_err = np.cross(cur_x_buf, start_x_axis)
+                        torque_world = (
+                            3.5 * tilt_err
+                            + 2.0 * np.array([0.0, 0.0, float(yaw_err[2])], dtype=np.float64)
+                            - 0.35 * ang_vel_world
+                        )
+                        data.xfrc_applied[target_body_id, 3:6] = np.clip(torque_world, -2.5, 2.5)
 
                     mujoco.mj_step2(model, data)
 
-                # Gentle cinematic camera pan (+12 deg over the move)
+                # Gentle cinematic camera pan (+14 deg over the move)
                 progress = min(1.0, target_time / max(0.5, total_sim_end))
                 cam.azimuth = angle_deg + 14.0 * progress
 
                 renderer.update_scene(data, camera=cam)
                 rgb = renderer.render()
 
-                # Capture a crisp mid-pull keyframe when block is ~halfway out
-                if keyframe_png and not saved_keyframe and not pulled_clear:
+                # Capture a crisp keyframe right as the block clears the tower with daylight
+                if keyframe_png and not saved_keyframe:
                     disp = target_body.xpos - start_pos
-                    if float(np.dot(disp, world_axis)) >= BLOCK_L * 0.45:
+                    dist_along = float(np.dot(disp, world_axis))
+                    if dist_along >= clear_distance:
                         Image.fromarray(rgb.copy()).save(keyframe_png)
                         saved_keyframe = True
+                    elif fallback_keyframe_rgb is None and dist_along >= BLOCK_L * 0.45:
+                        fallback_keyframe_rgb = rgb.copy()
 
                 assert proc.stdin is not None
                 proc.stdin.write(rgb.tobytes())
                 frame_idx += 1
 
-            # If we didn't catch mid-pull keyframe (e.g. instant clear), save final frame
+            # Fallback if the block never reached clear_distance (e.g. collapsed mid-pull)
             if keyframe_png and not saved_keyframe:
-                renderer.update_scene(data, camera=cam)
-                Image.fromarray(renderer.render().copy()).save(keyframe_png)
+                if fallback_keyframe_rgb is not None:
+                    Image.fromarray(fallback_keyframe_rgb).save(keyframe_png)
+                else:
+                    renderer.update_scene(data, camera=cam)
+                    Image.fromarray(renderer.render().copy()).save(keyframe_png)
 
     except BaseException:
         if proc.stdin is not None:
