@@ -252,7 +252,7 @@ pub async fn on_component(
             interaction
                 .create_response(bot, Response::UpdateMessage(draft))
                 .await?;
-            return Ok(());
+            Ok(())
         }
 
         Action::Move(dir) => {
@@ -283,7 +283,7 @@ pub async fn on_component(
                         .await?;
                 }
             }
-            return Ok(());
+            Ok(())
         }
 
         Action::Reset | Action::PlayAgain => {
@@ -332,7 +332,7 @@ pub async fn on_component(
                         .await?;
                 }
             }
-            return Ok(());
+            Ok(())
         }
 
         Action::Drop => {
@@ -396,7 +396,7 @@ pub async fn on_component(
                         .await;
                 }
             }
-            return Ok(());
+            Ok(())
         }
     }
 }

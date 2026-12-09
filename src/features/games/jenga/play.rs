@@ -184,28 +184,21 @@ async fn handle_select_row(
         return tell_ephemeral(bot, interaction, "Pick a valid row from the menu.").await;
     };
 
-    let (blocks, angle_deg, selected_row) = {
+    let selection = {
         let mut state = active.state.lock().unwrap();
         if state.status != GameStatus::Playing {
-            return tell_ephemeral(
-                bot,
-                interaction,
-                "That tower isn't ready for a move right now.",
-            )
-            .await;
+            Err("That tower isn't ready for a move right now.".to_string())
+        } else if state.current_player() != user_id {
+            Err(format!("It's <@{}>'s turn!", state.current_player()))
+        } else if !state.select_row(row) {
+            Err("Top 2 rows (11–12) are locked!".to_string())
+        } else {
+            Ok((state.blocks.clone(), state.angle_deg(), state.selected_row))
         }
-        if state.current_player() != user_id {
-            return tell_ephemeral(
-                bot,
-                interaction,
-                &format!("It's <@{}>'s turn!", state.current_player()),
-            )
-            .await;
-        }
-        if !state.select_row(row) {
-            return tell_ephemeral(bot, interaction, "Top 2 rows (11–12) are locked!").await;
-        }
-        (state.blocks.clone(), state.angle_deg(), state.selected_row)
+    };
+    let (blocks, angle_deg, selected_row) = match selection {
+        Ok(data) => data,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
     interaction.defer(bot).await?;
@@ -228,26 +221,20 @@ async fn handle_rotate(
     active: &ActiveGame,
     user_id: u64,
 ) -> Result<()> {
-    let (blocks, angle_deg, selected_row) = {
+    let rotated = {
         let mut state = active.state.lock().unwrap();
         if state.status != GameStatus::Playing {
-            return tell_ephemeral(
-                bot,
-                interaction,
-                "That tower isn't ready to rotate right now.",
-            )
-            .await;
+            Err("That tower isn't ready to rotate right now.".to_string())
+        } else if !state.is_player(user_id) {
+            Err("Only players in this game can rotate the camera.".to_string())
+        } else {
+            state.rotate();
+            Ok((state.blocks.clone(), state.angle_deg(), state.selected_row))
         }
-        if !state.is_player(user_id) {
-            return tell_ephemeral(
-                bot,
-                interaction,
-                "Only players in this game can rotate the camera.",
-            )
-            .await;
-        }
-        state.rotate();
-        (state.blocks.clone(), state.angle_deg(), state.selected_row)
+    };
+    let (blocks, angle_deg, selected_row) = match rotated {
+        Ok(data) => data,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
     interaction.defer(bot).await?;
@@ -271,33 +258,25 @@ async fn handle_pull(
     user_id: u64,
     slot: Slot,
 ) -> Result<()> {
-    let (blocks, row, angle_deg) = {
+    let pull_target = {
         let state = active.state.lock().unwrap();
         if state.status != GameStatus::Playing {
-            return tell_ephemeral(bot, interaction, "Wait for the next turn before pulling.")
-                .await;
+            Err("Wait for the next turn before pulling.".to_string())
+        } else if state.current_player() != user_id {
+            Err(format!("It's <@{}>'s turn!", state.current_player()))
+        } else if !state.is_valid_pull(state.selected_row, slot) {
+            Err(format!(
+                "Row {} {} is already empty!",
+                state.selected_row,
+                slot.label()
+            ))
+        } else {
+            Ok((state.blocks.clone(), state.selected_row, state.angle_deg()))
         }
-        if state.current_player() != user_id {
-            return tell_ephemeral(
-                bot,
-                interaction,
-                &format!("It's <@{}>'s turn!", state.current_player()),
-            )
-            .await;
-        }
-        if !state.is_valid_pull(state.selected_row, slot) {
-            return tell_ephemeral(
-                bot,
-                interaction,
-                &format!(
-                    "Row {} {} is already empty!",
-                    state.selected_row,
-                    slot.label()
-                ),
-            )
-            .await;
-        }
-        (state.blocks.clone(), state.selected_row, state.angle_deg())
+    };
+    let (blocks, row, angle_deg) = match pull_target {
+        Ok(data) => data,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
     interaction.defer(bot).await?;
@@ -352,22 +331,21 @@ async fn handle_next_turn(
     active: &ActiveGame,
     user_id: u64,
 ) -> Result<()> {
-    let card = {
+    let next = {
         let mut state = active.state.lock().unwrap();
         if !matches!(state.status, GameStatus::ShowingPull { .. }) {
-            return tell_ephemeral(bot, interaction, "Already showing the tower preview.").await;
+            Err("Already showing the tower preview.".to_string())
+        } else if !state.is_player(user_id) {
+            Err("Only players in this game can advance turns.".to_string())
+        } else {
+            state.begin_next_turn();
+            let preview_png = active.preview_png.lock().unwrap().clone();
+            Ok(tower_card(&state, preview_png))
         }
-        if !state.is_player(user_id) {
-            return tell_ephemeral(
-                bot,
-                interaction,
-                "Only players in this game can advance turns.",
-            )
-            .await;
-        }
-        state.begin_next_turn();
-        let preview_png = active.preview_png.lock().unwrap().clone();
-        tower_card(&state, preview_png)
+    };
+    let card = match next {
+        Ok(card) => card,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
     interaction
@@ -383,22 +361,26 @@ async fn handle_resign(
     user_id: u64,
     is_admin: bool,
 ) -> Result<()> {
-    let card = {
+    let resigned = {
         let mut state = active.state.lock().unwrap();
         if state.is_finished() {
-            return tell_ephemeral(bot, interaction, "This Jenga game has already ended.").await;
-        }
-        if !state.is_player(user_id) && !is_admin {
-            return tell_ephemeral(bot, interaction, "Only players in this game can resign.").await;
-        }
-        let loser = if state.is_player(user_id) {
-            user_id
+            Err("This Jenga game has already ended.".to_string())
+        } else if !state.is_player(user_id) && !is_admin {
+            Err("Only players in this game can resign.".to_string())
         } else {
-            state.current_player()
-        };
-        state.resign(loser);
-        let winner = state.opponent_of(loser);
-        resigned_card(&state, loser, winner)
+            let loser = if state.is_player(user_id) {
+                user_id
+            } else {
+                state.current_player()
+            };
+            state.resign(loser);
+            let winner = state.opponent_of(loser);
+            Ok(resigned_card(&state, loser, winner))
+        }
+    };
+    let card = match resigned {
+        Ok(card) => card,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
     interaction
@@ -413,19 +395,21 @@ async fn handle_new_tower(
     active: &ActiveGame,
     user_id: u64,
 ) -> Result<()> {
-    {
+    let check = {
         let state = active.state.lock().unwrap();
         if !state.is_finished() {
-            return tell_ephemeral(bot, interaction, "This tower is still standing!").await;
-        }
-        if !state.is_player(user_id) {
-            return tell_ephemeral(
-                bot,
-                interaction,
-                "Only players from this match can start a rematch here (or run `/games jenga`).",
+            Err("This tower is still standing!".to_string())
+        } else if !state.is_player(user_id) {
+            Err(
+                "Only players from this match can start a rematch here (or run `/games jenga`)."
+                    .to_string(),
             )
-            .await;
+        } else {
+            Ok(())
         }
+    };
+    if let Err(msg) = check {
+        return tell_ephemeral(bot, interaction, &msg).await;
     }
 
     interaction.defer(bot).await?;
