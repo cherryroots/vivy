@@ -369,12 +369,6 @@ lobby_seconds = 120
 # Maximum seconds to allow the MuJoCo simulation script to run.
 timeout_secs = 60
 
-[features.games.claw]
-# /games claw: 3D MuJoCo arcade claw machine with live Components V2 D-pad.
-session_seconds = 300
-# python = "/path/to/venv/bin/python"
-timeout_secs = 60
-
 [features.games.pachinko]
 # /games pachinko: 3D MuJoCo Japanese pachinko board with Components V2 controls.
 # python = "/path/to/venv/bin/python"

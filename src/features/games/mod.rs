@@ -6,7 +6,6 @@
 //! - `hunger_games/`: `/games hungergames`, a battle royale between members that Vivy writes,
 //!   and `/games leaderboard`, its wins and kills
 //! - `sumo/`: `/games sumo`, 3D MuJoCo ragdoll sumo duel or battle royale
-//! - `claw/`: `/games claw`, 3D MuJoCo arcade claw machine (Components V2)
 //! - `pachinko/`: `/games pachinko`, 3D MuJoCo Japanese pachinko board (Components V2)
 //! - `jenga/`: `/games jenga`, 3D MuJoCo persistent wooden Jenga tower (Components V2)
 //! - `sources.rs`: which channels games may take quotes from
@@ -15,7 +14,6 @@
 //! Each game's buttons start with `games:<game>:`, and `on_component` hands a press to its
 //! game.
 
-mod claw;
 mod hunger_games;
 mod jenga;
 mod pachinko;
@@ -40,8 +38,6 @@ pub struct Settings {
     pub hunger_games: hunger_games::Settings,
     /// `[features.games.sumo]`
     pub sumo: sumo::Settings,
-    /// `[features.games.claw]`
-    pub claw: claw::Settings,
     /// `[features.games.pachinko]`
     pub pachinko: pachinko::Settings,
     /// `[features.games.jenga]`
@@ -79,9 +75,6 @@ impl Feature for Games {
         if let Some(action) = action.strip_prefix("sumo:") {
             return sumo::on_component(ctx, interaction, action).await;
         }
-        if let Some(action) = action.strip_prefix("claw:") {
-            return claw::on_component(ctx, interaction, action).await;
-        }
         if let Some(action) = action.strip_prefix("pachinko:") {
             return pachinko::on_component(ctx, interaction, action).await;
         }
@@ -110,8 +103,6 @@ pub enum GamesCommand {
     ResetLeaderboard(hunger_games::ResetLeaderboard),
     #[command(name = "sumo")]
     Sumo(sumo::Sumo),
-    #[command(name = "claw")]
-    Claw(claw::Claw),
     #[command(name = "pachinko")]
     Pachinko(pachinko::Pachinko),
     #[command(name = "jenga")]
@@ -132,7 +123,6 @@ async fn run(ctx: CommandCtx) -> Result<()> {
             hunger_games::reset_leaderboard(&ctx.ephemeral()).await
         }
         GamesCommand::Sumo(args) => sumo::sumo(&ctx, args).await,
-        GamesCommand::Claw(args) => claw::claw(&ctx, args).await,
         GamesCommand::Pachinko(args) => pachinko::pachinko(&ctx, args).await,
         GamesCommand::Jenga(args) => jenga::jenga(&ctx, args).await,
     }
