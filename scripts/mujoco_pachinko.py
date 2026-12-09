@@ -127,6 +127,109 @@ BUMPER_POSTS = [
 POCKET_TOP_Z = -0.74
 POCKET_FLOOR_Z = -1.02
 
+_PARLOR_BACKBOARD_TEX_CACHE: np.ndarray | None = None
+
+
+def generate_parlor_backboard_texture(width: int = 512, height: int = 768) -> np.ndarray:
+    """Generate an ornate Japanese parlor backboard texture (crimson sunburst, geometric motif, gold trim, neon rim dots)."""
+    global _PARLOR_BACKBOARD_TEX_CACHE
+    if _PARLOR_BACKBOARD_TEX_CACHE is not None:
+        return _PARLOR_BACKBOARD_TEX_CACHE
+
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    u = xx / float(width - 1)
+    v = yy / float(height - 1)
+
+    # Radial sunburst centered slightly above mid-board
+    cx, cy = 0.5, 0.44
+    dx = (u - cx) * (width / float(height))
+    dy = v - cy
+    dist = np.sqrt(dx * dx + dy * dy)
+    angle = np.arctan2(dy, dx)
+
+    # Rich deep crimson/burgundy radial vignette + 24 soft sunburst rays
+    vignette = np.clip(1.0 - dist * 1.18, 0.0, 1.0)
+    rays = 0.5 + 0.5 * np.cos(24.0 * angle)
+    ray_strength = np.clip(dist * 3.2, 0.0, 1.0) * (0.35 + 0.65 * vignette)
+
+    base_r = 46.0 + 94.0 * vignette + 36.0 * rays * ray_strength
+    base_g = 7.0 + 18.0 * vignette + 10.0 * rays * ray_strength
+    base_b = 20.0 + 24.0 * vignette + 12.0 * rays * ray_strength
+
+    # Subtle geometric Japanese parlor diamond / wave lattice motif
+    cell = 32.0
+    gx = np.abs((xx % cell) - cell * 0.5) / (cell * 0.5)
+    gy = np.abs((yy % cell) - cell * 0.5) / (cell * 0.5)
+    diamond_edge = np.exp(-((gx + gy - 0.88) / 0.085) ** 2)
+    wave_rings = 0.5 + 0.5 * np.cos(dist * 58.0)
+    motif = 0.55 * diamond_edge + 0.22 * wave_rings * np.clip(1.0 - dist * 1.4, 0.0, 1.0)
+
+    base_r = np.clip(base_r + motif * 28.0, 0.0, 255.0)
+    base_g = np.clip(base_g + motif * 16.0, 0.0, 255.0)
+    base_b = np.clip(base_b + motif * 10.0, 0.0, 255.0)
+
+    rgb = np.stack([base_r, base_g, base_b], axis=-1).astype(np.uint8)
+    img = Image.fromarray(rgb, mode="RGB").convert("RGBA")
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    # Central parlor gold medallion rings
+    mcx, mcy = int(cx * width), int(cy * height)
+    for rad, col, w in [
+        (145, (238, 190, 74, 65), 2),
+        (136, (255, 224, 128, 45), 1),
+        (82, (242, 196, 82, 80), 2),
+    ]:
+        draw.ellipse([mcx - rad, mcy - rad, mcx + rad, mcy + rad], outline=col, width=w)
+
+    # Ornate warm gold double border frame + corner flourishes
+    gold_outer = (232, 184, 66, 220)
+    gold_inner = (255, 224, 124, 170)
+    draw.rectangle([10, 10, width - 11, height - 11], outline=gold_outer, width=3)
+    draw.rectangle([28, 22, width - 29, height - 23], outline=gold_inner, width=2)
+    draw.rectangle([34, 28, width - 35, height - 29], outline=(210, 152, 48, 95), width=1)
+
+    for corner_x in (28, width - 29):
+        for corner_y in (22, height - 23):
+            draw.polygon(
+                [
+                    (corner_x, corner_y - 10),
+                    (corner_x + 10, corner_y),
+                    (corner_x, corner_y + 10),
+                    (corner_x - 10, corner_y),
+                ],
+                fill=(248, 204, 86, 210),
+                outline=(255, 242, 180, 240),
+            )
+
+    # Glowing neon arcade rim dots along left and right edges
+    rim_colors = [
+        (255, 212, 68),   # warm gold
+        (255, 62, 152),   # neon hot pink
+        (46, 232, 255),   # electric cyan
+    ]
+    num_dots = 24
+    for i in range(num_dots):
+        dy_pos = int(42 + i * (height - 84) / float(num_dots - 1))
+        r_c, g_c, b_c = rim_colors[i % len(rim_colors)]
+        for dx_pos in (19, width - 20):
+            draw.ellipse(
+                [dx_pos - 9, dy_pos - 9, dx_pos + 9, dy_pos + 9],
+                fill=(r_c, g_c, b_c, 55),
+            )
+            draw.ellipse(
+                [dx_pos - 5, dy_pos - 5, dx_pos + 5, dy_pos + 5],
+                fill=(r_c, g_c, b_c, 195),
+            )
+            draw.ellipse(
+                [dx_pos - 2, dy_pos - 2, dx_pos + 2, dy_pos + 2],
+                fill=(255, 252, 238, 255),
+            )
+
+    out = Image.alpha_composite(img, overlay).convert("RGB")
+    _PARLOR_BACKBOARD_TEX_CACHE = np.ascontiguousarray(np.asarray(out, dtype=np.uint8))
+    return _PARLOR_BACKBOARD_TEX_CACHE
+
 
 def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
@@ -215,64 +318,87 @@ def build_spec(
     spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
     spec.option.impratio = 5.0
 
-    # Visual / offscreen settings (480x720 portrait)
+    # Visual / offscreen settings (480x720 portrait, 4x MSAA + crisp 2048 shadows)
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
-    spec.visual.headlight.ambient = [0.28, 0.26, 0.32]
-    spec.visual.headlight.diffuse = [0.46, 0.45, 0.50]
-    spec.visual.headlight.specular = [0.30, 0.30, 0.32]
+    spec.visual.quality.offsamples = 4
+    spec.visual.quality.shadowsize = 2048
+    spec.visual.headlight.ambient = [0.22, 0.20, 0.26]
+    spec.visual.headlight.diffuse = [0.38, 0.37, 0.42]
+    spec.visual.headlight.specular = [0.26, 0.26, 0.28]
 
     # Textures & materials
     spec.add_texture(
         name="sky_tex",
         type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
         builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
-        rgb1=[0.08, 0.05, 0.16],
-        rgb2=[0.02, 0.01, 0.04],
-        width=64,
-        height=64,
-    )
-
-    spec.add_texture(
-        name="wood_tex",
-        type=mujoco.mjtTexture.mjTEXTURE_2D,
-        builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
-        rgb1=[0.18, 0.05, 0.11],
-        rgb2=[0.13, 0.04, 0.08],
+        rgb1=[0.09, 0.05, 0.17],
+        rgb2=[0.015, 0.01, 0.035],
         width=256,
         height=256,
     )
-    wood_mat = spec.add_material(name="backboard_mat", specular=0.45, shininess=0.55)
-    wood_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "wood_tex"
-    wood_mat.texrepeat = [6, 10]
 
-    spec.add_material(name="brass_mat", rgba=[0.98, 0.80, 0.28, 1.0], specular=0.98, shininess=0.92)
-    spec.add_material(name="gold_trim_mat", rgba=[1.00, 0.82, 0.24, 1.0], specular=0.95, shininess=0.88)
+    backboard_arr = generate_parlor_backboard_texture(512, 768)
+    spec.add_texture(
+        name="parlor_backboard_tex",
+        type=mujoco.mjtTexture.mjTEXTURE_2D,
+        builtin=mujoco.mjtBuiltin.mjBUILTIN_NONE,
+        width=int(backboard_arr.shape[1]),
+        height=int(backboard_arr.shape[0]),
+        nchannel=3,
+        data=backboard_arr.ravel(),
+    )
+    backboard_mat = spec.add_material(
+        name="backboard_mat",
+        texuniform=False,
+        specular=0.15,
+        shininess=0.35,
+    )
+    backboard_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "parlor_backboard_tex"
+    backboard_mat.texrepeat = [1, 1]
+
+    spec.add_material(name="brass_mat", rgba=[0.98, 0.80, 0.28, 1.0], specular=0.85, shininess=0.75)
+    spec.add_material(name="gold_trim_mat", rgba=[1.00, 0.82, 0.24, 1.0], specular=0.92, shininess=0.85)
     spec.add_material(name="cabinet_mat", rgba=[0.09, 0.04, 0.08, 1.0], specular=0.55, shininess=0.60)
-    spec.add_material(name="chrome_ball_mat", rgba=[0.93, 0.96, 1.00, 1.0], specular=1.0, shininess=0.98)
-    spec.add_material(name="gold_ball_mat", rgba=[1.00, 0.83, 0.24, 1.0], specular=1.0, shininess=0.96)
+    spec.add_material(
+        name="chrome_ball_mat",
+        rgba=[0.93, 0.96, 1.00, 1.0],
+        specular=0.95,
+        shininess=0.9,
+        reflectance=0.15,
+    )
+    spec.add_material(
+        name="gold_ball_mat",
+        rgba=[1.00, 0.83, 0.24, 1.0],
+        specular=0.95,
+        shininess=0.9,
+        reflectance=0.15,
+    )
 
-    # Studio parlor lighting (warm key + cool cyan left + warm amber right)
+    # Balanced 3-point parlor lighting (warm key + cool fill + gentle specular highlight)
     spec.worldbody.add_light(
         name="key_light",
-        pos=[0.0, -2.2, 2.8],
-        dir=[0.0, 0.62, -0.78],
-        diffuse=[0.96, 0.90, 0.84],
-        specular=[0.90, 0.88, 0.82],
+        pos=[0.4, -2.3, 2.9],
+        dir=[-0.12, 0.62, -0.78],
+        diffuse=[0.94, 0.86, 0.78],
+        specular=[0.88, 0.84, 0.76],
+        castshadow=True,
     )
     spec.worldbody.add_light(
-        name="fill_left",
-        pos=[-2.0, -2.0, 1.4],
-        dir=[0.6, 0.6, -0.2],
-        diffuse=[0.32, 0.50, 0.68],
-        specular=[0.28, 0.36, 0.48],
+        name="fill_light",
+        pos=[-2.1, -2.0, 1.3],
+        dir=[0.62, 0.62, -0.18],
+        diffuse=[0.30, 0.44, 0.66],
+        specular=[0.22, 0.30, 0.44],
+        castshadow=False,
     )
     spec.worldbody.add_light(
-        name="fill_right",
-        pos=[2.0, -2.0, 1.4],
-        dir=[-0.6, 0.6, -0.2],
-        diffuse=[0.58, 0.40, 0.34],
-        specular=[0.40, 0.32, 0.24],
+        name="spec_highlight",
+        pos=[1.8, -1.9, 2.2],
+        dir=[-0.55, 0.58, -0.42],
+        diffuse=[0.26, 0.24, 0.28],
+        specular=[0.52, 0.48, 0.42],
+        castshadow=False,
     )
 
     # Portrait front camera framing the entire tall parlor cabinet
@@ -1127,9 +1253,9 @@ def render_drop(req: dict) -> dict:
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            "fast",
             "-crf",
-            "23",
+            "20",
             "-pix_fmt",
             "yuv420p",
             raw_video_mp4,

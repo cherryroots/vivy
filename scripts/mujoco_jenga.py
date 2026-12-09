@@ -75,6 +75,88 @@ WOOD_PALETTE = [
 HIGHLIGHT_RGBA = (0.98, 0.76, 0.24, 1.0)  # golden amber for selected row
 TARGET_PULL_RGBA = (0.96, 0.46, 0.22, 1.0)  # warm coral-orange for block being pulled
 
+_WOOD_TEX_CACHE: list[np.ndarray] | None = None
+
+
+def generate_wood_textures(size: int = 256) -> list[np.ndarray]:
+    """Generate 3 procedural warm hardwood (birch/maple/oak) wood-grain textures with 6px beveled seam borders."""
+    global _WOOD_TEX_CACHE
+    if _WOOD_TEX_CACHE is not None:
+        return _WOOD_TEX_CACHE
+
+    # (name_seed, base_rgb, grain_dark_delta, grain_light_delta, freq_scale)
+    species = [
+        (101, (226.0, 190.0, 140.0), (24.0, 22.0, 18.0), (12.0, 10.0, 8.0), 1.00),  # light birch
+        (202, (208.0, 158.0, 102.0), (30.0, 25.0, 18.0), (14.0, 11.0, 7.0), 1.18),  # warm maple
+        (303, (180.0, 130.0, 82.0), (34.0, 26.0, 18.0), (14.0, 10.0, 6.0), 1.35),   # toasted oak
+    ]
+
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    u = xx / float(size)
+    v = yy / float(size)
+
+    # Smooth 6px darkened border mask around every face for crisp beveled seam lines
+    border_px = 6.0
+    dist_edge = np.minimum(
+        np.minimum(xx, (size - 1.0) - xx),
+        np.minimum(yy, (size - 1.0) - yy),
+    )
+    bevel = np.clip(dist_edge / border_px, 0.0, 1.0)
+    # Smoothstep from 0.56 at outer seam edge to 1.0 at 6px inward
+    bevel_shade = 0.56 + 0.44 * (bevel * bevel * (3.0 - 2.0 * bevel))
+    # Subtle 1px warm chamfer highlight just inside the 6px bevel
+    inner_lip = np.exp(-((dist_edge - (border_px + 1.0)) / 1.2) ** 2) * 0.04
+
+    textures: list[np.ndarray] = []
+    for seed, base_rgb, dark_delta, light_delta, fscale in species:
+        rng = np.random.default_rng(seed)
+
+        # Gentle longitudinal wave across the wood fibers (grain runs along X/u)
+        phase1 = float(rng.uniform(0.0, 2.0 * math.pi))
+        phase2 = float(rng.uniform(0.0, 2.0 * math.pi))
+        wavy_v = (
+            v * size
+            + 5.5 * np.sin(2.0 * math.pi * u + phase1)
+            + 2.2 * np.sin(4.0 * math.pi * u + phase2)
+        )
+
+        # Broad growth rings + medium grain streaks
+        rings = np.sin(wavy_v * (0.21 * fscale) + 1.4 * np.sin(wavy_v * 0.045 + phase1))
+        streaks = np.sin(wavy_v * (0.58 * fscale) + 0.7 * np.cos(2.0 * math.pi * u * 2.0 + phase2))
+
+        # Fine longitudinal wood pores/fibers via horizontally smoothed noise
+        raw_noise = rng.normal(0.0, 1.0, size=(size, size + 16)).astype(np.float32)
+        cs = np.cumsum(raw_noise, axis=1)
+        fibers = (cs[:, 16:] - cs[:, :-16]) / 16.0
+        fibers = np.clip(fibers * 1.4, -1.0, 1.0)
+
+        # Subtle organic tonal variation across the plank
+        plank_var = (
+            0.5 * np.sin(math.pi * u + phase1 * 0.3)
+            + 0.5 * np.cos(math.pi * v + phase2 * 0.4)
+        ) * 0.045
+
+        grain = 0.48 * rings + 0.27 * streaks + 0.25 * fibers
+        dark_mask = np.clip(-grain, 0.0, 1.0)
+        light_mask = np.clip(grain, 0.0, 1.0)
+
+        channels = []
+        for c in range(3):
+            val = (
+                base_rgb[c] * (1.0 + plank_var + inner_lip)
+                - dark_delta[c] * dark_mask
+                + light_delta[c] * light_mask
+            ) * bevel_shade
+            channels.append(np.clip(val, 0.0, 255.0).astype(np.uint8))
+
+        arr = np.ascontiguousarray(np.stack(channels, axis=-1))
+        # Round-trip through PIL to ensure clean RGB uint8 layout
+        pil_img = Image.fromarray(arr, mode="RGB")
+        textures.append(np.ascontiguousarray(np.asarray(pil_img, dtype=np.uint8)))
+
+    _WOOD_TEX_CACHE = textures
+    return _WOOD_TEX_CACHE
+
 
 def block_id(row: int, slot: int) -> str:
     return f"r{row}_{SLOT_CODES[slot]}"
@@ -166,22 +248,26 @@ def build_spec(
     spec.default.geom.solref = [0.004, 1.0]
     spec.default.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
-    # Single visual configuration block
+    # Single visual configuration block (4x MSAA + 2048 shadows + studio horizon fog)
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
     spec.visual.global_.fovy = 38.0
+    spec.visual.quality.offsamples = 4
     spec.visual.quality.shadowsize = 2048
-    spec.visual.headlight.ambient = [0.22, 0.21, 0.20]
-    spec.visual.headlight.diffuse = [0.35, 0.34, 0.32]
-    spec.visual.headlight.specular = [0.15, 0.15, 0.15]
+    spec.visual.map.fogstart = 3.5
+    spec.visual.map.fogend = 9.0
+    spec.visual.rgba.fog = [0.08, 0.10, 0.15, 1.0]
+    spec.visual.headlight.ambient = [0.20, 0.20, 0.21]
+    spec.visual.headlight.diffuse = [0.32, 0.31, 0.30]
+    spec.visual.headlight.specular = [0.14, 0.14, 0.15]
 
-    # Studio skybox & warm wooden tabletop textures
+    # Studio gradient skybox & warm wooden tabletop textures
     sky_tex = spec.add_texture(
         name="studio_sky",
         type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
         builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
-        rgb1=[0.17, 0.20, 0.26],
-        rgb2=[0.09, 0.11, 0.15],
+        rgb1=[0.14, 0.17, 0.24],
+        rgb2=[0.05, 0.06, 0.10],
         width=256,
         height=256,
     )
@@ -191,54 +277,97 @@ def build_spec(
         name="table_tex",
         type=mujoco.mjtTexture.mjTEXTURE_2D,
         builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
-        rgb1=[0.30, 0.22, 0.16],
-        rgb2=[0.27, 0.19, 0.14],
+        rgb1=[0.28, 0.20, 0.14],
+        rgb2=[0.24, 0.17, 0.12],
         width=512,
         height=512,
     )
     _ = table_tex
     table_mat = spec.add_material(name="table_mat")
     table_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "table_tex"
-    table_mat.texrepeat = [10.0, 10.0]
+    table_mat.texrepeat = [34.0, 34.0]
     table_mat.reflectance = 0.06
     table_mat.shininess = 0.25
     table_mat.specular = 0.2
+
+    # 3 Procedural hardwood (birch/maple/oak) textures & materials with beveled seams
+    wood_arrays = generate_wood_textures(256)
+    for idx, w_arr in enumerate(wood_arrays):
+        tex_name = f"wood_tex_{idx}"
+        spec.add_texture(
+            name=tex_name,
+            type=mujoco.mjtTexture.mjTEXTURE_2D,
+            builtin=mujoco.mjtBuiltin.mjBUILTIN_NONE,
+            width=int(w_arr.shape[1]),
+            height=int(w_arr.shape[0]),
+            nchannel=3,
+            data=w_arr.ravel(),
+        )
+        w_mat = spec.add_material(
+            name=f"wood_mat_{idx}",
+            texuniform=False,
+            specular=0.25,
+            shininess=0.35,
+        )
+        w_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = tex_name
+        w_mat.texrepeat = [1.0, 1.0]
+
+    # Tinted wood-grain materials for selected row & active pulled block
+    hl_mat = spec.add_material(
+        name="wood_mat_highlight",
+        rgba=[1.0, 0.84, 0.34, 1.0],
+        texuniform=False,
+        specular=0.28,
+        shininess=0.38,
+    )
+    hl_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "wood_tex_0"
+    hl_mat.texrepeat = [1.0, 1.0]
+
+    pull_mat = spec.add_material(
+        name="wood_mat_pull",
+        rgba=[1.0, 0.56, 0.32, 1.0],
+        texuniform=False,
+        specular=0.28,
+        shininess=0.38,
+    )
+    pull_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "wood_tex_0"
+    pull_mat.texrepeat = [1.0, 1.0]
 
     mat_pad = spec.add_material(name="pad_mat", rgba=[0.19, 0.28, 0.24, 1.0])
     mat_pad.shininess = 0.1
     mat_pad.specular = 0.08
 
-    # Studio 3-point lighting
+    # Studio 3-point lighting (warm key + cool fill + subtle rim)
     spec.worldbody.add_light(
         name="key_light",
-        pos=[1.4, 1.1, 2.2],
-        dir=[-0.5, -0.4, -0.8],
-        diffuse=[0.85, 0.80, 0.72],
-        specular=[0.35, 0.33, 0.30],
+        pos=[1.5, 1.15, 2.3],
+        dir=[-0.52, -0.40, -0.76],
+        diffuse=[0.90, 0.83, 0.74],
+        specular=[0.42, 0.39, 0.34],
         castshadow=True,
     )
     spec.worldbody.add_light(
         name="fill_light",
-        pos=[-1.5, 0.8, 1.5],
-        dir=[0.6, -0.3, -0.6],
-        diffuse=[0.32, 0.36, 0.44],
-        specular=[0.10, 0.10, 0.12],
+        pos=[-1.6, 0.85, 1.5],
+        dir=[0.62, -0.32, -0.58],
+        diffuse=[0.30, 0.38, 0.50],
+        specular=[0.12, 0.14, 0.18],
         castshadow=False,
     )
     spec.worldbody.add_light(
         name="rim_light",
-        pos=[0.0, -1.8, 1.4],
-        dir=[0.0, 0.7, -0.5],
-        diffuse=[0.35, 0.30, 0.25],
-        specular=[0.15, 0.12, 0.10],
+        pos=[-0.2, -1.9, 1.55],
+        dir=[0.08, 0.72, -0.52],
+        diffuse=[0.36, 0.32, 0.28],
+        specular=[0.22, 0.20, 0.18],
         castshadow=False,
     )
 
-    # Tabletop plane (z = 0)
+    # Tabletop plane (z = 0), large enough to fade smoothly into studio horizon fog
     spec.worldbody.add_geom(
         name="table_plane",
         type=mujoco.mjtGeom.mjGEOM_PLANE,
-        size=[3.0, 3.0, 0.05],
+        size=[10.0, 10.0, 0.05],
         material="table_mat",
         condim=4,
         friction=[0.55, 0.01, 0.001],
@@ -266,16 +395,16 @@ def build_spec(
         body.add_freejoint(name=f"{bid}_jnt")
 
         if pull_block_id is not None and bid == pull_block_id:
-            rgba = list(TARGET_PULL_RGBA)
+            mat_name = "wood_mat_pull"
         elif selected_row is not None and row == selected_row:
-            rgba = list(HIGHLIGHT_RGBA)
+            mat_name = "wood_mat_highlight"
         else:
-            rgba = list(wood_rgba(row, slot))
+            mat_name = f"wood_mat_{(row * 2 + slot) % 3}"
 
         body.add_geom(
             wood_cls,
             name=f"{bid}_geom",
-            rgba=rgba,
+            material=mat_name,
         )
 
     return spec
@@ -661,6 +790,10 @@ def run_pull(req: dict) -> dict:
         "-",
         "-c:v",
         "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "20",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
