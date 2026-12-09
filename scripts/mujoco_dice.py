@@ -313,34 +313,44 @@ def d2_face_table() -> list[tuple[int, np.ndarray]]:
 
 
 def _make_felt_texture(path: Path, rng: np.random.Generator) -> None:
-    """Create a rich woven emerald-green felt texture."""
-    size = 256
+    """Create a rich, seamlessly tiling finely woven emerald-green felt texture."""
+    size = 512
     base = np.zeros((size, size, 3), dtype=np.float32)
-    base[:, :, 0] = 16.0
-    base[:, :, 1] = 86.0
-    base[:, :, 2] = 48.0
-    noise = rng.normal(0.0, 5.5, size=(size, size, 1))
-    # Subtle woven cross-hatch
-    yy, xx = np.mgrid[0:size, 0:size]
-    weave = 2.5 * np.sin(xx * 0.9) * np.sin(yy * 0.9)
-    arr = np.clip(base + noise + weave[:, :, None], 0, 255).astype(np.uint8)
+    base[:, :, 0] = 14.0
+    base[:, :, 1] = 84.0
+    base[:, :, 2] = 46.0
+    # Seamless tileable fine twill cross-hatch + soft micro-fiber noise
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    t = 2.0 * math.pi / size
+    fine_noise = rng.normal(0.0, 4.2, size=(size, size, 1)).astype(np.float32)
+    weave = (
+        1.8 * np.sin(xx * t * 64.0) * np.sin(yy * t * 64.0)
+        + 1.0 * np.sin((xx + yy) * t * 48.0)
+        + 1.2 * np.sin(xx * t * 4.0 + np.cos(yy * t * 4.0))
+    )[:, :, None]
+    arr = np.clip(base + fine_noise + weave, 0, 255).astype(np.uint8)
     Image.fromarray(arr, mode="RGB").save(path)
 
 
 def _make_wood_texture(path: Path, rng: np.random.Generator, dark: bool = False) -> None:
-    """Create a warm procedural walnut/mahogany wood grain texture."""
-    size = 256
+    """Create a rich procedural walnut/mahogany wood grain texture."""
+    size = 512
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
-    grain = np.sin(yy * 0.22 + 2.2 * np.sin(xx * 0.04)) * 0.5 + 0.5
-    fine = rng.normal(0.0, 4.0, size=(size, size))
+    # Multi-frequency walnut cathedral grain + longitudinal pores
+    warp = 3.2 * np.sin(xx * 0.025) + 1.4 * np.cos(xx * 0.065 + yy * 0.012)
+    ring_primary = np.sin(yy * 0.14 + warp) * 0.5 + 0.5
+    ring_secondary = np.sin(yy * 0.34 + warp * 1.3 + 1.1) * 0.5 + 0.5
+    grain = 0.68 * ring_primary + 0.32 * (ring_secondary ** 1.6)
+    streaks = np.sin(yy * 1.25 + 0.5 * warp) * 0.5 + 0.5
+    pores = rng.normal(0.0, 3.2, size=(size, size)).astype(np.float32)
     if dark:
-        r = 56 + 24 * grain + fine
-        g = 34 + 14 * grain + fine * 0.7
-        b = 22 + 9 * grain + fine * 0.5
+        r = 44 + 28 * grain + 6 * streaks + pores
+        g = 26 + 16 * grain + 4 * streaks + pores * 0.7
+        b = 16 + 10 * grain + 2 * streaks + pores * 0.5
     else:
-        r = 118 + 38 * grain + fine
-        g = 66 + 24 * grain + fine * 0.7
-        b = 34 + 14 * grain + fine * 0.5
+        r = 104 + 48 * grain + 10 * streaks + pores
+        g = 56 + 29 * grain + 6 * streaks + pores * 0.7
+        b = 26 + 16 * grain + 3 * streaks + pores * 0.5
     arr = np.stack([r, g, b], axis=-1)
     arr = np.clip(arr, 0, 255).astype(np.uint8)
     Image.fromarray(arr, mode="RGB").save(path)
@@ -485,14 +495,26 @@ def build_scene(
     spec.option.impratio = 5.0
     spec.option.iterations = 60
 
-    # Offscreen framebuffer & crisp shadows
+    # Offscreen framebuffer, 4x MSAA anti-aliasing & crisp shadows
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
+    spec.visual.quality.offsamples = 4
     spec.visual.quality.shadowsize = 2048
-    spec.visual.headlight.ambient = [0.22, 0.22, 0.22]
-    spec.visual.headlight.diffuse = [0.30, 0.30, 0.30]
-    spec.visual.headlight.specular = [0.15, 0.15, 0.15]
+    spec.visual.headlight.ambient = [0.16, 0.15, 0.14]
+    spec.visual.headlight.diffuse = [0.22, 0.21, 0.20]
+    spec.visual.headlight.specular = [0.18, 0.17, 0.16]
     spec.visual.rgba.haze = [0.08, 0.06, 0.05, 1.0]
+
+    # Subtle warm studio gradient skybox
+    spec.add_texture(
+        name="studio_sky",
+        type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
+        builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
+        rgb1=[0.16, 0.13, 0.11],
+        rgb2=[0.05, 0.04, 0.04],
+        width=256,
+        height=256,
+    )
 
     # Generate procedural textures
     felt_path = tex_dir / "felt.png"
@@ -530,9 +552,15 @@ def build_scene(
         name="wood_mat",
         textures=["", "wood_tex", "", "", "", "", "", "", "", ""],
         texrepeat=[2.0, 1.0],
-        specular=0.35,
-        shininess=0.45,
+        specular=0.42,
+        shininess=0.52,
         reflectance=0.04,
+    )
+    spec.add_material(
+        name="wall_trim_mat",
+        rgba=[0.52, 0.34, 0.16, 1.0],
+        specular=0.68,
+        shininess=0.72,
     )
 
     spec.add_texture(
@@ -557,8 +585,8 @@ def build_scene(
     spec.add_material(
         name="coin_heads_mat",
         textures=["", "coin_heads_tex", "", "", "", "", "", "", "", ""],
-        specular=0.75,
-        shininess=0.75,
+        specular=0.95,
+        shininess=0.9,
     )
 
     spec.add_texture(
@@ -569,34 +597,51 @@ def build_scene(
     spec.add_material(
         name="coin_tails_mat",
         textures=["", "coin_tails_tex", "", "", "", "", "", "", "", ""],
-        specular=0.75,
-        shininess=0.75,
+        specular=0.95,
+        shininess=0.9,
     )
 
-    # Studio 3-point lighting
+    # Metallic gold rim & glossy jewel materials per die type
+    for s, col in DIE_COLORS.items():
+        if s == 2:
+            spec.add_material(
+                name=f"die_mat_d{s}",
+                rgba=col,
+                specular=0.95,
+                shininess=0.9,
+            )
+        else:
+            spec.add_material(
+                name=f"die_mat_d{s}",
+                rgba=col,
+                specular=0.75,
+                shininess=0.8,
+            )
+
+    # Warm 3-point studio lighting
     spec.worldbody.add_light(
         name="key_light",
-        pos=[-0.32, -0.28, 0.85],
-        dir=[0.32, 0.28, -0.85],
-        diffuse=[0.88, 0.84, 0.78],
-        specular=[0.55, 0.55, 0.55],
-        ambient=[0.08, 0.08, 0.08],
+        pos=[-0.34, -0.30, 0.88],
+        dir=[0.34, 0.30, -0.88],
+        diffuse=[0.96, 0.88, 0.78],
+        specular=[0.78, 0.72, 0.64],
+        ambient=[0.06, 0.05, 0.05],
         castshadow=True,
     )
     spec.worldbody.add_light(
         name="fill_light",
-        pos=[0.42, 0.20, 0.65],
-        dir=[-0.42, -0.20, -0.65],
-        diffuse=[0.36, 0.40, 0.46],
-        specular=[0.20, 0.20, 0.22],
+        pos=[0.44, 0.18, 0.66],
+        dir=[-0.44, -0.18, -0.66],
+        diffuse=[0.35, 0.40, 0.48],
+        specular=[0.28, 0.30, 0.35],
         castshadow=False,
     )
     spec.worldbody.add_light(
         name="rim_light",
-        pos=[0.0, 0.50, 0.55],
-        dir=[0.0, -0.50, -0.55],
-        diffuse=[0.30, 0.26, 0.22],
-        specular=[0.25, 0.22, 0.18],
+        pos=[0.0, 0.52, 0.56],
+        dir=[0.0, -0.52, -0.56],
+        diffuse=[0.44, 0.35, 0.26],
+        specular=[0.48, 0.40, 0.30],
         castshadow=False,
     )
 
@@ -654,14 +699,14 @@ def build_scene(
             friction=[0.35, 0.005, 0.001],
             solref=[0.006, 0.32],
         )
-        # Subtle warm brass/light-wood top bevel cap (visual only)
+        # Subtle warm brass top bevel cap (visual only)
         spec.worldbody.add_geom(
             name=f"wall_trim_{i}",
             type=mujoco.mjtGeom.mjGEOM_BOX,
             pos=[cx, cy, WALL_HEIGHT + 0.002],
             quat=q,
             size=[WALL_THICKNESS * 0.36, side_half * 0.99, 0.003],
-            rgba=[0.62, 0.38, 0.19, 1.0],
+            material="wall_trim_mat",
             contype=0,
             conaffinity=0,
         )
@@ -722,7 +767,7 @@ def build_scene(
         )
         body.add_freejoint(name=joint_name)
 
-        rgba = DIE_COLORS[sides]
+        die_mat_name = f"die_mat_d{sides}"
         if sides == 2:
             # Metallic gold coin
             coin_r = 0.024
@@ -731,7 +776,7 @@ def build_scene(
                 name=f"{body_name}_geom",
                 type=mujoco.mjtGeom.mjGEOM_CYLINDER,
                 size=[coin_r, coin_h, 0.0],
-                rgba=rgba,
+                material=die_mat_name,
                 density=3500.0,
                 condim=4,
                 friction=[0.55, 0.012, 0.002],
@@ -765,7 +810,7 @@ def build_scene(
                 name=f"{body_name}_geom",
                 type=mujoco.mjtGeom.mjGEOM_BOX,
                 size=[half, half, half],
-                rgba=rgba,
+                material=die_mat_name,
                 density=1350.0,
                 condim=4,
                 friction=[0.55, 0.015, 0.003],
@@ -778,7 +823,7 @@ def build_scene(
                 name=f"{body_name}_geom",
                 type=mujoco.mjtGeom.mjGEOM_MESH,
                 meshname=f"mesh_d{sides}",
-                rgba=rgba,
+                material=die_mat_name,
                 density=1350.0,
                 condim=4,
                 friction=[0.60, 0.022, 0.005],
@@ -982,7 +1027,7 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
         "-preset",
         "fast",
         "-crf",
-        "22",
+        "20",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
