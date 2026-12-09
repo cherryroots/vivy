@@ -274,6 +274,19 @@ monthly_pictures = 100
 # (0 for no limit per person).
 per_user_monthly_pictures = 20
 
+[features.physics]
+# Physics simulations: Vivy writes self-contained MuJoCo MJCF scenes and renders them to
+# MP4 videos through chat's `simulate_physics` tool. Needs Python with `mujoco`, `numpy`,
+# and `pillow`, plus `ffmpeg` on PATH.
+enabled = true
+# Path to the Python executable (e.g. a virtualenv's bin/python). Left out, uses
+# `VIVY_MUJOCO_PYTHON` from the environment or `"python3"`.
+# python = "/path/to/venv/bin/python"
+# Maximum seconds a simulation render may run before being killed.
+timeout_secs = 60
+# Maximum simulation length Vivy can request, in seconds (capped at 10.0).
+max_duration_secs = 10.0
+
 [features.tinyfish]
 # Web search with TinyFish: chat's `tinyfish_search` and `tinyfish_fetch` tools, with every
 # provider, next to their own web tools. TinyFish reaches sites those often can't, like

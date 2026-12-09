@@ -1,0 +1,202 @@
+//! Physics simulations: Vivy writes a self-contained MuJoCo MJCF scene and renders it to
+//! an MP4 video attached to her Discord reply.
+//!
+//! Chat gets one tool, `simulate_physics`, backed by the shared headless MuJoCo runner in
+//! [`crate::util::mujoco`].
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::{info, warn};
+
+use crate::ai::{ReplyFile, ToolDef, ToolReply};
+use crate::core::{Asker, BotCtx, Feature, Result, user_error};
+use crate::util::mujoco::{self, Runner};
+
+const TOOL: &str = "simulate_physics";
+const DEFAULT_DURATION_SECS: f64 = 5.0;
+const MIN_DURATION_SECS: f64 = 0.5;
+const HARD_MAX_DURATION_SECS: f64 = 10.0;
+const DEFAULT_WIDTH: u32 = 640;
+const DEFAULT_HEIGHT: u32 = 480;
+const MIN_DIM: u32 = 64;
+const MAX_DIM: u32 = 720;
+
+/// `[features.physics]` settings.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Python executable with `mujoco`, `numpy`, and `pillow` installed.
+    /// Left out, uses `VIVY_MUJOCO_PYTHON` from the environment or `"python3"`.
+    pub python: Option<String>,
+    /// Maximum seconds a single simulation render may take before being killed.
+    pub timeout_secs: u64,
+    /// Maximum simulation duration Vivy can request, in seconds (capped at 10.0).
+    pub max_duration_secs: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            python: None,
+            timeout_secs: mujoco::DEFAULT_TIMEOUT_SECS,
+            max_duration_secs: HARD_MAX_DURATION_SECS,
+        }
+    }
+}
+
+pub struct Physics;
+
+#[async_trait]
+impl Feature for Physics {
+    fn name(&self) -> &'static str {
+        "physics"
+    }
+
+    fn tools(&self) -> Vec<ToolDef> {
+        vec![ToolDef {
+            name: TOOL,
+            description: "Run a 3D MuJoCo physics simulation from MJCF XML and attach the rendered MP4 video to your reply. \
+Use this when someone asks for a physics simulation, demonstration, or 3D physics animation; not on your own. \
+Write clean, self-contained MJCF XML (no external files: <include>, file=, meshdir, texturedir, assetdir, and content_type are forbidden). \
+For a great-looking render: include <option integrator=\"implicitfast\"/>, at least one <light> above the scene (e.g. pos=\"0 -2 4\" dir=\"0 0.4 -1\" diffuse=\"0.9 0.9 0.9\"), \
+a ground <geom type=\"plane\" size=\"5 5 0.1\"/> with a procedural checker <texture type=\"2d\" builtin=\"checker\"/> + <material/> (or clean rgba), \
+vibrant rgba colors on moving bodies (box, sphere, capsule, cylinder, ellipsoid) with <freejoint/> or hinge/slide joints, \
+and good camera framing (omit <camera> for automatic 3/4 framing on the scene, or add a named <camera> with pos and xyaxes/targetbody). \
+The video goes out attached to your reply, so keep your accompanying text brief.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "mjcf": {
+                        "type": "string",
+                        "description": "Self-contained MuJoCo MJCF XML (<mujoco>...</mujoco>) describing the scene."
+                    },
+                    "duration": {
+                        "type": "number",
+                        "description": "Simulation length in seconds (0.5 to 10.0; default 5.0)."
+                    },
+                    "width": {
+                        "type": "integer",
+                        "description": "Video width in pixels (64 to 720; default 640)."
+                    },
+                    "height": {
+                        "type": "integer",
+                        "description": "Video height in pixels (64 to 720; default 480)."
+                    },
+                    "camera": {
+                        "type": "string",
+                        "description": "Optional name of a <camera> defined in the MJCF. Leave out for automatic framing (or the model's first camera)."
+                    }
+                },
+                "required": ["mjcf"]
+            }),
+        }]
+    }
+
+    fn tool_status(&self, _tool: &str, _args: &Value) -> Option<&'static str> {
+        Some("🧪 Running physics simulation…")
+    }
+
+    async fn run_tool_with_pictures(
+        &self,
+        ctx: &BotCtx,
+        asker: &Asker,
+        _name: &str,
+        args: &Value,
+    ) -> Result<ToolReply> {
+        let settings: Settings = ctx.config.feature("physics")?;
+        let mjcf = args
+            .get("mjcf")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| user_error("provide self-contained MJCF XML in `mjcf`"))?;
+
+        if let Err(err) = mujoco::validate_mjcf(mjcf) {
+            return Err(user_error(err));
+        }
+
+        let max_duration = settings
+            .max_duration_secs
+            .clamp(MIN_DURATION_SECS, HARD_MAX_DURATION_SECS);
+        let duration = args
+            .get("duration")
+            .and_then(Value::as_f64)
+            .filter(|d| d.is_finite())
+            .unwrap_or(DEFAULT_DURATION_SECS)
+            .clamp(MIN_DURATION_SECS, max_duration);
+
+        let width = args
+            .get("width")
+            .and_then(Value::as_u64)
+            .map(|v| v.clamp(u64::from(MIN_DIM), u64::from(MAX_DIM)) as u32)
+            .unwrap_or(DEFAULT_WIDTH);
+        let height = args
+            .get("height")
+            .and_then(Value::as_u64)
+            .map(|v| v.clamp(u64::from(MIN_DIM), u64::from(MAX_DIM)) as u32)
+            .unwrap_or(DEFAULT_HEIGHT);
+
+        let camera = args
+            .get("camera")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
+        let mp4 = match mujoco::render_mjcf(&runner, mjcf, duration, width, height, camera).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                warn!(channel = %asker.channel, "simulate_physics failed: {msg}");
+                // Surface MuJoCo XML/runtime errors to Vivy so she can fix her MJCF and retry.
+                return Err(user_error(format!(
+                    "Physics simulation failed: {msg}. Check the MJCF XML and try again."
+                )));
+            }
+        };
+
+        info!(
+            channel = %asker.channel,
+            duration,
+            width,
+            height,
+            bytes = mp4.len(),
+            "rendered physics simulation"
+        );
+
+        Ok(ToolReply {
+            text: format!(
+                "The physics simulation ({duration:.1}s, {width}x{height}) is rendered and attached to your reply as simulation.mp4. Keep your message brief."
+            ),
+            images: Vec::new(),
+            files: vec![ReplyFile {
+                name: "simulation.mp4".to_string(),
+                data: mp4,
+                note: format!("[Physics simulation video ({duration:.1}s)]"),
+            }],
+            opened: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_are_sensible() {
+        let settings = Settings::default();
+        assert!(settings.python.is_none());
+        assert_eq!(settings.timeout_secs, 60);
+        assert!((settings.max_duration_secs - 10.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn tool_definition_has_required_mjcf_field() {
+        let tools = Physics.tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "simulate_physics");
+        assert_eq!(tools[0].parameters["required"], json!(["mjcf"]));
+    }
+}
