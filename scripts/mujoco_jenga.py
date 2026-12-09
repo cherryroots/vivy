@@ -66,7 +66,7 @@ SLOT_CODES = ("l", "c", "r")
 # Rendering parameters
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
-FPS = mujoco_gpu.gpu_fps(24, 60)
+FPS = mujoco_gpu.gpu_fps(24, 40)
 TIMESTEP = 0.002  # 2ms physics step
 
 # Warm natural wood palette (RGBA) so adjacent blocks are visually distinct.

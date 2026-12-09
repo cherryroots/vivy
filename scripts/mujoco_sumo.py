@@ -28,7 +28,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
-FPS = mujoco_gpu.gpu_fps(24, 60)
+FPS = mujoco_gpu.gpu_fps(24, 40)
 TIMESTEP = 0.002
 RING_RADIUS = 2.6
 RING_HALF_THICKNESS = 0.18
@@ -887,8 +887,9 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
                 if ready is not None:
                     _emit_sumo_frame(ready[0], ready[1])
 
-                # Advance physics for one video frame.
-                for _ in range(steps_per_frame):
+                # Advance physics to exact next video frame timestamp (keeps 40fps 100% real-time).
+                target_next_t = (frame_idx + 1) / float(FPS)
+                while data.time < target_next_t - 1e-9:
                     t_now = data.time
 
                     # Drop scheduled boulders BEFORE mj_step1 so kinematics & contacts stay consistent.

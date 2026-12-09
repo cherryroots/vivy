@@ -49,7 +49,7 @@ _FILAMENT_RENDERER_MOD: Any = None
 _CACHED_ENCODER: str | None = None
 
 
-def gpu_fps(osmesa_fps: int = 24, gpu_default: int = 60) -> int:
+def gpu_fps(osmesa_fps: int = 24, gpu_default: int = 40) -> int:
     """Return target FPS for the current backend (overridable via VIVY_MUJOCO_FPS)."""
     if IS_OSMESA:
         return osmesa_fps

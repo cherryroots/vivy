@@ -49,7 +49,7 @@ from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(480, 720, 720, 1080)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
-FPS = mujoco_gpu.gpu_fps(24, 60)
+FPS = mujoco_gpu.gpu_fps(24, 40)
 TIMESTEP = 0.002
 MAX_SIM_SECONDS = 9.5
 HOLD_SECONDS = 1.0
@@ -1322,7 +1322,9 @@ def render_drop(req: dict) -> dict:
         try:
             with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
                 for frame_idx in range(max_frames):
-                    for step_i in range(steps_per_frame):
+                    target_next_t = (frame_idx + 1) / float(FPS)
+                    step_i = 0
+                    while data.time < target_next_t - 1e-9:
                         sim_t = float(data.time)
                         # Stream balls onto the board according to their launch schedule
                         for i in range(num_balls):
@@ -1330,6 +1332,7 @@ def render_drop(req: dict) -> dict:
                                 launch_ball(i)
                         park_unlaunched_balls()
                         mujoco.mj_step(model, data)
+                        step_i += 1
 
                         # Sample real MuJoCo contacts every 2nd step (250 Hz) for crisp audio SFX
                         if step_i % 2 == 0 and data.ncon > 0:
@@ -1441,7 +1444,8 @@ def render_drop(req: dict) -> dict:
                 # Hold final 1.0s with celebration banner while pinwheels gently keep spinning
                 final_settled_snap = dict(settled_pockets)
                 for _ in range(hold_frames):
-                    for _ in range(steps_per_frame):
+                    hold_target_t = float(data.time) + 1.0 / float(FPS)
+                    while data.time < hold_target_t - 1e-9:
                         mujoco.mj_step(model, data)
                     hold_meta = (
                         -1,

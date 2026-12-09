@@ -43,7 +43,7 @@ MAX_DICE = 8
 
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
-FPS = mujoco_gpu.gpu_fps(24, 60)
+FPS = mujoco_gpu.gpu_fps(24, 40)
 TIMESTEP = 0.002  # 500 Hz physics
 SETTLE_LIN_VEL = 0.025  # m/s
 SETTLE_ANG_VEL = 0.18  # rad/s
