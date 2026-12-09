@@ -252,7 +252,11 @@ def render_simulation(req: dict) -> dict:
         model.vis.global_.offwidth = width
     if model.vis.global_.offheight < height:
         model.vis.global_.offheight = height
-    model.vis.quality.offsamples = max(int(model.vis.quality.offsamples), 4)
+    if os.environ.get("MUJOCO_GL") == "osmesa":
+        model.vis.quality.offsamples = 0
+        model.vis.quality.shadowsize = min(int(model.vis.quality.shadowsize), 1024)
+    else:
+        model.vis.quality.offsamples = max(int(model.vis.quality.offsamples), 4)
 
     # Clamp in case the backend still enforces smaller limits.
     width = clamp_even(min(width, int(model.vis.global_.offwidth)), MIN_DIM, MAX_DIM)

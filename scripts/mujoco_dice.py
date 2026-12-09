@@ -43,7 +43,8 @@ MAX_DICE = 8
 
 WIDTH = 640
 HEIGHT = 480
-FPS = 30
+IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
+FPS = 24 if IS_OSMESA else 30
 TIMESTEP = 0.002  # 500 Hz physics
 SETTLE_LIN_VEL = 0.025  # m/s
 SETTLE_ANG_VEL = 0.18  # rad/s
@@ -498,8 +499,8 @@ def build_scene(
     # Offscreen framebuffer, 4x MSAA anti-aliasing & crisp shadows
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
-    spec.visual.quality.offsamples = 4
-    spec.visual.quality.shadowsize = 2048
+    spec.visual.quality.offsamples = 0 if IS_OSMESA else 4
+    spec.visual.quality.shadowsize = 1024 if IS_OSMESA else 2048
     spec.visual.headlight.ambient = [0.16, 0.15, 0.14]
     spec.visual.headlight.diffuse = [0.22, 0.21, 0.20]
     spec.visual.headlight.specular = [0.18, 0.17, 0.16]

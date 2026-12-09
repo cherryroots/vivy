@@ -28,7 +28,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 WIDTH = 640
 HEIGHT = 480
-FPS = 30
+IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
+FPS = 24 if IS_OSMESA else 30
 TIMESTEP = 0.002
 RING_RADIUS = 2.6
 RING_HALF_THICKNESS = 0.18
@@ -215,8 +216,8 @@ def build_arena_spec(
     spec.visual.global_.fovy = 42.0
     spec.visual.map.znear = 0.05
     spec.visual.map.zfar = 60.0
-    spec.visual.quality.offsamples = 4
-    spec.visual.quality.shadowsize = 2048
+    spec.visual.quality.offsamples = 0 if IS_OSMESA else 4
+    spec.visual.quality.shadowsize = 1024 if IS_OSMESA else 2048
     spec.visual.headlight.ambient = [0.16, 0.16, 0.22]
     spec.visual.headlight.diffuse = [0.18, 0.18, 0.22]
     spec.visual.headlight.specular = [0.12, 0.12, 0.14]

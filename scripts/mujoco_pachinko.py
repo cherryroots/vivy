@@ -48,7 +48,8 @@ from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 WIDTH = 480
 HEIGHT = 720
-FPS = 30
+IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
+FPS = 24 if IS_OSMESA else 30
 TIMESTEP = 0.002
 MAX_SIM_SECONDS = 9.5
 HOLD_SECONDS = 1.0
@@ -321,8 +322,8 @@ def build_spec(
     # Visual / offscreen settings (480x720 portrait, 4x MSAA + crisp 2048 shadows)
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
-    spec.visual.quality.offsamples = 4
-    spec.visual.quality.shadowsize = 2048
+    spec.visual.quality.offsamples = 0 if IS_OSMESA else 4
+    spec.visual.quality.shadowsize = 1024 if IS_OSMESA else 2048
     spec.visual.headlight.ambient = [0.22, 0.20, 0.26]
     spec.visual.headlight.diffuse = [0.38, 0.37, 0.42]
     spec.visual.headlight.specular = [0.26, 0.26, 0.28]

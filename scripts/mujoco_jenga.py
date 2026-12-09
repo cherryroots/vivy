@@ -62,7 +62,8 @@ SLOT_CODES = ("l", "c", "r")
 # Rendering parameters
 WIDTH = 640
 HEIGHT = 480
-FPS = 30
+IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
+FPS = 24 if IS_OSMESA else 30
 TIMESTEP = 0.002  # 2ms physics step
 
 # Warm natural wood palette (RGBA) so adjacent blocks are visually distinct.
@@ -252,8 +253,8 @@ def build_spec(
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
     spec.visual.global_.fovy = 38.0
-    spec.visual.quality.offsamples = 4
-    spec.visual.quality.shadowsize = 2048
+    spec.visual.quality.offsamples = 0 if IS_OSMESA else 4
+    spec.visual.quality.shadowsize = 1024 if IS_OSMESA else 2048
     spec.visual.map.fogstart = 3.5
     spec.visual.map.fogend = 9.0
     spec.visual.rgba.fog = [0.08, 0.10, 0.15, 1.0]
