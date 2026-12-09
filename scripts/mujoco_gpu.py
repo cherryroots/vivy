@@ -5,27 +5,34 @@ On headless Linux servers (`MUJOCO_GL=osmesa`), this module keeps the fast,
 lightweight CPU settings (classic OpenGL renderer, 24 fps, `libx264`).
 On desktop GPUs (such as Windows with an AMD RX 7900 XTX or macOS Metal), it
 automatically enables:
-  - MuJoCo Filament PBR (`mujoco.mjrf`) with a persistent context reused across
-    renders in the hot worker pool (falls back cleanly to `mujoco.Renderer`)
+  - Async double-buffered MuJoCo Filament PBR (`mujoco.mjrf`) with a persistent
+    context reused across renders in the hot worker pool (falls back cleanly to
+    classic `mujoco.Renderer`)
+  - Background zero-copy `AsyncVideoWriter` thread so GPU rendering, physics
+    stepping, HUD compositing, and hardware H.264 encoding all run in parallel
+  - `CachedHudOverlay` for in-place NumPy alpha-blending of only the active HUD
+    rows (re-drawing Pillow text only when scores/banners actually change)
   - Hardware H.264 encoding (`h264_amf` / `h264_nvenc` / `h264_qsv` /
     `h264_videotoolbox`, falling back to `libx264`), always `yuv420p` +
-    `+faststart` for 100% universal Discord inline playback
-  - Higher resolution & 60 fps presets tuned for desktop GPU headroom
+    `+faststart` for universal Discord inline playback
 """
 
 from __future__ import annotations
 
 import importlib
 import os
+import queue
 import subprocess
 import sys
-from typing import Any
+import threading
+from typing import Any, Callable
 
 if sys.platform.startswith("linux") and "MUJOCO_GL" not in os.environ:
     os.environ["MUJOCO_GL"] = "osmesa"
 
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
 
 IS_OSMESA: bool = (
     sys.platform.startswith("linux")
@@ -233,7 +240,6 @@ def ffmpeg_h264_args(crf: int = 23, preset: str = "fast") -> list[str]:
             "+faststart",
         ]
     if codec == "h264_videotoolbox":
-        # VideoToolbox uses a 1..100 quality scale (higher = better).
         q = max(45, min(85, 100 - crf * 2 + 12))
         return [
             "-c:v",
@@ -259,11 +265,147 @@ def ffmpeg_h264_args(crf: int = 23, preset: str = "fast") -> list[str]:
     ]
 
 
-class SceneRenderer:
-    """Drop-in replacement for `mujoco.Renderer` that uses Filament PBR on GPU.
+class AsyncVideoWriter:
+    """Background `ffmpeg` pipe writer so GPU rendering and encoding overlap.
 
-    Falls back automatically to classic `mujoco.Renderer` on OSMesa or if
-    Filament initialization fails for any reason.
+    Accepts raw contiguous uint8 RGB NumPy arrays (plus an optional per-frame
+    in-place callback such as `CachedHudOverlay.apply`) and writes their
+    `memoryview` directly to `ffmpeg`'s stdin without `.tobytes()` copies.
+    """
+
+    def __init__(self, ffmpeg_cmd: list[str], max_queue: int = 6) -> None:
+        self._proc = subprocess.Popen(
+            ffmpeg_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        self._queue: queue.Queue[
+            tuple[np.ndarray | bytes | memoryview, Callable[[np.ndarray], None] | None] | None
+        ] = queue.Queue(maxsize=max_queue)
+        self._error: BaseException | None = None
+        self._closed = False
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        stdin = self._proc.stdin
+        assert stdin is not None
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                frame, transform = item
+                if transform is not None and isinstance(frame, np.ndarray):
+                    transform(frame)
+                if isinstance(frame, np.ndarray):
+                    if not frame.flags["C_CONTIGUOUS"]:
+                        frame = np.ascontiguousarray(frame)
+                    stdin.write(memoryview(frame))
+                else:
+                    stdin.write(frame)
+        except BaseException as exc:  # noqa: BLE001
+            self._error = exc
+        finally:
+            try:
+                stdin.close()
+            except OSError:
+                pass
+
+    def write(
+        self,
+        frame: np.ndarray | bytes | memoryview,
+        transform: Callable[[np.ndarray], None] | None = None,
+    ) -> None:
+        if self._error is not None:
+            raise self._error
+        self._queue.put((frame, transform))
+
+    def abort(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        self._proc.kill()
+        self._proc.wait()
+        self._thread.join(timeout=2.0)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._queue.put(None)
+        self._thread.join()
+        stderr_bytes = self._proc.stderr.read() if self._proc.stderr is not None else b""
+        ret = self._proc.wait()
+        if self._error is not None:
+            raise self._error
+        if ret != 0:
+            err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg exited with status {ret}: {err_msg}")
+
+
+class CachedHudOverlay:
+    """Caches an RGBA Pillow HUD overlay and alpha-blends only active rows in-place.
+
+    Instead of converting full HD frames to/from PIL on every frame, this only
+    invokes `draw_fn` when `key` changes (e.g. a score/elimination event) and
+    composites only the contiguous non-transparent row bands directly onto the
+    RGB NumPy array using integer uint16 math (~0.1ms/frame).
+    """
+
+    def __init__(self) -> None:
+        self._key: Any = None
+        # List of (y0, y1, fg_premul_u16, inv_alpha_u16)
+        self._bands: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+
+    def apply(
+        self,
+        rgb: np.ndarray,
+        key: Any,
+        draw_fn: Callable[[int, int], Image.Image],
+    ) -> None:
+        if key != self._key:
+            h, w = rgb.shape[0], rgb.shape[1]
+            overlay = draw_fn(w, h)
+            if overlay.mode != "RGBA":
+                overlay = overlay.convert("RGBA")
+            arr = np.asarray(overlay, dtype=np.uint8)
+            alpha = arr[:, :, 3]
+            row_has_alpha = np.any(alpha > 0, axis=1)
+            self._bands = []
+            # Split into contiguous row bands so transparent middle regions are skipped.
+            y = 0
+            while y < h:
+                if not row_has_alpha[y]:
+                    y += 1
+                    continue
+                y0 = y
+                while y < h and row_has_alpha[y]:
+                    y += 1
+                y1 = y
+                a_band = alpha[y0:y1, :, None].astype(np.uint16)
+                fg_premul = arr[y0:y1, :, :3].astype(np.uint16) * a_band
+                inv_a = 255 - a_band
+                self._bands.append((y0, y1, fg_premul, inv_a))
+            self._key = key
+
+        for y0, y1, fg_premul, inv_a in self._bands:
+            dst = rgb[y0:y1].astype(np.uint16)
+            rgb[y0:y1] = ((dst * inv_a + fg_premul + 127) // 255).astype(np.uint8)
+
+
+class SceneRenderer:
+    """Drop-in replacement for `mujoco.Renderer` with async double-buffered Filament PBR.
+
+    - Single-frame API: `render_frame(data, camera, scene_option)`
+    - Pipelined video API: `submit_frame(data, camera, scene_option, meta)` + `flush()`
+      keeps 2 Filament render targets in flight so the GPU renders frame `N`
+      while the CPU steps physics and writes frame `N-1` to `AsyncVideoWriter`.
     """
 
     def __init__(
@@ -278,52 +420,55 @@ class SceneRenderer:
         self._model = model
         self._width = int(width)
         self._height = int(height)
+        self._headlight_intensity = float(headlight_intensity)
         self._use_filament = False
         self._gl_renderer: mujoco.Renderer | None = None
-        self._fr: Any = None
+        self._ctx: Any = None
+        self._mjrf: Any = None
+        self._scene: Any = None
         self._resources: Any = None
         self._lights: Any = None
         self._renderables: Any = None
-        self._view: Any = None
-        self._buf: np.ndarray | None = None
+        self._slots: list[tuple[Any, Any, np.ndarray]] = []
+        self._slot_idx = 0
+        self._pending: tuple[Any, np.ndarray, Any] | None = None
         self._default_opt = mujoco.MjvOption()
         mujoco.mjv_defaultOption(self._default_opt)
 
         filament = get_filament_context()
         if filament is not None:
-            ctx, mjrf, fr_mod = filament
+            ctx, mjrf, _fr_mod = filament
             try:
                 ctx.set_clear_color(list(clear_color))
-                r = fr_mod.Renderer(ctx)
-                scn = r.scene("main")
+                scn = ctx.create_scene(mjrf.SceneParams())
                 scn.configure_from_model(model)
                 resources = mjrf.ModelResources(ctx, model)
                 lights = mjrf.ModelLights(scn, resources)
                 renderables = mjrf.ModelRenderables(scn, resources)
-                buf = np.empty((self._height, self._width, 3), dtype=np.uint8)
-                r.target("out", buf)
-                view = fr_mod.View(
-                    scene="main",
-                    target="out",
-                    post_processing=True,
-                    reflections=True,
-                    shadows=True,
-                    skybox=True,
-                    haze=True,
-                    headlight=True,
-                    headlight_color=(0.98, 0.99, 1.0),
-                    headlight_intensity=float(headlight_intensity),
-                )
+
+                slots: list[tuple[Any, Any, np.ndarray]] = []
+                for _ in range(2):
+                    buf = np.empty((self._height, self._width, 3), dtype=np.uint8)
+                    tgt = ctx.create_render_target(
+                        mjrf.RenderTargetConfig(
+                            color_format=mjrf.PixelFormat.PIXEL_FORMAT_RGB8
+                        )
+                    )
+                    tgt.resize(self._width, self._height)
+                    rd = mjrf.ReadRequest(target=tgt)
+                    rd.set_buffer(buf)
+                    slots.append((tgt, rd, buf))
+
                 self._use_filament = True
-                self._fr = r
+                self._ctx = ctx
+                self._mjrf = mjrf
+                self._scene = scn
                 self._resources = resources
                 self._lights = lights
                 self._renderables = renderables
-                self._view = view
-                self._buf = buf
+                self._slots = slots
                 return
             except Exception:
-                # Fall through cleanly to classic OpenGL renderer.
                 self._cleanup_filament()
 
         self._gl_renderer = mujoco.Renderer(model, height=self._height, width=self._width)
@@ -332,13 +477,54 @@ class SceneRenderer:
     def is_filament(self) -> bool:
         return self._use_filament
 
+    def _build_request(
+        self,
+        data: mujoco.MjData,
+        camera: mujoco.MjvCamera | str | int | None,
+        target: Any,
+    ) -> Any:
+        vcam = self._to_mjv_camera(camera)
+        gl_cam = mujoco.mjv_camera2GLCamera(self._model, data, vcam)
+        mjrf = self._mjrf
+        req = mjrf.RenderRequest()
+        req.scene = self._scene
+        req.target = target
+        req.camera = mjrf.Camera(
+            pos=gl_cam.pos,
+            forward=gl_cam.forward,
+            up=gl_cam.up,
+            frustum_bottom=gl_cam.frustum_bottom,
+            frustum_top=gl_cam.frustum_top,
+            frustum_near=gl_cam.frustum_near,
+            frustum_far=gl_cam.frustum_far,
+            frustum_center=gl_cam.frustum_center,
+            frustum_width=gl_cam.frustum_width,
+            orthographic=gl_cam.orthographic,
+            projection=gl_cam.projection,
+            distortion=gl_cam.distortion,
+        )
+        req.viewport.left = 0
+        req.viewport.bottom = 0
+        req.viewport.width = self._width
+        req.viewport.height = self._height
+        req.draw_mode = mjrf.DrawMode.DRAW_MODE_DEFAULT
+        req.post_processing = True
+        req.reflections = True
+        req.shadows = True
+        req.skybox = True
+        req.haze = True
+        req.headlight = True
+        req.headlight_color = (0.98, 0.99, 1.0)
+        req.headlight_intensity = self._headlight_intensity
+        return req
+
     def render_frame(
         self,
         data: mujoco.MjData,
         camera: mujoco.MjvCamera | str | int | None = None,
         scene_option: mujoco.MjvOption | None = None,
     ) -> np.ndarray:
-        """Render one H×W×3 uint8 RGB frame from the given camera."""
+        """Synchronously render one H×W×3 uint8 RGB frame (for single stills/previews)."""
         if not self._use_filament:
             assert self._gl_renderer is not None
             if camera is None:
@@ -349,15 +535,69 @@ class SceneRenderer:
                 )
             return self._gl_renderer.render()
 
+        if self._pending is not None:
+            self._ctx.wait_for_frame(self._pending[0])
+            self._pending = None
+
         opt = scene_option if scene_option is not None else self._default_opt
-        vcam = self._to_mjv_camera(camera)
         self._renderables.set_options(opt)
         self._lights.update(data)
         self._renderables.update(data)
-        self._view.camera = mujoco.mjv_camera2GLCamera(self._model, data, vcam)
-        self._fr.render([self._view])
-        assert self._buf is not None
-        return self._buf.copy()
+        tgt, rd, buf = self._slots[0]
+        req = self._build_request(data, camera, tgt)
+        frame = self._ctx.render([req], [rd])
+        self._ctx.wait_for_frame(frame)
+        return buf.copy()
+
+    def submit_frame(
+        self,
+        data: mujoco.MjData,
+        camera: mujoco.MjvCamera | str | int | None = None,
+        scene_option: mujoco.MjvOption | None = None,
+        meta: Any = None,
+    ) -> tuple[np.ndarray, Any] | None:
+        """Submit frame `N` asynchronously and return completed frame `N-1` (if any).
+
+        On classic OpenGL / OSMesa, renders synchronously and returns `(rgb, meta)`
+        immediately so callers share the exact same loop.
+        """
+        if not self._use_filament:
+            assert self._gl_renderer is not None
+            if camera is None:
+                self._gl_renderer.update_scene(data, scene_option=scene_option)
+            else:
+                self._gl_renderer.update_scene(
+                    data, camera=camera, scene_option=scene_option
+                )
+            return (self._gl_renderer.render().copy(), meta)
+
+        opt = scene_option if scene_option is not None else self._default_opt
+        self._renderables.set_options(opt)
+        self._lights.update(data)
+        self._renderables.update(data)
+
+        tgt, rd, buf = self._slots[self._slot_idx]
+        self._slot_idx ^= 1
+        req = self._build_request(data, camera, tgt)
+        frame_handle = self._ctx.render([req], [rd])
+
+        ready: tuple[np.ndarray, Any] | None = None
+        if self._pending is not None:
+            prev_handle, prev_buf, prev_meta = self._pending
+            self._ctx.wait_for_frame(prev_handle)
+            ready = (prev_buf.copy(), prev_meta)
+
+        self._pending = (frame_handle, buf, meta)
+        return ready
+
+    def flush(self) -> tuple[np.ndarray, Any] | None:
+        """Wait for and return the final in-flight async frame (if any)."""
+        if self._pending is None:
+            return None
+        prev_handle, prev_buf, prev_meta = self._pending
+        self._pending = None
+        self._ctx.wait_for_frame(prev_handle)
+        return (prev_buf.copy(), prev_meta)
 
     def _to_mjv_camera(
         self,
@@ -376,12 +616,19 @@ class SceneRenderer:
         return vcam
 
     def _cleanup_filament(self) -> None:
-        self._view = None
+        if self._pending is not None and self._ctx is not None:
+            try:
+                self._ctx.wait_for_frame(self._pending[0])
+            except Exception:
+                pass
+        self._pending = None
+        self._slots = []
         self._renderables = None
         self._lights = None
         self._resources = None
-        self._fr = None
-        self._buf = None
+        self._scene = None
+        self._mjrf = None
+        self._ctx = None
         self._use_filament = False
 
     def close(self) -> None:

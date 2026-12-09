@@ -291,12 +291,14 @@ def render_simulation(req: dict) -> dict:
         output_mp4,
     ]
 
-    proc = subprocess.Popen(
-        ffmpeg_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
+
+    def _handle_frame(rgb: "object", idx: int) -> None:
+        if keyframe_png and idx == keyframe_idx:
+            Image.fromarray(rgb).save(keyframe_png)
+        if final_keyframe_png and idx == total_frames - 1:
+            Image.fromarray(rgb).save(final_keyframe_png)
+        writer.write(rgb)
 
     steps_taken = 0
     try:
@@ -314,32 +316,18 @@ def render_simulation(req: dict) -> dict:
                     progress = frame_idx / max(1, total_frames - 1)
                     camera.azimuth = base_azimuth + 360.0 * progress
 
-                rgb = renderer.render_frame(data, camera=camera)
+                ready = renderer.submit_frame(data, camera=camera, meta=frame_idx)
+                if ready is not None:
+                    _handle_frame(ready[0], ready[1])
 
-                if keyframe_png and frame_idx == keyframe_idx:
-                    Image.fromarray(rgb.copy()).save(keyframe_png)
-                if final_keyframe_png and frame_idx == total_frames - 1:
-                    Image.fromarray(rgb.copy()).save(final_keyframe_png)
-
-                assert proc.stdin is not None
-                proc.stdin.write(rgb.tobytes())
+            tail = renderer.flush()
+            if tail is not None:
+                _handle_frame(tail[0], tail[1])
     except BaseException:
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        proc.kill()
-        proc.wait()
+        writer.abort()
         raise
 
-    assert proc.stdin is not None
-    proc.stdin.close()
-    stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
-    returncode = proc.wait()
-    if returncode != 0:
-        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg exited with status {returncode}: {err_msg}")
+    writer.close()
 
     return {
         "ok": True,

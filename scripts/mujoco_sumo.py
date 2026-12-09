@@ -677,20 +677,20 @@ def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def draw_hud(
-    frame: np.ndarray,
+def make_hud_overlay(
+    width: int,
+    height: int,
     fighters: list[dict[str, Any]],
-    eliminated: set[int],
+    eliminated: set[int] | frozenset[int],
     banner: str | None,
     banner_color: tuple[int, int, int],
     elapsed: float,
     hazard: str,
     font_sm: ImageFont.FreeTypeFont | ImageFont.ImageFont,
     font_lg: ImageFont.FreeTypeFont | ImageFont.ImageFont,
-) -> np.ndarray:
-    """Overlays a clean semi-transparent roster bar and elimination/winner banner."""
-    img = Image.fromarray(frame, mode="RGB").convert("RGBA")
-    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+) -> Image.Image:
+    """Renders the semi-transparent roster bar and banner onto an RGBA overlay."""
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
     # Top-left compact match badge.
@@ -734,8 +734,7 @@ def draw_hud(
         draw.rounded_rectangle([bx0, by0, bx1, by1], radius=10, fill=(14, 16, 26, 215), outline=(*banner_color, 255), width=2)
         draw.text(((WIDTH - tw) // 2, by0 + 6), banner, fill=(255, 255, 255, 255), font=font_lg)
 
-    composited = Image.alpha_composite(img, overlay).convert("RGB")
-    return np.asarray(composited, dtype=np.uint8)
+    return overlay
 
 
 def run_match(payload: dict[str, Any]) -> dict[str, Any]:
@@ -814,16 +813,42 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
         *mujoco_gpu.ffmpeg_h264_args(crf=21),
         str(output_mp4),
     ]
-    proc = subprocess.Popen(
-        ffmpeg_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
+    hud_cache = mujoco_gpu.CachedHudOverlay()
 
     keyframe_saved = False
     fallback_keyframe: np.ndarray | None = None
     final_time = 0.0
+
+    def _emit_sumo_frame(rgb: np.ndarray, meta: tuple) -> None:
+        nonlocal keyframe_saved, fallback_keyframe
+        f_idx, f_t, elim_snap, b_text, b_col, elim_count = meta
+        hud_key = (round(f_t, 1), elim_snap, b_text, b_col)
+
+        def _apply_hud(buf: np.ndarray) -> None:
+            hud_cache.apply(
+                buf,
+                hud_key,
+                lambda w, h: make_hud_overlay(
+                    w, h, fighters, elim_snap, b_text, b_col, f_t, hazard, font_sm, font_lg
+                ),
+            )
+
+        need_kf_now = bool(
+            keyframe_png and not keyframe_saved and (f_t >= 2.6 or elim_count >= 1)
+        )
+        need_kf_fb = bool(keyframe_png and f_idx == int(1.5 * FPS))
+        if need_kf_now or need_kf_fb:
+            # Composite synchronously only for the 1-2 frames we snapshot as PNG.
+            _apply_hud(rgb)
+            if need_kf_fb:
+                fallback_keyframe = rgb.copy()
+            if need_kf_now:
+                Image.fromarray(rgb).save(keyframe_png)
+                keyframe_saved = True
+            writer.write(rgb)
+        else:
+            writer.write(rgb, _apply_hud)
 
     try:
         with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
@@ -835,11 +860,7 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
                 if win_detected_at is not None and (t - win_detected_at) >= POST_WIN_SECONDS:
                     break
 
-                # Render current frame.
-                cam.azimuth = base_azimuth + t * 8.0
-                rgb = renderer.render_frame(data, camera=cam).copy()
-
-                # Determine HUD banner.
+                # Determine HUD banner for this frame.
                 banner_text: str | None = None
                 banner_col = (245, 195, 65)
                 if win_detected_at is not None:
@@ -852,28 +873,19 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
                 elif last_banner is not None and (t - last_banner[2]) < 1.4:
                     banner_text, banner_col, _ = last_banner
 
-                framed = draw_hud(
-                    rgb,
-                    fighters,
-                    eliminated,
+                # Submit current frame asynchronously (overlaps GPU render + physics + encode).
+                cam.azimuth = base_azimuth + t * 8.0
+                frame_meta = (
+                    frame_idx,
+                    float(t),
+                    frozenset(eliminated),
                     banner_text,
                     banner_col,
-                    t,
-                    hazard,
-                    font_sm,
-                    font_lg,
+                    len(eliminations),
                 )
-
-                # Capture a crisp mid-action keyframe around t=2.6s (or first elimination).
-                if keyframe_png:
-                    if frame_idx == int(1.5 * FPS):
-                        fallback_keyframe = framed.copy()
-                    if not keyframe_saved and (t >= 2.6 or len(eliminations) >= 1):
-                        Image.fromarray(framed).save(keyframe_png)
-                        keyframe_saved = True
-
-                assert proc.stdin is not None
-                proc.stdin.write(framed.tobytes())
+                ready = renderer.submit_frame(data, camera=cam, meta=frame_meta)
+                if ready is not None:
+                    _emit_sumo_frame(ready[0], ready[1])
 
                 # Advance physics for one video frame.
                 for _ in range(steps_per_frame):
@@ -1023,15 +1035,17 @@ def run_match(payload: dict[str, Any]) -> dict[str, Any]:
 
                     mujoco.mj_step2(model, data)
 
+            tail = renderer.flush()
+            if tail is not None:
+                _emit_sumo_frame(tail[0], tail[1])
+
         if keyframe_png and not keyframe_saved and fallback_keyframe is not None:
             Image.fromarray(fallback_keyframe).save(keyframe_png)
-    finally:
-        if proc.stdin:
-            proc.stdin.close()
-        stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        ret = proc.wait()
-        if ret != 0:
-            raise RuntimeError(f"ffmpeg exited with status {ret}: {stderr_out.strip()}")
+    except BaseException:
+        writer.abort()
+        raise
+
+    writer.close()
 
     # Determine winner.
     survivors = [i for i in range(n) if i not in eliminated]

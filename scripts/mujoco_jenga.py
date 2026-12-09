@@ -792,12 +792,7 @@ def run_pull(req: dict) -> dict:
         output_mp4,
     ]
 
-    proc = subprocess.Popen(
-        ffmpeg_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
 
     saved_keyframe = False
     fallback_keyframe_rgb: np.ndarray | None = None
@@ -805,6 +800,16 @@ def run_pull(req: dict) -> dict:
     cur_x_buf = np.zeros(3, dtype=np.float64)
     cur_z_buf = np.zeros(3, dtype=np.float64)
     ang_vel_world = np.zeros(3, dtype=np.float64)
+
+    def _emit_jenga_frame(rgb: np.ndarray, dist_along: float) -> None:
+        nonlocal saved_keyframe, fallback_keyframe_rgb
+        if keyframe_png and not saved_keyframe:
+            if dist_along >= clear_distance:
+                Image.fromarray(rgb).save(keyframe_png)
+                saved_keyframe = True
+            elif fallback_keyframe_rgb is None and dist_along >= BLOCK_L * 0.45:
+                fallback_keyframe_rgb = rgb.copy()
+        writer.write(rgb)
 
     try:
         with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
@@ -948,21 +953,16 @@ def run_pull(req: dict) -> dict:
                 progress = min(1.0, target_time / max(0.5, total_sim_end))
                 cam.azimuth = angle_deg + 14.0 * progress
 
-                rgb = renderer.render_frame(data, camera=cam)
-
-                # Capture a crisp keyframe right as the block clears the tower with daylight
-                if keyframe_png and not saved_keyframe:
-                    disp = target_body.xpos - start_pos
-                    dist_along = float(np.dot(disp, world_axis))
-                    if dist_along >= clear_distance:
-                        Image.fromarray(rgb.copy()).save(keyframe_png)
-                        saved_keyframe = True
-                    elif fallback_keyframe_rgb is None and dist_along >= BLOCK_L * 0.45:
-                        fallback_keyframe_rgb = rgb.copy()
-
-                assert proc.stdin is not None
-                proc.stdin.write(rgb.tobytes())
+                disp = target_body.xpos - start_pos
+                dist_along = float(np.dot(disp, world_axis))
+                ready = renderer.submit_frame(data, camera=cam, meta=dist_along)
+                if ready is not None:
+                    _emit_jenga_frame(ready[0], ready[1])
                 frame_idx += 1
+
+            tail = renderer.flush()
+            if tail is not None:
+                _emit_jenga_frame(tail[0], tail[1])
 
             # Fallback if the block never reached clear_distance (e.g. collapsed mid-pull)
             if keyframe_png and not saved_keyframe:
@@ -972,22 +972,10 @@ def run_pull(req: dict) -> dict:
                     Image.fromarray(renderer.render_frame(data, camera=cam).copy()).save(keyframe_png)
 
     except BaseException:
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        proc.kill()
-        proc.wait()
+        writer.abort()
         raise
 
-    assert proc.stdin is not None
-    proc.stdin.close()
-    stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
-    returncode = proc.wait()
-    if returncode != 0:
-        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg exited with status {returncode}: {err_msg}")
+    writer.close()
 
     # Extract final state of remaining blocks and detect collapse
     blocks_after = extract_blocks(data, blocks, exclude_id=t_id)

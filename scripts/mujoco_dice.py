@@ -1026,26 +1026,19 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
         str(out_path),
     ]
 
-    proc = subprocess.Popen(
-        ffmpeg_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdin is not None
+    writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
 
     frame_dt = 1.0 / FPS
     next_frame_t = 0.0
     settled_elapsed = 0.0
-    last_rgb: np.ndarray | None = None
 
     try:
         with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
             while data.time < MAX_SIM_SECONDS:
                 if data.time >= next_frame_t - 1e-9:
-                    rgb = renderer.render_frame(data, camera="tray_cam")
-                    proc.stdin.write(rgb.tobytes())
-                    last_rgb = rgb.copy()
+                    ready = renderer.submit_frame(data, camera="tray_cam")
+                    if ready is not None:
+                        writer.write(ready[0])
                     next_frame_t += frame_dt
 
                 mujoco.mj_step(model, data)
@@ -1067,6 +1060,10 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
                 else:
                     settled_elapsed = 0.0
 
+            tail = renderer.flush()
+            if tail is not None:
+                writer.write(tail[0])
+
             # Read final settled faces from physics state
             rolls = [read_resting_face(data, rec) for rec in die_records]
 
@@ -1077,19 +1074,17 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
             hold_frames = max(1, int(round(HOLD_SECONDS * FPS)))
             hud_bytes = hud_rgb.tobytes()
             for _ in range(hold_frames):
-                proc.stdin.write(hud_bytes)
+                writer.write(hud_bytes)
 
             if isinstance(keyframe_png, str) and keyframe_png:
                 kf_path = Path(keyframe_png)
                 kf_path.parent.mkdir(parents=True, exist_ok=True)
                 Image.fromarray(hud_rgb, mode="RGB").save(kf_path)
-    finally:
-        proc.stdin.close()
-        stderr_bytes = proc.stderr.read() if proc.stderr else b""
-        ret = proc.wait()
-        if ret != 0:
-            err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg exited with code {ret}: {err_text}")
+    except BaseException:
+        writer.abort()
+        raise
+
+    writer.close()
 
     return {
         "ok": True,
