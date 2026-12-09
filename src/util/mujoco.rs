@@ -32,8 +32,9 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Top-level payload keys whose values are local output file paths to transfer back from a remote worker.
-const REMOTE_OUTPUT_KEYS: [&str; 4] = [
+const REMOTE_OUTPUT_KEYS: [&str; 5] = [
     "output_mp4",
+    "output_png",
     "preview_png",
     "keyframe_png",
     "final_keyframe_png",
@@ -297,7 +298,7 @@ async fn run_script_remote(
         }
     }
 
-    let result = parsed
+    let mut result = parsed
         .get("result")
         .cloned()
         .ok_or_else(|| anyhow!("remote worker response missing 'result'"))?;
@@ -307,7 +308,29 @@ async fn run_script_remote(
         warn!(script = script_name, "remote MuJoCo script error: {err}");
         bail!("MuJoCo error: {err}");
     }
+    rewrite_remote_result_paths(&mut result, &output_paths);
     Ok(result)
+}
+
+/// Rewrites remote worker file paths in `result` (e.g. Windows `C:\Users\...\out_*.mp4`)
+/// back to the caller's local VPS paths where the unpacked output files were written.
+fn rewrite_remote_result_paths(result: &mut Value, output_paths: &HashMap<String, PathBuf>) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    for (req_key, local_path) in output_paths {
+        let local_str = Value::String(local_path.to_string_lossy().into_owned());
+        if obj.contains_key(req_key) {
+            obj.insert(req_key.clone(), local_str.clone());
+        }
+        // Scripts return `video_path` for `output_mp4` and `image_path` for `output_png`.
+        if req_key == "output_mp4" && obj.contains_key("video_path") {
+            obj.insert("video_path".into(), local_str.clone());
+        }
+        if req_key == "output_png" && obj.contains_key("image_path") {
+            obj.insert("image_path".into(), local_str);
+        }
+    }
 }
 
 /// Extracts local input files (`fighters[*].avatar_png`) and top-level output paths from a
@@ -590,5 +613,24 @@ mod tests {
         let xml = format!("<mujoco>{padding}</mujoco>");
         let err = validate_mjcf(&xml).unwrap_err();
         assert!(err.contains("too large"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rewrites_windows_remote_paths_to_local_vps_paths() {
+        let mut result = json!({
+            "ok": true,
+            "video_path": r"C:\Users\cherry\AppData\Local\Temp\out_output_mp4.mp4",
+            "preview_png": r"C:\Users\cherry\AppData\Local\Temp\out_preview_png.png",
+            "image_path": r"C:\Users\cherry\AppData\Local\Temp\out_output_png.png",
+        });
+        let output_paths = HashMap::from([
+            ("output_mp4".into(), PathBuf::from("/tmp/vps/out.mp4")),
+            ("preview_png".into(), PathBuf::from("/tmp/vps/preview.png")),
+            ("output_png".into(), PathBuf::from("/tmp/vps/image.png")),
+        ]);
+        rewrite_remote_result_paths(&mut result, &output_paths);
+        assert_eq!(result["video_path"], "/tmp/vps/out.mp4");
+        assert_eq!(result["preview_png"], "/tmp/vps/preview.png");
+        assert_eq!(result["image_path"], "/tmp/vps/image.png");
     }
 }
