@@ -1,0 +1,59 @@
+name: Windows GPU Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - "scripts/mujoco_*.py"
+      - ".github/workflows/worker-windows.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - "scripts/mujoco_*.py"
+      - ".github/workflows/worker-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: worker
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release exe
+        run: cargo build --release
+
+      - name: Upload vivy-worker.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vivy-worker-windows-x86_64
+          path: worker/target/release/vivy-worker.exe
+          if-no-files-found: error

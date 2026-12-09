@@ -1,5 +1,6 @@
 /target
 /target-*/
+/worker/target
 .env
 config.toml
 *.db
