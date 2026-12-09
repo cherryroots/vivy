@@ -29,11 +29,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# Configure headless software OpenGL on Linux BEFORE importing mujoco.
-# On macOS, leave MUJOCO_GL unset so native CGL/OpenGL is used.
-if sys.platform.startswith("linux"):
-    os.environ.setdefault("MUJOCO_GL", "osmesa")
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
+import mujoco_gpu
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -41,10 +41,9 @@ from PIL import Image, ImageDraw, ImageFont
 VALID_SIDES = (2, 4, 6, 8, 10, 12, 20)
 MAX_DICE = 8
 
-WIDTH = 640
-HEIGHT = 480
-IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
-FPS = 24 if IS_OSMESA else 30
+WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
+IS_OSMESA = mujoco_gpu.IS_OSMESA
+FPS = mujoco_gpu.gpu_fps(24, 40)
 TIMESTEP = 0.002  # 500 Hz physics
 SETTLE_LIN_VEL = 0.025  # m/s
 SETTLE_ANG_VEL = 0.18  # rad/s
@@ -1023,40 +1022,23 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
         "-i",
         "-",
         "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        *mujoco_gpu.ffmpeg_h264_args(crf=21),
         str(out_path),
     ]
 
-    proc = subprocess.Popen(
-        ffmpeg_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdin is not None
+    writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
 
     frame_dt = 1.0 / FPS
     next_frame_t = 0.0
     settled_elapsed = 0.0
-    last_rgb: np.ndarray | None = None
 
     try:
-        with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
+        with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
             while data.time < MAX_SIM_SECONDS:
                 if data.time >= next_frame_t - 1e-9:
-                    renderer.update_scene(data, camera="tray_cam")
-                    rgb = renderer.render()
-                    proc.stdin.write(rgb.tobytes())
-                    last_rgb = rgb.copy()
+                    ready = renderer.submit_frame(data, camera="tray_cam")
+                    if ready is not None:
+                        writer.write(ready[0])
                     next_frame_t += frame_dt
 
                 mujoco.mj_step(model, data)
@@ -1078,36 +1060,41 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
                 else:
                     settled_elapsed = 0.0
 
+            tail = renderer.flush()
+            if tail is not None:
+                writer.write(tail[0])
+
             # Read final settled faces from physics state
             rolls = [read_resting_face(data, rec) for rec in die_records]
 
             # Render final settled frame with crisp HUD pill bar and hold ~0.8s
-            renderer.update_scene(data, camera="tray_cam")
-            final_rgb = renderer.render().copy()
+            final_rgb = renderer.render_frame(data, camera="tray_cam").copy()
             hud_rgb = _overlay_settled_hud(final_rgb, rolls)
 
             hold_frames = max(1, int(round(HOLD_SECONDS * FPS)))
             hud_bytes = hud_rgb.tobytes()
             for _ in range(hold_frames):
-                proc.stdin.write(hud_bytes)
+                writer.write(hud_bytes)
 
             if isinstance(keyframe_png, str) and keyframe_png:
                 kf_path = Path(keyframe_png)
                 kf_path.parent.mkdir(parents=True, exist_ok=True)
                 Image.fromarray(hud_rgb, mode="RGB").save(kf_path)
-    finally:
-        proc.stdin.close()
-        stderr_bytes = proc.stderr.read() if proc.stderr else b""
-        ret = proc.wait()
-        if ret != 0:
-            err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg exited with code {ret}: {err_text}")
+    except BaseException:
+        writer.abort()
+        raise
+
+    writer.close()
 
     return {
         "ok": True,
         "rolls": rolls,
         "video_path": str(out_path),
     }
+
+
+def run_request(payload: dict[str, Any]) -> dict[str, Any]:
+    return simulate_and_render(payload)
 
 
 def main() -> None:

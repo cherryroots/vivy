@@ -2,14 +2,16 @@
 //!
 //! Embeds Vivy's `scripts/mujoco_*.py` files, auto-bootstraps an isolated
 //! Python 3.12 + MuJoCo + FFmpeg runtime under `%LOCALAPPDATA%\VivyWorker\`,
-//! and serves `/health` and `/run` over your Tailscale IP so Vivy on the VPS
-//! can offload 3D physics renders to your desktop GPU (and fall back cleanly
-//! whenever your PC is off or paused).
+//! keeps a warm pool of persistent Python + Filament PBR sessions, and serves
+//! `/health` and `/run` over your Tailscale IP so Vivy on the VPS can offload
+//! 3D physics renders to your desktop GPU (falling back cleanly whenever your
+//! PC is off or paused).
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod bootstrap;
 mod config;
+mod hot_pool;
 mod log;
 mod scripts;
 mod server;
@@ -21,7 +23,8 @@ mod tray;
 use std::sync::Arc;
 use std::thread;
 
-use server::{WorkerPhase, WorkerState};
+use hot_pool::HotPool;
+use server::{ReadyRuntime, WorkerPhase, WorkerState};
 
 fn main() {
     let data_dir = config::data_dir();
@@ -54,8 +57,7 @@ fn main() {
     let scripts_dir = match scripts::extract_all(&data_dir) {
         Ok(dir) => {
             log::info(&format!(
-                "Extracted {} embedded MuJoCo scripts to {}",
-                scripts::ALLOWED_SCRIPTS.len(),
+                "Extracted embedded MuJoCo scripts to {}",
                 dir.display()
             ));
             dir
@@ -78,8 +80,8 @@ fn main() {
         }
     });
 
-    // Bootstrap isolated Python + MuJoCo + FFmpeg in the background so the
-    // tray icon appears immediately on launch.
+    // Bootstrap isolated Python + MuJoCo + FFmpeg and warm up the persistent
+    // hot Python worker pool in the background so the tray icon appears at once.
     let boot_state = Arc::clone(&state);
     let boot_data_dir = data_dir.clone();
     thread::spawn(move || {
@@ -89,8 +91,35 @@ fn main() {
         });
         match res {
             Ok(env) => {
-                log::info("Worker ready to accept GPU render requests");
-                boot_state.set_phase(WorkerPhase::Ready(env));
+                boot_state.set_phase(WorkerPhase::Bootstrapping(
+                    "Warming up GPU PBR & encoder…".into(),
+                ));
+                match HotPool::new_warmed(env.clone(), cfg.max_concurrent) {
+                    Ok(pool) => {
+                        let caps = pool.capabilities();
+                        log::info(&format!(
+                            "Worker ready (hot pool active: renderer={}, encoder={})",
+                            caps.renderer, caps.encoder
+                        ));
+                        boot_state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+                            env,
+                            pool: Some(Arc::new(pool)),
+                            renderer: caps.renderer,
+                            encoder: caps.encoder,
+                        }));
+                    }
+                    Err(e) => {
+                        log::warn(&format!(
+                            "Hot Python pool warmup failed ({e}); falling back to per-request processes"
+                        ));
+                        boot_state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+                            env,
+                            pool: None,
+                            renderer: "opengl".into(),
+                            encoder: "auto".into(),
+                        }));
+                    }
+                }
             }
             Err(e) => {
                 log::error(&format!("Bootstrap failed: {e}"));
@@ -101,9 +130,10 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        if let Err(e) = tray::run_tray(state, data_dir, config_path) {
+        if let Err(e) = tray::run_tray(Arc::clone(&state), data_dir, config_path) {
             log::error(&format!("Tray UI error: {e}"));
         }
+        state.shutdown_pool();
     }
 
     #[cfg(not(target_os = "windows"))]

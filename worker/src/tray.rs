@@ -116,6 +116,7 @@ pub fn run_tray(
             } else if ev.id == quit_id {
                 log::info("Quit requested from system tray");
                 state.shutdown.store(true, Ordering::Relaxed);
+                state.shutdown_pool();
                 *control_flow = ControlFlow::Exit;
                 return;
             }

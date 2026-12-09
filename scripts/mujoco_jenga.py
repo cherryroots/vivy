@@ -37,9 +37,13 @@ import sys
 
 # Configure headless OpenGL on Linux BEFORE importing mujoco.
 # On macOS, leave MUJOCO_GL unset so the native CGL backend is used.
-if sys.platform.startswith("linux"):
-    os.environ.setdefault("MUJOCO_GL", "osmesa")
+from pathlib import Path
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import mujoco_gpu  # noqa: E402
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
@@ -60,10 +64,9 @@ BLOCK_DENSITY = 650.0  # hardwood maple/birch (kg/m^3)
 SLOT_CODES = ("l", "c", "r")
 
 # Rendering parameters
-WIDTH = 640
-HEIGHT = 480
-IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
-FPS = 24 if IS_OSMESA else 30
+WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
+IS_OSMESA = mujoco_gpu.IS_OSMESA
+FPS = mujoco_gpu.gpu_fps(24, 40)
 TIMESTEP = 0.002  # 2ms physics step
 
 # Warm natural wood palette (RGBA) so adjacent blocks are visually distinct.
@@ -422,9 +425,8 @@ def make_camera(angle_deg: float, lookat_z: float = 0.36, distance: float = 1.55
     return cam
 
 
-def project_point(renderer: mujoco.Renderer, world_pt: np.ndarray) -> tuple[float, float] | None:
+def project_point(gl_cam: mujoco.MjvGLCamera, world_pt: np.ndarray) -> tuple[float, float] | None:
     """Project a 3D world point to 2D pixel coordinates using MuJoCo's active GL camera."""
-    gl_cam = renderer.scene.camera[0]
     cam_pos = np.array(gl_cam.pos, dtype=np.float64)
     forward = np.array(gl_cam.forward, dtype=np.float64)
     up = np.array(gl_cam.up, dtype=np.float64)
@@ -483,7 +485,7 @@ def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 
 def annotate_preview(
     rgb: np.ndarray,
-    renderer: mujoco.Renderer,
+    gl_cam: mujoco.MjvGLCamera,
     blocks: list[dict],
     selected_row: int | None,
     angle_deg: float,
@@ -497,7 +499,6 @@ def annotate_preview(
     font_hud = load_font(14)
     font_small = load_font(12)
 
-    gl_cam = renderer.scene.camera[0]
     forward = np.array(gl_cam.forward, dtype=np.float64)
     up = np.array(gl_cam.up, dtype=np.float64)
     right = np.cross(forward, up)
@@ -512,7 +513,7 @@ def annotate_preview(
     for row in range(1, NUM_ROWS + 1):
         z = (row - 0.5) * BLOCK_H
         anchor_3d = right * (BLOCK_L * 0.72) + np.array([0.0, 0.0, z])
-        pt = project_point(renderer, anchor_3d)
+        pt = project_point(gl_cam, anchor_3d)
         if pt is None:
             continue
         px, py = pt
@@ -679,10 +680,10 @@ def run_preview(req: dict) -> dict:
         blocks = extract_blocks(data, blocks)
 
     cam = make_camera(angle_deg)
-    with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
-        renderer.update_scene(data, camera=cam)
-        rgb = renderer.render()
-        annotated = annotate_preview(rgb, renderer, blocks, selected_row, angle_deg)
+    gl_cam = mujoco.mjv_camera2GLCamera(model, data, cam)
+    with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
+        rgb = renderer.render_frame(data, camera=cam)
+        annotated = annotate_preview(rgb, gl_cam, blocks, selected_row, angle_deg)
         annotated.save(preview_png)
 
     return {
@@ -742,9 +743,7 @@ def run_pull(req: dict) -> dict:
 
     # Use MuJoCo's actual camera position so the block always pulls toward the viewer
     cam = make_camera(angle_deg)
-    with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as probe_renderer:
-        probe_renderer.update_scene(data, camera=cam)
-        cam_pos = np.array(probe_renderer.scene.camera[0].pos, dtype=np.float64)
+    cam_pos = np.array(mujoco.mjv_camera2GLCamera(model, data, cam).pos, dtype=np.float64)
     to_cam = cam_pos - target_body.xpos
     to_cam[2] = 0.0
     if float(np.dot(world_axis, to_cam)) < 0.0:
@@ -789,25 +788,11 @@ def run_pull(req: dict) -> dict:
         str(FPS),
         "-i",
         "-",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        *mujoco_gpu.ffmpeg_h264_args(crf=21),
         output_mp4,
     ]
 
-    proc = subprocess.Popen(
-        ffmpeg_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
 
     saved_keyframe = False
     fallback_keyframe_rgb: np.ndarray | None = None
@@ -816,8 +801,18 @@ def run_pull(req: dict) -> dict:
     cur_z_buf = np.zeros(3, dtype=np.float64)
     ang_vel_world = np.zeros(3, dtype=np.float64)
 
+    def _emit_jenga_frame(rgb: np.ndarray, dist_along: float) -> None:
+        nonlocal saved_keyframe, fallback_keyframe_rgb
+        if keyframe_png and not saved_keyframe:
+            if dist_along >= clear_distance:
+                Image.fromarray(rgb).save(keyframe_png)
+                saved_keyframe = True
+            elif fallback_keyframe_rgb is None and dist_along >= BLOCK_L * 0.45:
+                fallback_keyframe_rgb = rgb.copy()
+        writer.write(rgb)
+
     try:
-        with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
+        with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
             while True:
                 target_time = frame_idx / float(FPS)
                 if target_time > total_sim_end + 1e-9:
@@ -958,48 +953,29 @@ def run_pull(req: dict) -> dict:
                 progress = min(1.0, target_time / max(0.5, total_sim_end))
                 cam.azimuth = angle_deg + 14.0 * progress
 
-                renderer.update_scene(data, camera=cam)
-                rgb = renderer.render()
-
-                # Capture a crisp keyframe right as the block clears the tower with daylight
-                if keyframe_png and not saved_keyframe:
-                    disp = target_body.xpos - start_pos
-                    dist_along = float(np.dot(disp, world_axis))
-                    if dist_along >= clear_distance:
-                        Image.fromarray(rgb.copy()).save(keyframe_png)
-                        saved_keyframe = True
-                    elif fallback_keyframe_rgb is None and dist_along >= BLOCK_L * 0.45:
-                        fallback_keyframe_rgb = rgb.copy()
-
-                assert proc.stdin is not None
-                proc.stdin.write(rgb.tobytes())
+                disp = target_body.xpos - start_pos
+                dist_along = float(np.dot(disp, world_axis))
+                ready = renderer.submit_frame(data, camera=cam, meta=dist_along)
+                if ready is not None:
+                    _emit_jenga_frame(ready[0], ready[1])
                 frame_idx += 1
+
+            tail = renderer.flush()
+            if tail is not None:
+                _emit_jenga_frame(tail[0], tail[1])
 
             # Fallback if the block never reached clear_distance (e.g. collapsed mid-pull)
             if keyframe_png and not saved_keyframe:
                 if fallback_keyframe_rgb is not None:
                     Image.fromarray(fallback_keyframe_rgb).save(keyframe_png)
                 else:
-                    renderer.update_scene(data, camera=cam)
-                    Image.fromarray(renderer.render().copy()).save(keyframe_png)
+                    Image.fromarray(renderer.render_frame(data, camera=cam).copy()).save(keyframe_png)
 
     except BaseException:
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        proc.kill()
-        proc.wait()
+        writer.abort()
         raise
 
-    assert proc.stdin is not None
-    proc.stdin.close()
-    stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
-    returncode = proc.wait()
-    if returncode != 0:
-        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg exited with status {returncode}: {err_msg}")
+    writer.close()
 
     # Extract final state of remaining blocks and detect collapse
     blocks_after = extract_blocks(data, blocks, exclude_id=t_id)
@@ -1014,13 +990,13 @@ def run_pull(req: dict) -> dict:
     after_data = mujoco.MjData(after_model)
     mujoco.mj_forward(after_model, after_data)
     preview_cam = make_camera(angle_deg)
-    with mujoco.Renderer(after_model, height=HEIGHT, width=WIDTH) as renderer:
-        renderer.update_scene(after_data, camera=preview_cam)
-        rgb = renderer.render()
+    after_gl_cam = mujoco.mjv_camera2GLCamera(after_model, after_data, preview_cam)
+    with mujoco_gpu.SceneRenderer(after_model, height=HEIGHT, width=WIDTH) as renderer:
+        rgb = renderer.render_frame(after_data, camera=preview_cam)
         if collapsed:
             Image.fromarray(rgb.copy()).save(preview_png)
         else:
-            annotated = annotate_preview(rgb, renderer, blocks_after, selected_row, angle_deg)
+            annotated = annotate_preview(rgb, after_gl_cam, blocks_after, selected_row, angle_deg)
             annotated.save(preview_png)
 
     out = {
@@ -1036,6 +1012,15 @@ def run_pull(req: dict) -> dict:
     return out
 
 
+def run_request(req: dict) -> dict:
+    mode = req.get("mode", "preview")
+    if mode == "preview":
+        return run_preview(req)
+    if mode == "pull":
+        return run_pull(req)
+    raise ValueError(f"Unknown mode {mode!r}; expected 'preview' or 'pull'")
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -1045,14 +1030,7 @@ def main() -> int:
         if not isinstance(req, dict):
             raise ValueError("Expected a JSON object on stdin")
 
-        mode = req.get("mode", "preview")
-        if mode == "preview":
-            result = run_preview(req)
-        elif mode == "pull":
-            result = run_pull(req)
-        else:
-            raise ValueError(f"Unknown mode {mode!r}; expected 'preview' or 'pull'")
-
+        result = run_request(req)
         sys.stdout.write(json.dumps(result) + "\n")
         return 0
     except Exception as exc:  # noqa: BLE001

@@ -36,20 +36,20 @@ import subprocess
 import sys
 import tempfile
 import wave
+from pathlib import Path
 
-# Configure headless OpenGL on Linux BEFORE importing mujoco.
-# On macOS, leave MUJOCO_GL unset so the native CGL backend is used.
-if sys.platform.startswith("linux"):
-    os.environ.setdefault("MUJOCO_GL", "osmesa")
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
+import mujoco_gpu  # noqa: E402
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
-WIDTH = 480
-HEIGHT = 720
-IS_OSMESA = os.environ.get("MUJOCO_GL") == "osmesa"
-FPS = 24 if IS_OSMESA else 30
+WIDTH, HEIGHT = mujoco_gpu.gpu_size(480, 720, 720, 1080)
+IS_OSMESA = mujoco_gpu.IS_OSMESA
+FPS = mujoco_gpu.gpu_fps(24, 40)
 TIMESTEP = 0.002
 MAX_SIM_SECONDS = 9.5
 HOLD_SECONDS = 1.0
@@ -1068,9 +1068,8 @@ def render_preview(req: dict) -> dict:
     opt = mujoco.MjvOption()
     opt.geomgroup[2] = False  # Hide collision-only front glass
 
-    with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
-        renderer.update_scene(data, camera="main", scene_option=opt)
-        rgb = renderer.render().copy()
+    with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
+        rgb = renderer.render_frame(data, camera="main", scene_option=opt).copy()
 
     fonts = {
         "title": load_font(17, bold=True),
@@ -1251,29 +1250,81 @@ def render_drop(req: dict) -> dict:
             "-i",
             "-",
             "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
+            *mujoco_gpu.ffmpeg_h264_args(crf=21),
             raw_video_mp4,
         ]
 
-        proc = subprocess.Popen(
-            ffmpeg_video_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        assert proc.stdin is not None
+        writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_video_cmd)
+        hud_cache = mujoco_gpu.CachedHudOverlay()
+        last_rgb_for_kf: np.ndarray | None = None
+
+        def _emit_pachinko_frame(rgb: np.ndarray, meta: tuple) -> None:
+            nonlocal best_action_score, best_action_frame, rendered_frames, last_rgb_for_kf
+            (
+                f_idx,
+                settled_snap,
+                pts,
+                is_hold,
+                jp_cnt,
+                jp_flash,
+                mid_cnt,
+            ) = meta
+            show_flash = jp_flash > 0 and not is_hold
+            pulse = (jp_flash // 3) % 2 == 0 if show_flash else False
+            hud_key = (
+                len(settled_snap),
+                frozenset(settled_snap.values()),
+                pts,
+                is_hold,
+                jp_cnt,
+                show_flash,
+                pulse,
+            )
+
+            def _apply_hud(buf: np.ndarray) -> None:
+                hud_cache.apply(
+                    buf,
+                    hud_key,
+                    lambda w, h: draw_drop_hud(
+                        Image.new("RGBA", (w, h), (0, 0, 0, 0)),
+                        anchors,
+                        settled_snap,
+                        pts,
+                        num_balls,
+                        is_final_hold=is_hold,
+                        jackpot_count=jp_cnt,
+                        jackpot_flash_frames=jp_flash,
+                        fonts=fonts,
+                    ),
+                )
+
+            if keyframe_png and not is_hold and f_idx >= 35:
+                action_score = (
+                    mid_cnt * 10.0
+                    + (4.0 if jp_flash > 0 else 0.0)
+                    + (2.0 if 60 <= f_idx <= 125 else 0.0)
+                )
+                if action_score > best_action_score:
+                    best_action_score = action_score
+                    _apply_hud(rgb)
+                    best_action_frame = Image.fromarray(rgb.copy())
+                    writer.write(rgb)
+                    rendered_frames += 1
+                    return
+
+            if keyframe_png and is_hold:
+                last_rgb_for_kf = rgb.copy()
+                _apply_hud(last_rgb_for_kf)
+
+            writer.write(rgb, _apply_hud)
+            rendered_frames += 1
 
         try:
-            with mujoco.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
+            with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
                 for frame_idx in range(max_frames):
-                    for step_i in range(steps_per_frame):
+                    target_next_t = (frame_idx + 1) / float(FPS)
+                    step_i = 0
+                    while data.time < target_next_t - 1e-9:
                         sim_t = float(data.time)
                         # Stream balls onto the board according to their launch schedule
                         for i in range(num_balls):
@@ -1281,6 +1332,7 @@ def render_drop(req: dict) -> dict:
                                 launch_ball(i)
                         park_unlaunched_balls()
                         mujoco.mj_step(model, data)
+                        step_i += 1
 
                         # Sample real MuJoCo contacts every 2nd step (250 Hz) for crisp audio SFX
                         if step_i % 2 == 0 and data.ncon > 0:
@@ -1355,36 +1407,23 @@ def render_drop(req: dict) -> dict:
                         1 for p in settled_pockets.values() if POCKETS[p]["multiplier"] >= 10
                     )
 
-                    renderer.update_scene(data, camera="main", scene_option=opt)
-                    rgb = renderer.render().copy()
-                    img = Image.fromarray(rgb)
-                    draw_drop_hud(
-                        img,
-                        anchors,
-                        settled_pockets,
+                    frame_meta = (
+                        frame_idx,
+                        dict(settled_pockets),
                         running_points,
-                        num_balls,
-                        is_final_hold=False,
-                        jackpot_count=jackpot_count,
-                        jackpot_flash_frames=jackpot_flash_frames,
-                        fonts=fonts,
+                        False,
+                        jackpot_count,
+                        jackpot_flash_frames,
+                        mid_board_count,
                     )
                     if jackpot_flash_frames > 0:
                         jackpot_flash_frames -= 1
 
-                    # Capture peak cascade keyframe when the board is packed with bouncing balls
-                    if keyframe_png and frame_idx >= 35:
-                        action_score = (
-                            mid_board_count * 10.0
-                            + (4.0 if jackpot_flash_frames > 0 else 0.0)
-                            + (2.0 if 60 <= frame_idx <= 125 else 0.0)
-                        )
-                        if action_score > best_action_score:
-                            best_action_score = action_score
-                            best_action_frame = img.copy()
-
-                    proc.stdin.write(img.tobytes())
-                    rendered_frames += 1
+                    ready = renderer.submit_frame(
+                        data, camera="main", scene_option=opt, meta=frame_meta
+                    )
+                    if ready is not None:
+                        _emit_pachinko_frame(ready[0], ready[1])
 
                     if len(settled_pockets) == num_balls and all(launched) and frame_idx >= 45:
                         break
@@ -1403,35 +1442,42 @@ def render_drop(req: dict) -> dict:
                 )
 
                 # Hold final 1.0s with celebration banner while pinwheels gently keep spinning
+                final_settled_snap = dict(settled_pockets)
                 for _ in range(hold_frames):
-                    for _ in range(steps_per_frame):
+                    hold_target_t = float(data.time) + 1.0 / float(FPS)
+                    while data.time < hold_target_t - 1e-9:
                         mujoco.mj_step(model, data)
-                    renderer.update_scene(data, camera="main", scene_option=opt)
-                    rgb = renderer.render().copy()
-                    img = Image.fromarray(rgb)
-                    draw_drop_hud(
-                        img,
-                        anchors,
-                        settled_pockets,
+                    hold_meta = (
+                        -1,
+                        final_settled_snap,
                         total_points,
-                        num_balls,
-                        is_final_hold=True,
-                        jackpot_count=jackpot_count,
-                        jackpot_flash_frames=0,
-                        fonts=fonts,
+                        True,
+                        jackpot_count,
+                        0,
+                        0,
                     )
-                    proc.stdin.write(img.tobytes())
-                    rendered_frames += 1
+                    ready = renderer.submit_frame(
+                        data, camera="main", scene_option=opt, meta=hold_meta
+                    )
+                    if ready is not None:
+                        _emit_pachinko_frame(ready[0], ready[1])
+
+                tail = renderer.flush()
+                if tail is not None:
+                    _emit_pachinko_frame(tail[0], tail[1])
 
                 if keyframe_png:
                     os.makedirs(os.path.dirname(os.path.abspath(keyframe_png)), exist_ok=True)
-                    (best_action_frame or img).save(keyframe_png, format="PNG")
-        finally:
-            proc.stdin.close()
-            stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            ret = proc.wait()
-            if ret != 0:
-                raise RuntimeError(f"ffmpeg video encode failed (exit {ret}): {stderr_out.strip()}")
+                    kf_img = best_action_frame or (
+                        Image.fromarray(last_rgb_for_kf) if last_rgb_for_kf is not None else None
+                    )
+                    if kf_img is not None:
+                        kf_img.save(keyframe_png, format="PNG")
+        except BaseException:
+            writer.abort()
+            raise
+
+        writer.close()
 
         # Synthesize 44.1 kHz stereo arcade WAV and mux into final MP4
         total_duration_s = rendered_frames / float(FPS)
@@ -1483,17 +1529,20 @@ def render_drop(req: dict) -> dict:
     }
 
 
+def run_request(req: dict) -> dict:
+    mode = str(req.get("mode", "preview")).lower()
+    if mode == "preview":
+        return render_preview(req)
+    if mode == "drop":
+        return render_drop(req)
+    raise ValueError(f"Unknown mode {mode!r}; expected 'preview' or 'drop'")
+
+
 def main() -> None:
     try:
         raw = sys.stdin.read()
         req = json.loads(raw) if raw.strip() else {}
-        mode = str(req.get("mode", "preview")).lower()
-        if mode == "preview":
-            result = render_preview(req)
-        elif mode == "drop":
-            result = render_drop(req)
-        else:
-            raise ValueError(f"Unknown mode {mode!r}; expected 'preview' or 'drop'")
+        result = run_request(req)
         print(json.dumps(result))
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
