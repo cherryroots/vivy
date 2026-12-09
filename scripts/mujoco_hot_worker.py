@@ -41,7 +41,6 @@ import mujoco_gpu  # noqa: E402
 SCRIPT_MODULES: dict[str, str] = {
     "mujoco_render.py": "mujoco_render",
     "mujoco_dice.py": "mujoco_dice",
-    "mujoco_sumo.py": "mujoco_sumo",
     "mujoco_pachinko.py": "mujoco_pachinko",
     "mujoco_jenga.py": "mujoco_jenga",
 }

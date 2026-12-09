@@ -17,10 +17,6 @@ pub const ALLOWED_SCRIPTS: &[(&str, &str)] = &[
         include_str!("../../scripts/mujoco_dice.py"),
     ),
     (
-        "mujoco_sumo.py",
-        include_str!("../../scripts/mujoco_sumo.py"),
-    ),
-    (
         "mujoco_pachinko.py",
         include_str!("../../scripts/mujoco_pachinko.py"),
     ),

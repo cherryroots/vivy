@@ -43,7 +43,7 @@ MAX_DICE = 8
 
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
-FPS = mujoco_gpu.gpu_fps(24, 40)
+FPS = mujoco_gpu.gpu_fps(24, 24)
 TIMESTEP = 0.002  # 500 Hz physics
 SETTLE_LIN_VEL = 0.025  # m/s
 SETTLE_ANG_VEL = 0.18  # rad/s
@@ -240,13 +240,13 @@ def build_d12_geometry(radius: float = 0.028) -> tuple[np.ndarray, np.ndarray, l
     scale = radius / math.sqrt(3.0)
     verts_3d = [v * scale for v in raw_verts]
 
-    # Dual icosahedron vertices give the exact 12 face normals
+    # Dual icosahedron vertices (exact face normals of this dodecahedron orientation)
     face_dirs = []
     for s1 in (-1.0, 1.0):
         for s2 in (-1.0, 1.0):
-            face_dirs.append(_normalize(np.array([0.0, s1, s2 * phi])))
-            face_dirs.append(_normalize(np.array([s1, s2 * phi, 0.0])))
-            face_dirs.append(_normalize(np.array([s1 * phi, 0.0, s2])))
+            face_dirs.append(_normalize(np.array([0.0, s1 * phi, s2])))
+            face_dirs.append(_normalize(np.array([s1 * phi, s2, 0.0])))
+            face_dirs.append(_normalize(np.array([s2, 0.0, s1 * phi])))
 
     polys: list[list[np.ndarray]] = []
     for n in face_dirs:

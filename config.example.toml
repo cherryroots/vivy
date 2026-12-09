@@ -360,15 +360,6 @@ victor_picture_quality = "high"
 # Its model and effort come from [ai.<provider>.jobs.hunger_games].
 provider = "openai"
 
-[features.games.sumo]
-# /games sumo: 3D MuJoCo ragdoll sumo duel or 2-8 player arena rumble.
-# How long a lobby stays open before timing out, in seconds.
-lobby_seconds = 120
-# Optional Python binary override (otherwise VIVY_MUJOCO_PYTHON or "python3").
-# python = "/path/to/venv/bin/python"
-# Maximum seconds to allow the MuJoCo simulation script to run.
-timeout_secs = 60
-
 [features.games.pachinko]
 # /games pachinko: 3D MuJoCo Japanese pachinko board with Components V2 controls.
 # python = "/path/to/venv/bin/python"

@@ -23,7 +23,6 @@ What Vivy does today, where each feature lives in the code, what happened to eac
 | [features/tinyfish.md](features/tinyfish.md) | Web search and reading pages with TinyFish |
 | [features/who-said-it.md](features/who-said-it.md) | Who said it?: the game, where quotes come from, why it isn't an Activity |
 | [features/hunger-games.md](features/hunger-games.md) | The Hunger Games: the Reaping, rounds Vivy writes, the rules that check them |
-| [features/sumo.md](features/sumo.md) | Ragdoll Sumo: 3D MuJoCo avatar ragdoll arena fights with sweeper and boulder hazards |
 | [features/pachinko.md](features/pachinko.md) | Pachinko: 3D MuJoCo parlor pegboard with ball cascade, synthesized sound effects, jackpot pockets, and Components V2 controls |
 | [features/jenga.md](features/jenga.md) | Jenga: 3D MuJoCo persistent wooden tower with Components V2 row/slot controls |
 | [features/physics.md](features/physics.md) | Physics: headless MuJoCo `simulate_physics` tool and 3D Physics Dice Tray (`/roll`, `roll_physics_dice`) |
@@ -43,7 +42,7 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 | Snails | `snails/` | Quietly notes every link and picture, so reposts can be found and counted | "Check Snail" (right-click a message → Apps), `/snails top`, `/snails reset`, `/snails backfill` |
 | Control panel | `control_panel/` | A status picture kept up to date in a channel | Watching the channel |
 | TinyFish | `tinyfish/` | Vivy searches the web and reads pages (Reddit too) with TinyFish, with any chat provider | The `tinyfish_search` and `tinyfish_fetch` chat tools |
-| Games | `games/` | `/games` and its games: who said it?, Hunger Games, Ragdoll Sumo, Pachinko, and Jenga | `/games whosaidit`, `/games hungergames`, `/games sumo`, `/games pachinko`, `/games jenga`, `/games leaderboard` |
+| Games | `games/` | `/games` and its games: who said it?, Hunger Games, Pachinko, and Jenga | `/games whosaidit`, `/games hungergames`, `/games pachinko`, `/games jenga`, `/games leaderboard` |
 | Physics | `physics/` | Headless MuJoCo physics simulations (`simulate_physics`) and 3D Physics Dice Tray (`/roll`, `roll_physics_dice`) | `/roll`, `simulate_physics` and `roll_physics_dice` chat tools |
 
 Not features, but parts of the core everyone uses: the **log channel** (`src/core/logging.rs`), the **AI providers** (`src/ai/`), and the **shared helpers** (`src/util/`).

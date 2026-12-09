@@ -66,7 +66,7 @@ SLOT_CODES = ("l", "c", "r")
 # Rendering parameters
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
-FPS = mujoco_gpu.gpu_fps(24, 40)
+FPS = mujoco_gpu.gpu_fps(24, 24)
 TIMESTEP = 0.002  # 2ms physics step
 
 # Warm natural wood palette (RGBA) so adjacent blocks are visually distinct.
@@ -760,10 +760,19 @@ def run_pull(req: dict) -> dict:
     block_weight = block_mass * gravity_mag
     world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
-    # Phase timing: 0.20s lead-in -> up to 2.40s full pull -> 2.20s carry-off & settle
-    lead_in_time = 0.20
-    max_pull_time = 2.40
-    settle_duration = 2.20
+    pull_style = str(req.get("pull_style", "steady")).strip().lower()
+    is_tug = pull_style == "tug"
+    seed_val = req.get("seed")
+    rng = np.random.default_rng(int(seed_val) if seed_val is not None else None)
+    # Risky lateral jerk during the opening yank of a tug move
+    tug_lat_jerk = float(rng.uniform(-16.0, 16.0)) if is_tug else 0.0
+
+    # Phase timing:
+    # - steady: 0.20s lead-in -> up to 2.40s smooth pull -> 2.20s carry-off & settle
+    # - tug:    0.12s lead-in -> up to 0.95s fast risky yank -> 1.80s carry-off & settle
+    lead_in_time = 0.12 if is_tug else 0.20
+    max_pull_time = 0.95 if is_tug else 2.40
+    settle_duration = 1.80 if is_tug else 2.20
     # Pull until trailing edge is 0.65 * BLOCK_L clear of the tower face (1.65 * BLOCK_L from start center)
     clear_distance = BLOCK_L * 1.65
 
@@ -856,20 +865,30 @@ def run_pull(req: dict) -> dict:
                         v_z = float(vel[2])
 
                         # Smooth PI velocity-controlled pull force along the block's long axis.
-                        # Real MuJoCo contact & friction stay active the entire way out; the
-                        # integral term ramps force smoothly to overcome static friction on
-                        # lower/tighter rows without teleporting or abrupt jumps.
-                        ramp = min(1.0, pull_elapsed / 0.25)
-                        v_target = 0.38 * ramp
+                        # Real MuJoCo contact & friction stay active the entire way out;
+                        # "tug" yanks ~3x faster with looser lateral guidance and an initial
+                        # sideways twitch (can whip out pinched blocks via inertia or topple).
+                        if is_tug:
+                            ramp = min(1.0, pull_elapsed / 0.05)
+                            v_target = 1.25 * ramp
+                            f_cap = 420.0
+                        else:
+                            ramp = min(1.0, pull_elapsed / 0.25)
+                            v_target = 0.38 * ramp
+                            f_cap = 220.0
                         v_err = v_target - v_along
                         if v_err >= 0.0:
                             pull_int = min(1.2, pull_int + v_err * TIMESTEP)
                         else:
                             pull_int = max(0.0, pull_int + 2.5 * v_err * TIMESTEP)
-                        f_pull = max(0.0, min(220.0, 320.0 * v_err + 240.0 * pull_int))
+                        f_pull = max(0.0, min(f_cap, 340.0 * v_err + 260.0 * pull_int))
 
-                        # Gentle lateral finger guidance to keep the block sliding straight
-                        f_lat = max(-22.0, min(22.0, -55.0 * v_lat - 120.0 * lat_err))
+                        # Lateral finger guidance (tight for steady, looser + twitchy for tug)
+                        if is_tug:
+                            jerk = tug_lat_jerk if pull_elapsed < 0.18 else 0.0
+                            f_lat = max(-24.0, min(24.0, -25.0 * v_lat - 45.0 * lat_err + jerk))
+                        else:
+                            f_lat = max(-22.0, min(22.0, -55.0 * v_lat - 120.0 * lat_err))
 
                         # Smoothly blend in finger weight-support once the block starts exiting
                         # the tower footprint so it slides straight out horizontally instead of

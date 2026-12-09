@@ -49,14 +49,14 @@ _FILAMENT_RENDERER_MOD: Any = None
 _CACHED_ENCODER: str | None = None
 
 
-def gpu_fps(osmesa_fps: int = 24, gpu_default: int = 40) -> int:
+def gpu_fps(osmesa_fps: int = 24, gpu_default: int = 24) -> int:
     """Return target FPS for the current backend (overridable via VIVY_MUJOCO_FPS)."""
     if IS_OSMESA:
         return osmesa_fps
     raw = os.environ.get("VIVY_MUJOCO_FPS", "").strip()
     if raw.isdigit():
         return max(15, min(60, int(raw)))
-    return gpu_default if USE_GPU_HD else 30
+    return gpu_default
 
 
 def gpu_size(
@@ -187,40 +187,51 @@ def detect_h264_encoder() -> str:
     return _CACHED_ENCODER
 
 
-def ffmpeg_h264_args(crf: int = 23, preset: str = "fast") -> list[str]:
+def ffmpeg_h264_args(crf: int = 18, preset: str = "fast") -> list[str]:
     """Return `ffmpeg` H.264 output arguments for the active GPU/CPU encoder.
 
-    Always outputs `yuv420p` + `+faststart` for universal Discord inline playback
-    across Windows, macOS, Linux, Android, and iOS.
+    Tuned for crisp, artifact-free quality while staying well under Discord's
+    10 MB upload cap, and always outputting `yuv420p` + `+faststart` for
+    universal Discord inline playback across Windows, macOS, Linux, Android,
+    and iOS.
     """
     codec = detect_h264_encoder()
     if codec == "h264_amf":
+        # AMD AMF needs a lower QP than x264 CRF to avoid macroblocking on
+        # smooth PBR gradients and wood textures.
+        qp_i = max(12, crf - 6)
+        qp_p = max(14, crf - 5)
         return [
             "-c:v",
             "h264_amf",
             "-quality",
-            "balanced",
+            "quality",
+            "-profile:v",
+            "high",
             "-rc",
             "cqp",
             "-qp_i",
-            str(crf),
+            str(qp_i),
             "-qp_p",
-            str(crf + 2),
+            str(qp_p),
             "-pix_fmt",
             "yuv420p",
             "-movflags",
             "+faststart",
         ]
     if codec == "h264_nvenc":
+        cq = max(14, crf - 3)
         return [
             "-c:v",
             "h264_nvenc",
             "-preset",
-            "p4",
+            "p5",
+            "-profile:v",
+            "high",
             "-rc",
             "vbr",
             "-cq",
-            str(crf),
+            str(cq),
             "-b:v",
             "0",
             "-pix_fmt",
@@ -233,14 +244,14 @@ def ffmpeg_h264_args(crf: int = 23, preset: str = "fast") -> list[str]:
             "-c:v",
             "h264_qsv",
             "-global_quality",
-            str(crf),
+            str(max(15, crf - 3)),
             "-pix_fmt",
             "yuv420p",
             "-movflags",
             "+faststart",
         ]
     if codec == "h264_videotoolbox":
-        q = max(45, min(85, 100 - crf * 2 + 12))
+        q = max(65, min(90, 100 - crf + 2))
         return [
             "-c:v",
             "h264_videotoolbox",
@@ -257,7 +268,7 @@ def ffmpeg_h264_args(crf: int = 23, preset: str = "fast") -> list[str]:
         "-preset",
         preset,
         "-crf",
-        str(crf),
+        str(max(16, crf - 2)),
         "-pix_fmt",
         "yuv420p",
         "-movflags",
