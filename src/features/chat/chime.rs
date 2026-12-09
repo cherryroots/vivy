@@ -219,12 +219,12 @@ async fn read_and_react(
     // `get_message` shows them if she wants to look.
     let mut parts: Vec<Part> = history::context_block(&context)
         .into_iter()
-        .map(Part::Text)
+        .map(Part::System)
         .collect();
     parts.push(Part::Text(transcript.clone()));
     let mut stored = vec![StoredPart::Text { text: transcript }];
     let instructions = instructions.to_string();
-    parts.push(Part::Text(instructions.clone()));
+    parts.push(Part::System(instructions.clone()));
     stored.push(StoredPart::Text { text: instructions });
     // Only send the tools chime-ins may use (`UNPROMPTED_TOOLS`), keeping the request lean.
     let (all_tools, owners) = answer::tools_for(ctx, asker);
