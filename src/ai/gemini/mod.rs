@@ -403,9 +403,10 @@ impl Gemini {
 }
 
 /// Whether a request should create/continue a cached starter interaction.
-/// Chime-ins are spaced well over 5 minutes apart, so a chime starter would expire cold.
+/// Both chat and chime-ins benefit now that Gemini 4 persists evicted implicit caches
+/// to SSD for up to 12 hours.
 fn should_use_starter(request: &ChatRequest, new_conversation: bool) -> bool {
-    new_conversation && !request.tools.is_empty() && request.job != "chime"
+    new_conversation && !request.tools.is_empty()
 }
 
 /// The thinking level `model` takes for `wanted`. Only Neon and Hydrogen think at "xhigh";
@@ -1306,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_starter_for_chime_job() {
+    fn uses_starter_for_chat_and_chime_with_tools() {
         let tool = ToolDef {
             name: "memory",
             description: "Memory.",
@@ -1326,7 +1327,8 @@ mod tests {
             false
         ));
         assert!(!should_use_starter(&make("chat", Vec::new()), true));
-        assert!(!should_use_starter(&make("chime", vec![tool]), true));
+        assert!(should_use_starter(&make("chime", vec![tool]), true));
+        assert!(!should_use_starter(&make("chime", Vec::new()), true));
     }
 
     #[test]
