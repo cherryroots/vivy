@@ -6,7 +6,7 @@ Vivy can run 3D rigid-body physics simulations in MuJoCo and roll real 3D physic
 
 - **`/roll [expr]`** — Drops real 3D dice (`d2`/coin, `d4`, `d6`, `d8`, `d10`, `d12`, `d20`, modifiers, and combinations up to 8 dice total, e.g. `d20`, `4d6`, `2d6+3`, `3 coins`, `d6 + d20`) into a wooden felt tray, reads each die's actual resting top face from its MuJoCo quaternion, and posts the 3–5s MP4 with the roll breakdown.
 - **`roll_physics_dice`** — Chat tool equivalent of `/roll`.
-- **`simulate_physics`** — Chat tool where Vivy writes a self-contained MJCF XML scene when someone asks for a physics simulation or 3D demonstration, attaching the rendered MP4 to her reply. She does not run simulations on her own.
+- **`simulate_physics`** — Chat tool where Vivy writes a self-contained MJCF XML scene when someone asks for a physics simulation or 3D demonstration, attaching the rendered MP4 to her reply. Supports `initial_velocities` (throwing/launching/spinning freejoint bodies or joints without ramps), `controls` (timed or sine-wave actuator signals for catapults, spinners, and walkers), dynamic `camera` modes (`"orbit"` 360° turntable or `"track:<body_name>"`), and returns mid-action + final keyframe PNGs to Vivy in `ToolReply::images` so she can see what actually happened in her simulation. She does not run simulations on her own.
 
 ## Requirements
 

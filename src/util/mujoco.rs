@@ -262,50 +262,75 @@ pub async fn run_script(
     )
 }
 
-/// Validates `xml`, renders a headless MuJoCo simulation to a temporary MP4 file, checks
-/// the Discord upload size cap, and returns the MP4 bytes.
-pub async fn render_mjcf(
-    runner: &Runner,
-    xml: &str,
-    duration: f64,
-    width: u32,
-    height: u32,
-    camera: Option<&str>,
-) -> anyhow::Result<Vec<u8>> {
-    validate_mjcf(xml).map_err(|err| anyhow!(err))?;
+/// Parameters for [`render_mjcf`].
+pub struct RenderRequest<'a> {
+    pub xml: &'a str,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub camera: Option<&'a str>,
+    pub initial_velocities: &'a Value,
+    pub controls: &'a Value,
+}
+
+/// Rendered simulation output: the H.264 MP4 bytes plus mid-action and final keyframe PNGs.
+pub struct RenderResult {
+    pub mp4: Vec<u8>,
+    pub keyframes: Vec<Vec<u8>>,
+}
+
+/// Validates `req.xml`, renders a headless MuJoCo simulation to a temporary MP4 file (plus
+/// mid-action and final keyframe PNGs), checks the Discord upload size cap, and returns
+/// the rendered video and keyframes.
+pub async fn render_mjcf(runner: &Runner, req: &RenderRequest<'_>) -> anyhow::Result<RenderResult> {
+    validate_mjcf(req.xml).map_err(|err| anyhow!(err))?;
 
     let dir = tempfile::tempdir().context("creating temporary folder for MuJoCo render")?;
     let output_mp4 = dir.path().join("simulation.mp4");
+    let mid_png = dir.path().join("mid.png");
+    let final_png = dir.path().join("final.png");
 
     let payload = json!({
-        "mjcf": xml,
+        "mjcf": req.xml,
         "output_mp4": output_mp4.to_string_lossy(),
-        "duration": duration,
+        "duration": req.duration,
         "fps": DEFAULT_FPS,
-        "width": width,
-        "height": height,
-        "camera": camera,
-        "keyframe_png": Value::Null,
+        "width": req.width,
+        "height": req.height,
+        "camera": req.camera,
+        "initial_velocities": req.initial_velocities,
+        "controls": req.controls,
+        "keyframe_png": mid_png.to_string_lossy(),
+        "final_keyframe_png": final_png.to_string_lossy(),
     });
 
     run_script(runner, RENDER_SCRIPT, &payload).await?;
 
-    let bytes = tokio::fs::read(&output_mp4)
+    let mp4 = tokio::fs::read(&output_mp4)
         .await
         .context("reading rendered MuJoCo MP4")?;
 
-    if bytes.is_empty() {
+    if mp4.is_empty() {
         bail!("rendered MP4 is empty");
     }
-    if bytes.len() > MAX_VIDEO_BYTES {
+    if mp4.len() > MAX_VIDEO_BYTES {
         bail!(
             "rendered MP4 is too large for Discord ({:.1} MB; maximum is {:.0} MB). Try shorter duration or smaller dimensions.",
-            bytes.len() as f64 / (1024.0 * 1024.0),
+            mp4.len() as f64 / (1024.0 * 1024.0),
             MAX_VIDEO_BYTES as f64 / (1024.0 * 1024.0),
         );
     }
 
-    Ok(bytes)
+    let mut keyframes = Vec::new();
+    for path in [&mid_png, &final_png] {
+        if let Ok(png) = tokio::fs::read(path).await
+            && !png.is_empty()
+        {
+            keyframes.push(png);
+        }
+    }
+
+    Ok(RenderResult { mp4, keyframes })
 }
 
 #[cfg(test)]

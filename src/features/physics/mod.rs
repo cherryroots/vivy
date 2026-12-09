@@ -13,7 +13,8 @@ use tracing::{info, warn};
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
 use crate::core::{Asker, BotCtx, Command, Feature, Result, user_error};
-use crate::util::mujoco::{self, Runner};
+use crate::util::media::ModelImage;
+use crate::util::mujoco::{self, RenderRequest, Runner};
 
 const TOOL: &str = "simulate_physics";
 const DEFAULT_DURATION_SECS: f64 = 5.0;
@@ -92,7 +93,17 @@ The video goes out attached to your reply, so keep your accompanying text brief.
                         },
                         "camera": {
                             "type": "string",
-                            "description": "Optional name of a <camera> defined in the MJCF. Leave out for automatic framing (or the model's first camera)."
+                            "description": "Optional camera: a named <camera> in the MJCF, \"orbit\" for a smooth 360° turntable, or \"track:<body_name>\" to follow a moving body. Leave out for automatic framing."
+                        },
+                        "initial_velocities": {
+                            "type": "array",
+                            "description": "Optional starting velocities so objects can be thrown, rolled, or spun without ramps. Each item: {\"body\": \"ball\", \"linear\": [vx, vy, vz], \"angular\": [wx, wy, wz]} (for a <freejoint/> body) or {\"joint\": \"hinge\", \"velocity\": 5.0}.",
+                            "items": { "type": "object" }
+                        },
+                        "controls": {
+                            "type": "array",
+                            "description": "Optional timed or oscillating actuator controls for catapults, spinners, or walkers. Each item: {\"actuator\": \"name\", \"value\": 5.0, \"start\": 0.0, \"end\": 5.0, \"amp\": 0.0, \"freq\": 1.0, \"phase\": 0.0}.",
+                            "items": { "type": "object" }
                         }
                     },
                     "required": ["mjcf"]
@@ -160,8 +171,27 @@ The video goes out attached to your reply, so keep your accompanying text brief.
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mp4 = match mujoco::render_mjcf(&runner, mjcf, duration, width, height, camera).await {
-            Ok(bytes) => bytes,
+        let empty_arr = json!([]);
+        let initial_velocities = args
+            .get("initial_velocities")
+            .filter(|v| v.is_array())
+            .unwrap_or(&empty_arr);
+        let controls = args
+            .get("controls")
+            .filter(|v| v.is_array())
+            .unwrap_or(&empty_arr);
+
+        let req = RenderRequest {
+            xml: mjcf,
+            duration,
+            width,
+            height,
+            camera,
+            initial_velocities,
+            controls,
+        };
+        let rendered = match mujoco::render_mjcf(&runner, &req).await {
+            Ok(res) => res,
             Err(err) => {
                 let msg = format!("{err:#}");
                 warn!(channel = %asker.channel, "simulate_physics failed: {msg}");
@@ -177,18 +207,28 @@ The video goes out attached to your reply, so keep your accompanying text brief.
             duration,
             width,
             height,
-            bytes = mp4.len(),
+            bytes = rendered.mp4.len(),
+            keyframes = rendered.keyframes.len(),
             "rendered physics simulation"
         );
 
+        let images: Vec<ModelImage> = rendered
+            .keyframes
+            .into_iter()
+            .map(|data| ModelImage {
+                mime: "image/png",
+                data,
+            })
+            .collect();
+
         Ok(ToolReply {
             text: format!(
-                "The physics simulation ({duration:.1}s, {width}x{height}) is rendered and attached to your reply as simulation.mp4. Keep your message brief."
+                "The physics simulation ({duration:.1}s, {width}x{height}) is rendered and attached to your reply as simulation.mp4. The returned images show the mid-action and final frames so you can see what happened. Keep your message brief."
             ),
-            images: Vec::new(),
+            images,
             files: vec![ReplyFile {
                 name: "simulation.mp4".to_string(),
-                data: mp4,
+                data: rendered.mp4,
                 note: format!("[Physics simulation video ({duration:.1}s)]"),
             }],
             opened: Vec::new(),
