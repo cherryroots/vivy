@@ -40,11 +40,9 @@ pub struct DieResult {
     pub label: String,
 }
 
-/// Complete result of a physical dice roll: parsed spec, settled faces, text summary, and MP4.
+/// Complete result of a physical dice roll: formatted summary and rendered MP4.
 #[derive(Debug, Clone)]
 pub struct RollOutcome {
-    pub spec: DiceSpec,
-    pub rolls: Vec<DieResult>,
     pub summary: String,
     pub video_mp4: Vec<u8>,
 }
@@ -349,12 +347,7 @@ async fn run_dice_spec(runner: &Runner, spec: DiceSpec) -> Result<RollOutcome> {
     }
 
     let summary = format_roll_result(&spec, &parsed.rolls);
-    Ok(RollOutcome {
-        spec,
-        rolls: parsed.rolls,
-        summary,
-        video_mp4,
-    })
+    Ok(RollOutcome { summary, video_mp4 })
 }
 
 fn runner_from_settings(settings: &super::Settings) -> Runner {

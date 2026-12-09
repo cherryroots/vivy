@@ -275,9 +275,9 @@ monthly_pictures = 100
 per_user_monthly_pictures = 20
 
 [features.physics]
-# Physics simulations: Vivy writes self-contained MuJoCo MJCF scenes and renders them to
-# MP4 videos through chat's `simulate_physics` tool. Needs Python with `mujoco`, `numpy`,
-# and `pillow`, plus `ffmpeg` on PATH.
+# Physics simulations & 3D dice: `/roll` slash command, `roll_physics_dice` chat tool, and
+# `simulate_physics` chat tool (MuJoCo MJCF scenes → MP4). Needs Python with `mujoco`,
+# `numpy`, and `pillow`, plus `ffmpeg` on PATH.
 enabled = true
 # Path to the Python executable (e.g. a virtualenv's bin/python). Left out, uses
 # `VIVY_MUJOCO_PYTHON` from the environment or `"python3"`.
@@ -359,6 +359,15 @@ victor_picture_quality = "high"
 # provider chats. When that provider's key isn't in .env, chat's provider writes them.
 # Its model and effort come from [ai.<provider>.jobs.hunger_games].
 provider = "openai"
+
+[features.games.sumo]
+# /games sumo: 3D MuJoCo ragdoll sumo duel or 2-8 player arena rumble.
+# How long a lobby stays open before timing out, in seconds.
+lobby_seconds = 120
+# Optional Python binary override (otherwise VIVY_MUJOCO_PYTHON or "python3").
+# python = "/path/to/venv/bin/python"
+# Maximum seconds to allow the MuJoCo simulation script to run.
+timeout_secs = 60
 
 [features.control_panel]
 # Channel with the status message the bot keeps up to date. The bot must be a member of it.

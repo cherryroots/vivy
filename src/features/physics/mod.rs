@@ -1,8 +1,10 @@
-//! Physics simulations: Vivy writes a self-contained MuJoCo MJCF scene and renders it to
-//! an MP4 video attached to her Discord reply.
+//! Physics simulations & 3D dice: Vivy runs headless MuJoCo simulations and attaches the
+//! rendered MP4 video to her Discord replies.
 //!
-//! Chat gets one tool, `simulate_physics`, backed by the shared headless MuJoCo runner in
-//! [`crate::util::mujoco`].
+//! - `mod.rs`: `simulate_physics` chat tool (custom self-contained MJCF XML → MP4)
+//! - `dice.rs`: `/roll` slash command and `roll_physics_dice` chat tool (3D wooden dice tray)
+
+pub mod dice;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -10,7 +12,7 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
-use crate::core::{Asker, BotCtx, Feature, Result, user_error};
+use crate::core::{Asker, BotCtx, Command, Feature, Result, user_error};
 use crate::util::mujoco::{self, Runner};
 
 const TOOL: &str = "simulate_physics";
@@ -53,10 +55,15 @@ impl Feature for Physics {
         "physics"
     }
 
+    fn commands(&self) -> Vec<Command> {
+        vec![dice::command()]
+    }
+
     fn tools(&self) -> Vec<ToolDef> {
-        vec![ToolDef {
-            name: TOOL,
-            description: "Run a 3D MuJoCo physics simulation from MJCF XML and attach the rendered MP4 video to your reply. \
+        vec![
+            ToolDef {
+                name: TOOL,
+                description: "Run a 3D MuJoCo physics simulation from MJCF XML and attach the rendered MP4 video to your reply. \
 Use this when someone asks for a physics simulation, demonstration, or 3D physics animation; not on your own. \
 Write clean, self-contained MJCF XML (no external files: <include>, file=, meshdir, texturedir, assetdir, and content_type are forbidden). \
 For a great-looking render: include <option integrator=\"implicitfast\"/>, at least one <light> above the scene (e.g. pos=\"0 -2 4\" dir=\"0 0.4 -1\" diffuse=\"0.9 0.9 0.9\"), \
@@ -64,47 +71,57 @@ a ground <geom type=\"plane\" size=\"5 5 0.1\"/> with a procedural checker <text
 vibrant rgba colors on moving bodies (box, sphere, capsule, cylinder, ellipsoid) with <freejoint/> or hinge/slide joints, \
 and good camera framing (omit <camera> for automatic 3/4 framing on the scene, or add a named <camera> with pos and xyaxes/targetbody). \
 The video goes out attached to your reply, so keep your accompanying text brief.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "mjcf": {
-                        "type": "string",
-                        "description": "Self-contained MuJoCo MJCF XML (<mujoco>...</mujoco>) describing the scene."
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "mjcf": {
+                            "type": "string",
+                            "description": "Self-contained MuJoCo MJCF XML (<mujoco>...</mujoco>) describing the scene."
+                        },
+                        "duration": {
+                            "type": "number",
+                            "description": "Simulation length in seconds (0.5 to 10.0; default 5.0)."
+                        },
+                        "width": {
+                            "type": "integer",
+                            "description": "Video width in pixels (64 to 720; default 640)."
+                        },
+                        "height": {
+                            "type": "integer",
+                            "description": "Video height in pixels (64 to 720; default 480)."
+                        },
+                        "camera": {
+                            "type": "string",
+                            "description": "Optional name of a <camera> defined in the MJCF. Leave out for automatic framing (or the model's first camera)."
+                        }
                     },
-                    "duration": {
-                        "type": "number",
-                        "description": "Simulation length in seconds (0.5 to 10.0; default 5.0)."
-                    },
-                    "width": {
-                        "type": "integer",
-                        "description": "Video width in pixels (64 to 720; default 640)."
-                    },
-                    "height": {
-                        "type": "integer",
-                        "description": "Video height in pixels (64 to 720; default 480)."
-                    },
-                    "camera": {
-                        "type": "string",
-                        "description": "Optional name of a <camera> defined in the MJCF. Leave out for automatic framing (or the model's first camera)."
-                    }
-                },
-                "required": ["mjcf"]
-            }),
-        }]
+                    "required": ["mjcf"]
+                }),
+            },
+            dice::tool_def(),
+        ]
     }
 
-    fn tool_status(&self, _tool: &str, _args: &Value) -> Option<&'static str> {
-        Some("🧪 Running physics simulation…")
+    fn tool_status(&self, tool: &str, _args: &Value) -> Option<&'static str> {
+        Some(match tool {
+            TOOL => "🧪 Running physics simulation…",
+            dice::TOOL_NAME => "🎲 Rolling 3D dice…",
+            _ => return None,
+        })
     }
 
     async fn run_tool_with_pictures(
         &self,
         ctx: &BotCtx,
         asker: &Asker,
-        _name: &str,
+        name: &str,
         args: &Value,
     ) -> Result<ToolReply> {
         let settings: Settings = ctx.config.feature("physics")?;
+        let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
+        if name == dice::TOOL_NAME {
+            return dice::run_tool(&runner, args).await;
+        }
         let mjcf = args
             .get("mjcf")
             .and_then(Value::as_str)
@@ -143,7 +160,6 @@ The video goes out attached to your reply, so keep your accompanying text brief.
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
         let mp4 = match mujoco::render_mjcf(&runner, mjcf, duration, width, height, camera).await {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -193,10 +209,12 @@ mod tests {
     }
 
     #[test]
-    fn tool_definition_has_required_mjcf_field() {
+    fn tool_definitions_include_simulate_and_dice() {
         let tools = Physics.tools();
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].name, "simulate_physics");
         assert_eq!(tools[0].parameters["required"], json!(["mjcf"]));
+        assert_eq!(tools[1].name, dice::TOOL_NAME);
+        assert_eq!(tools[1].parameters["required"], json!(["expr"]));
     }
 }

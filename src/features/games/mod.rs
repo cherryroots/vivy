@@ -5,6 +5,7 @@
 //! - `who_said_it/`: `/games whosaidit`, guessing who wrote old messages from the server
 //! - `hunger_games/`: `/games hungergames`, a battle royale between members that Vivy writes,
 //!   and `/games leaderboard`, its wins and kills
+//! - `sumo/`: `/games sumo`, 3D MuJoCo ragdoll sumo duel or battle royale
 //! - `sources.rs`: which channels games may take quotes from
 //! - `quotes.rs`: reading channel history and cleaning messages into quotes
 //!
@@ -14,6 +15,7 @@
 mod hunger_games;
 mod quotes;
 mod sources;
+mod sumo;
 mod who_said_it;
 
 use async_trait::async_trait;
@@ -30,6 +32,8 @@ pub struct Settings {
     pub who_said_it: who_said_it::Settings,
     /// `[features.games.hunger_games]`
     pub hunger_games: hunger_games::Settings,
+    /// `[features.games.sumo]`
+    pub sumo: sumo::Settings,
 }
 
 pub struct Games;
@@ -60,6 +64,9 @@ impl Feature for Games {
         if action.starts_with("hunger:") {
             return hunger_games::on_component(ctx, interaction, action).await;
         }
+        if let Some(action) = action.strip_prefix("sumo:") {
+            return sumo::on_component(ctx, interaction, action).await;
+        }
         Ok(())
     }
 }
@@ -80,6 +87,8 @@ pub enum GamesCommand {
     Leaderboard(hunger_games::Leaderboard),
     #[command(name = "resetleaderboard")]
     ResetLeaderboard(hunger_games::ResetLeaderboard),
+    #[command(name = "sumo")]
+    Sumo(sumo::Sumo),
 }
 
 pub fn games() -> Command {
@@ -95,6 +104,7 @@ async fn run(ctx: CommandCtx) -> Result<()> {
         GamesCommand::ResetLeaderboard(_) => {
             hunger_games::reset_leaderboard(&ctx.ephemeral()).await
         }
+        GamesCommand::Sumo(args) => sumo::sumo(&ctx, args).await,
     }
 }
 

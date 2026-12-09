@@ -296,6 +296,7 @@ pub async fn hunger_games(ctx: &CommandCtx) -> Result<()> {
     let crate::features::games::Settings {
         who_said_it,
         hunger_games: settings,
+        ..
     } = bot.config.feature("games")?;
     let quote_rules = who_said_it.quote_rules();
     let provider = bot.ai.provider(settings.provider).or_else(|| bot.ai.chat());
