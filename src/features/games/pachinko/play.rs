@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use twilight_interactions::command::{CommandModel, CreateCommand};
 
 use super::Settings;
-use super::ui::{self, Action, DEFAULT_BALLS, DropOutput, Lane, Power, Session};
+use super::ui::{self, Action, DEFAULT_BALLS, DropOutput, Lane, MAX_BALLS, Power, Session};
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
 };
@@ -28,8 +28,8 @@ static SESSIONS: LazyLock<Mutex<HashMap<u32, Arc<Mutex<Session>>>>> = LazyLock::
     desc = "Drop pachinko balls down a 3D MuJoCo arcade board"
 )]
 pub struct Pachinko {
-    /// How many balls to drop at once (1 to 5, default 3)
-    #[command(min_value = 1, max_value = 5)]
+    /// How many balls to cascade down the board (1 to 50, default 30)
+    #[command(min_value = 1, max_value = 50)]
     pub balls: Option<i64>,
 }
 
@@ -39,7 +39,7 @@ pub async fn pachinko(ctx: &CommandCtx, args: Pachinko) -> Result<()> {
 
     let num_balls = args
         .balls
-        .map(|n| n.clamp(1, 5) as u8)
+        .map(|n| n.clamp(1, i64::from(MAX_BALLS)) as u8)
         .unwrap_or(DEFAULT_BALLS);
     let owner_id = ctx.author_id();
     let owner_name = match ctx.guild_id() {
@@ -221,7 +221,7 @@ pub async fn on_component(
     Ok(())
 }
 
-/// Renders a 640x480 preview PNG of the pachinko board with the selected lane & power.
+/// Renders a 480x720 portrait preview PNG of the pachinko parlor board with the selected lane & power.
 async fn render_preview(settings: &Settings, lane: Lane, power: Power) -> anyhow::Result<Vec<u8>> {
     let dir = tempfile::tempdir().context("creating temporary folder for pachinko preview")?;
     let output_png = dir.path().join("pachinko_preview.png");

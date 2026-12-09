@@ -11,8 +11,11 @@ use crate::util::discord::{
 /// Accent gold when a player hits the 10x JACKPOT pocket.
 pub const JACKPOT_COLOR: u32 = 0xf5b414;
 
-/// Default number of pachinko balls per drop.
-pub const DEFAULT_BALLS: u8 = 3;
+/// Default number of pachinko balls per cascade drop.
+pub const DEFAULT_BALLS: u8 = 30;
+
+/// Maximum number of pachinko balls allowed per drop.
+pub const MAX_BALLS: u8 = 50;
 
 /// Launch lanes across the top of the pachinko cabinet (`0..=4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +137,7 @@ impl Session {
             owner_name,
             lane: Lane::Center,
             power: Power::Medium,
-            num_balls: num_balls.clamp(1, 5),
+            num_balls: num_balls.clamp(1, MAX_BALLS),
             rounds_played: 0,
             session_points: 0,
             busy: false,
@@ -206,39 +209,41 @@ pub fn parse_button(action: &str) -> Option<(u32, Action)> {
     Some((id, parsed))
 }
 
-/// Formats the pocket-by-pocket breakdown for a completed drop.
+/// Formats a concise pocket-count summary for a completed drop (scales cleanly to 30+ balls).
 pub fn format_ball_breakdown(output: &DropOutput) -> String {
-    let ball_icons = ["⚪", "🌸", "🔵", "🟡", "🟢"];
-    output
-        .balls
-        .iter()
-        .map(|b| {
-            let icon = ball_icons[b.index % ball_icons.len()];
-            let pts = if b.points > 0 {
-                b.points
-            } else {
-                u64::from(b.multiplier) * 100
-            };
-            if b.multiplier >= 10 {
-                format!(
-                    "{icon} Ball {} → **🌟 {} (+{} pts)**",
-                    b.index + 1,
-                    b.label,
-                    pts
-                )
-            } else if b.multiplier == 0 {
-                format!("{icon} Ball {} → `0x` (+0 pts)", b.index + 1)
-            } else {
-                format!(
-                    "{icon} Ball {} → **{}** (+{} pts)",
-                    b.index + 1,
-                    b.label,
-                    pts
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut jackpot = 0usize;
+    let mut double = 0usize;
+    let mut single = 0usize;
+    let mut miss = 0usize;
+
+    for b in &output.balls {
+        match b.multiplier {
+            10.. => jackpot += 1,
+            2..=9 => double += 1,
+            1 => single += 1,
+            0 => miss += 1,
+        }
+    }
+
+    let mut parts = Vec::new();
+    if jackpot > 0 {
+        parts.push(format!("💎 **10x JACKPOT ×{jackpot}**"));
+    }
+    if double > 0 {
+        parts.push(format!("**2x ×{double}**"));
+    }
+    if single > 0 {
+        parts.push(format!("**1x ×{single}**"));
+    }
+    if miss > 0 {
+        parts.push(format!("`0x ×{miss}`"));
+    }
+
+    if parts.is_empty() {
+        return "`No balls scored`".to_string();
+    }
+
+    parts.join(" · ")
 }
 
 /// Builds the 2 interactive control rows for the preview / aiming state.
@@ -483,45 +488,62 @@ mod tests {
     }
 
     #[test]
-    fn score_breakdown_highlights_jackpot() {
+    fn score_breakdown_highlights_jackpot_and_summarizes_cascade() {
+        let mut balls = Vec::new();
+        for i in 0..4 {
+            balls.push(BallResult {
+                index: i,
+                pocket: 3,
+                multiplier: 10,
+                label: "10x JACKPOT".to_string(),
+                points: 1000,
+            });
+        }
+        for i in 4..13 {
+            balls.push(BallResult {
+                index: i,
+                pocket: 2,
+                multiplier: 2,
+                label: "2x".to_string(),
+                points: 200,
+            });
+        }
+        for i in 13..24 {
+            balls.push(BallResult {
+                index: i,
+                pocket: 1,
+                multiplier: 1,
+                label: "1x".to_string(),
+                points: 100,
+            });
+        }
+        for i in 24..30 {
+            balls.push(BallResult {
+                index: i,
+                pocket: 0,
+                multiplier: 0,
+                label: "0x".to_string(),
+                points: 0,
+            });
+        }
         let out = DropOutput {
-            balls: vec![
-                BallResult {
-                    index: 0,
-                    pocket: 3,
-                    multiplier: 10,
-                    label: "10x JACKPOT".to_string(),
-                    points: 1000,
-                },
-                BallResult {
-                    index: 1,
-                    pocket: 0,
-                    multiplier: 0,
-                    label: "0x".to_string(),
-                    points: 0,
-                },
-                BallResult {
-                    index: 2,
-                    pocket: 2,
-                    multiplier: 2,
-                    label: "2x".to_string(),
-                    points: 200,
-                },
-            ],
-            total_points: 1200,
+            balls,
+            total_points: 6900,
         };
         assert!(out.hit_jackpot());
-        assert_eq!(out.jackpot_count(), 1);
+        assert_eq!(out.jackpot_count(), 4);
         let text = format_ball_breakdown(&out);
-        assert!(text.contains("10x JACKPOT"));
-        assert!(text.contains("+1000 pts"));
-        assert!(text.contains("`0x`"));
-        assert!(text.contains("+200 pts"));
+        assert!(text.contains("💎 **10x JACKPOT ×4**"));
+        assert!(text.contains("**2x ×9**"));
+        assert!(text.contains("**1x ×11**"));
+        assert!(text.contains("`0x ×6`"));
+        assert!(text.len() < 200);
     }
 
     #[test]
     fn preview_draft_is_valid_components_v2_layout() {
-        let mut session = Session::new(10, 1, "Cherry".to_string(), 3);
+        let mut session = Session::new(10, 1, "Cherry".to_string(), DEFAULT_BALLS);
+        assert_eq!(session.num_balls, 30);
         session.lane = Lane::Right;
         session.power = Power::Full;
 
