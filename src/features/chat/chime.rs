@@ -47,13 +47,24 @@ const READ_MESSAGES: u16 = 15;
 /// Rounds of tool calls (saving to memory) before she has to decide.
 const MAX_ROUNDS: usize = 6;
 
-/// The lean set of tools she may use when nobody asked. Kept small so chime-ins stay
-/// cheap (no web search, no `tool_search` overhead):
+/// The lean set of tools she may use when nobody asked (6 tools — below Gemini's
+/// `DEFER_FROM = 8` threshold so `tool_search` stays off, while the schemas ride inside
+/// the 12-hour cached chime starter):
 /// - `memory`: save lasting notes about the server, its people or herself.
 /// - `get_message`: open a linked message or inspect its attachments/pictures.
+/// - `read_recent_messages`: scroll further up when 15 messages aren't enough context.
+/// - `search_messages`: look up an in-joke or running bit in server history.
+/// - `get_user_info`: check a member's roles or current Discord activity.
 /// - `describe_server_emoji`: check the full description of specific custom emoji before
-///   reacting, since the chime-in prompt only includes short glosses.
-const UNPROMPTED_TOOLS: &[&str] = &["memory", "get_message", emoji::DESCRIBE_TOOL];
+///   reacting, since the chime-in starter only includes short glosses.
+const UNPROMPTED_TOOLS: &[&str] = &[
+    "memory",
+    "get_message",
+    "read_recent_messages",
+    "search_messages",
+    "get_user_info",
+    emoji::DESCRIBE_TOOL,
+];
 
 /// `[features.chat]` settings: reading along, and some limits on answers.
 #[derive(Debug, Clone, Deserialize)]
@@ -568,16 +579,28 @@ mod tests {
             def("set_mood"),
             def("create_reminder"),
             def("get_message"),
+            def("read_recent_messages"),
+            def("search_messages"),
+            def("get_user_info"),
             def("draw_picture"),
             def("list_server_emoji"),
             def("describe_server_emoji"),
             def("react_to_message"),
-            def("search_messages"),
             def("tinyfish_search"),
         ];
         let filtered = chime_tools(all);
         let names: Vec<&str> = filtered.iter().map(|t| t.name).collect();
-        assert_eq!(names, ["memory", "get_message", "describe_server_emoji"]);
+        assert_eq!(
+            names,
+            [
+                "memory",
+                "get_message",
+                "read_recent_messages",
+                "search_messages",
+                "get_user_info",
+                "describe_server_emoji"
+            ]
+        );
     }
 
     #[test]
