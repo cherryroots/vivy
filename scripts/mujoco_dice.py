@@ -750,8 +750,8 @@ def build_scene(
         size=[felt_radius, 0.012, 0.0],
         material="felt_mat",
         condim=4,
-        friction=[0.55, 0.016, 0.003],
-        solref=[0.008, 0.72],
+        friction=[0.44, 0.010, 0.002],
+        solref=[0.007, 0.56],
     )
 
     # Octagonal wooden walls with beveled upper rim
@@ -835,10 +835,10 @@ def build_scene(
             )
             poly_face_tables[s] = face_table
 
-    # Add dice bodies with randomized drop poses & lively cross-tray throw velocities
+    # Add dice bodies with randomized drop poses & ballistic mid-air pre-roll toward center
     n_dice = len(dice_specs)
     die_records: list[dict[str, Any]] = []
-    # Pick a random throw direction across the tray so the whole handful arcs & ricochets
+    # Pick a random throw direction across the tray
     base_throw_angle = float(rng.uniform(0.0, 2.0 * math.pi))
     base_tx = math.cos(base_throw_angle)
     base_ty = math.sin(base_throw_angle)
@@ -849,23 +849,25 @@ def build_scene(
         body_name = f"die_{idx}"
         joint_name = f"die_jnt_{idx}"
 
-        # Spawn dice slightly behind center (opposite the throw direction) in a spaced cluster
-        # so they never overlap and have runway to fly across the tray and bank off the far rim.
+        # Spawn dice on the near side of the tray (opposite the throw direction) high enough
+        # for a visible mid-air pre-roll before their first bounce near the middle of the felt.
         if n_dice == 1:
-            start_x = -base_tx * 0.095 + float(rng.uniform(-0.02, 0.02))
-            start_y = -base_ty * 0.095 + float(rng.uniform(-0.02, 0.02))
+            start_x = -base_tx * 0.135 + float(rng.uniform(-0.025, 0.025))
+            start_y = -base_ty * 0.135 + float(rng.uniform(-0.025, 0.025))
         else:
-            ring_angle = (2.0 * math.pi * idx / n_dice) + float(rng.uniform(-0.22, 0.22))
-            ring_r = float(rng.uniform(0.055, 0.095))
-            start_x = -base_tx * 0.065 + ring_r * math.cos(ring_angle)
-            start_y = -base_ty * 0.065 + ring_r * math.sin(ring_angle)
+            # Spread across a fan behind center so dice never overlap even with 8 dice
+            frac = (idx / max(n_dice - 1, 1)) - 0.5  # [-0.5, +0.5]
+            along_off = -0.135 + 0.032 * (idx % 2) + float(rng.uniform(-0.015, 0.015))
+            perp_off = frac * min(0.18, 0.052 * (n_dice - 1)) + float(rng.uniform(-0.012, 0.012))
+            start_x = base_tx * along_off + base_perp_x * perp_off
+            start_y = base_ty * along_off + base_perp_y * perp_off
             # Keep spawn safely inside the octagonal tray walls
             r_xy = math.hypot(start_x, start_y)
-            max_spawn_r = TRAY_APOTHEM - 0.055
+            max_spawn_r = TRAY_APOTHEM - 0.052
             if r_xy > max_spawn_r:
                 start_x *= max_spawn_r / r_xy
                 start_y *= max_spawn_r / r_xy
-        start_z = 0.14 + 0.038 * (idx % 3) + float(rng.uniform(0.0, 0.025))
+        start_z = 0.21 + 0.034 * (idx % 3) + float(rng.uniform(0.0, 0.025))
         start_quat = _random_unit_quat(rng)
 
         body = spec.worldbody.add_body(
@@ -928,7 +930,7 @@ def build_scene(
             face_table = d6_face_table()
         else:
             # Tetrahedra (d4) have sharp 3-corner base contacts that can chatter if underdamped
-            poly_solref = [0.008, 0.95] if sides == 4 else [0.006, 0.42]
+            poly_solref = [0.008, 1.15] if sides == 4 else [0.006, 0.44]
             body.add_geom(
                 name=f"{body_name}_geom",
                 type=mujoco.mjtGeom.mjGEOM_MESH,
@@ -936,40 +938,61 @@ def build_scene(
                 material=die_mat_name,
                 density=1350.0,
                 condim=4,
-                friction=[0.52, 0.014, 0.003],
+                friction=[0.46, 0.010, 0.002],
                 solref=poly_solref,
             )
             face_table = poly_face_tables[sides]
 
-        # Guaranteed energetic horizontal toss across the tray so dice never plop straight down
-        spread = float(rng.uniform(-0.42, 0.42))
-        cos_s, sin_s = math.cos(spread), math.sin(spread)
-        dir_x = base_tx * cos_s - base_ty * sin_s
-        dir_y = base_tx * sin_s + base_ty * cos_s
-        v_horiz = float(rng.uniform(1.35, 2.05))
-        v_swirl = float(rng.uniform(-0.40, 0.40))
-        vz = float(rng.uniform(-0.30, 0.25))
-        lin_vel = [
-            dir_x * v_horiz + base_perp_x * v_swirl,
-            dir_y * v_horiz + base_perp_y * v_swirl,
-            vz,
-        ]
-        # Guaranteed vigorous tumble spin (unit random axis * high magnitude)
+        # Gentle upward lob for a visible mid-air pre-roll, aimed so the first bounce
+        # lands near the middle of the tray instead of slamming straight into the far wall.
+        vz = float(rng.uniform(0.05, 0.35))
+        drop_h = max(0.05, start_z - 0.022)
+        t_air = (vz + math.sqrt(vz * vz + 2.0 * 9.81 * drop_h)) / 9.81
+
+        # First-bounce target zone near the center of the felt
+        target_along = float(rng.uniform(-0.045, 0.030))
+        target_perp = float(rng.uniform(-0.060, 0.060))
+        target_x = base_tx * target_along + base_perp_x * target_perp
+        target_y = base_ty * target_along + base_perp_y * target_perp
+
+        vx = (target_x - start_x) / t_air
+        vy = (target_y - start_y) / t_air
+        # Clamp horizontal speed to a natural tabletop toss (0.58..1.05 m/s)
+        v_h = math.hypot(vx, vy)
+        if v_h > 1.05:
+            scale_v = 1.05 / v_h
+            vx *= scale_v
+            vy *= scale_v
+        elif v_h < 0.58:
+            if v_h > 1e-4:
+                scale_v = 0.58 / v_h
+                vx *= scale_v
+                vy *= scale_v
+            else:
+                vx, vy = base_tx * 0.72, base_ty * 0.72
+        lin_vel = [vx, vy, vz]
+
+        # Pre-roll spin in mid-air: forward topspin along the throw axis so the die
+        # rolls smoothly forward upon landing, mixed with chaotic 3D tumble for fairness.
+        v_h = math.hypot(vx, vy)
+        dir_x, dir_y = (vx / v_h, vy / v_h) if v_h > 1e-4 else (base_tx, base_ty)
+        # Right-hand rule: rotation around (-dir_y, dir_x, 0) rolls forward along (dir_x, dir_y)
+        roll_ax = np.array([-dir_y, dir_x, 0.0], dtype=np.float64)
+
         if sides == 2:
             ang_vel = [
-                float(rng.uniform(20.0, 32.0)) * (1.0 if rng.random() > 0.5 else -1.0),
+                float(rng.uniform(22.0, 34.0)) * (1.0 if rng.random() > 0.5 else -1.0),
                 float(rng.uniform(-8.0, 8.0)),
-                float(rng.uniform(-10.0, 10.0)),
+                float(rng.uniform(-8.0, 8.0)),
             ]
         else:
-            axis = rng.normal(size=3)
-            axis_norm = float(np.linalg.norm(axis))
-            if axis_norm < 1e-6:
-                axis = np.array([1.0, 0.0, 0.0])
-            else:
-                axis /= axis_norm
-            spin_mag = float(rng.uniform(16.0, 28.0))
-            ang_vel = [float(axis[0] * spin_mag), float(axis[1] * spin_mag), float(axis[2] * spin_mag)]
+            tumble_axis = rng.normal(size=3)
+            t_norm = float(np.linalg.norm(tumble_axis))
+            tumble_axis = tumble_axis / t_norm if t_norm > 1e-6 else np.array([1.0, 0.0, 0.0])
+            topspin = float(rng.uniform(14.0, 22.0))
+            chaos = float(rng.uniform(10.0, 18.0))
+            w_vec = roll_ax * topspin + tumble_axis * chaos
+            ang_vel = [float(w_vec[0]), float(w_vec[1]), float(w_vec[2])]
 
         die_records.append(
             {
