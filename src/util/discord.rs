@@ -156,8 +156,73 @@ impl Draft {
         self.flags(MessageFlags::IS_COMPONENTS_V2)
     }
 
+    fn is_v2(&self) -> bool {
+        self.flags
+            .is_some_and(|f| f.contains(MessageFlags::IS_COMPONENTS_V2))
+    }
+
+    /// Builds a direct Twilight HTTP [`Request`] for Components V2 messages so Twilight 0.17's
+    /// legacy `twilight_validate::message::component` check (which rejects `Container` and
+    /// other V2 components on `create_message`/`update_message`) does not block valid V2 cards.
+    fn build_v2_request(&self, route: &Route<'_>, include_reply: bool) -> anyhow::Result<Request> {
+        let mut payload = serde_json::to_value(self)?;
+        let obj = payload
+            .as_object_mut()
+            .context("Draft must serialize to a JSON object")?;
+
+        if include_reply && let Some(reply_to) = self.reply_to {
+            obj.insert(
+                "message_reference".to_string(),
+                serde_json::json!({
+                    "message_id": reply_to.to_string(),
+                    "fail_if_not_exists": false,
+                }),
+            );
+        }
+
+        if !self.files.is_empty() || self.keep_files.is_some() {
+            let mut attachments = Vec::new();
+            if let Some(keep) = &self.keep_files {
+                for id in keep {
+                    attachments.push(serde_json::json!({ "id": id.to_string() }));
+                }
+            }
+            for file in &self.files {
+                attachments.push(serde_json::json!({
+                    "id": file.id,
+                    "filename": file.filename,
+                }));
+            }
+            obj.insert(
+                "attachments".to_string(),
+                serde_json::Value::Array(attachments),
+            );
+        }
+
+        if self.files.is_empty() {
+            Ok(Request::builder(route).json(&payload).build()?)
+        } else {
+            let mut form = Form::new().json_part(b"payload_json", &serde_json::to_vec(&payload)?);
+            for file in &self.files {
+                form = form.file_part(
+                    format!("files[{}]", file.id).as_bytes(),
+                    file.filename.as_bytes(),
+                    &file.file,
+                );
+            }
+            Ok(Request::builder(route).form(form).build()?)
+        }
+    }
+
     /// Sends it to `channel`.
     pub async fn send(&self, http: &Http, channel: ChannelId) -> anyhow::Result<Message> {
+        if self.is_v2() {
+            let route = Route::CreateMessage {
+                channel_id: channel.get(),
+            };
+            let request = self.build_v2_request(&route, true)?;
+            return Ok(http.request::<Message>(request).await?.model().await?);
+        }
         let mut request = http.create_message(channel);
         if let Some(content) = &self.content {
             request = request.content(content);
@@ -191,6 +256,14 @@ impl Draft {
         channel: ChannelId,
         id: MessageId,
     ) -> anyhow::Result<Message> {
+        if self.is_v2() {
+            let route = Route::UpdateMessage {
+                channel_id: channel.get(),
+                message_id: id.get(),
+            };
+            let request = self.build_v2_request(&route, false)?;
+            return Ok(http.request::<Message>(request).await?.model().await?);
+        }
         let mut request = http.update_message(channel, id);
         if let Some(content) = &self.content {
             request = request.content(Some(content));
@@ -800,5 +873,40 @@ mod tests {
         // Discord's own example: 175928847299117063 was made on 2016-04-30.
         let id = UserId::new(175_928_847_299_117_063);
         assert_eq!(created_at(id).timestamp_millis(), 1_462_015_105_796);
+    }
+
+    #[test]
+    fn v2_draft_builds_direct_create_and_update_requests() {
+        let card = v2_container(
+            Some(0x5865F2),
+            vec![
+                v2_text("## Test Card"),
+                v2_separator(),
+                buttons([button("cards:opt:1:0", "Click me", ButtonStyle::Primary)]),
+            ],
+        );
+        let draft = Draft::new()
+            .v2()
+            .components(vec![card])
+            .allowed_mentions(no_pings());
+
+        let create_route = Route::CreateMessage { channel_id: 123 };
+        let create_req = draft.build_v2_request(&create_route, true).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(create_req.body().expect("json body")).unwrap();
+        assert_eq!(
+            body["flags"].as_u64(),
+            Some(MessageFlags::IS_COMPONENTS_V2.bits())
+        );
+        assert!(body.get("content").is_none());
+        assert!(body.get("embeds").is_none());
+        assert_eq!(body["components"][0]["type"], 17); // Container
+
+        let edit_route = Route::UpdateMessage {
+            channel_id: 123,
+            message_id: 456,
+        };
+        let edit_req = draft.build_v2_request(&edit_route, false).unwrap();
+        assert!(edit_req.body().is_some());
     }
 }
