@@ -140,6 +140,15 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         ),
     },
     CategoryMeta {
+        key: "media_studio",
+        emoji: "🎬",
+        title: "Media Studio",
+        summary: "Right-click any video, audio, or image for instant GIF, caption, trim, or transcribe",
+        tip: Some(
+            "Right-click a message → **Apps → Media Studio** for $0 quick edits on the GPU worker, or ask `@Vivy` to render charts.",
+        ),
+    },
+    CategoryMeta {
         key: "physics",
         emoji: "🎲",
         title: "Physics & Dice",
@@ -191,6 +200,9 @@ fn message_app_description(name: &str) -> &'static str {
         "Explain this" => "Explain a message, link, or image with context",
         "Translate this" => "Translate a message into English",
         "Check Snail" => "Check whether a message's link or image was already posted here",
+        "Media Studio" => {
+            "Quick-edit a message's video, audio, or image (Make GIF, Meme Caption, Trim/Speed, Mute, Rotate, Collage, or Transcribe)"
+        }
         _ => "Right-click message App command",
     }
 }

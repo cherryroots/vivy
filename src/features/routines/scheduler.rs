@@ -16,7 +16,8 @@ use chrono_tz::Tz;
 use tokio::sync::Notify;
 use tracing::{Instrument as _, error, info, info_span, warn};
 
-use super::store::{self, RoutineTask};
+use super::store::{self, RoutineTask, WatchUpdate};
+use super::watch::{self, WatchCheck, WatchSnapshot};
 use super::{job_name, settings, ui};
 use crate::ai::{
     ChatRequest, Input, Part, Role, ToolCall, ToolDef, ToolReply, ToolRunner, Turn, complete,
@@ -108,6 +109,8 @@ pub enum RunOutcome {
     Notified,
     /// Quiet watcher returned `NO_NOTIFY`; nothing posted.
     Silent,
+    /// Zero-cost `watch_url` pre-check saw no change (skipped AI completely).
+    Unchanged,
     /// Skipped because the daily budget cap for this scope was reached.
     BudgetExceeded,
     /// Skipped because the feature is disabled for this guild/channel.
@@ -243,6 +246,90 @@ async fn execute_task(
         return Ok(RunOutcome::Disabled);
     }
 
+    let next_scheduled = if manual {
+        // Manual run on a recurring task keeps its existing scheduled slot unless it is
+        // already in the past or this run hits `max_runs`.
+        next_run_after_manual(&task, now)
+    } else {
+        next_run_after(&task, now)
+    };
+
+    // Zero-cost HTTP/RSS/Atom pre-check: if `watch_url` is set and unchanged, skip the AI
+    // turn and daily budget completely ($0 cost).
+    let mut watch_snapshot: Option<WatchSnapshot> = None;
+    if let Some(url) = task.watch_url.as_deref() {
+        match watch::poll_url(
+            url,
+            task.watch_etag.as_deref(),
+            task.watch_last_modified.as_deref(),
+            task.watch_hash.as_deref(),
+        )
+        .await
+        {
+            Ok(WatchCheck::Unchanged {
+                etag,
+                last_modified,
+            }) => {
+                let update = WatchUpdate {
+                    etag,
+                    last_modified,
+                    hash: None,
+                    snippet: None,
+                };
+                if !manual {
+                    let id = task.id;
+                    ctx.db
+                        .call(move |conn| {
+                            Ok(store::record_watch_unchanged(
+                                conn,
+                                id,
+                                now,
+                                next_scheduled,
+                                &update,
+                            )?)
+                        })
+                        .await?;
+                }
+                info!(routine = task.id, url, "watch URL unchanged ($0 AI cost)");
+                return Ok(RunOutcome::Unchanged);
+            }
+            Ok(WatchCheck::Changed(snap)) => {
+                // First-ever baseline seed for a quiet watcher whose creation-time probe failed.
+                if task.watch_hash.is_none() && task.only_if_triggered && !manual {
+                    let update = WatchUpdate {
+                        etag: snap.etag,
+                        last_modified: snap.last_modified,
+                        hash: Some(snap.hash),
+                        snippet: Some(snap.snippet),
+                    };
+                    let id = task.id;
+                    ctx.db
+                        .call(move |conn| {
+                            Ok(store::record_watch_unchanged(
+                                conn,
+                                id,
+                                now,
+                                next_scheduled,
+                                &update,
+                            )?)
+                        })
+                        .await?;
+                    info!(routine = task.id, url, "seeded initial watch URL baseline");
+                    return Ok(RunOutcome::Unchanged);
+                }
+                watch_snapshot = Some(snap);
+            }
+            Err(err) => {
+                let scope = task.scope();
+                record_task_failure(ctx, &task, None, &scope, now, &err, manual).await?;
+                if manual {
+                    return Err(err);
+                }
+                return Ok(RunOutcome::Silent);
+            }
+        }
+    }
+
     // Atomically check and reserve the daily budget slot in `routines_runs` BEFORE calling
     // the AI model so concurrent runs cannot race past `max_runs_per_day`.
     let scope = task.scope();
@@ -279,16 +366,14 @@ async fn execute_task(
         return Ok(RunOutcome::BudgetExceeded);
     };
 
-    // Run the one-shot agent turn and post to Discord if triggered.
-    let next_scheduled = if manual {
-        // Manual run on a recurring task keeps its existing scheduled slot unless it is
-        // already in the past or this run hits `max_runs`.
-        next_run_after_manual(&task, now)
-    } else {
-        next_run_after(&task, now)
-    };
+    let watch_update = watch_snapshot.as_ref().map(|s| WatchUpdate {
+        etag: s.etag.clone(),
+        last_modified: s.last_modified.clone(),
+        hash: Some(s.hash.clone()),
+        snippet: Some(s.snippet.clone()),
+    });
 
-    match run_agent_turn(ctx, &task, now).await {
+    match run_agent_turn(ctx, &task, now, watch_snapshot.as_ref()).await {
         Ok(raw_text) => {
             if task.only_if_triggered
                 && let Some(note) = parse_no_notify(&raw_text)
@@ -313,6 +398,7 @@ async fn execute_task(
                             // still know what was last reported to the user.
                             None,
                             next_scheduled,
+                            watch_update.as_ref(),
                         )?;
                         Ok(())
                     })
@@ -365,6 +451,7 @@ async fn execute_task(
                         Some(&summary),
                         Some(&summary),
                         next_scheduled,
+                        watch_update.as_ref(),
                     )?;
                     Ok(())
                 })
@@ -444,7 +531,12 @@ pub fn synthetic_message_id(now_unix_secs: i64) -> MessageId {
 }
 
 /// Runs a clean one-shot agent turn with web search + safe read-only tools.
-async fn run_agent_turn(ctx: &BotCtx, task: &RoutineTask, now: i64) -> Result<String> {
+async fn run_agent_turn(
+    ctx: &BotCtx,
+    task: &RoutineTask,
+    now: i64,
+    watch_snapshot: Option<&WatchSnapshot>,
+) -> Result<String> {
     let provider = ctx.ai.chat().context("no AI model configured")?;
     let cfg = settings(ctx);
     let asker = Asker {
@@ -456,7 +548,7 @@ async fn run_agent_turn(ctx: &BotCtx, task: &RoutineTask, now: i64) -> Result<St
     };
     let (tools, owners) = safe_tools_for(ctx, &asker);
     let zone = task_zone(ctx, task).await;
-    let user_prompt = build_user_prompt(task, now, zone);
+    let user_prompt = build_user_prompt(task, now, zone, watch_snapshot);
 
     let request = ChatRequest {
         system: SYSTEM_PROMPT.to_string(),
@@ -480,8 +572,13 @@ async fn run_agent_turn(ctx: &BotCtx, task: &RoutineTask, now: i64) -> Result<St
 }
 
 /// Builds the per-run user message, including current local time, the routine prompt,
-/// `last_summary` (if any), and the `NO_NOTIFY` reminder for quiet watchers.
-pub fn build_user_prompt(task: &RoutineTask, now: i64, zone: Tz) -> String {
+/// `last_summary` (if any), optional `<watch_update>` diff, and the `NO_NOTIFY` reminder.
+pub fn build_user_prompt(
+    task: &RoutineTask,
+    now: i64,
+    zone: Tz,
+    watch_snapshot: Option<&WatchSnapshot>,
+) -> String {
     let now_dt = DateTime::from_timestamp(now, 0).unwrap_or_default();
     let local_now = now_dt.with_timezone(&zone).format("%A %Y-%m-%d %H:%M");
     let mut prompt = format!(
@@ -490,6 +587,28 @@ pub fn build_user_prompt(task: &RoutineTask, now: i64, zone: Tz) -> String {
         task.schedule_text,
         break_boundary_tags(&task.prompt),
     );
+    if let Some(snap) = watch_snapshot
+        && let Some(url) = task.watch_url.as_deref()
+    {
+        prompt.push_str(&format!(
+            "\n\n<watch_update url=\"{}\" kind=\"{}\">\n",
+            break_boundary_tags(url),
+            snap.kind.label(),
+        ));
+        if let Some(prev) = task.watch_snippet.as_deref()
+            && !prev.trim().is_empty()
+        {
+            prompt.push_str(&format!(
+                "<previous_snapshot>\n{}\n</previous_snapshot>\n",
+                break_boundary_tags(prev),
+            ));
+        }
+        prompt.push_str(&format!(
+            "<current_snapshot>\n{}\n</current_snapshot>\n</watch_update>\n\
+             The watched URL changed since the last check. Summarize what is new or relevant to the routine prompt (reply `NO_NOTIFY` if the change is trivial/irrelevant).",
+            break_boundary_tags(&snap.snippet),
+        ));
+    }
     if let Some(summary) = &task.last_summary
         && !summary.trim().is_empty()
     {
@@ -767,6 +886,11 @@ mod tests {
             paused: false,
             created_at: 1_771_800_000,
             consecutive_failures: 0,
+            watch_url: None,
+            watch_etag: None,
+            watch_last_modified: None,
+            watch_hash: None,
+            watch_snippet: None,
         }
     }
 
@@ -893,12 +1017,25 @@ mod tests {
     }
 
     #[test]
-    fn user_prompt_includes_previous_summary_and_quiet_hint() {
-        let task = sample_task();
-        let prompt = build_user_prompt(&task, task.next_run_at, Tz::UTC);
+    fn user_prompt_includes_previous_summary_watch_update_and_quiet_hint() {
+        let mut task = sample_task();
+        task.watch_url = Some("https://example.com/feed.xml".into());
+        task.watch_snippet = Some("- Patch 1.0".into());
+        let snap = WatchSnapshot {
+            etag: None,
+            last_modified: None,
+            hash: "deadbeef".into(),
+            snippet: "- Patch 1.1\n- Patch 1.0".into(),
+            kind: watch::ContentKind::Feed,
+            item_count: Some(2),
+        };
+        let prompt = build_user_prompt(&task, task.next_run_at, Tz::UTC, Some(&snap));
         assert!(prompt.contains("Check if Rust 1.90 is out"));
         assert!(prompt.contains("<previous_run"));
         assert!(prompt.contains("Latest version is still 1.89."));
+        assert!(prompt.contains("<watch_update url=\"https://example.com/feed.xml\""));
+        assert!(prompt.contains("<previous_snapshot>"));
+        assert!(prompt.contains("- Patch 1.1"));
         assert!(prompt.contains("NO_NOTIFY"));
     }
 

@@ -4,6 +4,11 @@ Vivy can safely transform Discord video, audio, and image attachments — making
 
 ## Using it
 
+- **Right-click `Apps → Media Studio`** — Instant ephemeral Components V2 menu on any message containing a video, GIF, audio/voice message, or image(s), without mentioning `@Vivy` or spending chat tokens on media edits:
+  - **Video / GIF**: `🎞️ Make GIF`, `💬 GIF + Caption…` (modal), `✂️ Trim / Speed…` (modal), `🔇 Mute`, and `📝 Transcribe`.
+  - **Audio / Voice note**: `📝 Transcribe`, `⏩ 1.5× Speed`, `⚡ 2× Speed`, and `🎚️ Edit Audio…` (modal).
+  - **Images**: `💬 Meme Caption…` (modal), `🔄 Rotate 90°`, `🪞 Flip`, `🖤 Grayscale`, plus `🧩 Collage` when 2+ images are attached.
+  - Edits run via `scripts/media_studio.py` (GPU worker with VPS fallback) at **\$0 AI cost** and post cleanly to the channel replying to the original message. `📝 Transcribe` uses the cheap `"transcribe"` AI job (`Part::Audio`, extracting a compact MP3 track for videos first) and replies ephemerally with a one-click **📢 Share to Channel** button.
 - **`edit_media`** — Chat tool that transforms attachments from the current channel (the asker's message, the replied-to message, a specific `message_id` in the same channel, recent channel attachments, or explicit Discord CDN `source_urls`) and attaches the result to Vivy's reply along with a visual preview so she can verify her work. Supported operations (`op`):
   - `video_to_gif`: trims (`start`, `duration` 0.2–15s), scales (`width` 200–640 px), sets `fps` (8–24), adds optional `top_text` / `bottom_text` meme captions via Pillow overlay, renders two-pass `palettegen`/`paletteuse` GIFs, and automatically downscales width/FPS to stay under 9.5 MB for Discord.
   - `edit_video`: trims (`start`, `duration` ≤ 60s), adjusts `speed` (0.25–4.0× with synced `setpts` + chained `atempo`), optional `mute`, even `width` (128–1280 px), and optional Pillow caption overlays. Encodes H.264 via `mujoco_gpu.ffmpeg_h264_args` (using hardware `h264_amf` automatically on the Windows GPU worker) and auto-fits under 9.8 MB.
@@ -37,13 +42,16 @@ Settings live under `[features.media_studio]` in `config.toml`:
 | File | What it holds |
 |---|---|
 | `scripts/media_studio.py` | Safe headless Python engine implementing `video_to_gif`, `edit_video`, `edit_audio`, `edit_image`, and `render_chart` with the `run_request(req)` JSON contract. |
-| `src/features/media_studio/mod.rs` | `MediaStudio` feature: `[features.media_studio]` settings, strict Discord CDN URL allowlist, same-channel attachment discovery, parameter validation, and `edit_media` / `render_chart` tools. |
+| `src/features/media_studio/mod.rs` | `MediaStudio` feature: `[features.media_studio]` settings, strict Discord CDN URL allowlist, same-channel attachment discovery, parameter validation, shared execution helper, and `edit_media` / `render_chart` tools. |
+| `src/features/media_studio/apps.rs` | Right-click `Apps → Media Studio` context-menu command, tailored Components V2 quick-action buttons/modals, and audio/video transcription with `Share to Channel`. |
 | `src/util/mujoco.rs` | Shared local + remote Tailscale worker runner extended to pack generic `input_files` arrays (preserving extensions) and unpack `output_file` / `preview_png`. |
 | `worker/src/scripts.rs`, `worker/src/server.rs` | Embeds `media_studio.py` in `vivy-worker.exe`, resolves `input_files` `@input:` placeholders, and preserves output file extensions. |
 
 ## Feature hooks it uses
 
 - `name`: `"media_studio"`
+- `commands`: `Apps → Media Studio` (message context-menu command)
+- `on_component`, `on_modal`: handles `media_studio:*` quick-action buttons, modals, and transcript sharing
 - `tools`: `edit_media`, `render_chart`
 - `tool_status`: operation-specific status lines (`🎞️ Making GIF…`, `🎬 Editing video…`, `🎵 Editing audio…`, `🖼️ Editing image…`, `📊 Rendering chart…`)
 - `run_tool_with_pictures`: runs `scripts/media_studio.py` via `util::mujoco::run_script` and returns the generated file in `ToolReply::files` plus a PNG preview in `ToolReply::images`.

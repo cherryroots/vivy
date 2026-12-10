@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::settings;
 use super::store::{self, NewTask};
+use super::watch::{self, WatchCheck};
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, settings as user_settings, user_error};
 use crate::util::schedule::{self, Repeat, When};
@@ -38,7 +39,11 @@ pub fn defs() -> Vec<ToolDef> {
                     },
                     "only_if_triggered": {
                         "type": "boolean",
-                        "description": "When true, Vivy stays silent unless something noteworthy or new is found since the last run. Default false."
+                        "description": "When true, Vivy stays silent unless something noteworthy or new is found since the last run. Defaults to true when `watch_url` is set, otherwise false."
+                    },
+                    "watch_url": {
+                        "type": "string",
+                        "description": "Optional public http(s) URL (RSS/Atom feed, GitHub releases Atom/API, Steam news, changelog, or webpage) to pre-check cheaply in Rust via ETag/content hash before waking the AI. When unchanged, costs $0 and stays silent. Prefer setting this for release, patch-note, feed, or page watchers!"
                     },
                     "max_runs": {
                         "type": "integer",
@@ -137,7 +142,16 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                     "`prompt` is too long (max {MAX_PROMPT_CHARS} characters)."
                 )));
             }
-            let only_if_triggered = args["only_if_triggered"].as_bool().unwrap_or(false);
+            let watch_url = match args.get("watch_url").and_then(Value::as_str).map(str::trim) {
+                Some(raw) if !raw.is_empty() => {
+                    watch::validate_watch_url(raw).map_err(user_error)?;
+                    Some(raw.to_string())
+                }
+                _ => None,
+            };
+            let only_if_triggered = args["only_if_triggered"]
+                .as_bool()
+                .unwrap_or(watch_url.is_some());
             let max_runs = parse_max_runs(args)?;
             let parsed = parse_schedule(when, Utc::now(), home, cfg.min_interval_minutes)?;
 
@@ -163,6 +177,40 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 )));
             }
 
+            // Best-effort initial baseline probe for zero-cost watchers so the first scheduled
+            // poll already knows what is currently live.
+            let mut watch_etag = None;
+            let mut watch_last_modified = None;
+            let mut watch_hash = None;
+            let mut watch_snippet = None;
+            let mut seed_note = None;
+            if let Some(url) = watch_url.as_deref() {
+                match watch::check_url(url, None, None, None, watch::SEED_TIMEOUT).await {
+                    Ok(WatchCheck::Changed(snap)) => {
+                        let detail = match snap.item_count {
+                            Some(n) => format!("{n} {} items", snap.kind.label()),
+                            None => snap.kind.label().to_string(),
+                        };
+                        seed_note = Some(format!(
+                            " Zero-cost watcher seeded from `{}` ({detail}) — unchanged polls cost $0.",
+                            watch::display_host(url)
+                        ));
+                        watch_etag = snap.etag;
+                        watch_last_modified = snap.last_modified;
+                        watch_hash = Some(snap.hash);
+                        watch_snippet = Some(snap.snippet);
+                    }
+                    Ok(WatchCheck::Unchanged { .. }) => {}
+                    Err(err) => {
+                        seed_note = Some(format!(
+                            " Zero-cost watcher set for `{}` (baseline will be seeded on first poll; initial probe failed: {}).",
+                            watch::display_host(url),
+                            shorten(&format!("{err:#}"), 120)
+                        ));
+                    }
+                }
+            }
+
             let new = NewTask {
                 guild_id: asker.guild.map(|g| g.get()),
                 channel_id: asker.channel.get(),
@@ -175,6 +223,11 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 next_run_at: parsed.next_run_at,
                 max_runs,
                 created_at: Utc::now().timestamp(),
+                watch_url,
+                watch_etag,
+                watch_last_modified,
+                watch_hash,
+                watch_snippet,
             };
             let id = ctx.db.call(move |conn| Ok(store::add(conn, &new)?)).await?;
 
@@ -189,7 +242,9 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                     schedule::repeat_for_display(rule, home)
                 ));
             }
-            if only_if_triggered {
+            if let Some(note) = seed_note {
+                text.push_str(&note);
+            } else if only_if_triggered {
                 text.push_str(
                     " Quiet watcher mode: will only post if something noteworthy or new is found.",
                 );
@@ -229,10 +284,12 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                         Some(r) => format!("repeats {}", schedule::repeat_for_display(r, home)),
                         None => "one-off".to_string(),
                     };
-                    let mode = if t.only_if_triggered {
-                        ", quiet watcher"
-                    } else {
-                        ""
+                    let mode = match (&t.watch_url, t.only_if_triggered) {
+                        (Some(url), _) => {
+                            format!(", watches {}", watch::display_host(url))
+                        }
+                        (None, true) => ", quiet watcher".to_string(),
+                        (None, false) => String::new(),
                     };
                     let runs = match t.max_runs {
                         Some(max) => format!(", {}/{max} runs", t.run_count),
@@ -343,7 +400,13 @@ mod tests {
         // Check schedule_routine required and optional properties.
         let sched = &tools[0];
         let props = sched.parameters["properties"].as_object().unwrap();
-        for key in ["when", "prompt", "only_if_triggered", "max_runs"] {
+        for key in [
+            "when",
+            "prompt",
+            "only_if_triggered",
+            "watch_url",
+            "max_runs",
+        ] {
             assert!(props.contains_key(key), "missing property {key}");
         }
         assert_eq!(sched.parameters["required"], json!(["when", "prompt"]));
