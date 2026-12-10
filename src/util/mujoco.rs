@@ -32,9 +32,12 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Top-level payload keys whose values are local output file paths to transfer back from a remote worker.
-const REMOTE_OUTPUT_KEYS: [&str; 5] = [
+const REMOTE_OUTPUT_KEYS: [&str; 8] = [
     "output_mp4",
     "output_png",
+    "output_file",
+    "output_gif",
+    "output_audio",
     "preview_png",
     "keyframe_png",
     "final_keyframe_png",
@@ -323,18 +326,41 @@ fn rewrite_remote_result_paths(result: &mut Value, output_paths: &HashMap<String
         if obj.contains_key(req_key) {
             obj.insert(req_key.clone(), local_str.clone());
         }
-        // Scripts return `video_path` for `output_mp4` and `image_path` for `output_png`.
+        // Scripts return `video_path` for `output_mp4`, `image_path` for `output_png`,
+        // and may return `output_path` / `file_path` for `output_file`.
         if req_key == "output_mp4" && obj.contains_key("video_path") {
             obj.insert("video_path".into(), local_str.clone());
         }
         if req_key == "output_png" && obj.contains_key("image_path") {
-            obj.insert("image_path".into(), local_str);
+            obj.insert("image_path".into(), local_str.clone());
+        }
+        if req_key == "output_file" {
+            if obj.contains_key("output_path") {
+                obj.insert("output_path".into(), local_str.clone());
+            }
+            if obj.contains_key("file_path") {
+                obj.insert("file_path".into(), local_str);
+            }
         }
     }
 }
 
-/// Extracts local input files (`fighters[*].avatar_png`) and top-level output paths from a
-/// script payload so the job can be shipped over HTTP and unpacked cleanly.
+/// Extracts a safe lowercase ASCII extension (with leading dot) from a file path,
+/// defaulting to `.bin` if missing or invalid.
+fn safe_extension(path: &str) -> String {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!(".{}", ext.to_ascii_lowercase()),
+        None => ".bin".to_string(),
+    }
+}
+
+/// Extracts local input files (`input_files[*]`, `fighters[*].avatar_png`) and top-level
+/// output paths from a script payload so the job can be shipped over HTTP and unpacked cleanly.
 async fn pack_remote_payload(
     payload: &Value,
 ) -> anyhow::Result<(Value, HashMap<String, String>, HashMap<String, PathBuf>)> {
@@ -348,6 +374,23 @@ async fn pack_remote_payload(
                 && !path_str.trim().is_empty()
             {
                 output_paths.insert(key.to_string(), PathBuf::from(path_str));
+            }
+        }
+        if let Some(paths) = obj.get_mut("input_files").and_then(Value::as_array_mut) {
+            for (idx, item) in paths.iter_mut().enumerate() {
+                if let Some(path_str) = item.as_str().map(str::to_string)
+                    && !path_str.trim().is_empty()
+                    && Path::new(&path_str).exists()
+                {
+                    let bytes = tokio::fs::read(&path_str)
+                        .await
+                        .with_context(|| format!("reading remote input file '{path_str}'"))?;
+                    let ext = safe_extension(&path_str);
+                    let name = format!("in_{idx}{ext}");
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    input_files.insert(name.clone(), b64);
+                    *item = json!(format!("@input:{name}"));
+                }
             }
         }
         if let Some(fighters) = obj.get_mut("fighters").and_then(Value::as_array_mut) {
@@ -641,15 +684,58 @@ mod tests {
             "video_path": r"C:\Users\cherry\AppData\Local\Temp\out_output_mp4.mp4",
             "preview_png": r"C:\Users\cherry\AppData\Local\Temp\out_preview_png.png",
             "image_path": r"C:\Users\cherry\AppData\Local\Temp\out_output_png.png",
+            "output_file": r"C:\Users\cherry\AppData\Local\Temp\out_output_file.gif",
+            "output_path": r"C:\Users\cherry\AppData\Local\Temp\out_output_file.gif",
         });
         let output_paths = HashMap::from([
             ("output_mp4".into(), PathBuf::from("/tmp/vps/out.mp4")),
             ("preview_png".into(), PathBuf::from("/tmp/vps/preview.png")),
             ("output_png".into(), PathBuf::from("/tmp/vps/image.png")),
+            ("output_file".into(), PathBuf::from("/tmp/vps/clip.gif")),
         ]);
         rewrite_remote_result_paths(&mut result, &output_paths);
         assert_eq!(result["video_path"], "/tmp/vps/out.mp4");
         assert_eq!(result["preview_png"], "/tmp/vps/preview.png");
         assert_eq!(result["image_path"], "/tmp/vps/image.png");
+        assert_eq!(result["output_file"], "/tmp/vps/clip.gif");
+        assert_eq!(result["output_path"], "/tmp/vps/clip.gif");
+    }
+
+    #[tokio::test]
+    async fn packs_input_files_preserving_extensions_and_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("photo.JPG");
+        let clip = dir.path().join("sample.mp4");
+        tokio::fs::write(&img, b"fake-jpg-bytes").await.unwrap();
+        tokio::fs::write(&clip, b"fake-mp4-bytes").await.unwrap();
+
+        let out_gif = dir.path().join("result.gif");
+        let preview = dir.path().join("preview.png");
+        let payload = json!({
+            "op": "video_to_gif",
+            "input_files": [img.to_string_lossy(), clip.to_string_lossy()],
+            "output_file": out_gif.to_string_lossy(),
+            "preview_png": preview.to_string_lossy(),
+        });
+
+        let (packed, inputs, outputs) = pack_remote_payload(&payload).await.unwrap();
+        assert_eq!(
+            packed["input_files"],
+            json!(["@input:in_0.jpg", "@input:in_1.mp4"])
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&inputs["in_0.jpg"])
+                .unwrap(),
+            b"fake-jpg-bytes"
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&inputs["in_1.mp4"])
+                .unwrap(),
+            b"fake-mp4-bytes"
+        );
+        assert_eq!(outputs.get("output_file"), Some(&out_gif));
+        assert_eq!(outputs.get("preview_png"), Some(&preview));
     }
 }

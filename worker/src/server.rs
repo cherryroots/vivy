@@ -27,7 +27,7 @@ use crate::hot_pool::HotPool;
 use crate::log;
 use crate::scripts;
 
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ReadyRuntime {
@@ -416,36 +416,12 @@ fn execute_script(
         staged_inputs.insert(safe_name.to_string(), dest.to_string_lossy().into_owned());
     }
 
-    // Rewrite `@input:<name>` placeholders in `fighters[].avatar_png`.
-    if let Some(fighters) = run_req
-        .payload
-        .get_mut("fighters")
-        .and_then(Value::as_array_mut)
-    {
-        for fighter in fighters {
-            if let Some(obj) = fighter.as_object_mut()
-                && let Some(av) = obj.get("avatar_png").and_then(Value::as_str)
-                && let Some(key) = av.strip_prefix("@input:")
-                && let Some(local_path) = staged_inputs.get(key)
-            {
-                obj.insert("avatar_png".into(), Value::String(local_path.clone()));
-            }
-        }
-    }
-
-    // Allocate local temp paths for requested output keys.
-    let mut out_paths: HashMap<String, PathBuf> = HashMap::new();
-    if let Some(obj) = run_req.payload.as_object_mut() {
-        for key in &run_req.output_keys {
-            let ext = if key.contains("mp4") { ".mp4" } else { ".png" };
-            let dest = tmp.path().join(format!("out_{key}{ext}"));
-            obj.insert(
-                key.clone(),
-                Value::String(dest.to_string_lossy().into_owned()),
-            );
-            out_paths.insert(key.clone(), dest);
-        }
-    }
+    let out_paths = prepare_payload_paths(
+        &mut run_req.payload,
+        &staged_inputs,
+        &run_req.output_keys,
+        tmp.path(),
+    );
 
     // Fast path: execute on a warm persistent Python worker in `HotPool`.
     let result: Value = if let Some(pool) = &rt.pool {
@@ -477,6 +453,83 @@ fn execute_script(
     }
 
     Ok((result, files))
+}
+
+/// Rewrites `@input:<name>` placeholders in `payload` (`fighters[].avatar_png`,
+/// `input_files[*]`, and `input_file`) to staged local paths and allocates temporary
+/// output paths for every requested output key (preserving safe file extensions).
+fn prepare_payload_paths(
+    payload: &mut Value,
+    staged_inputs: &HashMap<String, String>,
+    output_keys: &[String],
+    tmp_dir: &Path,
+) -> HashMap<String, PathBuf> {
+    if let Some(fighters) = payload.get_mut("fighters").and_then(Value::as_array_mut) {
+        for fighter in fighters {
+            if let Some(obj) = fighter.as_object_mut()
+                && let Some(av) = obj.get("avatar_png").and_then(Value::as_str)
+                && let Some(key) = av.strip_prefix("@input:")
+                && let Some(local_path) = staged_inputs.get(key)
+            {
+                obj.insert("avatar_png".into(), Value::String(local_path.clone()));
+            }
+        }
+    }
+
+    if let Some(inputs) = payload.get_mut("input_files").and_then(Value::as_array_mut) {
+        for item in inputs {
+            if let Some(raw) = item.as_str()
+                && let Some(key) = raw.strip_prefix("@input:")
+                && let Some(local_path) = staged_inputs.get(key)
+            {
+                *item = Value::String(local_path.clone());
+            }
+        }
+    }
+
+    if let Some(obj) = payload.as_object_mut()
+        && let Some(raw) = obj.get("input_file").and_then(Value::as_str)
+        && let Some(key) = raw.strip_prefix("@input:")
+        && let Some(local_path) = staged_inputs.get(key)
+    {
+        obj.insert("input_file".into(), Value::String(local_path.clone()));
+    }
+
+    let mut out_paths: HashMap<String, PathBuf> = HashMap::new();
+    if let Some(obj) = payload.as_object_mut() {
+        for key in output_keys {
+            let ext = infer_output_ext(key, obj.get(key).and_then(Value::as_str));
+            let dest = tmp_dir.join(format!("out_{key}{ext}"));
+            obj.insert(
+                key.clone(),
+                Value::String(dest.to_string_lossy().into_owned()),
+            );
+            out_paths.insert(key.clone(), dest);
+        }
+    }
+    out_paths
+}
+
+fn infer_output_ext(key: &str, requested_path: Option<&str>) -> String {
+    if let Some(path) = requested_path
+        && let Some(ext) = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    {
+        return format!(".{}", ext.to_ascii_lowercase());
+    }
+    if key.contains("mp4") {
+        ".mp4".to_string()
+    } else if key.contains("gif") {
+        ".gif".to_string()
+    } else if key.contains("audio") {
+        ".mp3".to_string()
+    } else {
+        ".png".to_string()
+    }
 }
 
 fn execute_cold_subprocess(
@@ -683,5 +736,37 @@ mod tests {
 
         state.shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn prepares_input_files_and_preserves_output_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = HashMap::from([
+            ("in_0.mp4".to_string(), "/staged/in_0.mp4".to_string()),
+            ("in_1.png".to_string(), "/staged/in_1.png".to_string()),
+        ]);
+        let mut payload = json!({
+            "op": "video_to_gif",
+            "input_files": ["@input:in_0.mp4", "@input:in_1.png"],
+            "output_file": "/vps/tmp/output.gif",
+            "preview_png": "/vps/tmp/preview.png",
+        });
+        let output_keys = vec!["output_file".to_string(), "preview_png".to_string()];
+        let out_paths = prepare_payload_paths(&mut payload, &staged, &output_keys, tmp.path());
+
+        assert_eq!(
+            payload["input_files"],
+            json!(["/staged/in_0.mp4", "/staged/in_1.png"])
+        );
+        assert!(
+            out_paths["output_file"]
+                .to_string_lossy()
+                .ends_with("out_output_file.gif")
+        );
+        assert!(
+            out_paths["preview_png"]
+                .to_string_lossy()
+                .ends_with("out_preview_png.png")
+        );
     }
 }

@@ -42,6 +42,7 @@ SCRIPT_MODULES: dict[str, str] = {
     "mujoco_render.py": "mujoco_render",
     "mujoco_dice.py": "mujoco_dice",
     "mujoco_jenga.py": "mujoco_jenga",
+    "media_studio.py": "media_studio",
 }
 
 

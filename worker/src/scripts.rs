@@ -20,6 +20,10 @@ pub const ALLOWED_SCRIPTS: &[(&str, &str)] = &[
         "mujoco_jenga.py",
         include_str!("../../scripts/mujoco_jenga.py"),
     ),
+    (
+        "media_studio.py",
+        include_str!("../../scripts/media_studio.py"),
+    ),
 ];
 
 /// Internal support scripts extracted alongside the whitelisted render scripts
@@ -56,6 +60,7 @@ mod tests {
     fn whitelists_only_known_scripts() {
         assert!(is_allowed("mujoco_dice.py"));
         assert!(is_allowed("mujoco_jenga.py"));
+        assert!(is_allowed("media_studio.py"));
         assert!(!is_allowed("mujoco_gpu.py"));
         assert!(!is_allowed("mujoco_hot_worker.py"));
         assert!(!is_allowed("mujoco_remote_worker.py"));

@@ -25,9 +25,10 @@ ALLOWED_SCRIPTS = {
     "mujoco_render.py",
     "mujoco_dice.py",
     "mujoco_jenga.py",
+    "media_studio.py",
 }
 
-MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_BODY_BYTES = 48 * 1024 * 1024
 MAX_CONCURRENT = 2
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
@@ -112,7 +113,7 @@ def make_handler(token: str, python_exe: str, timeout_secs: int):
                     dest.write_bytes(base64.b64decode(b64))
                     staged_inputs[safe_name] = str(dest)
 
-                # Rewrite @input:<name> placeholders in fighters[].avatar_png.
+                # Rewrite @input:<name> placeholders in fighters[].avatar_png, input_files[], and input_file.
                 fighters = payload.get("fighters")
                 if isinstance(fighters, list):
                     for fighter in fighters:
@@ -123,12 +124,40 @@ def make_handler(token: str, python_exe: str, timeout_secs: int):
                                 if key in staged_inputs:
                                     fighter["avatar_png"] = staged_inputs[key]
 
-                # Allocate local temp paths for requested output keys.
+                in_list = payload.get("input_files")
+                if isinstance(in_list, list):
+                    for idx, item in enumerate(in_list):
+                        if isinstance(item, str) and item.startswith("@input:"):
+                            key = item[len("@input:") :]
+                            if key in staged_inputs:
+                                in_list[idx] = staged_inputs[key]
+
+                in_single = payload.get("input_file")
+                if isinstance(in_single, str) and in_single.startswith("@input:"):
+                    key = in_single[len("@input:") :]
+                    if key in staged_inputs:
+                        payload["input_file"] = staged_inputs[key]
+
+                # Allocate local temp paths for requested output keys, preserving safe extensions.
                 out_paths: dict[str, Path] = {}
                 for key in output_keys:
                     if not isinstance(key, str):
                         continue
-                    ext = ".mp4" if "mp4" in key else ".png"
+                    req_val = payload.get(key)
+                    ext = ""
+                    if isinstance(req_val, str):
+                        cand = Path(req_val).suffix.lower()
+                        if cand.startswith(".") and 2 <= len(cand) <= 9 and cand[1:].isalnum():
+                            ext = cand
+                    if not ext:
+                        if "mp4" in key:
+                            ext = ".mp4"
+                        elif "gif" in key:
+                            ext = ".gif"
+                        elif "audio" in key:
+                            ext = ".mp3"
+                        else:
+                            ext = ".png"
                     p = tmp_path / f"out_{key}{ext}"
                     payload[key] = str(p)
                     out_paths[key] = p
