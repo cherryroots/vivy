@@ -24,7 +24,6 @@ from pathlib import Path
 ALLOWED_SCRIPTS = {
     "mujoco_render.py",
     "mujoco_dice.py",
-    "mujoco_sumo.py",
     "mujoco_pachinko.py",
     "mujoco_jenga.py",
 }

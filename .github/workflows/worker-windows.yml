@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: worker-windows-${{ github.ref }}
@@ -49,11 +49,58 @@ jobs:
         run: cargo test
 
       - name: Build release exe
+        env:
+          VIVY_WORKER_COMMIT: ${{ github.sha }}
         run: cargo build --release
+
+      - name: Generate SHA-256 checksum and release manifest
+        shell: pwsh
+        run: |
+          $exe = "target/release/vivy-worker.exe"
+          $sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $commit = "${{ github.sha }}"
+          $short = $commit.Substring(0, 7)
+          "$sha256  vivy-worker.exe" | Set-Content -NoNewline -Path "target/release/SHA256SUMS.txt"
+          @{
+            commit = $commit
+            short_sha = $short
+            sha256 = $sha256
+            url = "https://github.com/${{ github.repository }}/releases/download/worker-latest/vivy-worker.exe"
+          } | ConvertTo-Json | Set-Content -Path "target/release/worker-manifest.json"
 
       - name: Upload vivy-worker.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: vivy-worker-windows-x86_64
-          path: worker/target/release/vivy-worker.exe
+          path: |
+            worker/target/release/vivy-worker.exe
+            worker/target/release/SHA256SUMS.txt
+            worker/target/release/worker-manifest.json
           if-no-files-found: error
+
+      - name: Publish rolling worker-latest GitHub Release (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $short = "${{ github.sha }}".Substring(0, 7)
+          $exists = gh release view worker-latest 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create worker-latest `
+              target/release/vivy-worker.exe `
+              target/release/SHA256SUMS.txt `
+              target/release/worker-manifest.json `
+              --target main `
+              --title "Vivy Windows GPU Worker (latest)" `
+              --notes "Rolling release of vivy-worker.exe built from commit $short."
+          } else {
+            gh release upload worker-latest `
+              target/release/vivy-worker.exe `
+              target/release/SHA256SUMS.txt `
+              target/release/worker-manifest.json `
+              --clobber
+            gh release edit worker-latest `
+              --target main `
+              --notes "Rolling release of vivy-worker.exe built from commit $short."
+          }

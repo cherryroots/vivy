@@ -608,6 +608,7 @@ mod tests {
             timeout_secs: 15,
             python_override: String::new(),
             ffmpeg_override: String::new(),
+            auto_update: false,
         })
     }
 

@@ -33,6 +33,10 @@ pub struct Config {
     /// the worker's auto-installed `ffmpeg.exe`).
     #[serde(default)]
     pub ffmpeg_override: String,
+    /// Automatically download and install verified `vivy-worker.exe` updates
+    /// from `github.com/cherryroots/vivy` releases (pull-only, SHA-256 checked).
+    #[serde(default)]
+    pub auto_update: bool,
 }
 
 fn default_max_concurrent() -> usize {
@@ -107,6 +111,7 @@ pub fn load_or_create(data_dir: &Path) -> Result<(Config, PathBuf, bool), String
         timeout_secs: default_timeout_secs(),
         python_override: String::new(),
         ffmpeg_override: String::new(),
+        auto_update: false,
     };
 
     let host_note = if detected_ip.is_some() {
@@ -130,7 +135,8 @@ pub fn load_or_create(data_dir: &Path) -> Result<(Config, PathBuf, bool), String
          timeout_secs = 60\n\n\
          # Optional overrides (leave empty to use the worker's auto-installed tools).\n\
          python_override = \"\"\n\
-         ffmpeg_override = \"\"\n"
+         ffmpeg_override = \"\"\n\
+         auto_update = false\n"
     );
 
     fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;

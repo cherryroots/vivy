@@ -86,6 +86,32 @@ pub enum GameStatus {
     Resigned { loser: u64, winner: Option<u64> },
 }
 
+/// How the current player pulls a block out of the tower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PullStyle {
+    /// Smooth, careful extraction with tight lateral finger guidance.
+    #[default]
+    Steady,
+    /// Fast, risky yank: ~3× pull speed with a slight lateral jerk (uses inertia, higher topple risk).
+    Tug,
+}
+
+impl PullStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Steady => "steady",
+            Self::Tug => "tug",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Steady => Self::Tug,
+            Self::Tug => Self::Steady,
+        }
+    }
+}
+
 /// Full in-memory state for one channel's 3D Jenga game.
 #[derive(Debug, Clone)]
 pub struct GameState {
@@ -96,6 +122,7 @@ pub struct GameState {
     pub pulls_completed: u32,
     pub selected_row: u8,
     pub angle_index: usize,
+    pub pull_style: PullStyle,
     pub blocks: Vec<BlockState>,
     pub status: GameStatus,
 }
@@ -115,6 +142,7 @@ impl GameState {
             pulls_completed: 0,
             selected_row: 5,
             angle_index: 0,
+            pull_style: PullStyle::Steady,
             blocks: Vec::new(),
             status: GameStatus::Playing,
         }
@@ -149,6 +177,10 @@ impl GameState {
 
     pub fn rotate(&mut self) {
         self.angle_index = (self.angle_index + 1) % CAMERA_ANGLES.len();
+    }
+
+    pub fn toggle_pull_style(&mut self) {
+        self.pull_style = self.pull_style.toggle();
     }
 
     /// Returns whether `row` is within the legal Jenga pull range (`1..=10`).
@@ -251,6 +283,7 @@ impl GameState {
         self.pulls_completed = 0;
         self.selected_row = 5;
         self.angle_index = 0;
+        self.pull_style = PullStyle::Steady;
         self.blocks = fresh_blocks;
         self.status = GameStatus::Playing;
     }
@@ -272,6 +305,7 @@ impl GameState {
 pub enum Action {
     SelectRow,
     Pull(Slot),
+    ToggleStyle,
     Rotate,
     Resign,
     NextTurn,
@@ -285,6 +319,7 @@ pub fn action_id(game_id: u32, action: Action) -> String {
         Action::Pull(Slot::Left) => "pull_l",
         Action::Pull(Slot::Center) => "pull_c",
         Action::Pull(Slot::Right) => "pull_r",
+        Action::ToggleStyle => "style",
         Action::Rotate => "rotate",
         Action::Resign => "resign",
         Action::NextTurn => "next",
@@ -302,6 +337,7 @@ pub fn parse_action(action: &str) -> Option<(u32, Action)> {
         "pull_l" => Action::Pull(Slot::Left),
         "pull_c" => Action::Pull(Slot::Center),
         "pull_r" => Action::Pull(Slot::Right),
+        "style" => Action::ToggleStyle,
         "rotate" => Action::Rotate,
         "resign" => Action::Resign,
         "next" => Action::NextTurn,
@@ -341,28 +377,55 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
             .placeholder(format!("Select row to pull (current: Row {row})")),
     );
 
-    let controls = buttons([
+    let (pull_verb, pull_btn_style, style_label, style_emoji, style_btn_style) =
+        match game.pull_style {
+            PullStyle::Steady => (
+                "Pull",
+                ButtonStyle::Primary,
+                "Mode: Steady",
+                "🐢",
+                ButtonStyle::Secondary,
+            ),
+            PullStyle::Tug => (
+                "Tug",
+                ButtonStyle::Danger,
+                "Mode: Tug (Risky!)",
+                "⚡",
+                ButtonStyle::Primary,
+            ),
+        };
+
+    let pull_row = buttons([
         button(
             action_id(game.game_id, Action::Pull(Slot::Left)),
-            "Pull Left",
-            ButtonStyle::Primary,
+            format!("{pull_verb} Left"),
+            pull_btn_style,
         )
         .emoji(emoji("⬅️"))
         .disabled(!game.is_valid_pull(row, Slot::Left)),
         button(
             action_id(game.game_id, Action::Pull(Slot::Center)),
-            "Pull Center",
-            ButtonStyle::Primary,
+            format!("{pull_verb} Center"),
+            pull_btn_style,
         )
         .emoji(emoji("⬆️"))
         .disabled(!game.is_valid_pull(row, Slot::Center)),
         button(
             action_id(game.game_id, Action::Pull(Slot::Right)),
-            "Pull Right",
-            ButtonStyle::Primary,
+            format!("{pull_verb} Right"),
+            pull_btn_style,
         )
         .emoji(emoji("➡️"))
         .disabled(!game.is_valid_pull(row, Slot::Right)),
+    ]);
+
+    let utility_row = buttons([
+        button(
+            action_id(game.game_id, Action::ToggleStyle),
+            style_label,
+            style_btn_style,
+        )
+        .emoji(emoji(style_emoji)),
         button(
             action_id(game.game_id, Action::Rotate),
             "Rotate",
@@ -389,7 +452,8 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
             ),
             v2_separator(),
             row_menu,
-            controls,
+            pull_row,
+            utility_row,
         ],
     );
 
@@ -398,6 +462,33 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
         .components(vec![card])
         .remove_all_files()
         .file("jenga_tower.png", preview_png)
+}
+
+/// Renders a locked temporary Components V2 card while MuJoCo is simulating/rendering a move
+/// so buttons cannot be clicked twice while the render is in flight.
+pub fn rendering_card(game: &GameState, status_line: &str) -> Draft {
+    let header = format!(
+        "## 🧱 3D Physics Jenga\n\
+         ⏳ **{status_line}**\n\
+         *Turn {} · {} blocks standing · Controls locked while rendering…*",
+        game.turn_number,
+        game.blocks.len(),
+    );
+
+    let locked = buttons([button(
+        format!("games:jenga:{}:busy", game.game_id),
+        "Rendering physics…",
+        ButtonStyle::Secondary,
+    )
+    .emoji(emoji("⏳"))
+    .disabled(true)]);
+
+    let card = v2_container(
+        Some(ACCENT_PLAYING),
+        vec![v2_text(header), v2_separator(), locked],
+    );
+
+    Draft::new().v2().components(vec![card]).remove_all_files()
 }
 
 /// Renders the Components V2 card after a pull succeeds, showing the pull MP4 and a
@@ -699,7 +790,7 @@ mod tests {
             panic!("expected top-level Components V2 Container");
         };
         assert_eq!(container.accent_color, Some(Some(ACCENT_PLAYING)));
-        assert_eq!(container.components.len(), 5);
+        assert_eq!(container.components.len(), 6);
         assert!(matches!(container.components[0], Component::TextDisplay(_)));
         assert!(matches!(
             container.components[1],
@@ -709,9 +800,9 @@ mod tests {
 
         // Verify the pulled center slot button is disabled while Left and Right stay enabled.
         let Component::ActionRow(btn_row) = &container.components[4] else {
-            panic!("expected ActionRow for buttons");
+            panic!("expected ActionRow for pull buttons");
         };
-        assert_eq!(btn_row.components.len(), 5);
+        assert_eq!(btn_row.components.len(), 3);
         let Component::Button(left_btn) = &btn_row.components[0] else {
             panic!("expected Left button");
         };
@@ -724,6 +815,20 @@ mod tests {
         assert!(!left_btn.disabled);
         assert!(center_btn.disabled);
         assert!(!right_btn.disabled);
+
+        // Verify utility row (Steady/Tug toggle, Rotate, Resign).
+        let Component::ActionRow(util_row) = &container.components[5] else {
+            panic!("expected ActionRow for utility buttons");
+        };
+        assert_eq!(util_row.components.len(), 3);
+
+        // Verify temporary locked rendering card has only disabled controls.
+        let loading = rendering_card(&game, "Pulling Row 5 · Left…");
+        assert!(
+            loading
+                .flags
+                .is_some_and(|f| f.contains(MessageFlags::IS_COMPONENTS_V2))
+        );
 
         // Also validate survived, collapse, and resigned V2 cards.
         let survived = pull_survived_card(&game, 100, 5, Slot::Center, vec![4, 5, 6]);

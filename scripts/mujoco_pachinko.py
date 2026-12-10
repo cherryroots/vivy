@@ -49,7 +49,7 @@ from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(480, 720, 720, 1080)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
-FPS = mujoco_gpu.gpu_fps(24, 40)
+FPS = mujoco_gpu.gpu_fps(24, 24)
 TIMESTEP = 0.002
 MAX_SIM_SECONDS = 9.5
 HOLD_SECONDS = 1.0

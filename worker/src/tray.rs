@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tao::event_loop::{ControlFlow, EventLoop};
@@ -14,9 +15,11 @@ use tray_icon::{Icon, TrayIconBuilder};
 use crate::log;
 use crate::server::{StatusKind, WorkerState};
 use crate::startup;
+use crate::updater::{self, UpdateState, UpdateStatus};
 
 pub fn run_tray(
     state: Arc<WorkerState>,
+    updates: Arc<UpdateState>,
     data_dir: PathBuf,
     config_path: PathBuf,
 ) -> Result<(), String> {
@@ -36,6 +39,11 @@ pub fn run_tray(
     );
     let pause_item = CheckMenuItem::new("Pause rendering (use VPS)", true, false, None);
     let copy_env_item = MenuItem::new("Copy VPS .env lines", true, None);
+    let update_item = MenuItem::new(
+        format!("Check for updates ({})", updater::current_short_sha()),
+        true,
+        None,
+    );
     let open_logs_item = MenuItem::new("Open Logs (worker.log)", true, None);
     let open_config_item = MenuItem::new("Open Config (config.toml)", true, None);
     let open_folder_item = MenuItem::new("Open Data Folder", true, None);
@@ -49,6 +57,7 @@ pub fn run_tray(
         &startup_item,
         &pause_item,
         &copy_env_item,
+        &update_item,
         &PredefinedMenuItem::separator(),
         &open_logs_item,
         &open_config_item,
@@ -73,12 +82,14 @@ pub fn run_tray(
     let startup_id = startup_item.id().clone();
     let pause_id = pause_item.id().clone();
     let copy_env_id = copy_env_item.id().clone();
+    let update_id = update_item.id().clone();
     let open_logs_id = open_logs_item.id().clone();
     let open_config_id = open_config_item.id().clone();
     let open_folder_id = open_folder_item.id().clone();
     let quit_id = quit_item.id().clone();
 
     let mut last_status_text = String::new();
+    let mut last_update_text = String::new();
     let mut last_kind = StatusKind::Busy;
 
     event_loop.run(move |_event, _, control_flow| {
@@ -105,6 +116,44 @@ pub fn run_tray(
             } else if ev.id == copy_env_id {
                 startup::copy_to_clipboard(&state.config.vps_env_snippet());
                 log::info("Copied VPS .env lines to clipboard");
+            } else if ev.id == update_id {
+                let current = updates.get();
+                match current {
+                    UpdateStatus::Available(manifest) => {
+                        let st = Arc::clone(&state);
+                        let up = Arc::clone(&updates);
+                        up.set(UpdateStatus::Installing(manifest.short_sha.clone()));
+                        thread::spawn(move || {
+                            st.shutdown.store(true, Ordering::Relaxed);
+                            st.shutdown_pool();
+                            match updater::download_and_apply(&manifest) {
+                                Ok(()) => std::process::exit(0),
+                                Err(e) => {
+                                    log::warn(&format!("Manual update failed: {e}"));
+                                    up.set(UpdateStatus::Failed);
+                                }
+                            }
+                        });
+                    }
+                    UpdateStatus::Installing(_) => {}
+                    _ => {
+                        let up = Arc::clone(&updates);
+                        thread::spawn(move || match updater::check_for_update() {
+                            Ok(Some(manifest)) => {
+                                log::info(&format!("Update available: {}", manifest.short_sha));
+                                up.set(UpdateStatus::Available(manifest));
+                            }
+                            Ok(None) => {
+                                log::info("Already running latest Vivy Worker release");
+                                up.set(UpdateStatus::UpToDate);
+                            }
+                            Err(e) => {
+                                log::warn(&format!("Update check failed: {e}"));
+                                up.set(UpdateStatus::Failed);
+                            }
+                        });
+                    }
+                }
             } else if ev.id == open_logs_id {
                 if let Some(p) = log::log_path() {
                     startup::open_file(&p);
@@ -120,6 +169,24 @@ pub fn run_tray(
                 *control_flow = ControlFlow::Exit;
                 return;
             }
+        }
+
+        // Refresh update menu label.
+        let update_text = match updates.get() {
+            UpdateStatus::Unknown => {
+                format!("Check for updates ({})", updater::current_short_sha())
+            }
+            UpdateStatus::UpToDate => format!(
+                "Up to date ({}) — Check again",
+                updater::current_short_sha()
+            ),
+            UpdateStatus::Available(m) => format!("Install update ({})", m.short_sha),
+            UpdateStatus::Installing(sha) => format!("Installing update ({sha})…"),
+            UpdateStatus::Failed => "Update check failed — Retry".into(),
+        };
+        if update_text != last_update_text {
+            update_item.set_text(&update_text);
+            last_update_text = update_text;
         }
 
         // Refresh live status text and colored status dot.
