@@ -20,10 +20,8 @@ const TOOL: &str = "simulate_physics";
 const DEFAULT_DURATION_SECS: f64 = 5.0;
 const MIN_DURATION_SECS: f64 = 0.5;
 const HARD_MAX_DURATION_SECS: f64 = 10.0;
-const DEFAULT_WIDTH: u32 = 640;
-const DEFAULT_HEIGHT: u32 = 480;
 const MIN_DIM: u32 = 64;
-const MAX_DIM: u32 = 720;
+const MAX_DIM: u32 = 1280;
 
 /// `[features.physics]` settings.
 #[derive(Debug, Deserialize)]
@@ -67,9 +65,10 @@ impl Feature for Physics {
                 description: "Run a 3D MuJoCo physics simulation from MJCF XML and attach the rendered MP4 video to your reply. \
 Use this when someone asks for a physics simulation, demonstration, or 3D physics animation; not on your own. \
 Write clean, self-contained MJCF XML (no external files: <include>, file=, meshdir, texturedir, assetdir, and content_type are forbidden). \
-For a great-looking render: include <option integrator=\"implicitfast\"/>, at least one <light> above the scene (e.g. pos=\"0 -2 4\" dir=\"0 0.4 -1\" diffuse=\"0.9 0.9 0.9\"), \
-a ground <geom type=\"plane\" size=\"5 5 0.1\"/> with a procedural checker <texture type=\"2d\" builtin=\"checker\"/> + <material/> (or clean rgba), \
-vibrant rgba colors on moving bodies (box, sphere, capsule, cylinder, ellipsoid) with <freejoint/> or hinge/slide joints, \
+For a great-looking Filament PBR render: include <option integrator=\"implicitfast\"/>, a gradient skybox (<texture type=\"skybox\" builtin=\"gradient\" rgb1=\"0.22 0.28 0.38\" rgb2=\"0.05 0.07 0.10\" width=\"256\" height=\"256\"/>), \
+two-point studio lighting (a warm key <light> casting shadows + a softer cool fill <light>), \
+a ground <geom type=\"plane\" size=\"5 5 0.1\"/> with a procedural checker <texture type=\"2d\" builtin=\"checker\"/> + <material reflectance=\"0.12\" roughness=\"0.4\"/>, \
+PBR <material>s with metallic/roughness/specular/shininess on vibrant moving bodies (box, sphere, capsule, cylinder, ellipsoid) with <freejoint/> or hinge/slide joints, \
 and good camera framing (omit <camera> for automatic 3/4 framing on the scene, or add a named <camera> with pos and xyaxes/targetbody). \
 The video goes out attached to your reply, so keep your accompanying text brief.",
                 parameters: json!({
@@ -85,11 +84,11 @@ The video goes out attached to your reply, so keep your accompanying text brief.
                         },
                         "width": {
                             "type": "integer",
-                            "description": "Video width in pixels (64 to 720; default 640)."
+                            "description": "Optional video width in pixels (64 to 1280; leave omitted for automatic 960x720 on GPU / 640x480 on CPU)."
                         },
                         "height": {
                             "type": "integer",
-                            "description": "Video height in pixels (64 to 720; default 480)."
+                            "description": "Optional video height in pixels (64 to 1280; leave omitted for automatic 960x720 on GPU / 640x480 on CPU)."
                         },
                         "camera": {
                             "type": "string",
@@ -157,13 +156,11 @@ The video goes out attached to your reply, so keep your accompanying text brief.
         let width = args
             .get("width")
             .and_then(Value::as_u64)
-            .map(|v| v.clamp(u64::from(MIN_DIM), u64::from(MAX_DIM)) as u32)
-            .unwrap_or(DEFAULT_WIDTH);
+            .map(|v| v.clamp(u64::from(MIN_DIM), u64::from(MAX_DIM)) as u32);
         let height = args
             .get("height")
             .and_then(Value::as_u64)
-            .map(|v| v.clamp(u64::from(MIN_DIM), u64::from(MAX_DIM)) as u32)
-            .unwrap_or(DEFAULT_HEIGHT);
+            .map(|v| v.clamp(u64::from(MIN_DIM), u64::from(MAX_DIM)) as u32);
 
         let camera = args
             .get("camera")
@@ -202,11 +199,13 @@ The video goes out attached to your reply, so keep your accompanying text brief.
             }
         };
 
+        let out_w = rendered.width;
+        let out_h = rendered.height;
         info!(
             channel = %asker.channel,
             duration,
-            width,
-            height,
+            width = out_w,
+            height = out_h,
             bytes = rendered.mp4.len(),
             keyframes = rendered.keyframes.len(),
             "rendered physics simulation"
@@ -223,7 +222,7 @@ The video goes out attached to your reply, so keep your accompanying text brief.
 
         Ok(ToolReply {
             text: format!(
-                "The physics simulation ({duration:.1}s, {width}x{height}) is rendered and attached to your reply as simulation.mp4. The returned images show the mid-action and final frames so you can see what happened. Keep your message brief."
+                "The physics simulation ({duration:.1}s, {out_w}x{out_h}) is rendered and attached to your reply as simulation.mp4. The returned images show the mid-action and final frames so you can see what happened. Keep your message brief."
             ),
             images,
             files: vec![ReplyFile {

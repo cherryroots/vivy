@@ -204,11 +204,14 @@ def render_simulation(req: dict) -> dict:
         raise ValueError("Invalid non-finite 'duration'")
     duration = max(MIN_DURATION, min(MAX_DURATION, duration))
 
-    fps = int(req.get("fps", 30))
+    fps = int(req.get("fps") or 24)
     fps = max(MIN_FPS, min(MAX_FPS, fps))
 
-    width = clamp_even(req.get("width", 640), MIN_DIM, MAX_DIM)
-    height = clamp_even(req.get("height", 480), MIN_DIM, MAX_DIM)
+    default_w, default_h = mujoco_gpu.gpu_size(640, 480, 960, 720)
+    raw_w = req.get("width")
+    raw_h = req.get("height")
+    width = clamp_even(default_w if raw_w is None else raw_w, MIN_DIM, MAX_DIM)
+    height = clamp_even(default_h if raw_h is None else raw_h, MIN_DIM, MAX_DIM)
 
     camera_name = req.get("camera")
     if camera_name is not None:
@@ -258,6 +261,7 @@ def render_simulation(req: dict) -> dict:
         model.vis.quality.shadowsize = min(int(model.vis.quality.shadowsize), 1024)
     else:
         model.vis.quality.offsamples = max(int(model.vis.quality.offsamples), 4)
+        model.vis.quality.shadowsize = max(int(model.vis.quality.shadowsize), 2048)
 
     # Clamp in case the backend still enforces smaller limits.
     width = clamp_even(min(width, int(model.vis.global_.offwidth)), MIN_DIM, MAX_DIM)
@@ -287,7 +291,7 @@ def render_simulation(req: dict) -> dict:
         str(fps),
         "-i",
         "-",
-        *mujoco_gpu.ffmpeg_h264_args(crf=21),
+        *mujoco_gpu.ffmpeg_h264_args(crf=18),
         output_mp4,
     ]
 
@@ -334,6 +338,8 @@ def render_simulation(req: dict) -> dict:
         "video_path": output_mp4,
         "frames": total_frames,
         "duration": round(total_frames / fps, 3),
+        "width": width,
+        "height": height,
     }
 
 
