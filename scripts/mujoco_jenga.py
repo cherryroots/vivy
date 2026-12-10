@@ -72,10 +72,12 @@ FPS = mujoco_gpu.gpu_fps(24, 24)
 TIMESTEP = 0.0025  # 400 Hz physics (fast & rock-solid for 12-layer stacking)
 
 # Subtle per-block milling tolerances (±0.01 mm, within contact compliance so full rows
-# share weight naturally) & smooth varnished wood friction variation so blocks pull cleanly
-# out of full rows while weight shifts genuinely pinch load-bearing blocks as the tower thins.
+# share weight naturally) & static wood friction for the standing tower. The actively
+# pulled block uses lower kinetic sliding friction (via geom priority=1) so it glides
+# out smoothly instead of dragging the upper stack sideways like glue.
 _TOLERANCE_PATTERN_DH = (-0.00001, 0.0, 0.00001)
-_TOLERANCE_PATTERN_MU = (0.14, 0.18, 0.22)
+_TOLERANCE_PATTERN_MU = (0.26, 0.30, 0.34)
+_PULL_KINETIC_FRICTION_SCALE = 0.28  # pulled block slides at ~0.07-0.10 vs ~0.30 static tower
 
 
 def _block_tolerance(row: int, slot: int) -> tuple[float, float]:
@@ -416,18 +418,26 @@ def build_spec(
         )
         body.add_freejoint(name=f"{bid}_jnt")
 
-        if pull_block_id is not None and bid == pull_block_id:
+        is_pulled = pull_block_id is not None and bid == pull_block_id
+        if is_pulled:
             mat_name = "wood_mat_pull"
+            geom_mu = mu * _PULL_KINETIC_FRICTION_SCALE
+            geom_priority = 1
         elif selected_row is not None and row == selected_row:
             mat_name = "wood_mat_highlight"
+            geom_mu = mu
+            geom_priority = 0
         else:
             mat_name = f"wood_mat_{(row * 2 + slot) % 3}"
+            geom_mu = mu
+            geom_priority = 0
 
         body.add_geom(
             wood_cls,
             name=f"{bid}_geom",
             size=[BLOCK_L / 2.0, BLOCK_W / 2.0, (BLOCK_H + dh) / 2.0],
-            friction=[mu, 0.005, 0.0005],
+            friction=[geom_mu, 0.003 if is_pulled else 0.005, 0.0005],
+            priority=geom_priority,
             material=mat_name,
         )
 
