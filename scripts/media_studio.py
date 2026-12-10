@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,53 @@ except Exception:  # noqa: BLE001
 MAX_GIF_BYTES = 9_500_000
 MAX_MEDIA_BYTES = 9_800_000
 MAX_IMAGE_DIM = 2048
+MAX_INPUT_DIM = 8192
+
+# Strict container allowlist / blocklist for untrusted media probed by ffprobe/ffmpeg.
+SAFE_CONTAINER_FORMATS = frozenset({
+    "mov",
+    "mp4",
+    "m4a",
+    "3gp",
+    "3g2",
+    "mj2",
+    "matroska",
+    "webm",
+    "avi",
+    "gif",
+    "ogg",
+    "mp3",
+    "wav",
+    "flac",
+    "aac",
+    "adts",
+    "asf",
+    "flv",
+    "mpeg",
+    "mpegts",
+    "mxf",
+    "aiff",
+    "opus",
+    "image2",
+    "png_pipe",
+    "jpeg_pipe",
+    "mjpeg",
+    "webp_pipe",
+    "bmp_pipe",
+    "tiff_pipe",
+    "apng",
+})
+UNSAFE_CONTAINER_FORMATS = frozenset({
+    "hls",
+    "applehttp",
+    "concat",
+    "dash",
+    "sdp",
+    "m3u8",
+    "rtsp",
+    "rtp",
+    "pipe",
+})
 
 # Discord dark-mode visual palette.
 BG_OUTER = (30, 31, 34)        # #1E1F22
@@ -207,8 +255,18 @@ def _get_output_path(req: dict[str, Any], fallback_keys: tuple[str, ...] = ()) -
     raise ValueError("missing required output_file path")
 
 
+def _inject_protocol_whitelist(args: list[str]) -> list[str]:
+    """Ensure every `-i` input receives `-protocol_whitelist file`."""
+    out: list[str] = []
+    for idx, arg in enumerate(args):
+        if arg == "-i" and (idx < 2 or args[idx - 2] != "-protocol_whitelist"):
+            out.extend(["-protocol_whitelist", "file"])
+        out.append(arg)
+    return out
+
+
 def _run_ffmpeg(args: list[str], timeout: int = 120) -> None:
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args]
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *_inject_protocol_whitelist(args)]
     res = subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -223,21 +281,76 @@ def _run_ffmpeg(args: list[str], timeout: int = 120) -> None:
         raise RuntimeError(f"ffmpeg failed (exit {res.returncode}): {err or 'unknown error'}")
 
 
-def _probe_media(path: str) -> dict[str, Any]:
-    """Safely inspect media streams/duration with ffprobe (list args, no shell)."""
+def _probe_via_ffmpeg_stderr(path: str) -> dict[str, Any]:
+    """Fallback probe using `ffmpeg -protocol_whitelist file -i <path>` stderr parsing."""
     info: dict[str, Any] = {
         "has_video": False,
         "has_audio": False,
         "duration": None,
         "width": None,
         "height": None,
+        "format_name": None,
+    }
+    cmd = ["ffmpeg", "-hide_banner", "-protocol_whitelist", "file", "-i", path]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            shell=False,
+            check=False,
+        )
+        stderr = res.stderr.decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return info
+
+    m_fmt = re.search(r"Input #0,\s*([^\r\n]+?),\s*from\s+'", stderr)
+    if m_fmt:
+        info["format_name"] = m_fmt.group(1).strip()
+
+    m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+    if m_dur:
+        h, m, sec = int(m_dur.group(1)), int(m_dur.group(2)), float(m_dur.group(3))
+        total = h * 3600.0 + m * 60.0 + sec
+        if math.isfinite(total) and total > 0:
+            info["duration"] = total
+
+    for line in stderr.splitlines():
+        if "Stream #" not in line:
+            continue
+        if "Video:" in line and not info["has_video"]:
+            info["has_video"] = True
+            tail = line.split("Video:", 1)[1]
+            m_dim = re.search(r"(?:,\s*|\s)(\d{1,6})x(\d{1,6})(?=[,\s\[]|$)", tail)
+            if m_dim:
+                info["width"] = int(m_dim.group(1))
+                info["height"] = int(m_dim.group(2))
+        elif "Audio:" in line:
+            info["has_audio"] = True
+
+    return info
+
+
+def _probe_media(path: str) -> dict[str, Any]:
+    """Safely inspect media streams/duration with ffprobe (falling back to ffmpeg -i)."""
+    info: dict[str, Any] = {
+        "has_video": False,
+        "has_audio": False,
+        "duration": None,
+        "width": None,
+        "height": None,
+        "format_name": None,
     }
     cmd = [
         "ffprobe",
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-show_entries",
-        "format=duration:stream=codec_type,width,height",
+        "format=format_name,duration:stream=codec_type,width,height",
         "-of",
         "json",
         path,
@@ -252,10 +365,18 @@ def _probe_media(path: str) -> dict[str, Any]:
             shell=False,
             check=False,
         )
-        if res.returncode != 0:
-            return info
+    except FileNotFoundError:
+        return _probe_via_ffmpeg_stderr(path)
+    except Exception:  # noqa: BLE001
+        return info
+
+    if res.returncode != 0:
+        return info
+    try:
         parsed = json.loads(res.stdout.decode("utf-8", errors="replace"))
         fmt = parsed.get("format") or {}
+        if isinstance(fmt.get("format_name"), str) and fmt["format_name"].strip():
+            info["format_name"] = fmt["format_name"].strip()
         if fmt.get("duration") is not None:
             try:
                 d = float(fmt["duration"])
@@ -275,6 +396,44 @@ def _probe_media(path: str) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         pass
     return info
+
+
+def _validate_input_media(path: str, info: dict[str, Any]) -> None:
+    """Reject unsafe playlist/concat containers and extreme video dimensions."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(64).lstrip()
+    except OSError as exc:
+        raise ValueError(f"could not read input media: {exc}") from exc
+
+    if head.startswith(b"#EXTM3U") or head.lower().startswith(b"ffconcat"):
+        raise ValueError("playlist/concat media formats (HLS/M3U8/ffconcat) are not allowed")
+
+    fmt_raw = info.get("format_name")
+    if not isinstance(fmt_raw, str) or not fmt_raw.strip():
+        raise ValueError("unrecognized or unsupported media container format")
+
+    parts = {p.strip().lower() for p in fmt_raw.split(",") if p.strip()}
+    if parts & UNSAFE_CONTAINER_FORMATS:
+        raise ValueError(f"unsafe media container format '{fmt_raw}' is not allowed")
+    if not (parts & SAFE_CONTAINER_FORMATS):
+        raise ValueError(f"unsupported media container format '{fmt_raw}'")
+
+    w, h = info.get("width"), info.get("height")
+    if (w is not None and w > MAX_INPUT_DIM) or (h is not None and h > MAX_INPUT_DIM):
+        raise ValueError(
+            f"input video dimensions {w}x{h} exceed maximum allowed {MAX_INPUT_DIM}px"
+        )
+
+
+def _bounded_scale_filter(max_w: int, max_h: int) -> str:
+    """Scale preserving aspect ratio inside (max_w, max_h) with even >=2 output dims."""
+    w = _even(max(2, max_w))
+    h = _even(max(2, max_h))
+    return (
+        f"scale=w={w}:h={h}:force_original_aspect_ratio=decrease:flags=lanczos,"
+        "scale=w='max(2,trunc(iw/2)*2)':h='max(2,trunc(ih/2)*2)'"
+    )
 
 
 def build_atempo_chain(speed: float) -> list[str]:
@@ -430,6 +589,8 @@ def _extract_probe_frame(
         out_png,
     ]
     _run_ffmpeg(args, timeout=30)
+    if not os.path.isfile(out_png) or os.path.getsize(out_png) == 0:
+        raise ValueError("start time is past the end of the clip")
     with Image.open(out_png) as img:
         return img.size
 
@@ -468,6 +629,11 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
     bottom_text = _clean_text(req.get("bottom_text"), max_len=160)
     has_caption = bool(top_text or bottom_text)
 
+    info = _probe_media(input_path)
+    _validate_input_media(input_path, info)
+    if info["duration"] is not None and start >= info["duration"]:
+        raise ValueError("start time is past the end of the clip")
+
     with tempfile.TemporaryDirectory(prefix="vivy-gif-") as tmp:
         tmp_path = Path(tmp)
         palette_png = str(tmp_path / "palette.png")
@@ -479,7 +645,8 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
         final_size = 0
 
         for attempt in range(5):
-            scale_expr = f"scale={cur_w}:-2:flags=lanczos"
+            cur_h = _even(max(200, min(640, int(round(640 * (cur_w / max(1, width)))))))
+            scale_expr = _bounded_scale_filter(cur_w, cur_h)
             if has_caption:
                 fw, fh = _extract_probe_frame(input_path, start, scale_expr, probe_png)
                 render_caption_overlay(fw, fh, top_text, bottom_text).save(overlay_png, "PNG")
@@ -533,7 +700,13 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
                 ]
 
             _run_ffmpeg(pass1_args, timeout=90)
+            if not os.path.isfile(palette_png) or os.path.getsize(palette_png) == 0:
+                raise ValueError("start time is past the end of the clip")
             _run_ffmpeg(pass2_args, timeout=90)
+            if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+                if start > 0:
+                    raise ValueError("start time is past the end of the clip")
+                raise RuntimeError("generated GIF is empty")
 
             final_size = os.path.getsize(output_path)
             if final_size <= MAX_GIF_BYTES:
@@ -605,6 +778,9 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
     has_caption = bool(top_text or bottom_text)
 
     info = _probe_media(input_path)
+    _validate_input_media(input_path, info)
+    if info["duration"] is not None and start >= info["duration"]:
+        raise ValueError("start time is past the end of the clip")
     has_audio = bool(info["has_audio"]) and not mute
 
     if width_raw is not None:
@@ -630,16 +806,17 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
         used_w = base_w
 
         for crf, scale_mult in attempts:
+            max_h = _even(max(128, min(1280, int(round(1280 * scale_mult)))))
             if base_w is not None:
                 cur_w = _even(max(128, min(1280, int(round(base_w * scale_mult)))))
-                scale_expr = f"scale={cur_w}:-2:flags=lanczos"
+                scale_expr = _bounded_scale_filter(cur_w, max_h)
                 used_w = cur_w
             elif scale_mult < 0.99:
                 cur_w = _even(int(round(720 * scale_mult)))
-                scale_expr = f"scale={cur_w}:-2:flags=lanczos"
+                scale_expr = _bounded_scale_filter(cur_w, max_h)
                 used_w = cur_w
             else:
-                scale_expr = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+                scale_expr = _bounded_scale_filter(1280, 1280)
 
             if has_caption:
                 fw, fh = _extract_probe_frame(input_path, start, scale_expr, probe_png)
@@ -647,7 +824,7 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
 
             v_filters = [scale_expr]
             if abs(speed - 1.0) > 1e-4:
-                v_filters.append(f"setpts=PTS/{speed:.6f}")
+                v_filters.append(f"setpts=(PTS-STARTPTS)/{speed:.6f}")
             vf_chain = ",".join(v_filters)
 
             cmd_args: list[str] = []
@@ -673,13 +850,20 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
 
             if has_audio:
                 if abs(speed - 1.0) > 1e-4:
-                    cmd_args += ["-af", ",".join(build_atempo_chain(speed))]
+                    a_chain = ["asetpts=PTS-STARTPTS", *build_atempo_chain(speed)]
+                    cmd_args += ["-af", ",".join(a_chain)]
                 cmd_args += ["-c:a", "aac", "-b:a", "128k"]
             else:
                 cmd_args += ["-an"]
 
-            cmd_args.append(output_path)
+            # Hard cap output duration to 60s even when slowing down (`speed < 1.0`).
+            cmd_args += ["-t", "60.0", output_path]
             _run_ffmpeg(cmd_args, timeout=120)
+
+            if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+                if start > 0:
+                    raise ValueError("start time is past the end of the clip")
+                raise RuntimeError("rendered video is empty")
 
             final_size = os.path.getsize(output_path)
             if final_size <= MAX_MEDIA_BYTES:
@@ -694,24 +878,29 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
             )
 
         out_info = _probe_media(output_path)
+        if not out_info["has_video"]:
+            if start > 0:
+                raise ValueError("start time is past the end of the clip")
+            raise RuntimeError("rendered video contains no video frames")
         out_w = out_info["width"] or used_w or 0
         out_h = out_info["height"] or 0
-        out_dur = out_info["duration"] or (duration / speed)
+        out_dur = out_info["duration"] or min(60.0, duration / speed)
 
         if isinstance(preview_path, str) and preview_path.strip():
             mid_t = max(0.0, min(out_dur * 0.45, max(0.0, out_dur - 0.1)))
+            preview_scale = _bounded_scale_filter(1024, 1024)
             try:
                 _extract_probe_frame(
                     output_path,
                     mid_t,
-                    "scale='min(1024,iw)':-2:flags=lanczos",
+                    preview_scale,
                     preview_path.strip(),
                 )
             except Exception:  # noqa: BLE001
                 _extract_probe_frame(
                     output_path,
                     0.0,
-                    "scale='min(1024,iw)':-2:flags=lanczos",
+                    preview_scale,
                     preview_path.strip(),
                 )
 
@@ -762,7 +951,10 @@ def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("audio format must be 'mp3' or 'ogg'")
 
     info = _probe_media(input_path)
+    _validate_input_media(input_path, info)
     src_dur = info["duration"]
+    if src_dur is not None and start >= src_dur:
+        raise ValueError("start time is past the end of the clip")
     if src_dur is not None:
         avail = max(0.1, src_dur - start)
         eff_in = min(duration, avail)
@@ -772,6 +964,7 @@ def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
 
     afilters: list[str] = []
     if abs(speed - 1.0) > 1e-4:
+        afilters.append("asetpts=PTS-STARTPTS")
         afilters.extend(build_atempo_chain(speed))
     if abs(volume_db) > 1e-4:
         afilters.append(f"volume={volume_db:.2f}dB")
@@ -791,6 +984,10 @@ def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
             args += ["-af", ",".join(afilters)]
         args += [*codec_args, output_path]
         _run_ffmpeg(args, timeout=90)
+        if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+            if start > 0:
+                raise ValueError("start time is past the end of the clip")
+            raise RuntimeError("rendered audio is empty")
 
     if fmt == "ogg":
         try:
@@ -818,6 +1015,10 @@ def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
         )
 
     out_info = _probe_media(output_path)
+    if not out_info["has_audio"]:
+        if start > 0:
+            raise ValueError("start time is past the end of the clip")
+        raise RuntimeError("rendered audio contains no audio frames")
     out_dur = out_info["duration"] or est_out_dur
     return {
         "ok": True,
@@ -842,25 +1043,28 @@ def _build_collage(images: list[Image.Image], layout: str, padding: int) -> Imag
 
     if layout == "horizontal":
         target_h = min(900, max(240, min(img.height for img in images)))
-        scaled = []
-        for img in images:
-            ratio = target_h / max(1, img.height)
-            nw = max(1, int(round(img.width * ratio)))
-            scaled.append(img.resize((nw, target_h), Image.Resampling.LANCZOS))
+        widths = [
+            max(1, int(round(img.width * (target_h / max(1, img.height)))))
+            for img in images
+        ]
+        avail_w = max(n, MAX_IMAGE_DIM - pad * (n + 1))
+        sum_w = sum(widths)
+        if sum_w > avail_w:
+            shrink = avail_w / max(1, sum_w)
+            target_h = max(1, min(MAX_IMAGE_DIM, int(round(target_h * shrink))))
+            widths = [max(1, min(MAX_IMAGE_DIM, int(round(w * shrink)))) for w in widths]
+            while sum(widths) > avail_w:
+                widest = max(range(n), key=lambda i: widths[i])
+                if widths[widest] <= 1:
+                    break
+                widths[widest] -= 1
+        target_h = max(1, min(MAX_IMAGE_DIM, target_h))
+        scaled = [
+            img.resize((max(1, min(MAX_IMAGE_DIM, w)), target_h), Image.Resampling.LANCZOS)
+            for img, w in zip(images, widths)
+        ]
         total_w = sum(im.width for im in scaled) + pad * (n + 1)
         total_h = target_h + pad * 2
-        if total_w > MAX_IMAGE_DIM:
-            shrink = (MAX_IMAGE_DIM - pad * (n + 1)) / max(1, sum(im.width for im in scaled))
-            target_h = max(64, int(round(target_h * shrink)))
-            scaled = [
-                im.resize(
-                    (max(1, int(round(im.width * shrink))), target_h),
-                    Image.Resampling.LANCZOS,
-                )
-                for im in scaled
-            ]
-            total_w = sum(im.width for im in scaled) + pad * (n + 1)
-            total_h = target_h + pad * 2
         canvas = Image.new("RGBA", (total_w, total_h), bg)
         x = pad
         for im in scaled:
@@ -870,25 +1074,28 @@ def _build_collage(images: list[Image.Image], layout: str, padding: int) -> Imag
 
     if layout == "vertical":
         target_w = min(900, max(240, min(img.width for img in images)))
-        scaled = []
-        for img in images:
-            ratio = target_w / max(1, img.width)
-            nh = max(1, int(round(img.height * ratio)))
-            scaled.append(img.resize((target_w, nh), Image.Resampling.LANCZOS))
+        heights = [
+            max(1, int(round(img.height * (target_w / max(1, img.width)))))
+            for img in images
+        ]
+        avail_h = max(n, MAX_IMAGE_DIM - pad * (n + 1))
+        sum_h = sum(heights)
+        if sum_h > avail_h:
+            shrink = avail_h / max(1, sum_h)
+            target_w = max(1, min(MAX_IMAGE_DIM, int(round(target_w * shrink))))
+            heights = [max(1, min(MAX_IMAGE_DIM, int(round(h * shrink)))) for h in heights]
+            while sum(heights) > avail_h:
+                tallest = max(range(n), key=lambda i: heights[i])
+                if heights[tallest] <= 1:
+                    break
+                heights[tallest] -= 1
+        target_w = max(1, min(MAX_IMAGE_DIM, target_w))
+        scaled = [
+            img.resize((target_w, max(1, min(MAX_IMAGE_DIM, h))), Image.Resampling.LANCZOS)
+            for img, h in zip(images, heights)
+        ]
         total_h = sum(im.height for im in scaled) + pad * (n + 1)
         total_w = target_w + pad * 2
-        if total_h > MAX_IMAGE_DIM:
-            shrink = (MAX_IMAGE_DIM - pad * (n + 1)) / max(1, sum(im.height for im in scaled))
-            target_w = max(64, int(round(target_w * shrink)))
-            scaled = [
-                im.resize(
-                    (target_w, max(1, int(round(im.height * shrink)))),
-                    Image.Resampling.LANCZOS,
-                )
-                for im in scaled
-            ]
-            total_h = sum(im.height for im in scaled) + pad * (n + 1)
-            total_w = target_w + pad * 2
         canvas = Image.new("RGBA", (total_w, total_h), bg)
         y = pad
         for im in scaled:
@@ -937,7 +1144,15 @@ def op_edit_image(req: dict[str, Any]) -> dict[str, Any]:
     loaded: list[Image.Image] = []
     for p in input_paths:
         with Image.open(p) as raw_img:
+            if max(raw_img.size) > MAX_INPUT_DIM:
+                raise ValueError(
+                    f"input image dimensions {raw_img.width}x{raw_img.height} exceed maximum allowed {MAX_INPUT_DIM}px"
+                )
             img = ImageOps.exif_transpose(raw_img).convert("RGBA")
+            if max(img.size) > MAX_INPUT_DIM:
+                raise ValueError(
+                    f"input image dimensions {img.width}x{img.height} exceed maximum allowed {MAX_INPUT_DIM}px"
+                )
             loaded.append(img)
 
     layout = str(req.get("layout") or "").strip().lower()
@@ -1265,6 +1480,25 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
         if total <= 0:
             raise ValueError("pie chart values must sum to a positive number")
 
+        # Keep pie readable and legend strictly inside plot bounds by aggregating tail slices beyond top 11.
+        if len(labels) > 12:
+            ranked = sorted(
+                enumerate(zip(labels, values)),
+                key=lambda item: item[1][1],
+                reverse=True,
+            )
+            top = sorted(ranked[:11], key=lambda item: item[0])
+            tail = ranked[11:]
+            pie_labels = [lbl for _, (lbl, _) in top]
+            pie_values = [val for _, (_, val) in top]
+            other_val = sum(val for _, (_, val) in tail)
+            if other_val > 0:
+                pie_labels.append(f"Other ({len(tail)})")
+                pie_values.append(other_val)
+        else:
+            pie_labels = list(labels)
+            pie_values = list(values)
+
         plot_top = cur_y + 10 * s
         plot_bot = H - card_pad - 36 * s
         avail_h = plot_bot - plot_top
@@ -1275,13 +1509,13 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
         # Draw donut slices.
         bbox = [cx - radius, cy - radius, cx + radius, cy + radius]
         angle = -90.0
-        for idx, val in enumerate(values):
+        for idx, val in enumerate(pie_values):
             if val <= 0:
                 continue
             sweep = (val / total) * 360.0
             color = CHART_PALETTE[idx % len(CHART_PALETTE)]
             draw.pieslice(bbox, start=angle, end=angle + sweep, fill=color, outline=(*BG_CARD, 255), width=3 * s)
-            # Draw percentage on slices >= 6%
+            # Draw percentage on slices >= 6.5%
             pct = (val / total) * 100.0
             if pct >= 6.5:
                 mid_rad = math.radians(angle + sweep / 2.0)
@@ -1310,19 +1544,21 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
         draw.text((cx, cy - 12 * s), "TOTAL", font=f_total_lbl, fill=TEXT_DIM, anchor="mm")
         draw.text((cx, cy + 12 * s), _format_num(total), font=f_total_val, fill=TEXT_PRIMARY, anchor="mm")
 
-        # Right-hand legend table.
+        # Right-hand legend table clamped strictly within [plot_top, plot_bot].
         leg_x = cx + radius + 54 * s
         leg_max_x = W - card_pad - 36 * s
         leg_w = max(160 * s, leg_max_x - leg_x)
-        row_h = min(40 * s, max(24 * s, avail_h // max(1, len(labels))))
-        start_ly = cy - (row_h * len(labels)) // 2 + row_h // 2
-        f_leg_row = _load_font(min(15, max(11, row_h // (2 * s))) * s, bold=False)
-        f_leg_val = _load_font(min(14, max(11, row_h // (2 * s))) * s, bold=True)
+        n_leg = max(1, len(pie_labels))
+        row_h = min(40 * s, max(16 * s, avail_h // n_leg))
+        total_leg_h = row_h * n_leg
+        start_ly = max(plot_top + row_h // 2, cy - total_leg_h // 2 + row_h // 2)
+        f_leg_row = _load_font(min(15, max(10, row_h // (2 * s))) * s, bold=False)
+        f_leg_val = _load_font(min(14, max(10, row_h // (2 * s))) * s, bold=True)
 
-        for idx, (lbl, val) in enumerate(zip(labels, values)):
+        for idx, (lbl, val) in enumerate(zip(pie_labels, pie_values)):
             ry = start_ly + idx * row_h
             color = CHART_PALETTE[idx % len(CHART_PALETTE)]
-            sw = 13 * s
+            sw = min(13 * s, max(8 * s, row_h - 6 * s))
             draw.rounded_rectangle(
                 [leg_x, ry - sw // 2, leg_x + sw, ry + sw // 2],
                 radius=4 * s,
@@ -1348,8 +1584,31 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
         lo, hi, tick_vals = _nice_axis_bounds(min(all_vals), max(all_vals), include_zero=True, ticks=5)
         span = hi - lo
 
+        n_cats = len(labels)
+        n_ser = len(series)
+        group_h = (plot_y1 - plot_y0) / n_cats
+        pad_g = max(2.0 * s, group_h * 0.14)
+        usable_g = max(float(n_ser * 2 * s), group_h - 2 * pad_g)
+        bar_gap = (3 * s) if (n_ser > 1 and usable_g >= n_ser * 8 * s) else (1 * s if n_ser > 1 else 0)
+        raw_bar_h = int((usable_g - bar_gap * max(0, n_ser - 1)) / n_ser)
+        bar_h = max(2 * s, min(36 * s, raw_bar_h))
+        if n_ser * bar_h + max(0, n_ser - 1) * bar_gap > group_h - 2:
+            bar_gap = 0
+            bar_h = max(2, int((group_h - 2) / n_ser))
+        show_bar_values = bar_h >= 10 * s and (n_cats * n_ser) <= 45
+
+        # Reserve inner horizontal padding for negative/positive value labels so they never collide with category labels.
+        neg_vals = [v for v in all_vals if v < 0]
+        inner_pad_l = (
+            min(120 * s, max(int(draw.textlength(_format_num(v), font=f_val)) for v in neg_vals) + 18 * s)
+            if (neg_vals and show_bar_values)
+            else 0
+        )
+        inner_x0 = plot_x0 + inner_pad_l
+        inner_x1 = plot_x1
+
         def x_of(v: float) -> int:
-            return plot_x0 + int(round(((v - lo) / span) * (plot_x1 - plot_x0)))
+            return inner_x0 + int(round(((v - lo) / span) * max(1, inner_x1 - inner_x0)))
 
         # Subtle plot background.
         draw.rounded_rectangle([plot_x0, plot_y0, plot_x1, plot_y1], radius=8 * s, fill=(*BG_PLOT, 255))
@@ -1374,37 +1633,34 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
                 anchor="mb",
             )
 
-        n_cats = len(labels)
-        n_ser = len(series)
-        group_h = (plot_y1 - plot_y0) / n_cats
-        pad_g = group_h * 0.16
-        bar_h = max(8 * s, int((group_h - 2 * pad_g) / n_ser) - (3 * s if n_ser > 1 else 0))
         zero_x = x_of(0.0)
+        f_hbar_cat = f_axis_bold if group_h >= 24 * s else _load_font(max(9, int(group_h // (2 * s))) * s, bold=True)
 
         for ci, lbl in enumerate(labels):
             gy0 = plot_y0 + int(ci * group_h)
             gy_mid = plot_y0 + int((ci + 0.5) * group_h)
-            lbl_str = _truncate_text(draw, lbl, f_axis_bold, left_margin - 14 * s)
-            draw.text((plot_x0 - 14 * s, gy_mid), lbl_str, font=f_axis_bold, fill=TEXT_PRIMARY, anchor="rm")
+            lbl_str = _truncate_text(draw, lbl, f_hbar_cat, left_margin - 14 * s)
+            draw.text((plot_x0 - 14 * s, gy_mid), lbl_str, font=f_hbar_cat, fill=TEXT_PRIMARY, anchor="rm")
 
-            total_bars_h = n_ser * bar_h + max(0, n_ser - 1) * (3 * s)
+            total_bars_h = n_ser * bar_h + max(0, n_ser - 1) * bar_gap
             by_start = gy0 + int((group_h - total_bars_h) / 2)
             for si, sr in enumerate(series):
                 val = sr["values"][ci]
                 color = CHART_PALETTE[si % len(CHART_PALETTE)]
                 vx = x_of(val)
-                by0 = by_start + si * (bar_h + 3 * s)
+                by0 = by_start + si * (bar_h + bar_gap)
                 by1 = by0 + bar_h
                 bx0, bx1 = (min(zero_x, vx), max(zero_x, vx))
                 if bx1 - bx0 < 2 * s:
                     bx1 = bx0 + 2 * s
                 rad = min(6 * s, bar_h // 2)
                 draw.rounded_rectangle([bx0, by0, bx1, by1], radius=rad, fill=color)
-                val_str = _format_num(val)
-                if val >= 0:
-                    draw.text((bx1 + 8 * s, (by0 + by1) // 2), val_str, font=f_val, fill=TEXT_MUTED, anchor="lm")
-                else:
-                    draw.text((bx0 - 8 * s, (by0 + by1) // 2), val_str, font=f_val, fill=TEXT_MUTED, anchor="rm")
+                if show_bar_values:
+                    val_str = _format_num(val)
+                    if val >= 0:
+                        draw.text((bx1 + 8 * s, (by0 + by1) // 2), val_str, font=f_val, fill=TEXT_MUTED, anchor="lm")
+                    else:
+                        draw.text((bx0 - 8 * s, (by0 + by1) // 2), val_str, font=f_val, fill=TEXT_MUTED, anchor="rm")
 
     else:
         # Vertical "bar" or "line" chart.
@@ -1419,8 +1675,14 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
         plot_y0 = cur_y + 18 * s
         plot_y1 = H - card_pad - 74 * s
 
+        n_cats = len(labels)
+        n_ser = len(series)
+        show_bar_values = chart_type == "bar" and (n_cats * n_ser) <= 20
+        inner_y0 = plot_y0 + (24 * s if show_bar_values and max(all_vals) > 0 else 0)
+        inner_y1 = plot_y1 - (24 * s if show_bar_values and min(all_vals) < 0 else 0)
+
         def y_of(v: float) -> int:
-            return plot_y1 - int(round(((v - lo) / span) * (plot_y1 - plot_y0)))
+            return inner_y1 - int(round(((v - lo) / span) * max(1, inner_y1 - inner_y0)))
 
         draw.rounded_rectangle([plot_x0, plot_y0, plot_x1, plot_y1], radius=8 * s, fill=(*BG_PLOT, 255))
 
@@ -1443,18 +1705,30 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
             yrot = ytmp.rotate(90, expand=True)
             img.alpha_composite(yrot, (card_pad + 18 * s, plot_y0))
 
-        n_cats = len(labels)
-        n_ser = len(series)
         plot_w = plot_x1 - plot_x0
 
         if chart_type == "bar":
             group_w = plot_w / n_cats
-            group_pad = group_w * 0.18
-            inner_gap = 4 * s if n_ser > 1 else 0
-            bar_w = max(8 * s, int((group_w - 2 * group_pad - inner_gap * (n_ser - 1)) / n_ser))
-            bar_w = min(bar_w, 72 * s)
+            group_pad = max(2.0 * s, group_w * 0.14)
+            usable_gw = max(float(n_ser * 2 * s), group_w - 2 * group_pad)
+            inner_gap = (4 * s) if (n_ser > 1 and usable_gw >= n_ser * 10 * s) else (1 * s if n_ser > 1 else 0)
+            raw_bw = int((usable_gw - inner_gap * max(0, n_ser - 1)) / n_ser)
+            bar_w = max(2 * s, min(72 * s, raw_bw))
+            if n_ser * bar_w + max(0, n_ser - 1) * inner_gap > group_w - 2:
+                inner_gap = 0
+                bar_w = max(2, int((group_w - 2) / n_ser))
             zero_y = y_of(0.0)
-            show_values = (n_cats * n_ser) <= 20
+            show_values = show_bar_values
+
+            if n_cats > 12:
+                x_step = max(1, math.ceil(n_cats / 10))
+                lbl_indices = set(range(0, n_cats, x_step))
+                if (n_cats - 1) - max(lbl_indices) >= max(1, x_step // 2):
+                    lbl_indices.add(n_cats - 1)
+                lbl_max = max(24 * s, int(group_w * x_step * 0.90))
+            else:
+                lbl_indices = set(range(n_cats))
+                lbl_max = max(24 * s, int(group_w * 0.92))
 
             for ci, lbl in enumerate(labels):
                 gx_center = plot_x0 + int((ci + 0.5) * group_w)
@@ -1470,7 +1744,7 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
                     by0, by1 = (min(vy, zero_y), max(vy, zero_y))
                     if by1 - by0 < 2 * s:
                         by0 = by1 - 2 * s
-                    rad = min(7 * s, bar_w // 3, max(2 * s, (by1 - by0) // 2))
+                    rad = min(7 * s, bar_w // 3, max(1, (by1 - by0) // 2))
                     draw.rounded_rectangle([bx0, by0, bx1, by1], radius=rad, fill=color)
                     if show_values:
                         val_str = _format_num(val)
@@ -1479,9 +1753,9 @@ def op_render_chart(req: dict[str, Any]) -> dict[str, Any]:
                         else:
                             draw.text(((bx0 + bx1) // 2, by1 + 6 * s), val_str, font=f_val, fill=TEXT_PRIMARY, anchor="mt")
 
-                lbl_max = max(44 * s, int(group_w * 0.92))
-                lbl_str = _truncate_text(draw, lbl, f_axis, lbl_max)
-                draw.text((gx_center, plot_y1 + 14 * s), lbl_str, font=f_axis, fill=TEXT_MUTED, anchor="mt")
+                if ci in lbl_indices:
+                    lbl_str = _truncate_text(draw, lbl, f_axis, lbl_max)
+                    draw.text((gx_center, plot_y1 + 14 * s), lbl_str, font=f_axis, fill=TEXT_MUTED, anchor="mt")
 
         else:
             # "line" chart with subtle area fill, smooth crisp segments, ringed dots.
