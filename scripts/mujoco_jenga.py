@@ -69,11 +69,12 @@ SLOT_CODES = ("l", "c", "r")
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
 FPS = mujoco_gpu.gpu_fps(24, 24)
-TIMESTEP = 0.004  # 250 Hz physics (fast & rock-solid for Jenga stacking)
+TIMESTEP = 0.0025  # 400 Hz physics (fast & rock-solid for 12-layer stacking)
 
-# Realistic per-block milling tolerances (±0.28 mm) & wood-grain friction variation
-# so some blocks in each row are naturally loose while load-bearing ones pinch.
-_TOLERANCE_PATTERN_DH = (-0.00028, 0.0, 0.00028)
+# Realistic per-block milling tolerances (±0.12 mm) & wood-grain friction variation
+# so some blocks in each row are naturally loose while load-bearing ones pinch
+# without creating seesaw rocking.
+_TOLERANCE_PATTERN_DH = (-0.00012, 0.0, 0.00012)
 _TOLERANCE_PATTERN_MU = (0.22, 0.27, 0.33)
 
 
@@ -253,7 +254,7 @@ def build_spec(
     spec = mujoco.MjSpec()
     spec.modelname = "jenga_tower"
 
-    # Physics tuning (250 Hz implicitfast, elliptic cones, tuned for fast & crisp Jenga contacts)
+    # Physics tuning (400 Hz implicitfast, elliptic cones, overdamped contacts for zero jiggle)
     spec.option.timestep = TIMESTEP
     spec.option.gravity = [0.0, 0.0, -9.81]
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
@@ -261,11 +262,11 @@ def build_spec(
     spec.option.solmix = mujoco.mjtSolMix.mjSOLMIX_SERIES
     spec.option.impratio = 10.0
     spec.option.fricmix = mujoco.mjtFricMix.mjFRICMIX_GEOMETRIC
-    spec.option.iterations = 45
-    spec.option.noslip_iterations = 2
+    spec.option.iterations = 60
+    spec.option.noslip_iterations = 4
 
-    # Default geom contact parameters (critically damped for 4ms timestep)
-    spec.default.geom.solref = [0.008, 1.0]
+    # Slightly overdamped contacts (dampratio=1.35) eliminate stack micro-jiggle
+    spec.default.geom.solref = [0.010, 1.35]
     spec.default.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
     # Single visual configuration block (4x MSAA + 2048 shadows + studio horizon fog)
@@ -400,7 +401,7 @@ def build_spec(
     wood_cls.geom.density = BLOCK_DENSITY
     wood_cls.geom.condim = 4
     wood_cls.geom.friction = [0.27, 0.005, 0.0005]
-    wood_cls.geom.solref = [0.008, 1.0]
+    wood_cls.geom.solref = [0.010, 1.35]
     wood_cls.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
     for blk in blocks:
