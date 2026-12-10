@@ -14,6 +14,7 @@ use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::user::User;
 
 use super::Settings;
+use super::stats;
 use super::ui::{
     self, Action, BlockState, GameState, GameStatus, MoveDirection, PullStyle, Slot, collapse_card,
     parse_action, pull_survived_card, rendering_card, resigned_card, tower_card,
@@ -414,7 +415,7 @@ async fn handle_pull(
 
     *active.preview_png.lock().unwrap() = pull.preview_png;
 
-    let card = {
+    let (card, finished) = {
         let mut state = active.state.lock().unwrap();
         state.apply_pull_result(
             user_id,
@@ -431,10 +432,20 @@ async fn handle_pull(
                 fell_count,
                 row,
                 slot,
-            } => collapse_card(&state, loser, winner, fell_count, row, slot, pull.video_mp4),
-            _ => pull_survived_card(&state, user_id, row, slot, pull.video_mp4),
+            } => (
+                collapse_card(&state, loser, winner, fell_count, row, slot, pull.video_mp4),
+                Some(state.clone()),
+            ),
+            _ => (
+                pull_survived_card(&state, user_id, row, slot, pull.video_mp4),
+                None,
+            ),
         }
     };
+
+    if let Some(finished_state) = finished {
+        record_finished(bot, interaction, finished_state).await;
+    }
 
     interaction.edit_response(bot, card).await?;
     Ok(())
@@ -490,13 +501,15 @@ async fn handle_resign(
             };
             state.resign(loser);
             let winner = state.opponent_of(loser);
-            Ok(resigned_card(&state, loser, winner))
+            Ok((resigned_card(&state, loser, winner), state.clone()))
         }
     };
-    let card = match resigned {
-        Ok(card) => card,
+    let (card, finished_state) = match resigned {
+        Ok(data) => data,
         Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
+
+    record_finished(bot, interaction, finished_state).await;
 
     interaction
         .create_response(bot, Response::UpdateMessage(card))
@@ -649,6 +662,21 @@ async fn render_pull(
 
 fn build_runner(settings: &Settings) -> Runner {
     Runner::from_config(settings.python.as_deref(), settings.timeout_secs)
+}
+
+async fn record_finished(bot: &BotCtx, interaction: &ComponentInteraction, state: GameState) {
+    let Some(guild) = interaction.guild_id else {
+        return;
+    };
+    let guild_id = guild.get();
+    let channel_id = interaction.channel_id.get();
+    if let Err(err) = bot
+        .db
+        .call(move |conn| Ok(stats::record(conn, guild_id, channel_id, &state)?))
+        .await
+    {
+        warn!("failed to save Jenga match stats: {err:#}");
+    }
 }
 
 async fn tell_ephemeral(

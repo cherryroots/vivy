@@ -29,13 +29,15 @@ use twilight_model::id::marker::UserMarker;
 use crate::core::{BotCtx, Command, CommandCtx, ComponentInteraction, Feature, Result};
 
 /// All SQL migrations owned by the `games` feature.
-/// Migrations 1–4 belong to Hunger Games (shipped; never edit); migration 5 adds Connect 4 stats.
+/// Migrations 1–4 belong to Hunger Games (shipped; never edit); migration 5 adds Connect 4
+/// stats; migration 6 adds Jenga stats.
 const MIGRATIONS: &[&str] = &[
     hunger_games::MIGRATIONS[0],
     hunger_games::MIGRATIONS[1],
     hunger_games::MIGRATIONS[2],
     hunger_games::MIGRATIONS[3],
     connect4::MIGRATION,
+    jenga::MIGRATION,
 ];
 
 /// `[features.games]` settings: one table per game.
@@ -95,6 +97,8 @@ pub enum LeaderboardGame {
     HungerGames,
     #[option(name = "Connect 4", value = "connect4")]
     Connect4,
+    #[option(name = "Jenga", value = "jenga")]
+    Jenga,
 }
 
 /// `/games leaderboard`
@@ -154,6 +158,7 @@ async fn run(ctx: CommandCtx) -> Result<()> {
         GamesCommand::Leaderboard(args) => match args.game {
             LeaderboardGame::HungerGames => hunger_games::leaderboard(&ctx, args.member).await,
             LeaderboardGame::Connect4 => connect4::leaderboard(&ctx, args.member).await,
+            LeaderboardGame::Jenga => jenga::leaderboard(&ctx, args.member).await,
         },
         // Admin commands answer privately.
         GamesCommand::ResetLeaderboard(args) => {
@@ -161,6 +166,7 @@ async fn run(ctx: CommandCtx) -> Result<()> {
             match args.game {
                 LeaderboardGame::HungerGames => hunger_games::reset_leaderboard(&eph).await,
                 LeaderboardGame::Connect4 => connect4::reset_leaderboard(&eph).await,
+                LeaderboardGame::Jenga => jenga::reset_leaderboard(&eph).await,
             }
         }
         GamesCommand::Jenga(args) => jenga::jenga(&ctx, args).await,
