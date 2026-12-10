@@ -31,10 +31,17 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// Fast connect timeout for optional Tailscale remote GPU worker before falling back to local VPS.
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Maximum serialized HTTP JSON body sent to the remote GPU worker (safely under the worker's
+/// 280 MB `MAX_BODY_BYTES` limit). Larger jobs skip remote upload and run locally instead.
+const MAX_REMOTE_BODY_BYTES: usize = 275 * 1024 * 1024;
+
 /// Top-level payload keys whose values are local output file paths to transfer back from a remote worker.
-const REMOTE_OUTPUT_KEYS: [&str; 5] = [
+const REMOTE_OUTPUT_KEYS: [&str; 8] = [
     "output_mp4",
     "output_png",
+    "output_file",
+    "output_gif",
+    "output_audio",
     "preview_png",
     "keyframe_png",
     "final_keyframe_png",
@@ -230,6 +237,32 @@ pub async fn run_script(
     run_script_local(runner, script_rel_path, payload).await
 }
 
+async fn build_remote_request_body(
+    script_name: &str,
+    payload: &Value,
+    max_body_bytes: usize,
+) -> anyhow::Result<(Vec<u8>, HashMap<String, PathBuf>)> {
+    let (remote_payload, input_files, output_paths) =
+        pack_remote_payload(payload, max_body_bytes).await?;
+    let output_keys: Vec<&String> = output_paths.keys().collect();
+    let body = json!({
+        "script": script_name,
+        "payload": remote_payload,
+        "input_files": input_files,
+        "output_keys": output_keys,
+    });
+    let body_bytes =
+        serde_json::to_vec(&body).context("serializing remote MuJoCo request payload")?;
+    if body_bytes.len() > max_body_bytes {
+        bail!(
+            "remote payload too large ({:.1} MB; worker limit {:.1} MB)",
+            body_bytes.len() as f64 / (1024.0 * 1024.0),
+            max_body_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok((body_bytes, output_paths))
+}
+
 /// Packs local input/output file paths in `payload`, sends the job to a remote MuJoCo GPU
 /// worker over HTTP (e.g. Tailscale), and writes returned base64 output files back to the
 /// caller's local paths.
@@ -245,14 +278,8 @@ async fn run_script_remote(
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("invalid script path '{script_rel_path}'"))?;
 
-    let (remote_payload, input_files, output_paths) = pack_remote_payload(payload).await?;
-    let output_keys: Vec<&String> = output_paths.keys().collect();
-    let body = json!({
-        "script": script_name,
-        "payload": remote_payload,
-        "input_files": input_files,
-        "output_keys": output_keys,
-    });
+    let (body_bytes, output_paths) =
+        build_remote_request_body(script_name, payload, MAX_REMOTE_BODY_BYTES).await?;
 
     let client = reqwest::Client::builder()
         .connect_timeout(REMOTE_CONNECT_TIMEOUT)
@@ -261,7 +288,10 @@ async fn run_script_remote(
         .context("building remote MuJoCo HTTP client")?;
 
     let url = format!("{}/run", base_url.trim_end_matches('/'));
-    let mut req = client.post(&url).json(&body);
+    let mut req = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes);
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
         req = req.bearer_auth(tok);
     }
@@ -323,24 +353,49 @@ fn rewrite_remote_result_paths(result: &mut Value, output_paths: &HashMap<String
         if obj.contains_key(req_key) {
             obj.insert(req_key.clone(), local_str.clone());
         }
-        // Scripts return `video_path` for `output_mp4` and `image_path` for `output_png`.
+        // Scripts return `video_path` for `output_mp4`, `image_path` for `output_png`,
+        // and may return `output_path` / `file_path` for `output_file`.
         if req_key == "output_mp4" && obj.contains_key("video_path") {
             obj.insert("video_path".into(), local_str.clone());
         }
         if req_key == "output_png" && obj.contains_key("image_path") {
-            obj.insert("image_path".into(), local_str);
+            obj.insert("image_path".into(), local_str.clone());
+        }
+        if req_key == "output_file" {
+            if obj.contains_key("output_path") {
+                obj.insert("output_path".into(), local_str.clone());
+            }
+            if obj.contains_key("file_path") {
+                obj.insert("file_path".into(), local_str);
+            }
         }
     }
 }
 
-/// Extracts local input files (`fighters[*].avatar_png`) and top-level output paths from a
-/// script payload so the job can be shipped over HTTP and unpacked cleanly.
+/// Extracts a safe lowercase ASCII extension (with leading dot) from a file path,
+/// defaulting to `.bin` if missing or invalid.
+fn safe_extension(path: &str) -> String {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!(".{}", ext.to_ascii_lowercase()),
+        None => ".bin".to_string(),
+    }
+}
+
+/// Extracts local input files (`input_files[*]`, `fighters[*].avatar_png`) and top-level
+/// output paths from a script payload so the job can be shipped over HTTP and unpacked cleanly.
 async fn pack_remote_payload(
     payload: &Value,
+    max_body_bytes: usize,
 ) -> anyhow::Result<(Value, HashMap<String, String>, HashMap<String, PathBuf>)> {
     let mut cloned = payload.clone();
     let mut input_files = HashMap::new();
     let mut output_paths = HashMap::new();
+    let mut encoded_bytes: usize = 0;
 
     if let Some(obj) = cloned.as_object_mut() {
         for key in REMOTE_OUTPUT_KEYS {
@@ -348,6 +403,35 @@ async fn pack_remote_payload(
                 && !path_str.trim().is_empty()
             {
                 output_paths.insert(key.to_string(), PathBuf::from(path_str));
+            }
+        }
+        if let Some(paths) = obj.get_mut("input_files").and_then(Value::as_array_mut) {
+            for (idx, item) in paths.iter_mut().enumerate() {
+                if let Some(path_str) = item.as_str().map(str::to_string)
+                    && !path_str.trim().is_empty()
+                    && Path::new(&path_str).exists()
+                {
+                    let meta_len = tokio::fs::metadata(&path_str)
+                        .await
+                        .map(|m| m.len() as usize)
+                        .unwrap_or(0);
+                    let est_b64 = meta_len.div_ceil(3).saturating_mul(4);
+                    if encoded_bytes.saturating_add(est_b64) > max_body_bytes {
+                        bail!("remote input files exceed worker payload limit");
+                    }
+                    let bytes = tokio::fs::read(&path_str)
+                        .await
+                        .with_context(|| format!("reading remote input file '{path_str}'"))?;
+                    let ext = safe_extension(&path_str);
+                    let name = format!("in_{idx}{ext}");
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    encoded_bytes = encoded_bytes.saturating_add(b64.len());
+                    if encoded_bytes > max_body_bytes {
+                        bail!("remote input files exceed worker payload limit");
+                    }
+                    input_files.insert(name.clone(), b64);
+                    *item = json!(format!("@input:{name}"));
+                }
             }
         }
         if let Some(fighters) = obj.get_mut("fighters").and_then(Value::as_array_mut) {
@@ -361,6 +445,10 @@ async fn pack_remote_payload(
                 {
                     let name = format!("avatar_{idx}.png");
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    encoded_bytes = encoded_bytes.saturating_add(b64.len());
+                    if encoded_bytes > max_body_bytes {
+                        bail!("remote input files exceed worker payload limit");
+                    }
                     input_files.insert(name.clone(), b64);
                     fighter["avatar_png"] = json!(format!("@input:{name}"));
                 }
@@ -641,15 +729,89 @@ mod tests {
             "video_path": r"C:\Users\cherry\AppData\Local\Temp\out_output_mp4.mp4",
             "preview_png": r"C:\Users\cherry\AppData\Local\Temp\out_preview_png.png",
             "image_path": r"C:\Users\cherry\AppData\Local\Temp\out_output_png.png",
+            "output_file": r"C:\Users\cherry\AppData\Local\Temp\out_output_file.gif",
+            "output_path": r"C:\Users\cherry\AppData\Local\Temp\out_output_file.gif",
         });
         let output_paths = HashMap::from([
             ("output_mp4".into(), PathBuf::from("/tmp/vps/out.mp4")),
             ("preview_png".into(), PathBuf::from("/tmp/vps/preview.png")),
             ("output_png".into(), PathBuf::from("/tmp/vps/image.png")),
+            ("output_file".into(), PathBuf::from("/tmp/vps/clip.gif")),
         ]);
         rewrite_remote_result_paths(&mut result, &output_paths);
         assert_eq!(result["video_path"], "/tmp/vps/out.mp4");
         assert_eq!(result["preview_png"], "/tmp/vps/preview.png");
         assert_eq!(result["image_path"], "/tmp/vps/image.png");
+        assert_eq!(result["output_file"], "/tmp/vps/clip.gif");
+        assert_eq!(result["output_path"], "/tmp/vps/clip.gif");
+    }
+
+    #[tokio::test]
+    async fn packs_input_files_preserving_extensions_and_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("photo.JPG");
+        let clip = dir.path().join("sample.mp4");
+        tokio::fs::write(&img, b"fake-jpg-bytes").await.unwrap();
+        tokio::fs::write(&clip, b"fake-mp4-bytes").await.unwrap();
+
+        let out_gif = dir.path().join("result.gif");
+        let preview = dir.path().join("preview.png");
+        let payload = json!({
+            "op": "video_to_gif",
+            "input_files": [img.to_string_lossy(), clip.to_string_lossy()],
+            "output_file": out_gif.to_string_lossy(),
+            "preview_png": preview.to_string_lossy(),
+        });
+
+        let (packed, inputs, outputs) = pack_remote_payload(&payload, MAX_REMOTE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(
+            packed["input_files"],
+            json!(["@input:in_0.jpg", "@input:in_1.mp4"])
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&inputs["in_0.jpg"])
+                .unwrap(),
+            b"fake-jpg-bytes"
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&inputs["in_1.mp4"])
+                .unwrap(),
+            b"fake-mp4-bytes"
+        );
+        assert_eq!(outputs.get("output_file"), Some(&out_gif));
+        assert_eq!(outputs.get("preview_png"), Some(&preview));
+    }
+
+    #[tokio::test]
+    async fn oversized_remote_payload_is_rejected_before_http_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.bin");
+        tokio::fs::write(&big, vec![0xAB; 2048]).await.unwrap();
+        let out_png = dir.path().join("out.png");
+        let payload = json!({
+            "op": "edit_image",
+            "input_files": [big.to_string_lossy()],
+            "output_file": out_png.to_string_lossy(),
+        });
+
+        // With a tight cap (1024 bytes), packing fails cleanly so run_script falls back locally.
+        let err = build_remote_request_body("media_studio.py", &payload, 1024)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("limit"),
+            "expected payload limit error, got: {err:#}"
+        );
+
+        // With a generous cap, building succeeds and returns serialized JSON bytes.
+        let (bytes, outputs) = build_remote_request_body("media_studio.py", &payload, 16 * 1024)
+            .await
+            .unwrap();
+        assert!(bytes.len() <= 16 * 1024);
+        assert_eq!(outputs.get("output_file"), Some(&out_png));
     }
 }

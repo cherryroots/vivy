@@ -10,8 +10,8 @@ use crate::util::discord::{
 use chrono::DateTime;
 use chrono_tz::Tz;
 
-use super::parse;
 use super::store::{Reminder, Summary};
+use crate::util::schedule as parse;
 use crate::util::{count, shorten};
 
 /// The snooze buttons under a delivered reminder that add a fixed time: (label, minutes).

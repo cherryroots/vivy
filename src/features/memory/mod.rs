@@ -21,6 +21,7 @@
 //! - `check.rs`: `check_messages`, the reflection's read-only search of what people wrote
 //! - `retry.rs`: waiting a few hours before a failed reflection or diary tries again
 //! - `movies.rs`: logs resolved movie wheel rounds into `/memories/server/movies-watched.md`
+//! - `recall.rs`: `recall_memory`, hybrid semantic (Gemini embeddings) and FTS5 recall
 
 mod banner;
 mod check;
@@ -31,6 +32,7 @@ mod folder;
 mod mood;
 mod movies;
 mod name;
+mod recall;
 mod reflect;
 mod retry;
 mod set_mood;
@@ -64,7 +66,7 @@ impl Feature for Memory {
     }
 
     fn tools(&self) -> Vec<ToolDef> {
-        vec![tool::def(), set_mood::def()]
+        vec![tool::def(), recall::def(), set_mood::def()]
     }
 
     async fn on_component(
@@ -105,6 +107,7 @@ impl Feature for Memory {
         let reading = args.get("command").and_then(Value::as_str) == Some("view");
         match tool {
             set_mood::NAME => Some("💭 Thinking…"),
+            recall::NAME => Some("🔎 Searching my memories…"),
             _ if reading => Some("📖 Checking my notes…"),
             _ => Some("📝 Remembering…"),
         }
@@ -119,6 +122,7 @@ impl Feature for Memory {
     ) -> Result<String> {
         match name {
             set_mood::NAME => set_mood::run(ctx, asker, args).await,
+            recall::NAME => recall::run(ctx, asker, args).await,
             _ => tool::run(ctx, asker, args).await,
         }
     }
@@ -155,6 +159,7 @@ impl Feature for Memory {
                 config.ignored_by::<face::Settings>(self.name()),
                 config.ignored_by::<mood::Settings>(self.name()),
                 config.ignored_by::<name::Settings>(self.name()),
+                config.ignored_by::<recall::Settings>(self.name()),
                 config.ignored_by::<sweep::Settings>(self.name()),
             ],
         );
@@ -230,6 +235,7 @@ pub(super) fn check_settings(config: &crate::core::config::Config) -> anyhow::Re
     config.feature_part::<face::Settings>("memory")?;
     config.feature_part::<mood::Settings>("memory")?;
     config.feature_part::<name::Settings>("memory")?;
+    config.feature_part::<recall::Settings>("memory")?;
     config.feature_part::<sweep::Settings>("memory")?;
     config.warn_unknown(
         "memory",
@@ -239,6 +245,7 @@ pub(super) fn check_settings(config: &crate::core::config::Config) -> anyhow::Re
             config.ignored_by::<face::Settings>("memory"),
             config.ignored_by::<mood::Settings>("memory"),
             config.ignored_by::<name::Settings>("memory"),
+            config.ignored_by::<recall::Settings>("memory"),
             config.ignored_by::<sweep::Settings>("memory"),
         ],
     );

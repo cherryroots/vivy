@@ -14,10 +14,13 @@ What Vivy does today, where each feature lives in the code, what happened to eac
 | [ai.md](ai.md) | The AI providers (Claude, OpenAI, Gemini), pictures, conversation history, fallback and spend |
 | [features/chat.md](features/chat.md) | Chat: answers, tools, chime-in reactions, server emoji |
 | [features/reminders.md](features/reminders.md) | Reminders: the time grammar, the scheduler, snooze |
+| [features/routines.md](features/routines.md) | Routines: proactive scheduled agent tasks, quiet watchers (`NO_NOTIFY`), `/routines`, read-only tool allowlist and daily budgets |
+| [features/cards.md](features/cards.md) | Interactive Cards: live Discord Components V2 polls, RSVPs, checklists, counters, reveal/paged cards, and team lobbies |
 | [features/wheel.md](features/wheel.md) | The movie wheel: the money rules, seasons, the round picture |
-| [features/memory.md](features/memory.md) | Memory: the notes folder, reflection, mood, faces, banners, nickname, diary |
+| [features/memory.md](features/memory.md) | Memory: the notes folder, hybrid FTS5 + semantic `recall_memory`, reflection, mood, faces, banners, nickname, diary |
 | [features/voice.md](features/voice.md) | Voice messages through ElevenLabs |
 | [features/drawing.md](features/drawing.md) | Drawing pictures with GPT Image 2.6 |
+| [features/media-studio.md](features/media-studio.md) | Media Studio: safe video/GIF/audio/image editing (`edit_media`) and dark-Discord-themed charts (`render_chart`) |
 | [features/snails.md](features/snails.md) | Repost detection: link keys, picture fingerprints, backfill |
 | [features/control-panel.md](features/control-panel.md) | The status picture and the log channel |
 | [features/tinyfish.md](features/tinyfish.md) | Web search and reading pages with TinyFish |
@@ -34,10 +37,13 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 |---|---|---|---|
 | Chat | `chat/` | Answers when someone @-mentions Vivy, with web search, code, files and the bot's own tools; reads along now and then and may react with an emoji; keeps her own blocklist; knows the server's emoji | @-mention, reply to an answer, ❌ and 🔁 reactions, Catch me up, Explain this and Translate this (right-click a message → Apps), `/catchup` |
 | Reminders | `reminders/` | Pings you at a time you name, in plain words, with the pictures you attached, once or on repeat | `@Vivy remind me ...`, `/reminders`, `/timezone`, Cancel and snooze buttons, chat tools |
+| Routines | `routines/` | Proactive scheduled agent tasks where Vivy wakes up on a schedule, checks or researches with web search and read-only tools, and posts updates (or stays silent on `NO_NOTIFY`) | `/routines`, Pause/Resume/Run/Cancel buttons, `schedule_routine`, `list_routines`, `cancel_routine` chat tools |
+| Cards | `cards/` | Live, SQLite-backed Discord Components V2 polls, RSVPs, checklists, counters, reveal/paged cards, and team lobbies | Interactive card buttons, `create_interactive_card` and `close_interactive_card` chat tools |
 | Movie wheel | `wheel/` | A betting game for movie night, drawn as a picture, in seasons | `/wheel status`, `/wheel history`, `/wheel add`, `/wheel movie`, `/wheel bet`, `/wheel reset`, buttons |
-| Memory | `memory/` | A folder of notes per server (and per person in DMs) that Vivy keeps herself; her own notes, mood, face, banner, nickname, and a weekly diary | The `memory` and `set_mood` chat tools, `/memory show`, `/memory forget`, `/memory delete` |
+| Memory | `memory/` | A folder of notes per server (and per person in DMs) that Vivy keeps herself; hybrid FTS5 + Gemini semantic recall; her own notes, mood, face, banner, nickname, and a weekly diary | The `memory`, `recall_memory` and `set_mood` chat tools, `/memory show`, `/memory forget`, `/memory delete` |
 | Voice | `voice/` | Vivy sends Discord voice messages in her own voice | The `send_voice_message` chat tool |
 | Drawing | `drawing/` | Vivy draws pictures, or changes ones people post, with GPT Image 2.6 | The `draw_picture` chat tool |
+| Media Studio | `media_studio/` | Transforms Discord video, audio, and image attachments (GIFs, trims, speed, meme captions, collages) and renders dark-Discord-themed charts | The `edit_media` and `render_chart` chat tools |
 | Snails | `snails/` | Quietly notes every link and picture, so reposts can be found and counted | "Check Snail" (right-click a message → Apps), `/snails top`, `/snails reset`, `/snails backfill` |
 | Control panel | `control_panel/` | A status picture kept up to date in a channel | Watching the channel |
 | TinyFish | `tinyfish/` | Vivy searches the web and reads pages (Reddit too) with TinyFish, with any chat provider | The `tinyfish_search` and `tinyfish_fetch` chat tools |
@@ -52,10 +58,13 @@ Not features, but parts of the core everyone uses: the **log channel** (`src/cor
 |---|---|---|
 | Chat | mentions nobody else claimed (and ones passed on), every message (chime-ins), reactions (❌ 🔁) | Emoji descriptions |
 | Reminders | mentions starting with `remind me`, `reminder`, `remind`; its buttons and menu | Reminders |
+| Routines | its buttons (Pause/Resume, Run, Cancel) | Routines scheduler |
+| Cards | its buttons (poll/RSVP/checklist option toggles, Close) | none |
 | Movie wheel | its buttons, menus and modals | none (it looks names up once at start) |
-| Memory | its buttons (`/memory forget` confirm/cancel) and `BotEvent::WheelRoundResolved`; works through chat tools and its loop | Memory upkeep (hourly) |
+| Memory | its buttons (`/memory forget` confirm/cancel) and `BotEvent::WheelRoundResolved`; works through chat tools and its loop | Memory upkeep (hourly; also backfills `memory_embeddings`) |
 | Voice | none (only its chat tool) | none |
 | Drawing | none (only its chat tool) | none |
+| Media Studio | none (only its chat tools) | none |
 | Snails | every message, edits, deletes | Snail picture retries, plus the backfill and the startup catch-up |
 | Control panel | its button (👑 Owner mode) | the status refresh (every 60 s) and Status graphs (every 15 min) |
 | TinyFish | none (only its chat tools) | none |
@@ -74,8 +83,10 @@ One SQLite file. Each feature owns its tables and migrations; the names start wi
 | claude (in `ai/`) | `claude_uploads`, `claude_keep_warm` |
 | chat | `chat_turns`, `chat_messages`, `chat_emoji`, `ai_blocklist` |
 | reminders | `reminders`, `reminder_images` |
+| routines | `routines_tasks`, `routines_runs` |
+| cards | `cards_cards`, `cards_responses` |
 | wheel | `wheel_seasons`, `wheel_options`, `wheel_rounds`, `wheel_claims`, `wheel_bets`, `wheel_names`, `wheel_round_ids`, `wheel_status_messages` |
-| memory | `memory_files`, `memory_changes`, `memory_reflections`, `memory_diaries`, `memory_pictures`, `memory_mood_checks`, `memory_sweeps` |
+| memory | `memory_files`, `memory_changes`, `memory_reflections`, `memory_diaries`, `memory_pictures`, `memory_mood_checks`, `memory_sweeps`, `memory_fts`, `memory_embeddings` |
 | voice | `voice_messages` |
 | drawing | `drawings` |
 | snails | `snail_messages`, `snail_links`, `snail_pictures`, `snail_crawl`, `snail_backfills`, `snail_caught`, `snail_failures`, `snail_dropped`, `snail_link_cleanup` |
@@ -317,6 +328,7 @@ The port went in stages, one pull request each, all merged into `main`.
 | #202 | | Gemini & chat: add `Part::System` for trusted per-turn context and instructions (`<context>`, voice-reply notes, and chime-in instructions) so Gemini sends them as a single `system_input` step directly before `user_input` (Interactions API `v1beta`, keeping prompt caching intact while giving trusted context system-level authority; Claude and OpenAI keep sending plain text). Move `<vivy_self>` and the server's compact emoji list into the chime system prompt, re-enable Gemini starter interactions for `chime` so both read-only and react chimes share one cached prefix under Gemini 4's 12-hour SSD implicit cache, and include `read_recent_messages`, `search_messages`, and `get_user_info` in `UNPROMPTED_TOOLS` (6 tools total, staying below `DEFER_FROM = 8`). |
 | #203 | | MuJoCo Physics Suite: shared headless MuJoCo runner (`src/util/mujoco.rs`, `scripts/mujoco_render.py` with `MUJOCO_GL=osmesa` on Linux, MJCF XML safety validation, concurrency/timeout/step caps); `physics/` feature with `simulate_physics` chat tool, `/roll` slash command and `roll_physics_dice` chat tool (`scripts/mujoco_dice.py` 3D wooden felt dice tray with d2–d20 meshes and quaternion resting-face readout); and `/games sumo` 3D Ragdoll Sumo arena (`src/features/games/sumo/`, `scripts/mujoco_sumo.py` with Discord avatar textures, sweeper bar & boulder hazards, instant 1v1 duels or 2–8 player lobbies). |
 | | | MuJoCo Arcade (Components V2): add Discord Components V2 helpers (`Draft::v2`, `v2_container`, `v2_text`, `v2_media`, `v2_separator`) in `src/util/discord.rs`, plus two interactive 3D MuJoCo games under `/games`: `/games pachinko` (tall Japanese pachinko parlor board with dense brass nail pegs, cascading chrome balls, contact-driven synthesized arcade audio, spinning pinwheels, and `0x`–`10x JACKPOT` pockets) and `/games jenga` (persistent 12-layer wooden tower with row select menu, L/C/R full-extraction pulls, rotate view, and survival/collapse MP4s). |
+| | | Fundamental upgrades (`routines`, `cards`, `media_studio`, hybrid `memory` recall): add proactive scheduled agent tasks (`routines/`, `routines_tasks`, `routines_runs`, `/routines`, `schedule_routine`/`list_routines`/`cancel_routine`, read-only `ALLOWED_TOOLS` allowlist, `NO_NOTIFY` quiet watchers, atomic daily budget reservation, per-task in-flight lock, auto-pause after 5 failures, shared `util/schedule.rs`); add live SQLite-backed Discord Components V2 interactive cards (`cards/`, `cards_cards`, `cards_responses`, `create_interactive_card`/`close_interactive_card` for polls, capacity-capped RSVPs, claimable checklists, live counters, spoiler/paged reveal cards, and team lobbies, with strict 3,900-char V2 budget and guild/channel/message scoping); add `media_studio/` (`edit_media` and `render_chart` tools backed by `scripts/media_studio.py` with local + Tailscale GPU worker offload); and add hybrid FTS5 + Gemini semantic memory recall (`memory/recall.rs`, `ai/gemini/embed.rs`, `recall_memory`, migration 6 `memory_fts` + `memory_embeddings`, RRF fusion, per-scope indexing lock, and stale-write race guards). |
 
 ## Not built yet
 

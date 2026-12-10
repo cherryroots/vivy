@@ -2,15 +2,15 @@
 //!
 //! This file only wires the feature into the bot. The pieces live next to it:
 //!
-//! - `parse.rs`: the time grammar (pure, no Discord or database)
 //! - `store.rs`: the tables and queries
 //! - `scheduler.rs`: the background task that delivers reminders
 //! - `commands.rs`: `/reminders` and `/timezone`
 //! - `ui.rs`: message texts, buttons and the delete menu
 //! - `tools.rs`: create, list and cancel reminders from chat
+//!
+//! Time parsing lives in `crate::util::schedule` (shared with `routines`).
 
 mod commands;
-mod parse;
 mod scheduler;
 mod store;
 mod tools;
@@ -26,7 +26,6 @@ use tokio::sync::Notify;
 use tracing::{info, warn};
 use twilight_model::guild::PremiumTier;
 
-use self::parse::{Repeat, When};
 use self::store::{Image, NewReminder};
 use self::ui::Action;
 use crate::ai::ToolDef;
@@ -36,6 +35,7 @@ use crate::core::{
 };
 use crate::util::discord::{Draft, Message, UserId, no_pings};
 use crate::util::media::download;
+use crate::util::schedule::{self as parse, Repeat, When};
 
 #[derive(Default)]
 pub struct Reminders {

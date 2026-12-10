@@ -4,12 +4,12 @@ Vivy remembers people and places between conversations. She keeps a folder of sh
 
 ## Using it
 
-- **In chat**, nothing special is needed. The chat model reads and writes the folder with the `memory` tool, and changes her mood with `set_mood` (see [Chat tools](#chat-tools)). People can ask "remember that I ..." or "what do you know about me?".
+- **In chat**, nothing special is needed. The chat model reads and writes the folder with the `memory` tool, searches across notes by meaning and keywords with `recall_memory`, and changes her mood with `set_mood` (see [Chat tools](#chat-tools)). People can ask "remember that I ..." or "what do you know about me?".
 - **`/memory show [path]`** shows memory files. With no path it shows your own folder in a server (everything, in DMs). Any path in the folder can be shown, like `/memories/server/culture.md` or `/memories` for all of it. Long output comes as a file. Answers are only visible to you.
 - **`/memory forget [file]`** deletes one of your own files (autocompleted). With no file it asks first ("This deletes all 4 files I saved about you here. Sure?") with **Forget everything** and **Cancel** buttons (`memory:forget:<user>` / `memory:keep:<user>`, only for the person who asked), then deletes your whole folder (in DMs, everything). The answer says that other people's files and the server's notes may still mention you.
 - **`/memory delete <path>`** (admins, from `admins` in config.toml) deletes any file or folder; its autocomplete also only suggests paths to admins.
 
-Settings live under `[features.memory]`: `diary_channels`, `mood_checks_per_day`, `timezone`, `faces_dir`, `face_zoom`, `face_center`, `banners_dir`, `nickname` and `sweep_chars`, plus the usual gate keys like `guilds`. `config.example.toml` explains each one. Setup is in the README.
+Settings live under `[features.memory]`: `diary_channels`, `mood_checks_per_day`, `timezone`, `faces_dir`, `face_zoom`, `face_center`, `banners_dir`, `nickname`, `sweep_chars`, `semantic_recall` and `embed_model`, plus the usual gate keys like `guilds`. `config.example.toml` explains each one. Setup is in the README.
 
 ## Files
 
@@ -33,6 +33,7 @@ All under `src/features/memory/`.
 | `sweep.rs` | The slice of older notes each reflection rereads, and the line saying where each came from. Pure. |
 | `check.rs` | `check_messages`, the reflection's read-only search of what people wrote, and `ReflectRunner`, its two tools. |
 | `movies.rs` | Listens for `BotEvent::WheelRoundResolved` and logs watched movies into `/memories/server/movies-watched.md`. |
+| `recall.rs` | The `recall_memory` chat tool: markdown chunking, safe FTS5 query sanitization, lazy/background Gemini embedding indexing, and hybrid Reciprocal Rank Fusion (RRF) search. |
 
 ## How it works
 
@@ -192,6 +193,15 @@ She gets her self notes, a `view` of `/memories`, and the text of the files chan
 
 If an entry for `S<season> R<round>` already exists (for example after Undo Winner), it is replaced in place rather than duplicated. If appending would push the file past `folder::MAX_FILE` (8 KB), the oldest `- ...` entries are trimmed from the top first.
 
+### Hybrid semantic & FTS5 recall
+
+`recall.rs` (backed by `src/ai/gemini/embed.rs`). Instead of opening `/memories` files one by one when answering a question about a past topic or person, Vivy can call `recall_memory(query, limit?)`:
+
+- **FTS5 keyword search (`memory_fts`)**: SQLite FTS5 (`porter unicode61`) stays automatically synchronized with `memory_files` on every `store::save` (insert, update, and delete), and migration 6 backfills existing notes. Queries are sanitized to quoted alphanumeric tokens so punctuation, emoji, or FTS operators (`"`, `:`, `*`, `-`, `AND`/`OR`/`NOT`) never cause syntax errors.
+- **Semantic embeddings (`memory_embeddings`)**: When `semantic_recall = true` (default) and `GEMINI_API_KEY` is set, notes are split into ~600-character markdown chunks (preserving parent heading context) and embedded with Gemini (`embed_model`, default `"gemini-embedding-001"`, 768 dimensions) as `RETRIEVAL_DOCUMENT`; queries are embedded as `RETRIEVAL_QUERY` and scored by cosine similarity against all cached vectors in the caller's scope. Unchanged chunks are skipped by content hash (`FNV-1a`), `memory` writes trigger a non-blocking background refresh, `recall_memory` lazily indexes up to 8 stale files per call, and the hourly upkeep loop gently backfills remaining notes (up to 24 files per tick).
+- **Graceful fallback & strict scope isolation**: Without `GEMINI_API_KEY`, when `semantic_recall = false`, or if Gemini's embedding API fails temporarily, `recall_memory` falls back cleanly to FTS5 keyword search only. Every FTS5 and vector query filters strictly by `scope` (`server:<guild>` or `dm:<user>`), so notes never leak across servers or DMs.
+- **Reciprocal Rank Fusion (RRF)**: FTS5 BM25 ranks and semantic cosine ranks are fused with `score = sum(1 / (60 + rank))`, deduplicated by `(path, chunk_idx)`, and formatted concisely (default 6, max 15) with each `/memories/...` path, match source (`semantic+keyword`, `keyword`, or `semantic`), and excerpt.
+
 ### Keeping the change log small
 
 The hourly loop deletes rows in `memory_changes` older than 90 days (`store::prune_changes`), except a server's changes since its last reflection, which the next reflection still lists.
@@ -199,6 +209,7 @@ The hourly loop deletes rows in `memory_changes` older than 90 days (`store::pru
 ## Chat tools
 
 - **`memory`** (`tool.rs`): `command` is one of `view`, `create`, `str_replace`, `insert`, `delete`, `rename`, with `path` (or `paths` for several views), `view_range`, `file_text`, `old_str`, `new_str`, `insert_line`, `insert_text`, `old_path` and `new_path` as each command needs. The long description is the main instruction on what to save, the folder layout, who decides what, and skills. Also offered in chime-ins.
+- **`recall_memory`** (`recall.rs`): `query` (required) and `limit` (optional, default 6, max 15). Hybrid semantic + FTS5 search strictly scoped to the caller's server or DM folder.
 - **`set_mood`** (`set_mood.rs`): `mood` and `status` (required), `face` and `emoji` (optional). Servers only.
 
 ## Feature hooks it uses
@@ -210,10 +221,10 @@ The hourly loop deletes rows in `memory_changes` older than 90 days (`store::pru
 - `on_component`: `/memory forget` confirm/cancel buttons (`memory:forget:<user>` / `memory:keep:<user>`).
 - `on_bot_event`: logs `BotEvent::WheelRoundResolved` into `/memories/server/movies-watched.md` (`movies::record`).
 - `migrations`: `store::MIGRATIONS`.
-- `tools` and `run_tool`: `memory` and `set_mood`; `run_tool` sends `set_mood` to `set_mood::run` and everything else to `tool::run`.
-- `tool_status`: "📝 Remembering…" for `memory` ("📖 Checking my notes…" when it only views a file), "💭 Thinking…" for `set_mood` in chat's status line.
+- `tools` and `run_tool`: `memory`, `recall_memory` and `set_mood`; `run_tool` dispatches `set_mood` to `set_mood::run`, `recall_memory` to `recall::run`, and `memory` to `tool::run`.
+- `tool_status`: "📝 Remembering…" for `memory` ("📖 Checking my notes…" when it only views a file), "🔎 Searching my memories…" for `recall_memory`, and "💭 Thinking…" for `set_mood` in chat's status line.
 - `chat_context`: faces, `<vivy_self>`, `<vivy_mood>`, `<memory_files>` and `<asker_about>`, as described above.
-- `start`: warns about unknown `[features.memory]` keys and starts the hourly loop (`reflect::spawn`). The section is read in parts (`config.feature_part`) by several `Settings` structs (in `banner.rs`, `diary.rs`, `face.rs`, `mood.rs`, `name.rs`), so a key counts as a typo only when none of them reads it (`config.ignored_by`).
+- `start`: warns about unknown `[features.memory]` keys and starts the hourly loop (`reflect::spawn`). The section is read in parts (`config.feature_part`) by several `Settings` structs (in `banner.rs`, `diary.rs`, `face.rs`, `mood.rs`, `name.rs`, `recall.rs`, `sweep.rs`), so a key counts as a typo only when none of them reads it (`config.ignored_by`).
 - `stats`: Files, Folders, Changes today (last 24 hours), and Last reflection.
 - `panels`: the "<bot name>'s mind" box from the newest mood file, with her face.
 
@@ -228,6 +239,8 @@ From `store.rs`, in migration order:
 4. **`memory_pictures`**: guild ID, slot ("avatar", "banner" or "nickname"), the name shown (a face name, a time of day, or the nickname itself), a fingerprint of the picture sent (empty for the nickname), and when it was set. Key is guild and slot.
    **`memory_mood_checks`**: scope and when its mood was last checked (or rewritten by a reflection).
 5. **`memory_sweeps`**: scope and the last path the sweep reread; the next sweep starts after it.
+6. **`memory_fts`**: SQLite FTS5 virtual table (`scope UNINDEXED`, `path UNINDEXED`, `content`, `porter unicode61` tokenizer), backfilled from `memory_files` and kept synchronized by `store::save`.
+   **`memory_embeddings`**: cached chunk embeddings per `(scope, path, chunk_idx)` with `chunk_text`, `content_hash`, `model`, `dims`, little-endian `f32` `vector` BLOB, and `updated_at`, indexed by `scope`.
 
 ## Background loops
 
@@ -245,6 +258,7 @@ Then every hour, in order (an error in one step is logged and the next still run
 3. `banner::update_all`: the banner for this time of day.
 4. `diary::post_due`: diaries that are due.
 5. `prune_changes`: change log rows older than 90 days.
+6. `recall::backfill_upkeep`: backfills missing/stale `memory_embeddings` chunks when `semantic_recall` is enabled and `GEMINI_API_KEY` is present (capped per tick).
 
 Reflections, mood checks and diaries wait for half-price answers (`batch` in their job settings: Claude's Message Batches API, the flex tier on OpenAI and Gemini; see [Half price for jobs that can wait](../ai.md#half-price-for-jobs-that-can-wait)). Each request then takes minutes instead of seconds, and a reflection is one request per round, so with Claude one can take an hour or more, and the steps after it in this loop run that much later. `batch = false` in `[ai.<provider>.jobs.<job>]` turns it off.
 

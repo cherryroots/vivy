@@ -1,0 +1,1615 @@
+//! Pure Discord Components V2 card renderers and custom ID helpers.
+//!
+//! Nothing here touches SQLite or Discord HTTP, so every layout and Discord limit
+//! invariant can be checked directly in unit tests.
+
+use std::collections::HashSet;
+
+use twilight_model::channel::message::component::{ButtonStyle, Component};
+
+use super::store::{Card, CardKind, CardResponse, CardView};
+use crate::util::discord::{
+    Draft, button, buttons, emoji, no_pings, v2_container, v2_separator, v2_text,
+};
+
+/// Blurple accent for an open poll card.
+pub const ACCENT_POLL: u32 = 0x5865F2;
+/// Emerald accent for an open RSVP card.
+pub const ACCENT_RSVP: u32 = 0x3BA55C;
+/// Amber accent for an open checklist card.
+pub const ACCENT_CHECKLIST: u32 = 0xFAA61A;
+/// Coral/orange accent for an open counter / scoreboard card.
+pub const ACCENT_COUNTER: u32 = 0xF97316;
+/// Royal purple accent for an open reveal / paged card.
+pub const ACCENT_REVEAL: u32 = 0x9B59B6;
+/// Cyan/teal accent for an open teams / lobby card.
+pub const ACCENT_TEAMS: u32 = 0x00B8D9;
+/// Muted slate-gray accent once a card is closed.
+pub const ACCENT_CLOSED: u32 = 0x6E7681;
+
+const BAR_WIDTH: usize = 10;
+const MAX_BUTTON_LABEL_CHARS: usize = 40;
+const MAX_NAMES_SHOWN: usize = 12;
+/// Combined character budget across all Components V2 `TextDisplay` blocks in one card
+/// (leaves 100 chars of headroom below Discord's hard 4,000-character limit).
+pub const MAX_V2_TEXT_CHARS: usize = 3900;
+
+/// Parsed button action routed from `Cards::on_component`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Option { card_id: i64, idx: usize },
+    Increment { card_id: i64, idx: usize },
+    Decrement { card_id: i64, idx: usize },
+    Reset { card_id: i64 },
+    PrevPage { card_id: i64 },
+    NextPage { card_id: i64 },
+    ToggleReveal { card_id: i64 },
+    Close { card_id: i64 },
+}
+
+/// Full `custom_id` for an option/RSVP/checklist/team button: `cards:opt:<card_id>:<idx>`.
+pub fn option_button_id(card_id: i64, idx: usize) -> String {
+    format!("cards:opt:{card_id}:{idx}")
+}
+
+/// Full `custom_id` for incrementing a counter: `cards:inc:<card_id>:<idx>`.
+pub fn inc_button_id(card_id: i64, idx: usize) -> String {
+    format!("cards:inc:{card_id}:{idx}")
+}
+
+/// Full `custom_id` for decrementing a counter: `cards:dec:<card_id>:<idx>`.
+pub fn dec_button_id(card_id: i64, idx: usize) -> String {
+    format!("cards:dec:{card_id}:{idx}")
+}
+
+/// Full `custom_id` for resetting a counter card: `cards:reset:<card_id>`.
+pub fn reset_button_id(card_id: i64) -> String {
+    format!("cards:reset:{card_id}")
+}
+
+/// Full `custom_id` for previous page on a reveal card: `cards:prev:<card_id>`.
+pub fn prev_button_id(card_id: i64) -> String {
+    format!("cards:prev:{card_id}")
+}
+
+/// Full `custom_id` for next page on a reveal card: `cards:next:<card_id>`.
+pub fn next_button_id(card_id: i64) -> String {
+    format!("cards:next:{card_id}")
+}
+
+/// Full `custom_id` for toggling a single-item reveal card: `cards:rev:<card_id>`.
+pub fn reveal_button_id(card_id: i64) -> String {
+    format!("cards:rev:{card_id}")
+}
+
+/// Full `custom_id` for the close button: `cards:close:<card_id>`.
+pub fn close_button_id(card_id: i64) -> String {
+    format!("cards:close:{card_id}")
+}
+
+/// Parses the suffix after `cards:` into an [`Action`].
+pub fn parse_action(action: &str) -> Option<Action> {
+    if let Some(rest) = action.strip_prefix("opt:") {
+        let (card_id, idx) = parse_card_idx(rest)?;
+        return Some(Action::Option { card_id, idx });
+    }
+    if let Some(rest) = action.strip_prefix("inc:") {
+        let (card_id, idx) = parse_card_idx(rest)?;
+        return Some(Action::Increment { card_id, idx });
+    }
+    if let Some(rest) = action.strip_prefix("dec:") {
+        let (card_id, idx) = parse_card_idx(rest)?;
+        return Some(Action::Decrement { card_id, idx });
+    }
+    if let Some(card_str) = action.strip_prefix("reset:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::Reset { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("prev:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::PrevPage { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("next:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::NextPage { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("rev:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::ToggleReveal { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("close:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::Close { card_id });
+    }
+    None
+}
+
+fn parse_card_idx(rest: &str) -> Option<(i64, usize)> {
+    let (card_str, idx_str) = rest.split_once(':')?;
+    let card_id = parse_positive_card_id(card_str)?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((card_id, idx))
+}
+
+fn parse_positive_card_id(raw: &str) -> Option<i64> {
+    let id = raw.parse::<i64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Renders an interactive card as a Discord Components V2 [`Draft`].
+///
+/// Never sets top-level `content` or `embeds` (Discord rejects V2 messages that carry either).
+pub fn render_card(view: &CardView) -> Draft {
+    let card = &view.card;
+    let accent = if card.closed {
+        ACCENT_CLOSED
+    } else {
+        match card.kind {
+            CardKind::Poll => ACCENT_POLL,
+            CardKind::Rsvp => ACCENT_RSVP,
+            CardKind::Checklist => ACCENT_CHECKLIST,
+            CardKind::Counter => ACCENT_COUNTER,
+            CardKind::Reveal => ACCENT_REVEAL,
+            CardKind::Teams => ACCENT_TEAMS,
+        }
+    };
+
+    let children = match card.kind {
+        CardKind::Poll => build_poll_children(card, &view.responses),
+        CardKind::Rsvp => build_rsvp_children(card, &view.responses),
+        CardKind::Checklist => build_checklist_children(card, &view.responses),
+        CardKind::Counter => build_counter_children(card),
+        CardKind::Reveal => build_reveal_children(card),
+        CardKind::Teams => build_teams_children(card, &view.responses),
+    };
+
+    Draft::new()
+        .v2()
+        .components(vec![v2_container(Some(accent), children)])
+        .allowed_mentions(no_pings())
+}
+
+fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component> {
+    let mut header = format!("## 📊 {}", sanitize_inline(&card.title));
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let mut tags = vec![if card.multi_select {
+        "Multi-select"
+    } else {
+        "Single-choice"
+    }];
+    if card.anonymous {
+        tags.push("Anonymous");
+    }
+    if card.closed {
+        tags.push("🔒 Closed");
+    }
+    header.push_str(&format!("\n*{}*", tags.join(" · ")));
+
+    let total_votes = responses.len();
+    let unique_voters: HashSet<u64> = responses.iter().map(|r| r.user_id).collect();
+
+    let option_rows: Vec<(String, Vec<&str>)> = card
+        .options
+        .iter()
+        .enumerate()
+        .map(|(idx, option)| {
+            let voters: Vec<&str> = responses
+                .iter()
+                .filter(|r| r.option_idx == idx)
+                .map(|r| r.user_name.as_str())
+                .collect();
+            let (bar, pct) = progress_bar(voters.len(), total_votes, BAR_WIDTH);
+            let line = format!(
+                "{}. **{}** — `{bar}` {pct}% ({})",
+                idx + 1,
+                sanitize_inline(option),
+                voters.len()
+            );
+            (line, voters)
+        })
+        .collect();
+
+    let vote_word = plural(total_votes, "vote", "votes");
+    let voter_word = plural(unique_voters.len(), "voter", "voters");
+    let footer = if card.closed {
+        format!(
+            "🔒 **Closed** · *Card #{} · Final tally: {total_votes} {vote_word} from {} {voter_word}*",
+            card.id,
+            unique_voters.len()
+        )
+    } else {
+        format!(
+            "*Card #{} · {total_votes} {vote_word} · {} {voter_word}*",
+            card.id,
+            unique_voters.len()
+        )
+    };
+
+    let header_chars = header.chars().count();
+    let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header_chars);
+    let mut body = build_poll_body(&option_rows, &footer, card.anonymous, body_budget);
+    clamp_v2_texts(&mut header, &mut body);
+
+    let mut children = vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+    ];
+
+    // Up to 8 options wrapped cleanly across ActionRows of up to 4 buttons each.
+    let style = if card.closed {
+        ButtonStyle::Secondary
+    } else {
+        ButtonStyle::Primary
+    };
+    for chunk in balanced_chunks(card.options.len(), 4) {
+        let row_buttons = chunk.into_iter().map(|idx| {
+            let raw_label = format!("{}. {}", idx + 1, sanitize_inline(&card.options[idx]));
+            button(
+                option_button_id(card.id, idx),
+                truncate_label(&raw_label, MAX_BUTTON_LABEL_CHARS),
+                style,
+            )
+            .disabled(card.closed)
+        });
+        children.push(buttons(row_buttons));
+    }
+
+    children.push(close_row(card));
+    children
+}
+
+fn build_rsvp_children(card: &Card, responses: &[CardResponse]) -> Vec<Component> {
+    let going: Vec<&str> = responses
+        .iter()
+        .filter(|r| r.option_idx == 0)
+        .map(|r| r.user_name.as_str())
+        .collect();
+    let maybe: Vec<&str> = responses
+        .iter()
+        .filter(|r| r.option_idx == 1)
+        .map(|r| r.user_name.as_str())
+        .collect();
+    let cant: Vec<&str> = responses
+        .iter()
+        .filter(|r| r.option_idx == 2)
+        .map(|r| r.user_name.as_str())
+        .collect();
+
+    let mut header = format!("## 📅 {}", sanitize_inline(&card.title));
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let mut meta = Vec::new();
+    if let Some(cap) = card.max_per_option {
+        if going.len() >= cap as usize {
+            meta.push(format!(
+                "Capacity: **{}/{cap}** Going *(Full)*",
+                going.len()
+            ));
+        } else {
+            meta.push(format!("Capacity: **{}/{cap}** Going", going.len()));
+        }
+    }
+    if card.closed {
+        meta.push("🔒 **Closed**".to_string());
+    }
+    if !meta.is_empty() {
+        header.push('\n');
+        header.push_str(&meta.join(" · "));
+    }
+
+    let going_heading = match card.max_per_option {
+        Some(cap) => format!("✅ **Going** ({}/{cap})", going.len()),
+        None => format!("✅ **Going** ({})", going.len()),
+    };
+    let total = responses.len();
+    let footer = if card.closed {
+        format!(
+            "🔒 **Closed** · *Card #{} · Final: {} going, {} maybe, {} can't make it*",
+            card.id,
+            going.len(),
+            maybe.len(),
+            cant.len()
+        )
+    } else {
+        format!(
+            "*Card #{} · {total} {}*",
+            card.id,
+            plural(total, "response", "responses")
+        )
+    };
+
+    let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
+    let mut body = build_rsvp_body(&going_heading, &going, &maybe, &cant, &footer, body_budget);
+    clamp_v2_texts(&mut header, &mut body);
+
+    let rsvp_row = buttons([
+        button(
+            option_button_id(card.id, 0),
+            "Going",
+            if card.closed {
+                ButtonStyle::Secondary
+            } else {
+                ButtonStyle::Success
+            },
+        )
+        .emoji(emoji("✅"))
+        .disabled(card.closed),
+        button(
+            option_button_id(card.id, 1),
+            "Maybe",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("❔"))
+        .disabled(card.closed),
+        button(
+            option_button_id(card.id, 2),
+            "Can't make it",
+            if card.closed {
+                ButtonStyle::Secondary
+            } else {
+                ButtonStyle::Danger
+            },
+        )
+        .emoji(emoji("❌"))
+        .disabled(card.closed),
+    ]);
+
+    vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+        rsvp_row,
+        close_row(card),
+    ]
+}
+
+fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Component> {
+    let claimed_count = (0..card.options.len())
+        .filter(|&idx| responses.iter().any(|r| r.option_idx == idx))
+        .count();
+
+    let mut header = format!("## 📋 {}", sanitize_inline(&card.title));
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let progress = if card.closed {
+        format!(
+            "*{claimed_count}/{} claimed · 🔒 Closed*",
+            card.options.len()
+        )
+    } else {
+        format!("*{claimed_count}/{} claimed*", card.options.len())
+    };
+    header.push('\n');
+    header.push_str(&progress);
+
+    let mut lines = Vec::with_capacity(card.options.len() + 2);
+    for (idx, item) in card.options.iter().enumerate() {
+        let claimant = responses.iter().find(|r| r.option_idx == idx);
+        let item_clean = sanitize_inline(item);
+        match claimant {
+            Some(resp) => {
+                lines.push(format!(
+                    "{}. ✅ **{item_clean}** — {}",
+                    idx + 1,
+                    sanitize_inline(&resp.user_name)
+                ));
+            }
+            None => {
+                lines.push(format!("{}. ⬜ **{item_clean}** — *unclaimed*", idx + 1));
+            }
+        }
+    }
+
+    let footer = if card.closed {
+        format!(
+            "🔒 **Closed** · *Card #{} · Final: {claimed_count}/{} claimed*",
+            card.id,
+            card.options.len()
+        )
+    } else {
+        format!("*Card #{} · Click an item to claim or unclaim it*", card.id)
+    };
+    lines.push(String::new());
+    lines.push(footer);
+
+    let mut body = lines.join("\n");
+    clamp_v2_texts(&mut header, &mut body);
+
+    let mut children = vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+    ];
+
+    // Up to 10 checklist items across up to 2 ActionRows (<= 5 buttons per row).
+    for chunk in balanced_chunks(card.options.len(), 5) {
+        let row_buttons = chunk.into_iter().map(|idx| {
+            let claimed = responses.iter().any(|r| r.option_idx == idx);
+            let raw_label = format!("{}. {}", idx + 1, sanitize_inline(&card.options[idx]));
+            let style = if card.closed || !claimed {
+                ButtonStyle::Secondary
+            } else {
+                ButtonStyle::Success
+            };
+            button(
+                option_button_id(card.id, idx),
+                truncate_label(&raw_label, MAX_BUTTON_LABEL_CHARS),
+                style,
+            )
+            .emoji(emoji(if claimed { "✅" } else { "⬜" }))
+            .disabled(card.closed)
+        });
+        children.push(buttons(row_buttons));
+    }
+
+    children.push(close_row(card));
+    children
+}
+
+fn build_counter_children(card: &Card) -> Vec<Component> {
+    let mut header = format!("## 🔢 {}", sanitize_inline(&card.title));
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let mut tags = vec!["Live Counter"];
+    if card.closed {
+        tags.push("🔒 Closed");
+    }
+    header.push_str(&format!("\n*{}*", tags.join(" · ")));
+
+    let counts: Vec<i64> = (0..card.options.len())
+        .map(|i| card.state.counts.get(i).copied().unwrap_or(0))
+        .collect();
+    let max_pos = counts.iter().copied().filter(|&v| v > 0).max().unwrap_or(0) as usize;
+    let show_bars = card.options.len() >= 2 && max_pos > 0;
+
+    let mut lines = Vec::with_capacity(card.options.len() + 3);
+    for (idx, label) in card.options.iter().enumerate() {
+        let count = counts[idx];
+        let clean = sanitize_inline(label);
+        if show_bars {
+            let filled_val = count.max(0) as usize;
+            let (bar, _) = progress_bar(filled_val, max_pos, BAR_WIDTH);
+            lines.push(format!("{}. **{clean}** — `{bar}` **{count}**", idx + 1));
+        } else {
+            lines.push(format!("{}. **{clean}** — **{count}**", idx + 1));
+        }
+    }
+
+    let actor_note = card
+        .state
+        .last_actor
+        .as_deref()
+        .map(|a| format!(" · Last updated by {}", sanitize_inline(a)))
+        .unwrap_or_default();
+    let footer = if card.closed {
+        format!("🔒 **Closed** · *Card #{}{actor_note}*", card.id)
+    } else {
+        format!("*Card #{}{actor_note} · Click + / − to adjust*", card.id)
+    };
+    lines.push(String::new());
+    lines.push(footer);
+
+    let mut body = lines.join("\n");
+    clamp_v2_texts(&mut header, &mut body);
+
+    let mut children = vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+    ];
+
+    // Pack pairs of (- / +) buttons for up to 6 counters (2 counters = 4 buttons per row -> max 3 rows).
+    let single = card.options.len() == 1;
+    for chunk in balanced_chunks(card.options.len(), 2) {
+        let mut row_btns = Vec::with_capacity(chunk.len() * 2);
+        for idx in chunk {
+            let short = sanitize_inline(&card.options[idx]);
+            let dec_label = if single {
+                "-1".to_string()
+            } else {
+                truncate_label(&format!("− {short}"), 28)
+            };
+            let inc_label = if single {
+                "+1".to_string()
+            } else {
+                truncate_label(&format!("+ {short}"), 28)
+            };
+            row_btns.push(
+                button(
+                    dec_button_id(card.id, idx),
+                    dec_label,
+                    ButtonStyle::Secondary,
+                )
+                .disabled(card.closed),
+            );
+            row_btns.push(
+                button(
+                    inc_button_id(card.id, idx),
+                    inc_label,
+                    if card.closed {
+                        ButtonStyle::Secondary
+                    } else {
+                        ButtonStyle::Primary
+                    },
+                )
+                .disabled(card.closed),
+            );
+        }
+        children.push(buttons(row_btns));
+    }
+
+    // Footer row: Reset (creator/admin) + Close
+    let close_label = if card.closed { "Closed" } else { "Close" };
+    children.push(buttons([
+        button(reset_button_id(card.id), "Reset", ButtonStyle::Secondary)
+            .emoji(emoji("🔄"))
+            .disabled(card.closed),
+        button(
+            close_button_id(card.id),
+            close_label,
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🔒"))
+        .disabled(card.closed),
+    ]));
+    children
+}
+
+fn build_reveal_children(card: &Card) -> Vec<Component> {
+    let is_single_spoiler = card.options.len() <= 1;
+    let total_pages = card.options.len().max(1);
+    let page = card.state.page.min(total_pages - 1);
+
+    let mut header = format!(
+        "## {} {}",
+        if is_single_spoiler { "👁️" } else { "📖" },
+        sanitize_inline(&card.title)
+    );
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let subtitle = if is_single_spoiler {
+        let state_tag = if card.state.revealed {
+            "Revealed"
+        } else {
+            "Hidden spoiler"
+        };
+        if card.closed {
+            format!("*{state_tag} · 🔒 Closed*")
+        } else {
+            format!("*{state_tag}*")
+        }
+    } else if card.closed {
+        format!("*Page {} of {total_pages} · 🔒 Closed*", page + 1)
+    } else {
+        format!("*Page {} of {total_pages}*", page + 1)
+    };
+    header.push('\n');
+    header.push_str(&subtitle);
+
+    let content_text = if is_single_spoiler {
+        if card.state.revealed {
+            card.options
+                .first()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "*Nothing to reveal*".to_string())
+        } else {
+            "*Click **Reveal** below to show the hidden content.*".to_string()
+        }
+    } else {
+        card.options
+            .get(page)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let footer = if card.closed {
+        format!("🔒 **Closed** · *Card #{}*", card.id)
+    } else if is_single_spoiler {
+        format!("*Card #{} · Click Reveal / Hide to toggle*", card.id)
+    } else {
+        format!(
+            "*Card #{} · Use Prev / Next to browse ({}/{total_pages})*",
+            card.id,
+            page + 1
+        )
+    };
+    let mut body = format!("{content_text}\n\n{footer}");
+    clamp_v2_texts(&mut header, &mut body);
+
+    let close_label = if card.closed { "Closed" } else { "Close" };
+    let controls = if is_single_spoiler {
+        let (rev_label, rev_emoji, rev_style) = if card.state.revealed {
+            ("Hide", "🙈", ButtonStyle::Secondary)
+        } else {
+            (
+                "Reveal",
+                "👁️",
+                if card.closed {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Primary
+                },
+            )
+        };
+        buttons([
+            button(reveal_button_id(card.id), rev_label, rev_style)
+                .emoji(emoji(rev_emoji))
+                .disabled(card.closed),
+            button(
+                close_button_id(card.id),
+                close_label,
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🔒"))
+            .disabled(card.closed),
+        ])
+    } else {
+        buttons([
+            button(prev_button_id(card.id), "Prev", ButtonStyle::Secondary)
+                .emoji(emoji("◀️"))
+                .disabled(card.closed),
+            button(
+                next_button_id(card.id),
+                "Next",
+                if card.closed {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Primary
+                },
+            )
+            .emoji(emoji("▶️"))
+            .disabled(card.closed),
+            button(
+                close_button_id(card.id),
+                close_label,
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🔒"))
+            .disabled(card.closed),
+        ])
+    };
+
+    vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+        controls,
+    ]
+}
+
+fn build_teams_children(card: &Card, responses: &[CardResponse]) -> Vec<Component> {
+    let mut header = format!("## 🛡️ {}", sanitize_inline(&card.title));
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let mut tags = vec![if card.multi_select {
+        "Multi-role signup"
+    } else {
+        "Pick a team"
+    }];
+    let cap_tag = card
+        .max_per_option
+        .map(|cap| format!("Max {cap} per group"));
+    if let Some(ref c) = cap_tag {
+        tags.push(c.as_str());
+    }
+    if card.closed {
+        tags.push("🔒 Closed");
+    }
+    header.push_str(&format!("\n*{}*", tags.join(" · ")));
+
+    let unique_members: HashSet<u64> = responses.iter().map(|r| r.user_id).collect();
+    let option_rows: Vec<(String, Vec<&str>)> = card
+        .options
+        .iter()
+        .enumerate()
+        .map(|(idx, team)| {
+            let members: Vec<&str> = responses
+                .iter()
+                .filter(|r| r.option_idx == idx)
+                .map(|r| r.user_name.as_str())
+                .collect();
+            let count_tag = match card.max_per_option {
+                Some(cap) => format!("**({}/{cap})**", members.len()),
+                None => format!("**({})**", members.len()),
+            };
+            let line = format!("{}. **{}** {count_tag}", idx + 1, sanitize_inline(team));
+            (line, members)
+        })
+        .collect();
+
+    let footer = if card.closed {
+        format!(
+            "🔒 **Closed** · *Card #{} · Final: {} {} signed up*",
+            card.id,
+            unique_members.len(),
+            plural(unique_members.len(), "member", "members")
+        )
+    } else {
+        format!(
+            "*Card #{} · {} {} signed up · Click a group to join or leave*",
+            card.id,
+            unique_members.len(),
+            plural(unique_members.len(), "member", "members")
+        )
+    };
+
+    let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
+    let mut body = build_poll_body(&option_rows, &footer, false, body_budget);
+    clamp_v2_texts(&mut header, &mut body);
+
+    let mut children = vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+    ];
+
+    for chunk in balanced_chunks(card.options.len(), 4) {
+        let row_buttons = chunk.into_iter().map(|idx| {
+            let count = responses.iter().filter(|r| r.option_idx == idx).count();
+            let full = card.max_per_option.is_some_and(|cap| count >= cap as usize);
+            let raw_label = format!("{}. {}", idx + 1, sanitize_inline(&card.options[idx]));
+            button(
+                option_button_id(card.id, idx),
+                truncate_label(&raw_label, MAX_BUTTON_LABEL_CHARS),
+                if card.closed || full {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Primary
+                },
+            )
+            .disabled(card.closed)
+        });
+        children.push(buttons(row_buttons));
+    }
+
+    children.push(close_row(card));
+    children
+}
+
+fn close_row(card: &Card) -> Component {
+    let label = if card.closed { "Closed" } else { "Close" };
+    buttons([
+        button(close_button_id(card.id), label, ButtonStyle::Secondary)
+            .emoji(emoji("🔒"))
+            .disabled(card.closed),
+    ])
+}
+
+/// Builds a Unicode progress bar (`█` / `░`) and rounded integer percentage.
+pub fn progress_bar(count: usize, total: usize, width: usize) -> (String, u8) {
+    if total == 0 || width == 0 {
+        return ("░".repeat(width), 0);
+    }
+    let pct = ((count * 100 + total / 2) / total).min(100) as u8;
+    let filled = ((count * width + total / 2) / total).min(width);
+    let mut bar = String::with_capacity(width * 3);
+    for _ in 0..filled {
+        bar.push('█');
+    }
+    for _ in filled..width {
+        bar.push('░');
+    }
+    (bar, pct)
+}
+
+/// Splits `0..total` into balanced rows, each of length `<= max_per_row`.
+fn balanced_chunks(total: usize, max_per_row: usize) -> Vec<Vec<usize>> {
+    if total == 0 || max_per_row == 0 {
+        return Vec::new();
+    }
+    let rows = total.div_ceil(max_per_row);
+    let base = total / rows;
+    let extra = total % rows;
+    let mut out = Vec::with_capacity(rows);
+    let mut cursor = 0;
+    for r in 0..rows {
+        let len = base + usize::from(r < extra);
+        out.push((cursor..cursor + len).collect());
+        cursor += len;
+    }
+    out
+}
+
+/// Truncates a button label safely on a Unicode char boundary, always within Discord's
+/// 80-character limit.
+pub fn truncate_label(text: &str, max_chars: usize) -> String {
+    let cap = max_chars.clamp(1, 80);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "•".to_string();
+    }
+    let count = trimmed.chars().count();
+    if count <= cap {
+        return trimmed.to_string();
+    }
+    if cap == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = trimmed.chars().take(cap - 1).collect();
+    out.push('…');
+    out
+}
+
+fn sanitize_inline(text: &str) -> String {
+    text.replace(['\n', '\r'], " ").trim().to_string()
+}
+
+fn format_names(names: &[&str], limit: usize) -> String {
+    if limit == 0 {
+        return format!("(+{} more)", names.len());
+    }
+    let shown: Vec<String> = names
+        .iter()
+        .take(limit)
+        .map(|n| sanitize_inline(n))
+        .collect();
+    if names.len() > limit {
+        format!("{} (+{} more)", shown.join(", "), names.len() - limit)
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// Formats up to `max_names` names from `names` within `max_chars`, falling back to
+/// `(+N more)` if even the first name does not fit, or `None` if nothing fits.
+fn format_names_fitted(names: &[&str], max_names: usize, max_chars: usize) -> Option<String> {
+    if names.is_empty() || max_chars == 0 {
+        return None;
+    }
+    let mut shown = String::new();
+    let mut count = 0usize;
+    for name in names.iter().take(max_names) {
+        let clean = sanitize_inline(name);
+        let sep = if count == 0 { "" } else { ", " };
+        let remaining = names.len().saturating_sub(count + 1);
+        let suffix_len = if remaining > 0 {
+            format!(" (+{remaining} more)").chars().count()
+        } else {
+            0
+        };
+        let next_len = shown.chars().count() + sep.len() + clean.chars().count() + suffix_len;
+        if next_len > max_chars {
+            break;
+        }
+        shown.push_str(sep);
+        shown.push_str(&clean);
+        count += 1;
+    }
+    if count > 0 {
+        let remaining = names.len().saturating_sub(count);
+        if remaining > 0 {
+            Some(format!("{shown} (+{remaining} more)"))
+        } else {
+            Some(shown)
+        }
+    } else {
+        let summary = format!("(+{} more)", names.len());
+        (summary.chars().count() <= max_chars).then_some(summary)
+    }
+}
+
+/// Builds the poll body within `body_budget` characters, dynamically lowering the number of
+/// displayed voter names per option before falling back to per-option char fitting or counts-only.
+fn build_poll_body(
+    option_rows: &[(String, Vec<&str>)],
+    footer: &str,
+    anonymous: bool,
+    body_budget: usize,
+) -> String {
+    let render_with_limit = |limit: usize| -> String {
+        let mut lines = Vec::with_capacity(option_rows.len() * 2 + 2);
+        for (line, voters) in option_rows {
+            lines.push(line.clone());
+            if !anonymous && !voters.is_empty() && limit > 0 {
+                lines.push(format!("   ↳ {}", format_names(voters, limit)));
+            }
+        }
+        lines.push(String::new());
+        lines.push(footer.to_string());
+        lines.join("\n")
+    };
+
+    if anonymous {
+        return render_with_limit(0);
+    }
+
+    // Pass 1: try decreasing displayed names per option evenly so all options stay balanced.
+    for limit in (1..=MAX_NAMES_SHOWN).rev() {
+        let candidate = render_with_limit(limit);
+        if candidate.chars().count() <= body_budget {
+            return candidate;
+        }
+    }
+
+    // Pass 2: fit voter lines into the exact remaining character budget (or omit them cleanly
+    // when space is exhausted; counts remain visible on every option line).
+    let counts_only = render_with_limit(0);
+    let base_chars = counts_only.chars().count();
+    let non_empty = option_rows.iter().filter(|(_, v)| !v.is_empty()).count();
+    if non_empty == 0 || base_chars >= body_budget {
+        return counts_only;
+    }
+    let prefix_cost = "\n   ↳ ".chars().count();
+    let per_opt_budget = (body_budget - base_chars) / non_empty;
+    if per_opt_budget <= prefix_cost {
+        return counts_only;
+    }
+    let name_cap = per_opt_budget - prefix_cost;
+
+    let mut lines = Vec::with_capacity(option_rows.len() * 2 + 2);
+    for (line, voters) in option_rows {
+        lines.push(line.clone());
+        if let Some(fitted) = format_names_fitted(voters, MAX_NAMES_SHOWN, name_cap) {
+            lines.push(format!("   ↳ {fitted}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push(footer.to_string());
+    let candidate = lines.join("\n");
+    if candidate.chars().count() <= body_budget {
+        candidate
+    } else {
+        counts_only
+    }
+}
+
+/// Builds the RSVP body within `body_budget` characters, shrinking group name lists if needed.
+fn build_rsvp_body(
+    going_heading: &str,
+    going: &[&str],
+    maybe: &[&str],
+    cant: &[&str],
+    footer: &str,
+    body_budget: usize,
+) -> String {
+    let render = |limit: usize| -> String {
+        format!(
+            "{going_heading}\n{}\n\n\
+             ❔ **Maybe** ({})\n{}\n\n\
+             ❌ **Can't make it** ({})\n{}\n\n\
+             {footer}",
+            format_group_names(going, limit),
+            maybe.len(),
+            format_group_names(maybe, limit),
+            cant.len(),
+            format_group_names(cant, limit),
+        )
+    };
+    for limit in (0..=MAX_NAMES_SHOWN).rev() {
+        let candidate = render(limit);
+        if candidate.chars().count() <= body_budget {
+            return candidate;
+        }
+    }
+    render(0)
+}
+
+/// Final safety net guaranteeing `header + body <= MAX_V2_TEXT_CHARS` across all card types.
+fn clamp_v2_texts(header: &mut String, body: &mut String) {
+    let h_len = header.chars().count();
+    let b_len = body.chars().count();
+    if h_len + b_len <= MAX_V2_TEXT_CHARS {
+        return;
+    }
+    let max_header = MAX_V2_TEXT_CHARS / 2;
+    if h_len > max_header {
+        *header = truncate_chars(header, max_header);
+    }
+    let remaining = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
+    if body.chars().count() > remaining {
+        *body = truncate_chars(body, remaining);
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_group_names(names: &[&str], limit: usize) -> String {
+    if names.is_empty() {
+        "*None yet*".to_string()
+    } else {
+        format_names(names, limit)
+    }
+}
+
+fn plural<'a>(n: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if n == 1 { singular } else { plural }
+}
+
+#[cfg(test)]
+mod tests {
+    use twilight_model::channel::message::MessageFlags;
+
+    use super::*;
+    use crate::features::cards::store::{CardState, RSVP_OPTIONS};
+
+    /// Verifies Discord's Components V2 message invariants:
+    /// - No top-level `content` or `embeds`
+    /// - `IS_COMPONENTS_V2` flag is set
+    /// - Every `ActionRow` has 1..=5 components
+    /// - Every `Button` label is 1..=80 chars and `custom_id` is 1..=100 chars
+    /// - Total components in the message <= 40
+    /// - Total text display chars <= 4000
+    fn assert_v2_invariants(draft: &Draft) -> (usize, Vec<String>, Option<u32>, Vec<bool>) {
+        assert!(
+            draft.content.is_none(),
+            "Components V2 messages must not set top-level content"
+        );
+        assert!(
+            draft.embeds.is_none(),
+            "Components V2 messages must not set top-level embeds"
+        );
+        let flags = draft.flags.expect("flags must be set");
+        assert!(
+            flags.contains(MessageFlags::IS_COMPONENTS_V2),
+            "IS_COMPONENTS_V2 flag must be set"
+        );
+
+        let top = draft.components.as_ref().expect("components must be set");
+        assert!(!top.is_empty());
+
+        let mut total_components = 0usize;
+        let mut texts = Vec::new();
+        let mut accent = None;
+        let mut button_disabled_flags = Vec::new();
+
+        fn walk(
+            components: &[Component],
+            total: &mut usize,
+            texts: &mut Vec<String>,
+            accent: &mut Option<u32>,
+            disabled_flags: &mut Vec<bool>,
+        ) {
+            for comp in components {
+                *total += 1;
+                match comp {
+                    Component::Container(c) => {
+                        *accent = c.accent_color.flatten();
+                        walk(&c.components, total, texts, accent, disabled_flags);
+                    }
+                    Component::TextDisplay(t) => {
+                        assert!(!t.content.is_empty());
+                        texts.push(t.content.clone());
+                    }
+                    Component::ActionRow(row) => {
+                        assert!(
+                            (1..=5).contains(&row.components.len()),
+                            "ActionRow has {} components (must be 1..=5)",
+                            row.components.len()
+                        );
+                        walk(&row.components, total, texts, accent, disabled_flags);
+                    }
+                    Component::Button(b) => {
+                        let label = b.label.as_deref().expect("button must have a label");
+                        let len = label.chars().count();
+                        assert!(
+                            (1..=80).contains(&len),
+                            "button label {label:?} length {len} outside 1..=80"
+                        );
+                        let cid = b.custom_id.as_deref().expect("button must have custom_id");
+                        assert!(
+                            (1..=100).contains(&cid.len()),
+                            "custom_id {cid:?} length outside 1..=100"
+                        );
+                        disabled_flags.push(b.disabled);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        walk(
+            top,
+            &mut total_components,
+            &mut texts,
+            &mut accent,
+            &mut button_disabled_flags,
+        );
+        assert!(
+            total_components <= 40,
+            "V2 component count {total_components} exceeds Discord's limit of 40"
+        );
+        let total_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+        assert!(
+            total_chars <= 4000,
+            "V2 text display total chars {total_chars} exceeds Discord's 4000 char limit"
+        );
+        (total_components, texts, accent, button_disabled_flags)
+    }
+
+    fn sample_poll(options: Vec<String>, anonymous: bool, closed: bool) -> CardView {
+        CardView {
+            card: Card {
+                id: 7,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Poll,
+                title: "Dinner tonight?".into(),
+                description: Some("Vote before 7pm".into()),
+                options,
+                multi_select: false,
+                anonymous,
+                max_per_option: None,
+                state: CardState::default(),
+                closed,
+                created_at: 100,
+                closed_at: closed.then_some(200),
+            },
+            responses: vec![
+                CardResponse {
+                    option_idx: 0,
+                    user_id: 10,
+                    user_name: "Alice".into(),
+                    updated_at: 101,
+                },
+                CardResponse {
+                    option_idx: 0,
+                    user_id: 11,
+                    user_name: "Bob".into(),
+                    updated_at: 102,
+                },
+                CardResponse {
+                    option_idx: 1,
+                    user_id: 12,
+                    user_name: "Cara".into(),
+                    updated_at: 103,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn poll_card_invariants_progress_bars_and_anonymous_mode() {
+        // 8 options with very long text (> 80 chars) to test truncation & row wrapping.
+        let long_opts: Vec<String> = (1..=8)
+            .map(|i| format!("Option {i} — {}", "super long choice label ".repeat(5)))
+            .collect();
+        let draft = render_card(&sample_poll(long_opts.clone(), false, false));
+        let (_, texts, accent, disabled) = assert_v2_invariants(&draft);
+        assert_eq!(accent, Some(ACCENT_POLL));
+        assert_eq!(disabled.len(), 9); // 8 options + 1 close button
+        assert!(disabled.iter().all(|&d| !d));
+
+        let joined = texts.join("\n");
+        assert!(joined.contains("`███████░░░` 67% (2)"));
+        assert!(joined.contains("`███░░░░░░░` 33% (1)"));
+        assert!(joined.contains("Alice, Bob"));
+
+        // Verify poll option rows never exceed 4 buttons per row.
+        let Component::Container(container) = &draft.components.as_ref().unwrap()[0] else {
+            panic!("expected Container");
+        };
+        let row_sizes: Vec<usize> = container
+            .components
+            .iter()
+            .filter_map(|c| match c {
+                Component::ActionRow(row) => Some(row.components.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(row_sizes, vec![4, 4, 1]);
+
+        // Anonymous mode omits voter names completely.
+        let anon_draft = render_card(&sample_poll(long_opts.clone(), true, false));
+        let (_, anon_texts, _, _) = assert_v2_invariants(&anon_draft);
+        let anon_joined = anon_texts.join("\n");
+        assert!(!anon_joined.contains("Alice"));
+        assert!(!anon_joined.contains("Bob"));
+        assert!(anon_joined.contains("Anonymous"));
+
+        // Closed poll swaps accent to gray, disables all buttons, shows Closed banner.
+        let closed_draft = render_card(&sample_poll(long_opts, false, true));
+        let (_, closed_texts, closed_accent, closed_disabled) = assert_v2_invariants(&closed_draft);
+        assert_eq!(closed_accent, Some(ACCENT_CLOSED));
+        assert!(closed_disabled.iter().all(|&d| d));
+        assert!(closed_texts.join("\n").contains("🔒 Closed"));
+    }
+
+    #[test]
+    fn rsvp_card_invariants_and_capacity_banner() {
+        let view = CardView {
+            card: Card {
+                id: 12,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Rsvp,
+                title: "Raid night".into(),
+                description: Some("Saturday 20:00".into()),
+                options: RSVP_OPTIONS.iter().map(|s| (*s).to_string()).collect(),
+                multi_select: false,
+                anonymous: false,
+                max_per_option: Some(2),
+                state: CardState::default(),
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: vec![
+                CardResponse {
+                    option_idx: 0,
+                    user_id: 1,
+                    user_name: "Cherry".into(),
+                    updated_at: 101,
+                },
+                CardResponse {
+                    option_idx: 0,
+                    user_id: 2,
+                    user_name: "Vivy".into(),
+                    updated_at: 102,
+                },
+                CardResponse {
+                    option_idx: 2,
+                    user_id: 3,
+                    user_name: "Bob".into(),
+                    updated_at: 103,
+                },
+            ],
+        };
+        let draft = render_card(&view);
+        let (_, texts, accent, disabled) = assert_v2_invariants(&draft);
+        assert_eq!(accent, Some(ACCENT_RSVP));
+        assert_eq!(disabled, vec![false, false, false, false]);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Capacity: **2/2** Going *(Full)*"));
+        assert!(joined.contains("✅ **Going** (2/2)"));
+        assert!(joined.contains("Cherry, Vivy"));
+        assert!(joined.contains("❔ **Maybe** (0)"));
+        assert!(joined.contains("❌ **Can't make it** (1)"));
+    }
+
+    #[test]
+    fn checklist_card_ten_items_and_closed_state() {
+        let items: Vec<String> = (1..=10).map(|i| format!("Item {i}")).collect();
+        let view = CardView {
+            card: Card {
+                id: 9,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Checklist,
+                title: "Camping gear".into(),
+                description: None,
+                options: items,
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                state: CardState::default(),
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: vec![CardResponse {
+                option_idx: 0,
+                user_id: 1,
+                user_name: "Cherry".into(),
+                updated_at: 101,
+            }],
+        };
+
+        let draft = render_card(&view);
+        let (_, texts, accent, disabled) = assert_v2_invariants(&draft);
+        assert_eq!(accent, Some(ACCENT_CHECKLIST));
+        assert_eq!(disabled.len(), 11); // 10 items + 1 close button
+        assert!(disabled.iter().all(|&d| !d));
+        let joined = texts.join("\n");
+        assert!(joined.contains("✅ **Item 1** — Cherry"));
+        assert!(joined.contains("⬜ **Item 2** — *unclaimed*"));
+
+        // Closed state disables all 11 buttons and switches accent to gray.
+        let mut closed_view = view;
+        closed_view.card.closed = true;
+        closed_view.card.closed_at = Some(200);
+        let closed_draft = render_card(&closed_view);
+        let (_, closed_texts, closed_accent, closed_disabled) = assert_v2_invariants(&closed_draft);
+        assert_eq!(closed_accent, Some(ACCENT_CLOSED));
+        assert!(closed_disabled.iter().all(|&d| d));
+        assert!(closed_texts.join("\n").contains("🔒 **Closed**"));
+    }
+
+    #[test]
+    fn custom_id_parsing_round_trips_and_rejects_bad_input() {
+        assert_eq!(option_button_id(42, 3), "cards:opt:42:3");
+        assert_eq!(inc_button_id(42, 1), "cards:inc:42:1");
+        assert_eq!(dec_button_id(42, 1), "cards:dec:42:1");
+        assert_eq!(reset_button_id(42), "cards:reset:42");
+        assert_eq!(prev_button_id(42), "cards:prev:42");
+        assert_eq!(next_button_id(42), "cards:next:42");
+        assert_eq!(reveal_button_id(42), "cards:rev:42");
+        assert_eq!(close_button_id(42), "cards:close:42");
+        assert_eq!(
+            parse_action("opt:42:3"),
+            Some(Action::Option {
+                card_id: 42,
+                idx: 3
+            })
+        );
+        assert_eq!(
+            parse_action("inc:42:1"),
+            Some(Action::Increment {
+                card_id: 42,
+                idx: 1
+            })
+        );
+        assert_eq!(
+            parse_action("dec:42:1"),
+            Some(Action::Decrement {
+                card_id: 42,
+                idx: 1
+            })
+        );
+        assert_eq!(
+            parse_action("reset:42"),
+            Some(Action::Reset { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("prev:42"),
+            Some(Action::PrevPage { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("next:42"),
+            Some(Action::NextPage { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("rev:42"),
+            Some(Action::ToggleReveal { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("close:42"),
+            Some(Action::Close { card_id: 42 })
+        );
+        assert_eq!(parse_action("opt:0:1"), None);
+        assert_eq!(parse_action("opt:-1:1"), None);
+        assert_eq!(parse_action("opt:42:abc"), None);
+        assert_eq!(parse_action("close:0"), None);
+        assert_eq!(parse_action("unknown:42"), None);
+    }
+
+    #[test]
+    fn counter_reveal_and_teams_cards_meet_v2_invariants() {
+        let counter = CardView {
+            card: Card {
+                id: 30,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Counter,
+                title: "Raid Wipes".into(),
+                description: Some("Tonight's scoreboard".into()),
+                options: (1..=6).map(|i| format!("Boss {i}")).collect(),
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                state: CardState {
+                    counts: vec![5, 2, 0, 8, 1, 0],
+                    last_actor: Some("Cherry".into()),
+                    ..CardState::default()
+                },
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: Vec::new(),
+        };
+        let (_, c_texts, c_accent, c_disabled) = assert_v2_invariants(&render_card(&counter));
+        assert_eq!(c_accent, Some(ACCENT_COUNTER));
+        assert_eq!(c_disabled.len(), 14);
+        assert!(c_texts.join("\n").contains("Last updated by Cherry"));
+
+        let mut spoiler = CardView {
+            card: Card {
+                id: 31,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Reveal,
+                title: "Trivia Question".into(),
+                description: Some("Which planet has the most moons?".into()),
+                options: vec!["Saturn!".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                state: CardState::default(),
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: Vec::new(),
+        };
+        let (_, s_hidden, s_accent, s_disabled) = assert_v2_invariants(&render_card(&spoiler));
+        assert_eq!(s_accent, Some(ACCENT_REVEAL));
+        assert_eq!(s_disabled.len(), 2);
+        assert!(!s_hidden.join("\n").contains("Saturn!"));
+
+        spoiler.card.state.revealed = true;
+        let (_, s_shown, _, _) = assert_v2_invariants(&render_card(&spoiler));
+        assert!(s_shown.join("\n").contains("Saturn!"));
+
+        let paged = CardView {
+            card: Card {
+                id: 32,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Reveal,
+                title: "Guide".into(),
+                description: None,
+                options: vec!["Page one".into(), "Page two".into(), "Page three".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                state: CardState {
+                    page: 1,
+                    ..CardState::default()
+                },
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: Vec::new(),
+        };
+        let (_, p_texts, _, p_disabled) = assert_v2_invariants(&render_card(&paged));
+        assert_eq!(p_disabled.len(), 3);
+        let p_joined = p_texts.join("\n");
+        assert!(p_joined.contains("Page 2 of 3"));
+        assert!(p_joined.contains("Page two"));
+
+        let teams = CardView {
+            card: Card {
+                id: 33,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Teams,
+                title: "Raid Roles".into(),
+                description: None,
+                options: vec!["Tank".into(), "Healer".into(), "DPS".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: Some(2),
+                state: CardState::default(),
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: vec![CardResponse {
+                option_idx: 0,
+                user_id: 1,
+                user_name: "Cherry".into(),
+                updated_at: 101,
+            }],
+        };
+        let (_, t_texts, t_accent, t_disabled) = assert_v2_invariants(&render_card(&teams));
+        assert_eq!(t_accent, Some(ACCENT_TEAMS));
+        assert_eq!(t_disabled.len(), 4);
+        let t_joined = t_texts.join("\n");
+        assert!(t_joined.contains("**Tank** **(1/2)**"));
+        assert!(t_joined.contains("Cherry"));
+    }
+
+    #[test]
+    fn progress_bar_handles_zero_and_rounding() {
+        assert_eq!(progress_bar(0, 0, 10), ("░░░░░░░░░░".into(), 0));
+        assert_eq!(progress_bar(4, 6, 10), ("███████░░░".into(), 67));
+        assert_eq!(progress_bar(6, 6, 10), ("██████████".into(), 100));
+    }
+
+    #[test]
+    fn worst_case_poll_stays_under_v2_text_budget() {
+        // Max title (200 chars) + max description (1000 chars) + 8 x 100-char options
+        // + 12 x 32-char voters on EVERY option (96 total votes).
+        let title = "T".repeat(200);
+        let description = Some("D".repeat(1000));
+        let options: Vec<String> = (1..=8)
+            .map(|i| format!("O{i}-{}", "x".repeat(97)))
+            .collect();
+        let mut responses = Vec::with_capacity(8 * 12);
+        for opt in 0..8 {
+            for voter in 0..12 {
+                responses.push(CardResponse {
+                    option_idx: opt,
+                    user_id: (opt * 100 + voter + 1) as u64,
+                    user_name: format!("User{opt:02}_{voter:02}_{}", "n".repeat(22)),
+                    updated_at: 100 + voter as i64,
+                });
+            }
+        }
+        let mut view = CardView {
+            card: Card {
+                id: 999,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Poll,
+                title,
+                description,
+                options,
+                multi_select: true,
+                anonymous: false,
+                max_per_option: None,
+                state: CardState::default(),
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses,
+        };
+
+        // Open worst-case poll fits strictly within MAX_V2_TEXT_CHARS (3900 <= 4000).
+        let draft = render_card(&view);
+        let (_, texts, _, _) = assert_v2_invariants(&draft);
+        let total_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+        assert!(
+            total_chars <= MAX_V2_TEXT_CHARS,
+            "open worst-case poll total_chars={total_chars} > {MAX_V2_TEXT_CHARS}"
+        );
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("(+"),
+            "expected truncated voter overflow marker"
+        );
+        assert!(
+            joined.contains("(12)"),
+            "expected full vote counts preserved"
+        );
+
+        // Closing the worst-case poll must also stay <= MAX_V2_TEXT_CHARS.
+        view.card.closed = true;
+        view.card.closed_at = Some(200);
+        let closed_draft = render_card(&view);
+        let (_, closed_texts, _, _) = assert_v2_invariants(&closed_draft);
+        let closed_total: usize = closed_texts.iter().map(|t| t.chars().count()).sum();
+        assert!(
+            closed_total <= MAX_V2_TEXT_CHARS,
+            "closed worst-case poll total_chars={closed_total} > {MAX_V2_TEXT_CHARS}"
+        );
+
+        // Even pathological 200-char usernames on every option gracefully fall back within budget.
+        for r in &mut view.responses {
+            r.user_name = "W".repeat(200);
+        }
+        let extreme_draft = render_card(&view);
+        let (_, extreme_texts, _, _) = assert_v2_invariants(&extreme_draft);
+        let extreme_total: usize = extreme_texts.iter().map(|t| t.chars().count()).sum();
+        assert!(
+            extreme_total <= MAX_V2_TEXT_CHARS,
+            "extreme worst-case poll total_chars={extreme_total} > {MAX_V2_TEXT_CHARS}"
+        );
+    }
+}

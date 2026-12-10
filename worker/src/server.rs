@@ -27,7 +27,19 @@ use crate::hot_pool::HotPool;
 use crate::log;
 use crate::scripts;
 
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 280 * 1024 * 1024;
+
+/// Fixed allowlist of top-level payload keys that may hold worker output file paths.
+const ALLOWED_OUTPUT_KEYS: [&str; 8] = [
+    "output_mp4",
+    "output_png",
+    "output_file",
+    "output_gif",
+    "output_audio",
+    "preview_png",
+    "keyframe_png",
+    "final_keyframe_png",
+];
 
 #[derive(Clone)]
 pub struct ReadyRuntime {
@@ -285,6 +297,20 @@ fn handle_run(state: &WorkerState, mut req: Request) {
         }
     };
 
+    if let Some(len) = req.body_length()
+        && (len == 0 || len > MAX_BODY_BYTES)
+    {
+        respond_json(
+            req,
+            413,
+            &json!({ "ok": false, "error": "payload too large or empty" }),
+        );
+        return;
+    }
+
+    // Acquire a concurrency slot before buffering up to MAX_BODY_BYTES in memory.
+    let _permit = state.semaphore.acquire();
+
     // Read body up to MAX_BODY_BYTES.
     let mut body_bytes = Vec::new();
     let read_res = req
@@ -319,6 +345,7 @@ fn handle_run(state: &WorkerState, mut req: Request) {
             return;
         }
     };
+    drop(body_bytes);
 
     let script_name = Path::new(&run_req.script)
         .file_name()
@@ -353,7 +380,6 @@ fn handle_run(state: &WorkerState, mut req: Request) {
         return;
     }
 
-    let _permit = state.semaphore.acquire();
     state.active_renders.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     log::info(&format!("Starting render: {script_name}"));
@@ -405,8 +431,12 @@ fn execute_script(
     // Stage base64 input files (e.g. fighter avatar PNGs).
     let mut staged_inputs: HashMap<String, String> = HashMap::new();
     for (name, b64) in &run_req.input_files {
-        let Some(safe_name) = Path::new(name).file_name().and_then(|s| s.to_str()) else {
-            continue;
+        let Some(safe_name) = Path::new(name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        else {
+            return Err((400, format!("invalid input file name '{name}'")));
         };
         let bytes = BASE64
             .decode(b64)
@@ -416,36 +446,12 @@ fn execute_script(
         staged_inputs.insert(safe_name.to_string(), dest.to_string_lossy().into_owned());
     }
 
-    // Rewrite `@input:<name>` placeholders in `fighters[].avatar_png`.
-    if let Some(fighters) = run_req
-        .payload
-        .get_mut("fighters")
-        .and_then(Value::as_array_mut)
-    {
-        for fighter in fighters {
-            if let Some(obj) = fighter.as_object_mut()
-                && let Some(av) = obj.get("avatar_png").and_then(Value::as_str)
-                && let Some(key) = av.strip_prefix("@input:")
-                && let Some(local_path) = staged_inputs.get(key)
-            {
-                obj.insert("avatar_png".into(), Value::String(local_path.clone()));
-            }
-        }
-    }
-
-    // Allocate local temp paths for requested output keys.
-    let mut out_paths: HashMap<String, PathBuf> = HashMap::new();
-    if let Some(obj) = run_req.payload.as_object_mut() {
-        for key in &run_req.output_keys {
-            let ext = if key.contains("mp4") { ".mp4" } else { ".png" };
-            let dest = tmp.path().join(format!("out_{key}{ext}"));
-            obj.insert(
-                key.clone(),
-                Value::String(dest.to_string_lossy().into_owned()),
-            );
-            out_paths.insert(key.clone(), dest);
-        }
-    }
+    let out_paths = prepare_payload_paths(
+        &mut run_req.payload,
+        &staged_inputs,
+        &run_req.output_keys,
+        tmp.path(),
+    )?;
 
     // Fast path: execute on a warm persistent Python worker in `HotPool`.
     let result: Value = if let Some(pool) = &rt.pool {
@@ -477,6 +483,129 @@ fn execute_script(
     }
 
     Ok((result, files))
+}
+
+fn resolve_staged_input(
+    val: &Value,
+    staged_inputs: &HashMap<String, String>,
+    field: &str,
+) -> Result<String, (u16, String)> {
+    let Some(raw) = val.as_str() else {
+        return Err((400, format!("{field} must be a staged @input:<key> string")));
+    };
+    let Some(key) = raw.strip_prefix("@input:") else {
+        return Err((
+            400,
+            format!("{field} must reference a staged @input:<key>; raw host paths are not allowed"),
+        ));
+    };
+    let Some(local_path) = staged_inputs.get(key) else {
+        return Err((
+            400,
+            format!("{field} references unknown staged input '{key}'"),
+        ));
+    };
+    Ok(local_path.clone())
+}
+
+/// Validates and rewrites `@input:<name>` placeholders in `payload` (`fighters[].avatar_png`,
+/// `input_files[*]`, and `input_file`) to staged local paths, enforces the `ALLOWED_OUTPUT_KEYS`
+/// allowlist, rejects unlisted output keys in `payload`, and allocates temporary output paths
+/// (preserving safe file extensions).
+fn prepare_payload_paths(
+    payload: &mut Value,
+    staged_inputs: &HashMap<String, String>,
+    output_keys: &[String],
+    tmp_dir: &Path,
+) -> Result<HashMap<String, PathBuf>, (u16, String)> {
+    for key in output_keys {
+        if !ALLOWED_OUTPUT_KEYS.contains(&key.as_str()) {
+            return Err((400, format!("output key '{key}' is not allowed")));
+        }
+    }
+
+    if let Some(fighters) = payload.get_mut("fighters").and_then(Value::as_array_mut) {
+        for fighter in fighters {
+            if let Some(obj) = fighter.as_object_mut()
+                && let Some(av_val) = obj.get("avatar_png")
+                && !av_val.is_null()
+            {
+                let local_path =
+                    resolve_staged_input(av_val, staged_inputs, "fighters[].avatar_png")?;
+                obj.insert("avatar_png".into(), Value::String(local_path));
+            }
+        }
+    }
+
+    if let Some(raw_inputs) = payload.get_mut("input_files")
+        && !raw_inputs.is_null()
+    {
+        let Some(inputs) = raw_inputs.as_array_mut() else {
+            return Err((400, "payload.input_files must be an array".into()));
+        };
+        for item in inputs {
+            let local_path = resolve_staged_input(item, staged_inputs, "input_files[]")?;
+            *item = Value::String(local_path);
+        }
+    }
+
+    if let Some(obj) = payload.as_object_mut()
+        && let Some(raw_in) = obj.get("input_file")
+        && !raw_in.is_null()
+    {
+        let local_path = resolve_staged_input(raw_in, staged_inputs, "input_file")?;
+        obj.insert("input_file".into(), Value::String(local_path));
+    }
+
+    let mut out_paths: HashMap<String, PathBuf> = HashMap::new();
+    if let Some(obj) = payload.as_object_mut() {
+        for &allowed_key in &ALLOWED_OUTPUT_KEYS {
+            if !output_keys.iter().any(|k| k == allowed_key)
+                && let Some(val) = obj.get(allowed_key)
+            {
+                if val.is_null() {
+                    obj.remove(allowed_key);
+                } else {
+                    return Err((
+                        400,
+                        format!("payload output key '{allowed_key}' must be listed in output_keys"),
+                    ));
+                }
+            }
+        }
+        for key in output_keys {
+            let ext = infer_output_ext(key, obj.get(key).and_then(Value::as_str));
+            let dest = tmp_dir.join(format!("out_{key}{ext}"));
+            obj.insert(
+                key.clone(),
+                Value::String(dest.to_string_lossy().into_owned()),
+            );
+            out_paths.insert(key.clone(), dest);
+        }
+    }
+    Ok(out_paths)
+}
+
+fn infer_output_ext(key: &str, requested_path: Option<&str>) -> String {
+    if let Some(path) = requested_path
+        && let Some(ext) = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    {
+        return format!(".{}", ext.to_ascii_lowercase());
+    }
+    if key.contains("mp4") {
+        ".mp4".to_string()
+    } else if key.contains("gif") {
+        ".gif".to_string()
+    } else if key.contains("audio") {
+        ".mp3".to_string()
+    } else {
+        ".png".to_string()
+    }
 }
 
 fn execute_cold_subprocess(
@@ -683,5 +812,101 @@ mod tests {
 
         state.shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn prepares_input_files_and_preserves_output_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = HashMap::from([
+            ("in_0.mp4".to_string(), "/staged/in_0.mp4".to_string()),
+            ("in_1.png".to_string(), "/staged/in_1.png".to_string()),
+        ]);
+        let mut payload = json!({
+            "op": "video_to_gif",
+            "input_files": ["@input:in_0.mp4", "@input:in_1.png"],
+            "output_file": "/vps/tmp/output.gif",
+            "preview_png": "/vps/tmp/preview.png",
+        });
+        let output_keys = vec!["output_file".to_string(), "preview_png".to_string()];
+        let out_paths =
+            prepare_payload_paths(&mut payload, &staged, &output_keys, tmp.path()).unwrap();
+
+        assert_eq!(
+            payload["input_files"],
+            json!(["/staged/in_0.mp4", "/staged/in_1.png"])
+        );
+        assert!(
+            out_paths["output_file"]
+                .to_string_lossy()
+                .ends_with("out_output_file.gif")
+        );
+        assert!(
+            out_paths["preview_png"]
+                .to_string_lossy()
+                .ends_with("out_preview_png.png")
+        );
+    }
+
+    #[test]
+    fn rejects_raw_input_paths_and_unlisted_or_disallowed_output_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = HashMap::from([("in_0.png".to_string(), "/staged/in_0.png".to_string())]);
+
+        // Raw host path in input_files
+        let mut p1 = json!({
+            "op": "edit_image",
+            "input_files": ["/etc/passwd"],
+            "output_file": "out.png",
+        });
+        let err = prepare_payload_paths(&mut p1, &staged, &["output_file".into()], tmp.path())
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+
+        // Unknown @input key in input_file
+        let mut p2 = json!({
+            "op": "edit_image",
+            "input_file": "@input:missing.png",
+            "output_file": "out.png",
+        });
+        let err = prepare_payload_paths(&mut p2, &staged, &["output_file".into()], tmp.path())
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+
+        // Raw host path in fighters[].avatar_png
+        let mut p3 = json!({
+            "fighters": [{"avatar_png": r"C:\Windows\win.ini"}],
+            "output_mp4": "out.mp4",
+        });
+        let err = prepare_payload_paths(&mut p3, &staged, &["output_mp4".into()], tmp.path())
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+
+        // Disallowed output key
+        let mut p4 = json!({
+            "op": "render_chart",
+            "evil_path": "/tmp/pwn",
+        });
+        let err =
+            prepare_payload_paths(&mut p4, &staged, &["evil_path".into()], tmp.path()).unwrap_err();
+        assert_eq!(err.0, 400);
+
+        // Unlisted output key present in payload (arbitrary host write attempt)
+        let mut p5 = json!({
+            "op": "render_chart",
+            "output_file": r"C:\Users\victim\Desktop\pwn.png",
+        });
+        let err = prepare_payload_paths(&mut p5, &staged, &[], tmp.path()).unwrap_err();
+        assert_eq!(err.0, 400);
+
+        // Null unlisted output key is stripped safely
+        let mut p6 = json!({
+            "op": "render_chart",
+            "output_file": "chart.png",
+            "preview_png": null,
+        });
+        let out =
+            prepare_payload_paths(&mut p6, &staged, &["output_file".into()], tmp.path()).unwrap();
+        assert!(out.contains_key("output_file"));
+        assert!(p6.get("preview_png").is_none());
     }
 }

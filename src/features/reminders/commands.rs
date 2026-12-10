@@ -3,10 +3,11 @@
 use chrono::Utc;
 use twilight_interactions::command::{CommandModel, CreateCommand};
 
-use super::{parse, store, ui};
+use super::{store, ui};
 use crate::core::interaction::{Choice, Typed, choice};
 use crate::core::{Command, CommandCtx, Result, settings, user_error};
 use crate::util::discord::Draft;
+use crate::util::schedule as parse;
 
 #[derive(CommandModel, CreateCommand)]
 #[command(

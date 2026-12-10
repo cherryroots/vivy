@@ -190,6 +190,27 @@ chime_react_chance = 0.40
 [features.reminders]
 enabled = true
 
+[features.routines]
+# Proactive scheduled agent tasks: Vivy wakes up on a schedule, checks or researches
+# something with web search and read-only tools, and posts an update (or stays silent
+# when `only_if_triggered` is set and nothing changed).
+enabled = true
+# Maximum active (non-paused) routines one user may have at once.
+max_active_per_user = 5
+# Maximum routine runs per UTC day per server (or per user in DMs). 0 for no limit.
+max_runs_per_day = 24
+# Minimum allowed interval between recurring routine runs, in minutes.
+min_interval_minutes = 30
+# Maximum rounds of tool calls per routine run.
+max_tool_rounds = 4
+# Optional AI job name under [ai.<provider>.jobs.<job>]. Defaults to "routines".
+# job = "routines"
+
+[features.cards]
+# Interactive Discord Components V2 cards (polls, event RSVPs, and claimable checklists)
+# created through chat's `create_interactive_card` and `close_interactive_card` tools.
+enabled = true
+
 [features.wheel]
 # The movie wheel betting game. Admin actions use `admins` above.
 # guilds = [122962330165313536]
@@ -226,6 +247,11 @@ face_center = 0.5
 # rereads, a different slice each day, so the whole folder gets looked over every week or
 # two. 0 turns it off.
 sweep_chars = 12000
+# Whether `recall_memory` combines Gemini semantic embeddings with SQLite FTS5 keyword search
+# (when `GEMINI_API_KEY` is in .env). False uses FTS5 keyword search only.
+semantic_recall = true
+# Gemini embedding model used for semantic memory recall.
+embed_model = "gemini-embedding-001"
 
 [features.voice]
 # Voice messages: Vivy can answer with a Discord voice message in her own voice, made with
@@ -286,6 +312,19 @@ enabled = true
 timeout_secs = 60
 # Maximum simulation length Vivy can request, in seconds (capped at 10.0).
 max_duration_secs = 10.0
+
+[features.media_studio]
+# Media & File Transformation Studio: `edit_media` (video-to-GIF, video/audio/image edits,
+# 2–6 image collages) and `render_chart` (dark-Discord-themed bar/hbar/line/pie charts).
+# Needs Python with `pillow` plus `ffmpeg`/`ffprobe` on PATH; automatically offloads to the
+# optional Tailscale GPU worker (`h264_amf`) when configured.
+enabled = true
+# Path to the Python executable. Left out, uses `VIVY_MUJOCO_PYTHON` or `"python3"`.
+# python = "/path/to/venv/bin/python"
+# Maximum seconds a media processing job may run before being killed.
+timeout_secs = 90
+# Maximum bytes allowed per downloaded Discord input attachment (default 25 MB).
+max_input_bytes = 209715200
 
 [features.tinyfish]
 # Web search with TinyFish: chat's `tinyfish_search` and `tinyfish_fetch` tools, with every
