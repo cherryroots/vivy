@@ -102,6 +102,30 @@ impl PullStyle {
     }
 }
 
+/// Whether the active player pulls the block toward the camera or pushes it out the far side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoveDirection {
+    #[default]
+    Pull,
+    Push,
+}
+
+impl MoveDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Pull => Self::Push,
+            Self::Push => Self::Pull,
+        }
+    }
+}
+
 /// Full in-memory state for one channel's 3D Jenga game.
 #[derive(Debug, Clone)]
 pub struct GameState {
@@ -113,6 +137,7 @@ pub struct GameState {
     pub selected_row: u8,
     pub angle_index: usize,
     pub pull_style: PullStyle,
+    pub move_direction: MoveDirection,
     pub blocks: Vec<BlockState>,
     pub status: GameStatus,
 }
@@ -133,6 +158,7 @@ impl GameState {
             selected_row: 5,
             angle_index: 0,
             pull_style: PullStyle::Steady,
+            move_direction: MoveDirection::Pull,
             blocks: Vec::new(),
             status: GameStatus::Playing,
         }
@@ -171,6 +197,10 @@ impl GameState {
 
     pub fn toggle_pull_style(&mut self) {
         self.pull_style = self.pull_style.toggle();
+    }
+
+    pub fn toggle_move_direction(&mut self) {
+        self.move_direction = self.move_direction.toggle();
     }
 
     /// Returns whether `row` is within the legal Jenga pull range (`1..=10`).
@@ -329,6 +359,7 @@ pub enum Action {
     SelectRow,
     Pull(Slot),
     ToggleStyle,
+    ToggleDirection,
     Rotate,
     Resign,
     NextTurn,
@@ -343,6 +374,7 @@ pub fn action_id(game_id: u32, action: Action) -> String {
         Action::Pull(Slot::Center) => "pull_c",
         Action::Pull(Slot::Right) => "pull_r",
         Action::ToggleStyle => "style",
+        Action::ToggleDirection => "dir",
         Action::Rotate => "rotate",
         Action::Resign => "resign",
         Action::NextTurn => "next",
@@ -361,6 +393,7 @@ pub fn parse_action(action: &str) -> Option<(u32, Action)> {
         "pull_c" => Action::Pull(Slot::Center),
         "pull_r" => Action::Pull(Slot::Right),
         "style" => Action::ToggleStyle,
+        "dir" => Action::ToggleDirection,
         "rotate" => Action::Rotate,
         "resign" => Action::Resign,
         "next" => Action::NextTurn,
@@ -400,23 +433,30 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
             .placeholder(format!("Select row to pull (current: Row {row})")),
     );
 
-    let (pull_verb, pull_btn_style, style_label, style_emoji, style_btn_style) =
-        match game.pull_style {
-            PullStyle::Steady => (
-                "Pull",
-                ButtonStyle::Primary,
-                "Mode: Steady",
-                "🐢",
-                ButtonStyle::Secondary,
-            ),
-            PullStyle::Tug => (
-                "Tug",
-                ButtonStyle::Danger,
-                "Mode: Tug (Risky!)",
-                "⚡",
-                ButtonStyle::Primary,
-            ),
-        };
+    let (pull_btn_style, style_label, style_emoji, style_btn_style) = match game.pull_style {
+        PullStyle::Steady => (
+            ButtonStyle::Primary,
+            "Mode: Steady",
+            "🐢",
+            ButtonStyle::Secondary,
+        ),
+        PullStyle::Tug => (
+            ButtonStyle::Danger,
+            "Mode: Tug (Risky!)",
+            "⚡",
+            ButtonStyle::Primary,
+        ),
+    };
+    let (dir_label, dir_emoji, dir_btn_style) = match game.move_direction {
+        MoveDirection::Pull => ("Dir: Pull", "🧲", ButtonStyle::Secondary),
+        MoveDirection::Push => ("Dir: Push", "👉", ButtonStyle::Primary),
+    };
+    let pull_verb = match (game.move_direction, game.pull_style) {
+        (MoveDirection::Pull, PullStyle::Steady) => "Pull",
+        (MoveDirection::Pull, PullStyle::Tug) => "Tug",
+        (MoveDirection::Push, PullStyle::Steady) => "Push",
+        (MoveDirection::Push, PullStyle::Tug) => "Shove",
+    };
 
     let [
         (left_slot, left_label, _),
@@ -454,6 +494,12 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
             style_btn_style,
         )
         .emoji(emoji(style_emoji)),
+        button(
+            action_id(game.game_id, Action::ToggleDirection),
+            dir_label,
+            dir_btn_style,
+        )
+        .emoji(emoji(dir_emoji)),
         button(
             action_id(game.game_id, Action::Rotate),
             "Rotate",
@@ -802,6 +848,8 @@ mod tests {
             Action::Pull(Slot::Left),
             Action::Pull(Slot::Center),
             Action::Pull(Slot::Right),
+            Action::ToggleStyle,
+            Action::ToggleDirection,
             Action::Rotate,
             Action::Resign,
             Action::NextTurn,
@@ -883,11 +931,11 @@ mod tests {
         assert!(center_btn.disabled);
         assert!(!right_btn.disabled);
 
-        // Verify utility row (Steady/Tug toggle, Rotate, Resign).
+        // Verify utility row (Steady/Tug toggle, Pull/Push toggle, Rotate, Resign).
         let Component::ActionRow(util_row) = &container.components[5] else {
             panic!("expected ActionRow for utility buttons");
         };
-        assert_eq!(util_row.components.len(), 3);
+        assert_eq!(util_row.components.len(), 4);
 
         // Verify temporary locked rendering card has only disabled controls.
         let loading = rendering_card(&game, "Pulling Row 5 · Left…");

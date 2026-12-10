@@ -15,8 +15,8 @@ use twilight_model::user::User;
 
 use super::Settings;
 use super::ui::{
-    self, Action, BlockState, GameState, GameStatus, PullStyle, Slot, collapse_card, parse_action,
-    pull_survived_card, rendering_card, resigned_card, tower_card,
+    self, Action, BlockState, GameState, GameStatus, MoveDirection, PullStyle, Slot, collapse_card,
+    parse_action, pull_survived_card, rendering_card, resigned_card, tower_card,
 };
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
@@ -163,6 +163,9 @@ pub async fn on_component(
     match action {
         Action::SelectRow => handle_select_row(bot, interaction, &active, user_id.get()).await,
         Action::ToggleStyle => handle_toggle_style(bot, interaction, &active, user_id.get()).await,
+        Action::ToggleDirection => {
+            handle_toggle_direction(bot, interaction, &active, user_id.get()).await
+        }
         Action::Rotate => handle_rotate(bot, interaction, &active, user_id.get()).await,
         Action::Pull(slot) => handle_pull(bot, interaction, &active, user_id.get(), slot).await,
         Action::NextTurn => handle_next_turn(bot, interaction, &active, user_id.get()).await,
@@ -185,6 +188,35 @@ async fn handle_toggle_style(
             Err(format!("It's <@{}>'s turn!", state.current_player()))
         } else {
             state.toggle_pull_style();
+            let preview_png = active.preview_png.lock().unwrap().clone();
+            Ok(tower_card(&state, preview_png))
+        }
+    };
+    let card = match updated {
+        Ok(card) => card,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
+    };
+
+    interaction
+        .create_response(bot, Response::UpdateMessage(card))
+        .await?;
+    Ok(())
+}
+
+async fn handle_toggle_direction(
+    bot: &BotCtx,
+    interaction: &ComponentInteraction,
+    active: &ActiveGame,
+    user_id: u64,
+) -> Result<()> {
+    let updated = {
+        let mut state = active.state.lock().unwrap();
+        if state.status != GameStatus::Playing {
+            Err("That tower isn't ready for a move right now.".to_string())
+        } else if state.current_player() != user_id {
+            Err(format!("It's <@{}>'s turn!", state.current_player()))
+        } else {
+            state.toggle_move_direction();
             let preview_png = active.preview_png.lock().unwrap().clone();
             Ok(tower_card(&state, preview_png))
         }
@@ -313,9 +345,11 @@ async fn handle_pull(
                 slot.label()
             ))
         } else {
-            let verb = match state.pull_style {
-                PullStyle::Steady => "is pulling",
-                PullStyle::Tug => "is yanking ⚡",
+            let verb = match (state.move_direction, state.pull_style) {
+                (MoveDirection::Pull, PullStyle::Steady) => "is pulling",
+                (MoveDirection::Pull, PullStyle::Tug) => "is yanking ⚡",
+                (MoveDirection::Push, PullStyle::Steady) => "is pushing",
+                (MoveDirection::Push, PullStyle::Tug) => "is shoving ⚡",
             };
             let loading = rendering_card(
                 &state,
@@ -330,11 +364,12 @@ async fn handle_pull(
                 state.selected_row,
                 state.angle_deg(),
                 state.pull_style,
+                state.move_direction,
                 loading,
             ))
         }
     };
-    let (blocks, row, angle_deg, pull_style, loading_card) = match pull_target {
+    let (blocks, row, angle_deg, pull_style, move_direction, loading_card) = match pull_target {
         Ok(data) => data,
         Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
@@ -343,7 +378,18 @@ async fn handle_pull(
         .create_response(bot, Response::UpdateMessage(loading_card))
         .await?;
     let runner = build_runner(&Settings::default());
-    let pull = match render_pull(&runner, &blocks, row, slot, angle_deg, row, pull_style).await {
+    let pull = match render_pull(
+        &runner,
+        &blocks,
+        row,
+        slot,
+        angle_deg,
+        row,
+        pull_style,
+        move_direction,
+    )
+    .await
+    {
         Ok(res) => res,
         Err(err) => {
             warn!("Jenga pull simulation failed: {err:#}");
@@ -542,6 +588,7 @@ async fn render_preview(
     Ok((output.blocks, png))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_pull(
     runner: &Runner,
     blocks: &[BlockState],
@@ -550,6 +597,7 @@ async fn render_pull(
     angle_deg: f64,
     selected_row: u8,
     pull_style: PullStyle,
+    move_direction: MoveDirection,
 ) -> anyhow::Result<RenderedPull> {
     let dir = tempfile::tempdir().context("creating temporary folder for Jenga pull")?;
     let mp4_path = dir.path().join("move.mp4");
@@ -562,6 +610,7 @@ async fn render_pull(
         "angle_deg": angle_deg,
         "selected_row": selected_row,
         "pull_style": pull_style.as_str(),
+        "direction": move_direction.as_str(),
         "output_mp4": mp4_path.to_string_lossy(),
         "preview_png": preview_path.to_string_lossy(),
     });
