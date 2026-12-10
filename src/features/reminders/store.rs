@@ -55,7 +55,7 @@ pub struct NewReminder {
     /// Attachments that couldn't be saved (too big, or the download failed).
     pub missing_images: u32,
     pub images: Vec<Image>,
-    /// How it repeats ([`super::parse::describe_repeat`]), or `None` for a one-off.
+    /// How it repeats ([`crate::util::schedule::describe_repeat`]), or `None` for a one-off.
     pub repeat: Option<String>,
 }
 

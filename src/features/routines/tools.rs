@@ -1,0 +1,373 @@
+//! Chat tools for routines: `schedule_routine`, `list_routines`, `cancel_routine`.
+
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use serde_json::{Value, json};
+
+use super::settings;
+use super::store::{self, NewTask};
+use crate::ai::ToolDef;
+use crate::core::{Asker, BotCtx, Result, settings as user_settings, user_error};
+use crate::util::schedule::{self, Repeat, When};
+use crate::util::shorten;
+
+/// Maximum prompt length for a scheduled routine.
+const MAX_PROMPT_CHARS: usize = 1000;
+
+pub fn defs() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "schedule_routine",
+            description: "Schedules a proactive background task where Vivy wakes up later (once or on a repeating schedule), researches or checks something with web search and read-only tools, and posts an update in this channel. Use this when someone asks you to periodically watch, check, monitor, or report on something (unlike a plain reminder).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "when": {
+                        "type": "string",
+                        "description": "When to run, in English: \"in 2h\", \"tomorrow at 9am\", \"every 30 minutes\", \"every 2 hours\", \"every day at 9:00\", \"every weekday at 8:30\", \"every monday at 10:00\", \"weekly\". Times without a zone use the asker's timezone."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "What Vivy should check, research, or do when the routine fires."
+                    },
+                    "only_if_triggered": {
+                        "type": "boolean",
+                        "description": "When true, Vivy stays silent unless something noteworthy or new is found since the last run. Default false."
+                    },
+                    "max_runs": {
+                        "type": "integer",
+                        "description": "Optional positive integer: stop automatically after this many runs."
+                    }
+                },
+                "required": ["when", "prompt"],
+            }),
+        },
+        ToolDef {
+            name: "list_routines",
+            description: "Lists active and paused scheduled routines for the asker in this server or DM (or all routines in this server for bot admins), with IDs, schedules, and next run times.",
+            parameters: json!({"type": "object", "properties": {}}),
+        },
+        ToolDef {
+            name: "cancel_routine",
+            description: "Cancels and deletes a scheduled routine by ID. Only the creator or a bot admin can cancel it.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "Routine ID from list_routines."}
+                },
+                "required": ["id"],
+            }),
+        },
+    ]
+}
+
+/// Parsed and validated schedule ready to save.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSchedule {
+    pub next_run_at: i64,
+    pub repeat_rule: Option<String>,
+    pub schedule_text: String,
+    pub uses_home_zone: bool,
+}
+
+/// Parses `when` in `home` timezone and enforces `min_interval_minutes` for recurring rules.
+pub fn parse_schedule(
+    when: &str,
+    now: DateTime<Utc>,
+    home: Tz,
+    min_interval_minutes: u64,
+) -> Result<ParsedSchedule> {
+    let trimmed = when.trim();
+    if trimmed.is_empty() {
+        return Err(user_error("`when` is empty."));
+    }
+    let parsed = schedule::parse_when_with_minutes(trimmed).map_err(user_error)?;
+    if let When::Every(repeat) = &parsed {
+        schedule::check_min_interval(repeat, min_interval_minutes).map_err(user_error)?;
+    }
+    let next_run_at = schedule::resolve(&parsed, now, home)
+        .map_err(user_error)?
+        .timestamp();
+    let repeat_rule = match &parsed {
+        When::Every(repeat) => Some(schedule::describe_repeat(repeat, home)),
+        _ => None,
+    };
+    let schedule_text = match &repeat_rule {
+        Some(rule) => schedule::repeat_for_display(rule, home),
+        None => trimmed.to_string(),
+    };
+    let uses_home_zone = matches!(
+        parsed,
+        When::At { zone: None, .. } | When::Every(Repeat { zone: None, .. })
+    );
+    Ok(ParsedSchedule {
+        next_run_at,
+        repeat_rule,
+        schedule_text,
+        uses_home_zone,
+    })
+}
+
+/// Runs a routine chat tool. Returns `(changed, text)` where `changed` wakes the scheduler.
+pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Result<(bool, String)> {
+    let zone = user_settings::timezone(&ctx.db, asker.user).await?;
+    let home = zone.unwrap_or(Tz::UTC);
+    let user = asker.user.get();
+    let cfg = settings(ctx);
+
+    match name {
+        "schedule_routine" => {
+            let when = args["when"].as_str().unwrap_or_default();
+            let prompt = args["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                return Err(user_error("`prompt` is empty."));
+            }
+            if prompt.chars().count() > MAX_PROMPT_CHARS {
+                return Err(user_error(format!(
+                    "`prompt` is too long (max {MAX_PROMPT_CHARS} characters)."
+                )));
+            }
+            let only_if_triggered = args["only_if_triggered"].as_bool().unwrap_or(false);
+            let max_runs = parse_max_runs(args)?;
+            let parsed = parse_schedule(when, Utc::now(), home, cfg.min_interval_minutes)?;
+
+            let active = ctx
+                .db
+                .call(move |conn| Ok(store::count_active_for_user(conn, user)?))
+                .await?;
+            if active >= cfg.max_active_per_user {
+                return Err(user_error(format!(
+                    "The asker already has {active} active routines (limit: {}). Pause or cancel one first with /routines.",
+                    cfg.max_active_per_user
+                )));
+            }
+
+            let new = NewTask {
+                guild_id: asker.guild.map(|g| g.get()),
+                channel_id: asker.channel.get(),
+                user_id: user,
+                prompt,
+                only_if_triggered,
+                schedule_text: parsed.schedule_text.clone(),
+                repeat_rule: parsed.repeat_rule.clone(),
+                tz: home.name().to_string(),
+                next_run_at: parsed.next_run_at,
+                max_runs,
+                created_at: Utc::now().timestamp(),
+            };
+            let id = ctx.db.call(move |conn| Ok(store::add(conn, &new)?)).await?;
+
+            let mut text = format!(
+                "Routine #{id} scheduled for {}. In Discord, <t:{}:f> shows that time to each reader.",
+                local(parsed.next_run_at, home),
+                parsed.next_run_at,
+            );
+            if let Some(rule) = &parsed.repeat_rule {
+                text.push_str(&format!(
+                    " Repeats {}.",
+                    schedule::repeat_for_display(rule, home)
+                ));
+            }
+            if only_if_triggered {
+                text.push_str(
+                    " Quiet watcher mode: will only post if something noteworthy or new is found.",
+                );
+            }
+            if let Some(max) = max_runs {
+                text.push_str(&format!(" Will stop after {max} runs."));
+            }
+            if zone.is_none() && parsed.uses_home_zone {
+                text.push_str(" The asker has no timezone set, so times were read as UTC; they can set one with /timezone.");
+            }
+            Ok((true, text))
+        }
+        "list_routines" => {
+            let is_admin = ctx.is_admin(asker.user);
+            let guild = asker.guild.map(|g| g.get());
+            let show_all_in_guild = is_admin && guild.is_some();
+            let list = ctx
+                .db
+                .call(move |conn| {
+                    if let Some(guild_id) = guild
+                        && is_admin
+                    {
+                        Ok(store::list_for_guild(conn, guild_id)?)
+                    } else {
+                        Ok(store::list_for_user(conn, user, guild)?)
+                    }
+                })
+                .await?;
+            if list.is_empty() {
+                return Ok((false, "No scheduled routines.".to_string()));
+            }
+            let lines: Vec<String> = list
+                .iter()
+                .map(|t| {
+                    let status = if t.paused { "paused" } else { "active" };
+                    let repeat = match &t.repeat_rule {
+                        Some(r) => format!("repeats {}", schedule::repeat_for_display(r, home)),
+                        None => "one-off".to_string(),
+                    };
+                    let mode = if t.only_if_triggered {
+                        ", quiet watcher"
+                    } else {
+                        ""
+                    };
+                    let runs = match t.max_runs {
+                        Some(max) => format!(", {}/{max} runs", t.run_count),
+                        None => format!(", {} runs", t.run_count),
+                    };
+                    let owner = if show_all_in_guild {
+                        format!(", owner <@{}>", t.user_id)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "ID #{} [{status}, {repeat}{mode}{runs}{owner}, next {}]: {}",
+                        t.id,
+                        local(t.next_run_at, home),
+                        shorten(&t.prompt, 160),
+                    )
+                })
+                .collect();
+            Ok((false, lines.join("\n")))
+        }
+        "cancel_routine" => {
+            let id = id_arg(args)?;
+            let is_admin = ctx.is_admin(asker.user);
+            let task = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
+            let Some(task) = task else {
+                return Err(user_error(format!("There is no routine #{id}.")));
+            };
+            if !store::can_manage(&task, user, is_admin) {
+                return Err(user_error(format!(
+                    "Only <@{}> or a bot admin can cancel routine #{id}.",
+                    task.user_id
+                )));
+            }
+            ctx.db
+                .call(move |conn| Ok(store::delete(conn, id)?))
+                .await?;
+            Ok((true, format!("Routine #{id} cancelled.")))
+        }
+        _ => Err(user_error(format!("routines has no tool named {name}"))),
+    }
+}
+
+/// Parses optional positive `max_runs`.
+pub fn parse_max_runs(args: &Value) -> Result<Option<u32>> {
+    match &args["max_runs"] {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let v = n
+                .as_i64()
+                .ok_or_else(|| user_error("`max_runs` must be a positive integer."))?;
+            if v <= 0 || v > i64::from(u32::MAX) {
+                return Err(user_error("`max_runs` must be a positive integer."));
+            }
+            Ok(Some(v as u32))
+        }
+        Value::String(s) => {
+            let v: i64 = s
+                .trim()
+                .parse()
+                .map_err(|_| user_error("`max_runs` must be a positive integer."))?;
+            if v <= 0 || v > i64::from(u32::MAX) {
+                return Err(user_error("`max_runs` must be a positive integer."));
+            }
+            Ok(Some(v as u32))
+        }
+        _ => Err(user_error("`max_runs` must be a positive integer.")),
+    }
+}
+
+/// Routine ID as integer or string ("12").
+pub fn id_arg(args: &Value) -> Result<i64> {
+    let id = &args["id"];
+    id.as_i64()
+        .or_else(|| id.as_str().and_then(|s| s.trim().parse().ok()))
+        .ok_or_else(|| user_error("`id` must be a number from list_routines."))
+}
+
+fn local(timestamp: i64, zone: Tz) -> String {
+    let time = DateTime::from_timestamp(timestamp, 0).unwrap_or_default();
+    format!(
+        "{} {}",
+        time.with_timezone(&zone).format("%Y-%m-%d %H:%M"),
+        zone.name()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn tool_schemas_are_valid_json_objects() {
+        let tools = defs();
+        let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
+        assert_eq!(
+            names,
+            ["schedule_routine", "list_routines", "cancel_routine"]
+        );
+        for tool in &tools {
+            assert!(!tool.description.is_empty());
+            assert_eq!(tool.parameters["type"], "object");
+            assert!(tool.parameters["properties"].is_object());
+        }
+        // Check schedule_routine required and optional properties.
+        let sched = &tools[0];
+        let props = sched.parameters["properties"].as_object().unwrap();
+        for key in ["when", "prompt", "only_if_triggered", "max_runs"] {
+            assert!(props.contains_key(key), "missing property {key}");
+        }
+        assert_eq!(sched.parameters["required"], json!(["when", "prompt"]));
+
+        // Check cancel_routine requires id.
+        assert_eq!(tools[2].parameters["required"], json!(["id"]));
+    }
+
+    #[test]
+    fn parse_schedule_enforces_min_interval() {
+        let now = Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap();
+
+        // Too frequent for 30-minute minimum.
+        let err = parse_schedule("every 15 minutes", now, Tz::UTC, 30).unwrap_err();
+        assert!(format!("{err:#}").contains("30 minutes"), "{err:#}");
+
+        // Exactly at 30-minute minimum succeeds.
+        let ok = parse_schedule("every 30 minutes", now, Tz::UTC, 30).unwrap();
+        assert_eq!(ok.repeat_rule.as_deref(), Some("every 30 minutes"));
+        assert_eq!(ok.next_run_at, now.timestamp() + 30 * 60);
+
+        // Hourly rejected if minimum is 120 minutes.
+        assert!(parse_schedule("every hour", now, Tz::UTC, 120).is_err());
+
+        // One-off duration works regardless of min_interval_minutes.
+        let once = parse_schedule("in 10m", now, Tz::UTC, 60).unwrap();
+        assert_eq!(once.repeat_rule, None);
+        assert_eq!(once.next_run_at, now.timestamp() + 10 * 60);
+
+        // Past time rejected.
+        assert!(parse_schedule("on 2020-01-01 at 10:00", now, Tz::UTC, 30).is_err());
+    }
+
+    #[test]
+    fn parse_max_runs_and_id_validation() {
+        assert_eq!(parse_max_runs(&json!({})).unwrap(), None);
+        assert_eq!(parse_max_runs(&json!({"max_runs": 5})).unwrap(), Some(5));
+        assert_eq!(parse_max_runs(&json!({"max_runs": "3"})).unwrap(), Some(3));
+        assert!(parse_max_runs(&json!({"max_runs": 0})).is_err());
+        assert!(parse_max_runs(&json!({"max_runs": -2})).is_err());
+        assert!(parse_max_runs(&json!({"max_runs": "abc"})).is_err());
+
+        assert_eq!(id_arg(&json!({"id": 7})).unwrap(), 7);
+        assert_eq!(id_arg(&json!({"id": " 7 "})).unwrap(), 7);
+        assert!(id_arg(&json!({"id": "nope"})).is_err());
+    }
+}

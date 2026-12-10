@@ -1,7 +1,7 @@
-//! The reminder time grammar, written with the `winnow` parser-combinator crate.
+//! The shared natural-language schedule grammar, written with the `winnow` parser-combinator crate.
 //!
-//! Everything here is pure: text goes in, a time comes out. Nothing touches Discord or the
-//! database, so the tests at the bottom run without either.
+//! Used by both `reminders` and `routines`. Everything here is pure: text goes in, a time comes
+//! out. Nothing touches Discord or the database, so the tests at the bottom run without either.
 //!
 //! The grammar is built from small parsers that each understand one thing (`duration`,
 //! `clock`, `day`, `zone`) and are combined into `when`. Each small parser is a plain
@@ -247,8 +247,24 @@ fn time_at_end(text: &str) -> Option<(usize, When)> {
 /// Reads a time on its own, like "in 2h" or "tomorrow at 9am". Used by the chat tool, where
 /// the model passes the time and the message separately.
 pub fn parse_when(text: &str) -> Result<When, String> {
+    parse_when_inner(text, false)
+}
+
+/// Like [`parse_when`], but also accepts minute-level repeat intervals (such as "every 30
+/// minutes") so callers like `routines` can enforce their own configurable minimum interval
+/// with [`check_min_interval`].
+pub fn parse_when_with_minutes(text: &str) -> Result<When, String> {
+    parse_when_inner(text, true)
+}
+
+fn parse_when_inner(text: &str, allow_minutes: bool) -> Result<When, String> {
     let mut input = text.trim();
-    match when.parse_next(&mut input) {
+    let parsed = if allow_minutes {
+        when_with_minutes.parse_next(&mut input)
+    } else {
+        when.parse_next(&mut input)
+    };
+    match parsed {
         Ok(when) if input.trim_end_matches(['.', '!', '?', ' ']).is_empty() => Ok(when),
         Ok(_) => Err(format!(
             "I didn't understand \"{}\" after the time.",
@@ -257,6 +273,40 @@ pub fn parse_when(text: &str) -> Result<When, String> {
         Err(ErrMode::Cut(err)) => Err(format!("I expected {}.", expected(&err))),
         Err(_) => Err("That isn't a time I understand.".to_string()),
     }
+}
+
+/// Minimum interval between consecutive occurrences of `repeat`, in minutes.
+pub fn repeat_interval_minutes(repeat: &Repeat) -> u64 {
+    match repeat.rule {
+        Rule::Daily | Rule::Weekdays => 24 * 60,
+        Rule::Weekly(_) => 7 * 24 * 60,
+        Rule::Interval(n, unit) => {
+            let n = u64::from(n);
+            match unit {
+                Unit::Second => 0,
+                Unit::Minute => n,
+                Unit::Hour => n.saturating_mul(60),
+                Unit::Day => n.saturating_mul(24 * 60),
+                Unit::Week => n.saturating_mul(7 * 24 * 60),
+                Unit::Month => n.saturating_mul(28 * 24 * 60),
+                Unit::Year => n.saturating_mul(365 * 24 * 60),
+            }
+        }
+    }
+}
+
+/// Rejects recurring rules that fire more often than `min_minutes`.
+pub fn check_min_interval(repeat: &Repeat, min_minutes: u64) -> Result<(), String> {
+    if min_minutes == 0 {
+        return Ok(());
+    }
+    let minutes = repeat_interval_minutes(repeat);
+    if minutes < min_minutes {
+        return Err(format!(
+            "That repeats too often (every {minutes} minutes). The minimum interval is {min_minutes} minutes."
+        ));
+    }
+    Ok(())
 }
 
 /// Turns a parsed time into an instant. `now` is the current time and `home` is the
@@ -401,8 +451,9 @@ pub fn next_repeat_after(
     };
     let zone = repeat.zone.unwrap_or(home);
     let too_far = || "That's too far in the future.".to_string();
-    if unit == Unit::Hour {
-        let step = i64::from(n) * 3600;
+    if matches!(unit, Unit::Hour | Unit::Minute) {
+        let unit_secs = if unit == Unit::Hour { 3600 } else { 60 };
+        let step = i64::from(n) * unit_secs;
         let k = (target.timestamp() - scheduled.timestamp()) / step + 1;
         let next = scheduled
             .timestamp()
@@ -437,7 +488,8 @@ pub fn describe_repeat(repeat: &Repeat, home: Tz) -> String {
                 Unit::Month => "month",
                 Unit::Week => "week",
                 Unit::Day => "day",
-                Unit::Hour | Unit::Minute | Unit::Second => "hour",
+                Unit::Hour | Unit::Second => "hour",
+                Unit::Minute => "minute",
             };
             let every = match (n, unit) {
                 // "every day" parses as Rule::Daily (09:00), so keep the "1" for an interval.
@@ -457,7 +509,7 @@ pub fn describe_repeat(repeat: &Repeat, home: Tz) -> String {
 
 /// Reads a repeat saved by [`describe_repeat`].
 pub fn parse_repeat(text: &str) -> Option<Repeat> {
-    match parse_when(text) {
+    match parse_when_with_minutes(text) {
         Ok(When::Every(repeat)) => Some(repeat),
         _ => None,
     }
@@ -559,6 +611,19 @@ fn when(input: &mut &str) -> ModalResult<When> {
     .parse_next(input)
 }
 
+/// Like [`when`], allowing minute-level repeat intervals in `every`.
+fn when_with_minutes(input: &mut &str) -> ModalResult<When> {
+    alt((
+        in_duration,
+        at_time,
+        every_with_minutes,
+        shorthand_repeat,
+        tonight,
+        on_day,
+    ))
+    .parse_next(input)
+}
+
 /// "daily", "daily at 9:00", "weekly", "monthly", "hourly": "every day/week/month/hour" in
 /// one word. Only "daily" takes a clock; the others count from now, like "every week".
 fn shorthand_repeat(input: &mut &str) -> ModalResult<When> {
@@ -600,6 +665,14 @@ fn refuse<T>(input: &mut &str, hint: &'static str) -> ModalResult<T> {
 /// "every day at 9:00", "every weekday 8:30 CET", "every monday", "every 2 hours",
 /// "every 3 days Europe/Oslo"
 fn every(input: &mut &str) -> ModalResult<When> {
+    every_inner(input, false)
+}
+
+fn every_with_minutes(input: &mut &str) -> ModalResult<When> {
+    every_inner(input, true)
+}
+
+fn every_inner(input: &mut &str, allow_minutes: bool) -> ModalResult<When> {
     (word("every"), space1).parse_next(input)?;
     // "every other monday" would need a rule the scheduler doesn't have (a weekday every
     // second week), so it's refused with a hint rather than read as every Monday.
@@ -612,9 +685,14 @@ fn every(input: &mut &str) -> ModalResult<When> {
             "a repeat I can do: every other week works, every other monday doesn't yet",
         );
     }
+    let interval_parser = if allow_minutes {
+        repeat_interval_with_minutes
+    } else {
+        repeat_interval
+    };
     let (rule, time) = cut_err(alt((
         (repeat_days, day_clock),
-        repeat_interval.map(|rule| (rule, None)),
+        interval_parser.map(|rule| (rule, None)),
     )))
     .context(describe(
         "a repeat like every day at 9:00, every monday or every 2 hours",
@@ -696,11 +774,20 @@ fn day_part(input: &mut &str) -> ModalResult<NaiveTime> {
 /// "2 hours", "hour", "3 days", "week", "other week" (2 weeks). Minutes and seconds are
 /// refused: a reminder every few minutes would only be noise.
 fn repeat_interval(input: &mut &str) -> ModalResult<Rule> {
+    repeat_interval_inner(input, false)
+}
+
+fn repeat_interval_with_minutes(input: &mut &str) -> ModalResult<Rule> {
+    repeat_interval_inner(input, true)
+}
+
+fn repeat_interval_inner(input: &mut &str, allow_minutes: bool) -> ModalResult<Rule> {
     let n: Option<u32> =
         opt(terminated(alt((dec_uint, word("other").value(2))), space0)).parse_next(input)?;
     let unit = unit.parse_next(input)?;
     match (n.unwrap_or(1), unit) {
-        (0, _) | (_, Unit::Minute | Unit::Second) => backtrack(),
+        (0, _) | (_, Unit::Second) => backtrack(),
+        (_, Unit::Minute) if !allow_minutes => backtrack(),
         (n, unit) => Ok(Rule::Interval(n, unit)),
     }
 }
@@ -1856,5 +1943,58 @@ mod tests {
             run("2.5.2026 presents"),
             (utc(2026, 5, 2, 9, 0), "presents".into())
         );
+    }
+
+    #[test]
+    fn minute_repeats_and_min_interval_enforcement() {
+        // Default `parse_when` still refuses minutes for reminders.
+        assert!(parse_when("every 30 minutes").is_err());
+
+        // `parse_when_with_minutes` accepts minute repeats and round-trips through describe/parse.
+        let When::Every(thirty) = parse_when_with_minutes("every 30 minutes").unwrap() else {
+            panic!("expected repeat");
+        };
+        assert_eq!(thirty.rule, Rule::Interval(30, Unit::Minute));
+        assert_eq!(repeat_interval_minutes(&thirty), 30);
+        assert!(check_min_interval(&thirty, 30).is_ok());
+        assert!(check_min_interval(&thirty, 60).is_err());
+
+        let saved = describe_repeat(&thirty, Tz::Europe__Oslo);
+        assert_eq!(saved, "every 30 minutes");
+        let parsed = parse_repeat(&saved).unwrap();
+        assert_eq!(parsed.rule, Rule::Interval(30, Unit::Minute));
+        assert_eq!(repeat_for_display(&saved, Tz::UTC), "every 30 minutes");
+
+        // Anchored stepping for minute intervals doesn't drift.
+        let base = utc(2026, 2, 22, 12, 0);
+        let next = next_repeat_after(&thirty, base, base + TimeDelta::minutes(5), Tz::UTC).unwrap();
+        assert_eq!(next, base + TimeDelta::minutes(30));
+        let catchup =
+            next_repeat_after(&thirty, base, base + TimeDelta::minutes(65), Tz::UTC).unwrap();
+        assert_eq!(catchup, base + TimeDelta::minutes(90));
+
+        // Too-frequent rules fail check_min_interval.
+        let When::Every(ten) = parse_when_with_minutes("every 10m").unwrap() else {
+            panic!("expected repeat");
+        };
+        let err = check_min_interval(&ten, 30).unwrap_err();
+        assert!(err.contains("30 minutes"), "{err}");
+
+        // Seconds are still refused even with `parse_when_with_minutes`.
+        assert!(parse_when_with_minutes("every 30 seconds").is_err());
+        assert!(parse_when_with_minutes("every 0 minutes").is_err());
+
+        // Hourly/daily/weekly intervals check properly against larger minimums.
+        let When::Every(hourly) = parse_when_with_minutes("every hour").unwrap() else {
+            panic!("expected repeat");
+        };
+        assert!(check_min_interval(&hourly, 60).is_ok());
+        assert!(check_min_interval(&hourly, 120).is_err());
+
+        let When::Every(daily) = parse_when_with_minutes("every day at 9:00").unwrap() else {
+            panic!("expected repeat");
+        };
+        assert_eq!(repeat_interval_minutes(&daily), 1440);
+        assert!(check_min_interval(&daily, 1440).is_ok());
     }
 }

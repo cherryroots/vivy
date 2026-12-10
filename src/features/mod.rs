@@ -10,6 +10,7 @@ mod games;
 mod memory;
 mod physics;
 mod reminders;
+mod routines;
 mod snails;
 mod tinyfish;
 mod voice;
@@ -22,6 +23,7 @@ use crate::core::Feature;
 pub fn all() -> Vec<Arc<dyn Feature>> {
     vec![
         Arc::new(reminders::Reminders::default()),
+        Arc::new(routines::Routines::default()),
         Arc::new(wheel::Wheel),
         Arc::new(control_panel::ControlPanel),
         Arc::new(memory::Memory),
@@ -50,6 +52,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
         "memory",
         "physics",
         "reminders",
+        "routines",
         "snails",
         "tinyfish",
         "voice",
@@ -69,6 +72,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
     memory::check_settings(config)?;
     config.feature::<physics::Settings>("physics")?;
     config.feature::<GateOnly>("reminders")?;
+    config.feature::<routines::Settings>("routines")?;
     config.feature::<snails::Settings>("snails")?;
     config.feature::<tinyfish::Settings>("tinyfish")?;
     config.feature::<voice::Settings>("voice")?;

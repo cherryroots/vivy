@@ -421,6 +421,13 @@ impl Job {
                 code: off,
                 batch: Some(true),
             },
+            "routines" => Job {
+                model: None,
+                effort: None,
+                web: Some(true),
+                code: off,
+                batch: None,
+            },
             _ => Job::default(),
         }
     }
@@ -938,5 +945,10 @@ mod tests {
         assert_eq!(chime.web, Some(false));
         assert_eq!(chime.effort, None);
         assert_eq!(chime.batch, None);
+
+        let routines = Job::builtin("routines", Some("cheap-model"));
+        assert_eq!(routines.web, Some(true));
+        assert_eq!(routines.code, Some(false));
+        assert_eq!(routines.batch, None);
     }
 }

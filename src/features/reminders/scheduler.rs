@@ -16,10 +16,10 @@ use chrono_tz::Tz;
 use tokio::sync::Notify;
 use tracing::{Instrument as _, error, info, info_span, warn};
 
-use super::parse;
 use super::store::{self, Reminder};
 use super::ui;
 use crate::core::{BotCtx, BotEvent, Result, settings};
+use crate::util::schedule as parse;
 
 /// Failed sends before a reminder is dropped (about 8 hours of retrying).
 const MAX_ATTEMPTS: u32 = 10;
