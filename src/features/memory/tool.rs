@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tracing::info;
 
 use super::folder::{self, Command, Folder, ROOT};
-use super::{reflect, store};
+use super::{recall, reflect, store};
 use crate::ai::{ToolCall, ToolDef, ToolReply, ToolRunner};
 use crate::core::{Asker, BotCtx, Result, user_error};
 use crate::util::text::break_boundary_tags;
@@ -148,8 +148,11 @@ async fn run_one(ctx: &BotCtx, scope: String, user: u64, args: Value) -> Result<
             Ok((text, changed))
         })
         .await?;
-    for path in changed {
+    for path in &changed {
         info!(scope = log_scope, "memory: {path} changed for <@{user}>");
+    }
+    if !changed.is_empty() {
+        recall::refresh_paths_bg(ctx, log_scope, changed);
     }
     Ok(text)
 }

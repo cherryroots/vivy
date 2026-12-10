@@ -59,6 +59,28 @@ pub const MIGRATIONS: &[&str] = &[
         scope TEXT PRIMARY KEY,
         after TEXT NOT NULL               -- the last path swept; the next sweep starts after it
     );",
+    // 6: full-text search index and chunk embeddings for hybrid memory recall.
+    "CREATE VIRTUAL TABLE memory_fts USING fts5(
+        scope UNINDEXED,
+        path UNINDEXED,
+        content,
+        tokenize='porter unicode61'
+    );
+    INSERT INTO memory_fts (scope, path, content)
+    SELECT scope, path, content FROM memory_files;
+    CREATE TABLE memory_embeddings (
+        scope TEXT NOT NULL,
+        path TEXT NOT NULL,
+        chunk_idx INTEGER NOT NULL,
+        chunk_text TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        model TEXT NOT NULL,
+        dims INTEGER NOT NULL,
+        vector BLOB NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, path, chunk_idx)
+    );
+    CREATE INDEX memory_embeddings_by_scope ON memory_embeddings (scope);",
 ];
 
 /// The folder of a server, or of a person's DMs.
@@ -76,7 +98,8 @@ pub fn load(conn: &Connection, scope: &str) -> rusqlite::Result<Folder> {
     rows.collect()
 }
 
-/// Writes what changed between `before` and `after`, and logs each change.
+/// Writes what changed between `before` and `after`, logs each change, and keeps
+/// `memory_fts` and `memory_embeddings` synchronized.
 pub fn save(
     conn: &Connection,
     scope: &str,
@@ -87,21 +110,38 @@ pub fn save(
 ) -> rusqlite::Result<usize> {
     let changes = super::folder::changes(before, after);
     for (path, content) in &changes {
+        conn.execute(
+            "DELETE FROM memory_fts WHERE scope = ?1 AND path = ?2",
+            params![scope, path],
+        )?;
         match content {
-            Some(content) => conn.execute(
-                "INSERT INTO memory_files (scope, path, content, updated_at, updated_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (scope, path) DO UPDATE SET
-                    content = excluded.content,
-                    updated_at = excluded.updated_at,
-                    updated_by = excluded.updated_by",
-                params![scope, path, content, now, user],
-            )?,
-            None => conn.execute(
-                "DELETE FROM memory_files WHERE scope = ?1 AND path = ?2",
-                params![scope, path],
-            )?,
-        };
+            Some(content) => {
+                conn.execute(
+                    "INSERT INTO memory_files (scope, path, content, updated_at, updated_by)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (scope, path) DO UPDATE SET
+                        content = excluded.content,
+                        updated_at = excluded.updated_at,
+                        updated_by = excluded.updated_by",
+                    params![scope, path, content, now, user],
+                )?;
+                conn.execute(
+                    "INSERT INTO memory_fts (scope, path, content) VALUES (?1, ?2, ?3)",
+                    params![scope, path, content],
+                )?;
+                prune_stale_embeddings(conn, scope, path, content)?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM memory_files WHERE scope = ?1 AND path = ?2",
+                    params![scope, path],
+                )?;
+                conn.execute(
+                    "DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2",
+                    params![scope, path],
+                )?;
+            }
+        }
         conn.execute(
             "INSERT INTO memory_changes (scope, path, at, user_id, before, after)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -109,6 +149,167 @@ pub fn save(
         )?;
     }
     Ok(changes.len())
+}
+
+/// Drops any cached `memory_embeddings` chunks for `(scope, path)` that no longer match the
+/// updated file's chunks (shrunk chunk count or changed chunk hash), while keeping intact
+/// chunks whose `(chunk_idx, content_hash)` are unchanged so re-indexing skips them.
+fn prune_stale_embeddings(
+    conn: &Connection,
+    scope: &str,
+    path: &str,
+    content: &str,
+) -> rusqlite::Result<()> {
+    let chunks = super::recall::chunk_markdown(content);
+    if chunks.is_empty() {
+        conn.execute(
+            "DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2",
+            params![scope, path],
+        )?;
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2 AND chunk_idx >= ?3",
+        params![scope, path, chunks.len() as i64],
+    )?;
+    for chunk in &chunks {
+        conn.execute(
+            "DELETE FROM memory_embeddings
+             WHERE scope = ?1 AND path = ?2 AND chunk_idx = ?3 AND content_hash != ?4",
+            params![scope, path, chunk.idx as i64, chunk.hash],
+        )?;
+    }
+    Ok(())
+}
+
+/// One cached chunk embedding loaded from `memory_embeddings`.
+#[derive(Debug, Clone)]
+pub struct StoredEmbedding {
+    pub path: String,
+    pub chunk_idx: usize,
+    pub chunk_text: String,
+    pub vector: Vec<u8>,
+}
+
+/// Runs a scoped FTS5 BM25 search on `memory_fts`, returning `(path, content)` ordered best
+/// match first.
+pub fn search_fts(
+    conn: &Connection,
+    scope: &str,
+    fts_query: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, content FROM memory_fts
+         WHERE memory_fts MATCH ?1 AND scope = ?2
+         ORDER BY bm25(memory_fts)
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![fts_query, scope, limit as i64], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    rows.collect()
+}
+
+/// All cached embeddings in `scope` produced by `model`.
+pub fn embeddings_in_scope(
+    conn: &Connection,
+    scope: &str,
+    model: &str,
+) -> rusqlite::Result<Vec<StoredEmbedding>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, chunk_idx, chunk_text, vector
+         FROM memory_embeddings
+         WHERE scope = ?1 AND model = ?2",
+    )?;
+    let rows = stmt.query_map(params![scope, model], |row| {
+        Ok(StoredEmbedding {
+            path: row.get(0)?,
+            chunk_idx: row.get::<_, i64>(1)? as usize,
+            chunk_text: row.get(2)?,
+            vector: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Cached `(path, chunk_idx, content_hash)` tuples for `scope` and `model`, used to decide
+/// which chunks still need embedding.
+pub fn embedding_hashes_in_scope(
+    conn: &Connection,
+    scope: &str,
+    model: &str,
+) -> rusqlite::Result<Vec<(String, usize, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, chunk_idx, content_hash FROM memory_embeddings
+         WHERE scope = ?1 AND model = ?2",
+    )?;
+    let rows = stmt.query_map(params![scope, model], |row| {
+        Ok((row.get(0)?, row.get::<_, i64>(1)? as usize, row.get(2)?))
+    })?;
+    rows.collect()
+}
+
+/// Every distinct scope that currently holds at least one file in `memory_files`.
+pub fn all_scopes(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT DISTINCT scope FROM memory_files ORDER BY scope")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// One chunk embedding ready to be written into `memory_embeddings`.
+pub struct NewEmbedding<'a> {
+    pub path: &'a str,
+    pub chunk_idx: usize,
+    pub chunk_text: &'a str,
+    pub content_hash: &'a str,
+    pub dims: usize,
+    pub vector: &'a [u8],
+}
+
+/// Saves newly embedded chunks for `scope` and prunes any leftover chunks past each file's
+/// current chunk count (`file_chunk_counts`).
+pub fn save_embeddings(
+    conn: &Connection,
+    scope: &str,
+    model: &str,
+    file_chunk_counts: &[(&str, usize)],
+    rows: &[NewEmbedding<'_>],
+    now: i64,
+) -> rusqlite::Result<()> {
+    for &(path, count) in file_chunk_counts {
+        conn.execute(
+            "DELETE FROM memory_embeddings
+             WHERE scope = ?1 AND path = ?2 AND (chunk_idx >= ?3 OR model != ?4)",
+            params![scope, path, count as i64, model],
+        )?;
+    }
+    let mut stmt = conn.prepare(
+        "INSERT INTO memory_embeddings
+            (scope, path, chunk_idx, chunk_text, content_hash, model, dims, vector, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (scope, path, chunk_idx) DO UPDATE SET
+            chunk_text = excluded.chunk_text,
+            content_hash = excluded.content_hash,
+            model = excluded.model,
+            dims = excluded.dims,
+            vector = excluded.vector,
+            updated_at = excluded.updated_at",
+    )?;
+    for row in rows {
+        stmt.execute(params![
+            scope,
+            row.path,
+            row.chunk_idx as i64,
+            row.chunk_text,
+            row.content_hash,
+            model,
+            row.dims as i64,
+            row.vector,
+            now
+        ])?;
+    }
+    Ok(())
 }
 
 /// The paths and sizes (in bytes) of a folder's files, without their contents.
