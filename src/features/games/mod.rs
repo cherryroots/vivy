@@ -6,12 +6,14 @@
 //! - `hunger_games/`: `/games hungergames`, a battle royale between members that Vivy writes,
 //!   and `/games leaderboard`, its wins and kills
 //! - `jenga/`: `/games jenga`, 3D MuJoCo persistent wooden Jenga tower (Components V2)
+//! - `connect4/`: `/games connect4`, 7×6 Connect 4 (vs Vivy AI or 1v1 PvP, Components V2)
 //! - `sources.rs`: which channels games may take quotes from
 //! - `quotes.rs`: reading channel history and cleaning messages into quotes
 //!
 //! Each game's buttons start with `games:<game>:`, and `on_component` hands a press to its
 //! game.
 
+mod connect4;
 mod hunger_games;
 mod jenga;
 mod quotes;
@@ -20,9 +22,21 @@ mod who_said_it;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use twilight_interactions::command::{CommandModel, CreateCommand};
+use twilight_interactions::command::{CommandModel, CommandOption, CreateCommand, CreateOption};
+use twilight_model::id::Id;
+use twilight_model::id::marker::UserMarker;
 
 use crate::core::{BotCtx, Command, CommandCtx, ComponentInteraction, Feature, Result};
+
+/// All SQL migrations owned by the `games` feature.
+/// Migrations 1–4 belong to Hunger Games (shipped; never edit); migration 5 adds Connect 4 stats.
+const MIGRATIONS: &[&str] = &[
+    hunger_games::MIGRATIONS[0],
+    hunger_games::MIGRATIONS[1],
+    hunger_games::MIGRATIONS[2],
+    hunger_games::MIGRATIONS[3],
+    connect4::MIGRATION,
+];
 
 /// `[features.games]` settings: one table per game.
 #[derive(Debug, Default, Deserialize)]
@@ -49,7 +63,7 @@ impl Feature for Games {
     }
 
     fn migrations(&self) -> &'static [&'static str] {
-        hunger_games::MIGRATIONS
+        MIGRATIONS
     }
 
     async fn on_component(
@@ -67,8 +81,44 @@ impl Feature for Games {
         if let Some(action) = action.strip_prefix("jenga:") {
             return jenga::on_component(ctx, interaction, action).await;
         }
+        if let Some(action) = action.strip_prefix("c4:") {
+            return connect4::on_component(ctx, interaction, action).await;
+        }
         Ok(())
     }
+}
+
+/// Which game's leaderboard to view or reset.
+#[derive(CommandOption, CreateOption, Clone, Copy, Debug)]
+pub enum LeaderboardGame {
+    #[option(name = "Hunger Games", value = "hungergames")]
+    HungerGames,
+    #[option(name = "Connect 4", value = "connect4")]
+    Connect4,
+}
+
+/// `/games leaderboard`
+#[derive(CommandModel, CreateCommand)]
+#[command(
+    name = "leaderboard",
+    desc = "Show a game's leaderboard or one member's record in this server"
+)]
+pub struct Leaderboard {
+    /// Which game's leaderboard to show
+    pub game: LeaderboardGame,
+    /// Show one member's record instead
+    pub member: Option<Id<UserMarker>>,
+}
+
+/// `/games resetleaderboard`
+#[derive(CommandModel, CreateCommand)]
+#[command(
+    name = "resetleaderboard",
+    desc = "Start a game's leaderboard over in this server (admins)"
+)]
+pub struct ResetLeaderboard {
+    /// Which game's leaderboard to reset
+    pub game: LeaderboardGame,
 }
 
 /// `/games`: each game is a subcommand.
@@ -84,11 +134,13 @@ pub enum GamesCommand {
     #[command(name = "hungergames")]
     HungerGames(hunger_games::HungerGames),
     #[command(name = "leaderboard")]
-    Leaderboard(hunger_games::Leaderboard),
+    Leaderboard(Leaderboard),
     #[command(name = "resetleaderboard")]
-    ResetLeaderboard(hunger_games::ResetLeaderboard),
+    ResetLeaderboard(ResetLeaderboard),
     #[command(name = "jenga")]
     Jenga(jenga::Jenga),
+    #[command(name = "connect4")]
+    Connect4(connect4::Connect4),
 }
 
 pub fn games() -> Command {
@@ -99,12 +151,20 @@ async fn run(ctx: CommandCtx) -> Result<()> {
     match ctx.parse::<GamesCommand>()? {
         GamesCommand::WhoSaidIt(args) => who_said_it::who_said_it(&ctx, args).await,
         GamesCommand::HungerGames(_) => hunger_games::hunger_games(&ctx).await,
-        GamesCommand::Leaderboard(args) => hunger_games::leaderboard(&ctx, args).await,
+        GamesCommand::Leaderboard(args) => match args.game {
+            LeaderboardGame::HungerGames => hunger_games::leaderboard(&ctx, args.member).await,
+            LeaderboardGame::Connect4 => connect4::leaderboard(&ctx, args.member).await,
+        },
         // Admin commands answer privately.
-        GamesCommand::ResetLeaderboard(_) => {
-            hunger_games::reset_leaderboard(&ctx.ephemeral()).await
+        GamesCommand::ResetLeaderboard(args) => {
+            let eph = ctx.ephemeral();
+            match args.game {
+                LeaderboardGame::HungerGames => hunger_games::reset_leaderboard(&eph).await,
+                LeaderboardGame::Connect4 => connect4::reset_leaderboard(&eph).await,
+            }
         }
         GamesCommand::Jenga(args) => jenga::jenga(&ctx, args).await,
+        GamesCommand::Connect4(args) => connect4::connect4(&ctx, args).await,
     }
 }
 

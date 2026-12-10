@@ -10,7 +10,6 @@
 use anyhow::Context as _;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
-use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::id::Id;
 use twilight_model::id::marker::UserMarker;
 
@@ -349,23 +348,13 @@ fn record_of(conn: &Connection, guild: u64, user: u64) -> rusqlite::Result<Optio
     .transpose()
 }
 
-#[derive(CommandModel, CreateCommand)]
-#[command(
-    name = "leaderboard",
-    desc = "Hunger Games wins, kills and Octagons won in this server"
-)]
-pub struct Leaderboard {
-    /// Show one member's record instead
-    member: Option<Id<UserMarker>>,
-}
-
-/// `/games leaderboard`
-pub async fn leaderboard(ctx: &CommandCtx, args: Leaderboard) -> Result<()> {
+/// `/games leaderboard game:hungergames [member]`
+pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Result<()> {
     let guild = ctx
         .guild_id()
         .context("server-only command without a server")?
         .get();
-    let text = match args.member {
+    let text = match member {
         Some(member) => {
             let user = member.get();
             let record = ctx
@@ -413,14 +402,7 @@ fn reset(conn: &mut Connection, guild: u64) -> rusqlite::Result<usize> {
     Ok(games)
 }
 
-#[derive(CommandModel, CreateCommand)]
-#[command(
-    name = "resetleaderboard",
-    desc = "Start the Hunger Games leaderboard over (admins)"
-)]
-pub struct ResetLeaderboard;
-
-/// `/games resetleaderboard`. Answers privately.
+/// `/games resetleaderboard game:hungergames`. Answers privately.
 pub async fn reset_leaderboard(ctx: &CommandCtx) -> Result<()> {
     if !ctx.bot.is_admin(ctx.author_id()) {
         return Err(user_error("Only admins can use this command."));
