@@ -18,6 +18,12 @@ pub const ACCENT_POLL: u32 = 0x5865F2;
 pub const ACCENT_RSVP: u32 = 0x3BA55C;
 /// Amber accent for an open checklist card.
 pub const ACCENT_CHECKLIST: u32 = 0xFAA61A;
+/// Coral/orange accent for an open counter / scoreboard card.
+pub const ACCENT_COUNTER: u32 = 0xF97316;
+/// Royal purple accent for an open reveal / paged card.
+pub const ACCENT_REVEAL: u32 = 0x9B59B6;
+/// Cyan/teal accent for an open teams / lobby card.
+pub const ACCENT_TEAMS: u32 = 0x00B8D9;
 /// Muted slate-gray accent once a card is closed.
 pub const ACCENT_CLOSED: u32 = 0x6E7681;
 
@@ -32,12 +38,48 @@ pub const MAX_V2_TEXT_CHARS: usize = 3900;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Option { card_id: i64, idx: usize },
+    Increment { card_id: i64, idx: usize },
+    Decrement { card_id: i64, idx: usize },
+    Reset { card_id: i64 },
+    PrevPage { card_id: i64 },
+    NextPage { card_id: i64 },
+    ToggleReveal { card_id: i64 },
     Close { card_id: i64 },
 }
 
-/// Full `custom_id` for an option/RSVP/checklist button: `cards:opt:<card_id>:<idx>`.
+/// Full `custom_id` for an option/RSVP/checklist/team button: `cards:opt:<card_id>:<idx>`.
 pub fn option_button_id(card_id: i64, idx: usize) -> String {
     format!("cards:opt:{card_id}:{idx}")
+}
+
+/// Full `custom_id` for incrementing a counter: `cards:inc:<card_id>:<idx>`.
+pub fn inc_button_id(card_id: i64, idx: usize) -> String {
+    format!("cards:inc:{card_id}:{idx}")
+}
+
+/// Full `custom_id` for decrementing a counter: `cards:dec:<card_id>:<idx>`.
+pub fn dec_button_id(card_id: i64, idx: usize) -> String {
+    format!("cards:dec:{card_id}:{idx}")
+}
+
+/// Full `custom_id` for resetting a counter card: `cards:reset:<card_id>`.
+pub fn reset_button_id(card_id: i64) -> String {
+    format!("cards:reset:{card_id}")
+}
+
+/// Full `custom_id` for previous page on a reveal card: `cards:prev:<card_id>`.
+pub fn prev_button_id(card_id: i64) -> String {
+    format!("cards:prev:{card_id}")
+}
+
+/// Full `custom_id` for next page on a reveal card: `cards:next:<card_id>`.
+pub fn next_button_id(card_id: i64) -> String {
+    format!("cards:next:{card_id}")
+}
+
+/// Full `custom_id` for toggling a single-item reveal card: `cards:rev:<card_id>`.
+pub fn reveal_button_id(card_id: i64) -> String {
+    format!("cards:rev:{card_id}")
 }
 
 /// Full `custom_id` for the close button: `cards:close:<card_id>`.
@@ -48,19 +90,48 @@ pub fn close_button_id(card_id: i64) -> String {
 /// Parses the suffix after `cards:` into an [`Action`].
 pub fn parse_action(action: &str) -> Option<Action> {
     if let Some(rest) = action.strip_prefix("opt:") {
-        let (card_str, idx_str) = rest.split_once(':')?;
-        let card_id = card_str.parse::<i64>().ok()?;
-        let idx = idx_str.parse::<usize>().ok()?;
-        return (card_id > 0).then_some(Action::Option { card_id, idx });
+        let (card_id, idx) = parse_card_idx(rest)?;
+        return Some(Action::Option { card_id, idx });
+    }
+    if let Some(rest) = action.strip_prefix("inc:") {
+        let (card_id, idx) = parse_card_idx(rest)?;
+        return Some(Action::Increment { card_id, idx });
+    }
+    if let Some(rest) = action.strip_prefix("dec:") {
+        let (card_id, idx) = parse_card_idx(rest)?;
+        return Some(Action::Decrement { card_id, idx });
+    }
+    if let Some(card_str) = action.strip_prefix("reset:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::Reset { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("prev:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::PrevPage { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("next:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::NextPage { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("rev:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::ToggleReveal { card_id });
     }
     if let Some(card_str) = action.strip_prefix("close:") {
-        let card_id = card_str.parse::<i64>().ok()?;
-        return (card_id > 0).then_some(Action::Close { card_id });
+        return parse_positive_card_id(card_str).map(|card_id| Action::Close { card_id });
     }
     None
 }
 
-/// Renders a poll, RSVP, or checklist card as a Discord Components V2 [`Draft`].
+fn parse_card_idx(rest: &str) -> Option<(i64, usize)> {
+    let (card_str, idx_str) = rest.split_once(':')?;
+    let card_id = parse_positive_card_id(card_str)?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((card_id, idx))
+}
+
+fn parse_positive_card_id(raw: &str) -> Option<i64> {
+    let id = raw.parse::<i64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Renders an interactive card as a Discord Components V2 [`Draft`].
 ///
 /// Never sets top-level `content` or `embeds` (Discord rejects V2 messages that carry either).
 pub fn render_card(view: &CardView) -> Draft {
@@ -72,6 +143,9 @@ pub fn render_card(view: &CardView) -> Draft {
             CardKind::Poll => ACCENT_POLL,
             CardKind::Rsvp => ACCENT_RSVP,
             CardKind::Checklist => ACCENT_CHECKLIST,
+            CardKind::Counter => ACCENT_COUNTER,
+            CardKind::Reveal => ACCENT_REVEAL,
+            CardKind::Teams => ACCENT_TEAMS,
         }
     };
 
@@ -79,6 +153,9 @@ pub fn render_card(view: &CardView) -> Draft {
         CardKind::Poll => build_poll_children(card, &view.responses),
         CardKind::Rsvp => build_rsvp_children(card, &view.responses),
         CardKind::Checklist => build_checklist_children(card, &view.responses),
+        CardKind::Counter => build_counter_children(card),
+        CardKind::Reveal => build_reveal_children(card),
+        CardKind::Teams => build_teams_children(card, &view.responses),
     };
 
     Draft::new()
@@ -375,6 +452,335 @@ fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Comp
     children
 }
 
+fn build_counter_children(card: &Card) -> Vec<Component> {
+    let mut header = format!("## 🔢 {}", sanitize_inline(&card.title));
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let mut tags = vec!["Live Counter"];
+    if card.closed {
+        tags.push("🔒 Closed");
+    }
+    header.push_str(&format!("\n*{}*", tags.join(" · ")));
+
+    let counts: Vec<i64> = (0..card.options.len())
+        .map(|i| card.state.counts.get(i).copied().unwrap_or(0))
+        .collect();
+    let max_pos = counts.iter().copied().filter(|&v| v > 0).max().unwrap_or(0) as usize;
+    let show_bars = card.options.len() >= 2 && max_pos > 0;
+
+    let mut lines = Vec::with_capacity(card.options.len() + 3);
+    for (idx, label) in card.options.iter().enumerate() {
+        let count = counts[idx];
+        let clean = sanitize_inline(label);
+        if show_bars {
+            let filled_val = count.max(0) as usize;
+            let (bar, _) = progress_bar(filled_val, max_pos, BAR_WIDTH);
+            lines.push(format!("{}. **{clean}** — `{bar}` **{count}**", idx + 1));
+        } else {
+            lines.push(format!("{}. **{clean}** — **{count}**", idx + 1));
+        }
+    }
+
+    let actor_note = card
+        .state
+        .last_actor
+        .as_deref()
+        .map(|a| format!(" · Last updated by {}", sanitize_inline(a)))
+        .unwrap_or_default();
+    let footer = if card.closed {
+        format!("🔒 **Closed** · *Card #{}{actor_note}*", card.id)
+    } else {
+        format!("*Card #{}{actor_note} · Click + / − to adjust*", card.id)
+    };
+    lines.push(String::new());
+    lines.push(footer);
+
+    let mut body = lines.join("\n");
+    clamp_v2_texts(&mut header, &mut body);
+
+    let mut children = vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+    ];
+
+    // Pack pairs of (- / +) buttons for up to 6 counters (2 counters = 4 buttons per row -> max 3 rows).
+    let single = card.options.len() == 1;
+    for chunk in balanced_chunks(card.options.len(), 2) {
+        let mut row_btns = Vec::with_capacity(chunk.len() * 2);
+        for idx in chunk {
+            let short = sanitize_inline(&card.options[idx]);
+            let dec_label = if single {
+                "-1".to_string()
+            } else {
+                truncate_label(&format!("− {short}"), 28)
+            };
+            let inc_label = if single {
+                "+1".to_string()
+            } else {
+                truncate_label(&format!("+ {short}"), 28)
+            };
+            row_btns.push(
+                button(
+                    dec_button_id(card.id, idx),
+                    dec_label,
+                    ButtonStyle::Secondary,
+                )
+                .disabled(card.closed),
+            );
+            row_btns.push(
+                button(
+                    inc_button_id(card.id, idx),
+                    inc_label,
+                    if card.closed {
+                        ButtonStyle::Secondary
+                    } else {
+                        ButtonStyle::Primary
+                    },
+                )
+                .disabled(card.closed),
+            );
+        }
+        children.push(buttons(row_btns));
+    }
+
+    // Footer row: Reset (creator/admin) + Close
+    let close_label = if card.closed { "Closed" } else { "Close" };
+    children.push(buttons([
+        button(reset_button_id(card.id), "Reset", ButtonStyle::Secondary)
+            .emoji(emoji("🔄"))
+            .disabled(card.closed),
+        button(
+            close_button_id(card.id),
+            close_label,
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🔒"))
+        .disabled(card.closed),
+    ]));
+    children
+}
+
+fn build_reveal_children(card: &Card) -> Vec<Component> {
+    let is_single_spoiler = card.options.len() <= 1;
+    let total_pages = card.options.len().max(1);
+    let page = card.state.page.min(total_pages - 1);
+
+    let mut header = format!(
+        "## {} {}",
+        if is_single_spoiler { "👁️" } else { "📖" },
+        sanitize_inline(&card.title)
+    );
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let subtitle = if is_single_spoiler {
+        let state_tag = if card.state.revealed {
+            "Revealed"
+        } else {
+            "Hidden spoiler"
+        };
+        if card.closed {
+            format!("*{state_tag} · 🔒 Closed*")
+        } else {
+            format!("*{state_tag}*")
+        }
+    } else if card.closed {
+        format!("*Page {} of {total_pages} · 🔒 Closed*", page + 1)
+    } else {
+        format!("*Page {} of {total_pages}*", page + 1)
+    };
+    header.push('\n');
+    header.push_str(&subtitle);
+
+    let content_text = if is_single_spoiler {
+        if card.state.revealed {
+            card.options
+                .first()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "*Nothing to reveal*".to_string())
+        } else {
+            "*Click **Reveal** below to show the hidden content.*".to_string()
+        }
+    } else {
+        card.options
+            .get(page)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let footer = if card.closed {
+        format!("🔒 **Closed** · *Card #{}*", card.id)
+    } else if is_single_spoiler {
+        format!("*Card #{} · Click Reveal / Hide to toggle*", card.id)
+    } else {
+        format!(
+            "*Card #{} · Use Prev / Next to browse ({}/{total_pages})*",
+            card.id,
+            page + 1
+        )
+    };
+    let mut body = format!("{content_text}\n\n{footer}");
+    clamp_v2_texts(&mut header, &mut body);
+
+    let close_label = if card.closed { "Closed" } else { "Close" };
+    let controls = if is_single_spoiler {
+        let (rev_label, rev_emoji, rev_style) = if card.state.revealed {
+            ("Hide", "🙈", ButtonStyle::Secondary)
+        } else {
+            (
+                "Reveal",
+                "👁️",
+                if card.closed {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Primary
+                },
+            )
+        };
+        buttons([
+            button(reveal_button_id(card.id), rev_label, rev_style)
+                .emoji(emoji(rev_emoji))
+                .disabled(card.closed),
+            button(
+                close_button_id(card.id),
+                close_label,
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🔒"))
+            .disabled(card.closed),
+        ])
+    } else {
+        buttons([
+            button(prev_button_id(card.id), "Prev", ButtonStyle::Secondary)
+                .emoji(emoji("◀️"))
+                .disabled(card.closed),
+            button(
+                next_button_id(card.id),
+                "Next",
+                if card.closed {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Primary
+                },
+            )
+            .emoji(emoji("▶️"))
+            .disabled(card.closed),
+            button(
+                close_button_id(card.id),
+                close_label,
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🔒"))
+            .disabled(card.closed),
+        ])
+    };
+
+    vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+        controls,
+    ]
+}
+
+fn build_teams_children(card: &Card, responses: &[CardResponse]) -> Vec<Component> {
+    let mut header = format!("## 🛡️ {}", sanitize_inline(&card.title));
+    if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
+        header.push('\n');
+        header.push_str(desc.trim());
+    }
+    let mut tags = vec![if card.multi_select {
+        "Multi-role signup"
+    } else {
+        "Pick a team"
+    }];
+    let cap_tag = card
+        .max_per_option
+        .map(|cap| format!("Max {cap} per group"));
+    if let Some(ref c) = cap_tag {
+        tags.push(c.as_str());
+    }
+    if card.closed {
+        tags.push("🔒 Closed");
+    }
+    header.push_str(&format!("\n*{}*", tags.join(" · ")));
+
+    let unique_members: HashSet<u64> = responses.iter().map(|r| r.user_id).collect();
+    let option_rows: Vec<(String, Vec<&str>)> = card
+        .options
+        .iter()
+        .enumerate()
+        .map(|(idx, team)| {
+            let members: Vec<&str> = responses
+                .iter()
+                .filter(|r| r.option_idx == idx)
+                .map(|r| r.user_name.as_str())
+                .collect();
+            let count_tag = match card.max_per_option {
+                Some(cap) => format!("**({}/{cap})**", members.len()),
+                None => format!("**({})**", members.len()),
+            };
+            let line = format!("{}. **{}** {count_tag}", idx + 1, sanitize_inline(team));
+            (line, members)
+        })
+        .collect();
+
+    let footer = if card.closed {
+        format!(
+            "🔒 **Closed** · *Card #{} · Final: {} {} signed up*",
+            card.id,
+            unique_members.len(),
+            plural(unique_members.len(), "member", "members")
+        )
+    } else {
+        format!(
+            "*Card #{} · {} {} signed up · Click a group to join or leave*",
+            card.id,
+            unique_members.len(),
+            plural(unique_members.len(), "member", "members")
+        )
+    };
+
+    let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
+    let mut body = build_poll_body(&option_rows, &footer, false, body_budget);
+    clamp_v2_texts(&mut header, &mut body);
+
+    let mut children = vec![
+        v2_text(header),
+        v2_separator(),
+        v2_text(body),
+        v2_separator(),
+    ];
+
+    for chunk in balanced_chunks(card.options.len(), 4) {
+        let row_buttons = chunk.into_iter().map(|idx| {
+            let count = responses.iter().filter(|r| r.option_idx == idx).count();
+            let full = card.max_per_option.is_some_and(|cap| count >= cap as usize);
+            let raw_label = format!("{}. {}", idx + 1, sanitize_inline(&card.options[idx]));
+            button(
+                option_button_id(card.id, idx),
+                truncate_label(&raw_label, MAX_BUTTON_LABEL_CHARS),
+                if card.closed || full {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Primary
+                },
+            )
+            .disabled(card.closed)
+        });
+        children.push(buttons(row_buttons));
+    }
+
+    children.push(close_row(card));
+    children
+}
+
 fn close_row(card: &Card) -> Component {
     let label = if card.closed { "Closed" } else { "Close" };
     buttons([
@@ -642,7 +1048,7 @@ mod tests {
     use twilight_model::channel::message::MessageFlags;
 
     use super::*;
-    use crate::features::cards::store::RSVP_OPTIONS;
+    use crate::features::cards::store::{CardState, RSVP_OPTIONS};
 
     /// Verifies Discord's Components V2 message invariants:
     /// - No top-level `content` or `embeds`
@@ -753,6 +1159,7 @@ mod tests {
                 multi_select: false,
                 anonymous,
                 max_per_option: None,
+                state: CardState::default(),
                 closed,
                 created_at: 100,
                 closed_at: closed.then_some(200),
@@ -843,6 +1250,7 @@ mod tests {
                 multi_select: false,
                 anonymous: false,
                 max_per_option: Some(2),
+                state: CardState::default(),
                 closed: false,
                 created_at: 100,
                 closed_at: None,
@@ -897,6 +1305,7 @@ mod tests {
                 multi_select: false,
                 anonymous: false,
                 max_per_option: None,
+                state: CardState::default(),
                 closed: false,
                 created_at: 100,
                 closed_at: None,
@@ -932,6 +1341,12 @@ mod tests {
     #[test]
     fn custom_id_parsing_round_trips_and_rejects_bad_input() {
         assert_eq!(option_button_id(42, 3), "cards:opt:42:3");
+        assert_eq!(inc_button_id(42, 1), "cards:inc:42:1");
+        assert_eq!(dec_button_id(42, 1), "cards:dec:42:1");
+        assert_eq!(reset_button_id(42), "cards:reset:42");
+        assert_eq!(prev_button_id(42), "cards:prev:42");
+        assert_eq!(next_button_id(42), "cards:next:42");
+        assert_eq!(reveal_button_id(42), "cards:rev:42");
         assert_eq!(close_button_id(42), "cards:close:42");
         assert_eq!(
             parse_action("opt:42:3"),
@@ -939,6 +1354,36 @@ mod tests {
                 card_id: 42,
                 idx: 3
             })
+        );
+        assert_eq!(
+            parse_action("inc:42:1"),
+            Some(Action::Increment {
+                card_id: 42,
+                idx: 1
+            })
+        );
+        assert_eq!(
+            parse_action("dec:42:1"),
+            Some(Action::Decrement {
+                card_id: 42,
+                idx: 1
+            })
+        );
+        assert_eq!(
+            parse_action("reset:42"),
+            Some(Action::Reset { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("prev:42"),
+            Some(Action::PrevPage { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("next:42"),
+            Some(Action::NextPage { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("rev:42"),
+            Some(Action::ToggleReveal { card_id: 42 })
         );
         assert_eq!(
             parse_action("close:42"),
@@ -949,6 +1394,132 @@ mod tests {
         assert_eq!(parse_action("opt:42:abc"), None);
         assert_eq!(parse_action("close:0"), None);
         assert_eq!(parse_action("unknown:42"), None);
+    }
+
+    #[test]
+    fn counter_reveal_and_teams_cards_meet_v2_invariants() {
+        let counter = CardView {
+            card: Card {
+                id: 30,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Counter,
+                title: "Raid Wipes".into(),
+                description: Some("Tonight's scoreboard".into()),
+                options: (1..=6).map(|i| format!("Boss {i}")).collect(),
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                state: CardState {
+                    counts: vec![5, 2, 0, 8, 1, 0],
+                    last_actor: Some("Cherry".into()),
+                    ..CardState::default()
+                },
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: Vec::new(),
+        };
+        let (_, c_texts, c_accent, c_disabled) = assert_v2_invariants(&render_card(&counter));
+        assert_eq!(c_accent, Some(ACCENT_COUNTER));
+        assert_eq!(c_disabled.len(), 14);
+        assert!(c_texts.join("\n").contains("Last updated by Cherry"));
+
+        let mut spoiler = CardView {
+            card: Card {
+                id: 31,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Reveal,
+                title: "Trivia Question".into(),
+                description: Some("Which planet has the most moons?".into()),
+                options: vec!["Saturn!".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                state: CardState::default(),
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: Vec::new(),
+        };
+        let (_, s_hidden, s_accent, s_disabled) = assert_v2_invariants(&render_card(&spoiler));
+        assert_eq!(s_accent, Some(ACCENT_REVEAL));
+        assert_eq!(s_disabled.len(), 2);
+        assert!(!s_hidden.join("\n").contains("Saturn!"));
+
+        spoiler.card.state.revealed = true;
+        let (_, s_shown, _, _) = assert_v2_invariants(&render_card(&spoiler));
+        assert!(s_shown.join("\n").contains("Saturn!"));
+
+        let paged = CardView {
+            card: Card {
+                id: 32,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Reveal,
+                title: "Guide".into(),
+                description: None,
+                options: vec!["Page one".into(), "Page two".into(), "Page three".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                state: CardState {
+                    page: 1,
+                    ..CardState::default()
+                },
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: Vec::new(),
+        };
+        let (_, p_texts, _, p_disabled) = assert_v2_invariants(&render_card(&paged));
+        assert_eq!(p_disabled.len(), 3);
+        let p_joined = p_texts.join("\n");
+        assert!(p_joined.contains("Page 2 of 3"));
+        assert!(p_joined.contains("Page two"));
+
+        let teams = CardView {
+            card: Card {
+                id: 33,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Teams,
+                title: "Raid Roles".into(),
+                description: None,
+                options: vec!["Tank".into(), "Healer".into(), "DPS".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: Some(2),
+                state: CardState::default(),
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses: vec![CardResponse {
+                option_idx: 0,
+                user_id: 1,
+                user_name: "Cherry".into(),
+                updated_at: 101,
+            }],
+        };
+        let (_, t_texts, t_accent, t_disabled) = assert_v2_invariants(&render_card(&teams));
+        assert_eq!(t_accent, Some(ACCENT_TEAMS));
+        assert_eq!(t_disabled.len(), 4);
+        let t_joined = t_texts.join("\n");
+        assert!(t_joined.contains("**Tank** **(1/2)**"));
+        assert!(t_joined.contains("Cherry"));
     }
 
     #[test]
@@ -992,6 +1563,7 @@ mod tests {
                 multi_select: true,
                 anonymous: false,
                 max_per_option: None,
+                state: CardState::default(),
                 closed: false,
                 created_at: 100,
                 closed_at: None,

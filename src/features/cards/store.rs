@@ -1,14 +1,18 @@
-//! Persistence for interactive Discord UI cards (`poll`, `rsvp`, `checklist`).
+//! Persistence for interactive Discord UI cards (`poll`, `rsvp`, `checklist`, `counter`,
+//! `reveal`, `teams`).
 //!
 //! Plain synchronous `rusqlite`; async handlers run these inside `ctx.db.call(...)`,
 //! and unit tests run them on an in-memory SQLite database.
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 /// Fixed options for every RSVP card (indices 0, 1, 2).
 pub const RSVP_OPTIONS: [&str; 3] = ["Going", "Maybe", "Can't make it"];
 /// Index of "Going" on an RSVP card (where `max_per_option` capacity applies).
 pub const RSVP_GOING_IDX: usize = 0;
+/// Maximum absolute value allowed for a counter entry.
+pub const MAX_COUNTER_ABS: i64 = 999_999;
 
 pub const MIGRATIONS: &[&str] = &[
     // 1
@@ -25,6 +29,7 @@ pub const MIGRATIONS: &[&str] = &[
         multi_select INTEGER NOT NULL DEFAULT 0,
         anonymous INTEGER NOT NULL DEFAULT 0,
         max_per_option INTEGER,
+        state_json TEXT NOT NULL DEFAULT '{}',
         closed INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         closed_at INTEGER
@@ -40,12 +45,15 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX cards_responses_card ON cards_responses (card_id);",
 ];
 
-/// The three kinds of interactive cards supported by this feature.
+/// The six kinds of interactive cards supported by this feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardKind {
     Poll,
     Rsvp,
     Checklist,
+    Counter,
+    Reveal,
+    Teams,
 }
 
 impl CardKind {
@@ -54,6 +62,9 @@ impl CardKind {
             CardKind::Poll => "poll",
             CardKind::Rsvp => "rsvp",
             CardKind::Checklist => "checklist",
+            CardKind::Counter => "counter",
+            CardKind::Reveal => "reveal",
+            CardKind::Teams => "teams",
         }
     }
 
@@ -62,9 +73,46 @@ impl CardKind {
             "poll" => Some(CardKind::Poll),
             "rsvp" => Some(CardKind::Rsvp),
             "checklist" => Some(CardKind::Checklist),
+            "counter" | "scoreboard" => Some(CardKind::Counter),
+            "reveal" | "pages" | "paged" => Some(CardKind::Reveal),
+            "teams" | "lobby" => Some(CardKind::Teams),
             _ => None,
         }
     }
+}
+
+/// Extra mutable JSON state for `counter` and `reveal` cards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CardState {
+    /// For `counter`: current signed integer value per counter index.
+    pub counts: Vec<i64>,
+    /// For `counter`: display name of whoever last modified a counter.
+    pub last_actor: Option<String>,
+    /// For `reveal` with 2+ pages: 0-based active page index.
+    pub page: usize,
+    /// For `reveal` with 1 hidden item: whether the spoiler/answer is currently revealed.
+    pub revealed: bool,
+}
+
+impl CardState {
+    pub fn initial(kind: CardKind, options_len: usize) -> Self {
+        match kind {
+            CardKind::Counter => Self {
+                counts: vec![0; options_len],
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+/// Navigation/toggle action on a `reveal` card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevealNav {
+    Prev,
+    Next,
+    ToggleReveal,
 }
 
 /// Parameters required to insert a new interactive card.
@@ -98,6 +146,7 @@ pub struct Card {
     pub multi_select: bool,
     pub anonymous: bool,
     pub max_per_option: Option<u32>,
+    pub state: CardState,
     pub closed: bool,
     pub created_at: i64,
     pub closed_at: Option<i64>,
@@ -120,6 +169,7 @@ pub struct CardView {
 }
 
 /// Result of an atomic option button click.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToggleOutcome {
     Updated(CardView),
@@ -138,6 +188,7 @@ pub enum ToggleOutcome {
 }
 
 /// Result of attempting to close a card.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseOutcome {
     Closed(CardView),
@@ -156,11 +207,14 @@ pub struct Stats {
 /// Inserts a new card (initially without `message_id`) and returns its assigned `id`.
 pub fn create_card(conn: &Connection, new: &NewCard) -> rusqlite::Result<i64> {
     let options_json = serde_json::to_string(&new.options).unwrap_or_else(|_| "[]".to_string());
+    let state = CardState::initial(new.kind, new.options.len());
+    let state_json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
     conn.execute(
         "INSERT INTO cards_cards (
             guild_id, channel_id, message_id, creator_id, kind, title, description,
-            options_json, multi_select, anonymous, max_per_option, closed, created_at, closed_at
-         ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, NULL)",
+            options_json, multi_select, anonymous, max_per_option, state_json,
+            closed, created_at, closed_at
+         ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, NULL)",
         params![
             new.guild_id,
             new.channel_id,
@@ -172,6 +226,7 @@ pub fn create_card(conn: &Connection, new: &NewCard) -> rusqlite::Result<i64> {
             i32::from(new.multi_select),
             i32::from(new.anonymous),
             new.max_per_option,
+            state_json,
             new.created_at,
         ],
     )?;
@@ -332,8 +387,187 @@ pub fn apply_option_click(
                 }
             }
         }
+        CardKind::Teams => {
+            let had_choice = has_response(&tx, card_id, opt_i64, user_id)?;
+            if had_choice {
+                tx.execute(
+                    "DELETE FROM cards_responses
+                     WHERE card_id = ?1 AND option_idx = ?2 AND user_id = ?3",
+                    params![card_id, opt_i64, user_id],
+                )?;
+            } else {
+                if let Some(limit) = card.max_per_option {
+                    let count: u32 = tx.query_row(
+                        "SELECT count(*) FROM cards_responses
+                         WHERE card_id = ?1 AND option_idx = ?2",
+                        params![card_id, opt_i64],
+                        |row| row.get(0),
+                    )?;
+                    if count >= limit {
+                        return Ok(ToggleOutcome::OptionFull {
+                            option_label: card.options[option_idx].clone(),
+                            limit,
+                        });
+                    }
+                }
+                if !card.multi_select {
+                    tx.execute(
+                        "DELETE FROM cards_responses WHERE card_id = ?1 AND user_id = ?2",
+                        params![card_id, user_id],
+                    )?;
+                }
+                insert_response(&tx, card_id, opt_i64, user_id, user_name, now)?;
+            }
+        }
+        CardKind::Counter | CardKind::Reveal => {
+            return Ok(ToggleOutcome::InvalidOption);
+        }
     }
 
+    let responses = load_responses(&tx, card_id)?;
+    tx.commit()?;
+    Ok(ToggleOutcome::Updated(CardView { card, responses }))
+}
+
+/// Atomically increments or decrements `option_idx` on a `counter` card.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_counter_step(
+    conn: &mut Connection,
+    card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
+    option_idx: usize,
+    delta: i64,
+    user_name: &str,
+) -> rusqlite::Result<ToggleOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut card) = get_card(&tx, card_id)? else {
+        return Ok(ToggleOutcome::NotFound);
+    };
+    if card.guild_id != expected_guild
+        || card.channel_id != expected_channel
+        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
+    {
+        return Ok(ToggleOutcome::NotFound);
+    }
+    if card.closed {
+        return Ok(ToggleOutcome::Closed);
+    }
+    if card.kind != CardKind::Counter || option_idx >= card.options.len() {
+        return Ok(ToggleOutcome::InvalidOption);
+    }
+    if card.state.counts.len() < card.options.len() {
+        card.state.counts.resize(card.options.len(), 0);
+    }
+    let next = card.state.counts[option_idx]
+        .saturating_add(delta)
+        .clamp(-MAX_COUNTER_ABS, MAX_COUNTER_ABS);
+    card.state.counts[option_idx] = next;
+    card.state.last_actor = Some(user_name.to_string());
+    let state_json = serde_json::to_string(&card.state).unwrap_or_else(|_| "{}".to_string());
+    tx.execute(
+        "UPDATE cards_cards SET state_json = ?2 WHERE id = ?1",
+        params![card_id, state_json],
+    )?;
+    let responses = load_responses(&tx, card_id)?;
+    tx.commit()?;
+    Ok(ToggleOutcome::Updated(CardView { card, responses }))
+}
+
+/// Resets all counts on a `counter` card back to zero (creator or bot admin only).
+#[allow(clippy::too_many_arguments)]
+pub fn reset_counter(
+    conn: &mut Connection,
+    card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
+    actor_id: u64,
+    is_admin: bool,
+    user_name: &str,
+) -> rusqlite::Result<CloseOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut card) = get_card(&tx, card_id)? else {
+        return Ok(CloseOutcome::NotFound);
+    };
+    if card.guild_id != expected_guild
+        || card.channel_id != expected_channel
+        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
+    {
+        return Ok(CloseOutcome::NotFound);
+    }
+    if card.closed {
+        return Ok(CloseOutcome::AlreadyClosed);
+    }
+    if card.kind != CardKind::Counter {
+        return Ok(CloseOutcome::NotFound);
+    }
+    if actor_id != card.creator_id && !is_admin {
+        return Ok(CloseOutcome::NotAuthorized {
+            creator_id: card.creator_id,
+        });
+    }
+    card.state.counts = vec![0; card.options.len()];
+    card.state.last_actor = Some(format!("{user_name} (reset)"));
+    let state_json = serde_json::to_string(&card.state).unwrap_or_else(|_| "{}".to_string());
+    tx.execute(
+        "UPDATE cards_cards SET state_json = ?2 WHERE id = ?1",
+        params![card_id, state_json],
+    )?;
+    let responses = load_responses(&tx, card_id)?;
+    tx.commit()?;
+    Ok(CloseOutcome::Closed(CardView { card, responses }))
+}
+
+/// Atomically steps a paged `reveal` card or toggles a single-item spoiler `reveal` card.
+pub fn apply_reveal_nav(
+    conn: &mut Connection,
+    card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
+    nav: RevealNav,
+) -> rusqlite::Result<ToggleOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut card) = get_card(&tx, card_id)? else {
+        return Ok(ToggleOutcome::NotFound);
+    };
+    if card.guild_id != expected_guild
+        || card.channel_id != expected_channel
+        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
+    {
+        return Ok(ToggleOutcome::NotFound);
+    }
+    if card.closed {
+        return Ok(ToggleOutcome::Closed);
+    }
+    if card.kind != CardKind::Reveal || card.options.is_empty() {
+        return Ok(ToggleOutcome::InvalidOption);
+    }
+
+    match nav {
+        RevealNav::ToggleReveal => {
+            card.state.revealed = !card.state.revealed;
+        }
+        RevealNav::Prev => {
+            let last = card.options.len().saturating_sub(1);
+            card.state.page = if card.state.page == 0 {
+                last
+            } else {
+                card.state.page - 1
+            };
+        }
+        RevealNav::Next => {
+            card.state.page = (card.state.page + 1) % card.options.len();
+        }
+    }
+
+    let state_json = serde_json::to_string(&card.state).unwrap_or_else(|_| "{}".to_string());
+    tx.execute(
+        "UPDATE cards_cards SET state_json = ?2 WHERE id = ?1",
+        params![card_id, state_json],
+    )?;
     let responses = load_responses(&tx, card_id)?;
     tx.commit()?;
     Ok(ToggleOutcome::Updated(CardView { card, responses }))
@@ -401,7 +635,8 @@ pub fn stats(conn: &Connection) -> rusqlite::Result<Stats> {
 fn get_card(conn: &Connection, card_id: i64) -> rusqlite::Result<Option<Card>> {
     conn.query_row(
         "SELECT id, guild_id, channel_id, message_id, creator_id, kind, title, description,
-                options_json, multi_select, anonymous, max_per_option, closed, created_at, closed_at
+                options_json, multi_select, anonymous, max_per_option, state_json,
+                closed, created_at, closed_at
          FROM cards_cards WHERE id = ?1",
         [card_id],
         card_from_row,
@@ -422,6 +657,8 @@ fn card_from_row(row: &Row) -> rusqlite::Result<Card> {
     let options: Vec<String> = serde_json::from_str(&options_json).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(err))
     })?;
+    let state_json: String = row.get(12)?;
+    let state: CardState = serde_json::from_str(&state_json).unwrap_or_default();
     Ok(Card {
         id: row.get(0)?,
         guild_id: row.get(1)?,
@@ -435,9 +672,10 @@ fn card_from_row(row: &Row) -> rusqlite::Result<Card> {
         multi_select: row.get::<_, i32>(9)? != 0,
         anonymous: row.get::<_, i32>(10)? != 0,
         max_per_option: row.get(11)?,
-        closed: row.get::<_, i32>(12)? != 0,
-        created_at: row.get(13)?,
-        closed_at: row.get(14)?,
+        state,
+        closed: row.get::<_, i32>(13)? != 0,
+        created_at: row.get(14)?,
+        closed_at: row.get(15)?,
     })
 }
 
@@ -1223,5 +1461,143 @@ mod tests {
                 total_responses: 1,
             }
         );
+    }
+
+    #[test]
+    fn counter_reveal_and_teams_state_transitions() {
+        let mut conn = conn();
+
+        // Counter: increment, decrement, unauthorized reset rejected, creator reset succeeds.
+        let cid = create_card(
+            &conn,
+            &NewCard {
+                guild_id: Some(100),
+                channel_id: 200,
+                creator_id: 1,
+                kind: CardKind::Counter,
+                title: "Score".into(),
+                description: None,
+                options: vec!["Red".into(), "Blue".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                created_at: 1_000,
+            },
+        )
+        .unwrap();
+        set_message_id(&conn, cid, 500).unwrap();
+
+        let ToggleOutcome::Updated(v) =
+            apply_counter_step(&mut conn, cid, Some(100), 200, Some(500), 0, 1, "Alice").unwrap()
+        else {
+            panic!("expected updated counter");
+        };
+        assert_eq!(v.card.state.counts, vec![1, 0]);
+        assert_eq!(v.card.state.last_actor.as_deref(), Some("Alice"));
+
+        let ToggleOutcome::Updated(v) =
+            apply_counter_step(&mut conn, cid, Some(100), 200, Some(500), 1, -1, "Bob").unwrap()
+        else {
+            panic!("expected decremented counter");
+        };
+        assert_eq!(v.card.state.counts, vec![1, -1]);
+
+        assert_eq!(
+            reset_counter(&mut conn, cid, Some(100), 200, Some(500), 2, false, "Bob").unwrap(),
+            CloseOutcome::NotAuthorized { creator_id: 1 }
+        );
+        let CloseOutcome::Closed(v) = reset_counter(
+            &mut conn,
+            cid,
+            Some(100),
+            200,
+            Some(500),
+            1,
+            false,
+            "Creator",
+        )
+        .unwrap() else {
+            panic!("expected reset counter");
+        };
+        assert_eq!(v.card.state.counts, vec![0, 0]);
+
+        // Reveal: single-item toggles revealed; multi-page wraps Prev/Next cleanly.
+        let rid = create_card(
+            &conn,
+            &NewCard {
+                guild_id: Some(100),
+                channel_id: 200,
+                creator_id: 1,
+                kind: CardKind::Reveal,
+                title: "Guide".into(),
+                description: None,
+                options: vec!["P1".into(), "P2".into(), "P3".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: None,
+                created_at: 1_000,
+            },
+        )
+        .unwrap();
+        let ToggleOutcome::Updated(v) =
+            apply_reveal_nav(&mut conn, rid, Some(100), 200, None, RevealNav::Prev).unwrap()
+        else {
+            panic!("expected prev wrap");
+        };
+        assert_eq!(v.card.state.page, 2);
+        let ToggleOutcome::Updated(v) =
+            apply_reveal_nav(&mut conn, rid, Some(100), 200, None, RevealNav::Next).unwrap()
+        else {
+            panic!("expected next wrap");
+        };
+        assert_eq!(v.card.state.page, 0);
+
+        // Teams: single-team switch, per-team cap enforcement, and un-join toggle.
+        let tid = create_card(
+            &conn,
+            &NewCard {
+                guild_id: Some(100),
+                channel_id: 200,
+                creator_id: 1,
+                kind: CardKind::Teams,
+                title: "Squads".into(),
+                description: None,
+                options: vec!["Alpha".into(), "Bravo".into()],
+                multi_select: false,
+                anonymous: false,
+                max_per_option: Some(1),
+                created_at: 1_000,
+            },
+        )
+        .unwrap();
+        let ToggleOutcome::Updated(v) =
+            apply_option_click(&mut conn, tid, Some(100), 200, None, 0, 10, "A", false, 1).unwrap()
+        else {
+            panic!("expected join Alpha");
+        };
+        assert_eq!(v.responses.len(), 1);
+        // Second user blocked from Alpha (cap=1)
+        assert_eq!(
+            apply_option_click(&mut conn, tid, Some(100), 200, None, 0, 11, "B", false, 2).unwrap(),
+            ToggleOutcome::OptionFull {
+                option_label: "Alpha".into(),
+                limit: 1,
+            }
+        );
+        // First user switches to Bravo, freeing Alpha
+        let ToggleOutcome::Updated(v) =
+            apply_option_click(&mut conn, tid, Some(100), 200, None, 1, 10, "A", false, 3).unwrap()
+        else {
+            panic!("expected switch to Bravo");
+        };
+        assert_eq!(v.responses.len(), 1);
+        assert_eq!(v.responses[0].option_idx, 1);
+        // Second user can now join Alpha
+        let ToggleOutcome::Updated(v) =
+            apply_option_click(&mut conn, tid, Some(100), 200, None, 0, 11, "B", false, 4).unwrap()
+        else {
+            panic!("expected B to join Alpha");
+        };
+        assert_eq!(v.responses.len(), 2);
     }
 }

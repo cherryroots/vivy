@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use tracing::info;
 
-use self::store::{CloseOutcome, ToggleOutcome};
+use self::store::{CloseOutcome, RevealNav, ToggleOutcome};
 use self::ui::Action;
 use crate::ai::ToolDef;
 use crate::core::{
@@ -145,6 +145,96 @@ impl Feature for Cards {
                     }
                 }
             }
+            Action::Increment { card_id, idx } | Action::Decrement { card_id, idx } => {
+                let delta = if matches!(parsed, Action::Increment { .. }) {
+                    1
+                } else {
+                    -1
+                };
+                let user_name =
+                    member_name(i.member.as_ref().and_then(|m| m.nick.as_deref()), &i.user)
+                        .replace(['\n', '\r'], " ");
+                let outcome = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::apply_counter_step(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                            idx,
+                            delta,
+                            &user_name,
+                        )?)
+                    })
+                    .await?;
+                respond_toggle_outcome(ctx, i, outcome).await?;
+            }
+            Action::Reset { card_id } => {
+                let user_name =
+                    member_name(i.member.as_ref().and_then(|m| m.nick.as_deref()), &i.user)
+                        .replace(['\n', '\r'], " ");
+                let outcome = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::reset_counter(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                            user_id,
+                            is_admin,
+                            &user_name,
+                        )?)
+                    })
+                    .await?;
+                match outcome {
+                    CloseOutcome::Closed(view) => {
+                        let card = ui::render_card(&view);
+                        i.create_response(ctx, Response::UpdateMessage(card))
+                            .await?;
+                    }
+                    CloseOutcome::NotFound => {
+                        tell_ephemeral(ctx, i, "This card no longer exists.").await?;
+                    }
+                    CloseOutcome::AlreadyClosed => {
+                        tell_ephemeral(ctx, i, "This card is already closed.").await?;
+                    }
+                    CloseOutcome::NotAuthorized { creator_id } => {
+                        tell_ephemeral(
+                            ctx,
+                            i,
+                            &format!("Only <@{creator_id}> or a bot admin can reset this counter."),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Action::PrevPage { card_id }
+            | Action::NextPage { card_id }
+            | Action::ToggleReveal { card_id } => {
+                let nav = match parsed {
+                    Action::PrevPage { .. } => RevealNav::Prev,
+                    Action::NextPage { .. } => RevealNav::Next,
+                    _ => RevealNav::ToggleReveal,
+                };
+                let outcome = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::apply_reveal_nav(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                            nav,
+                        )?)
+                    })
+                    .await?;
+                respond_toggle_outcome(ctx, i, outcome).await?;
+            }
             Action::Close { card_id } => {
                 let outcome = ctx
                     .db
@@ -187,6 +277,55 @@ impl Feature for Cards {
         }
         Ok(())
     }
+}
+
+async fn respond_toggle_outcome(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    outcome: ToggleOutcome,
+) -> Result<()> {
+    match outcome {
+        ToggleOutcome::Updated(view) => {
+            let card = ui::render_card(&view);
+            i.create_response(ctx, Response::UpdateMessage(card))
+                .await?;
+        }
+        ToggleOutcome::NotFound => {
+            tell_ephemeral(ctx, i, "This card no longer exists.").await?;
+        }
+        ToggleOutcome::Closed => {
+            tell_ephemeral(ctx, i, "This card is already closed.").await?;
+        }
+        ToggleOutcome::InvalidOption => {
+            tell_ephemeral(ctx, i, "That option is no longer valid.").await?;
+        }
+        ToggleOutcome::OptionFull {
+            option_label,
+            limit,
+        } => {
+            tell_ephemeral(
+                ctx,
+                i,
+                &format!("**{option_label}** is full ({limit}/{limit})."),
+            )
+            .await?;
+        }
+        ToggleOutcome::ClaimedByOther {
+            item_label,
+            claimant_name,
+            ..
+        } => {
+            tell_ephemeral(
+                ctx,
+                i,
+                &format!(
+                    "**{item_label}** is already claimed by **{claimant_name}**. Only they, the card creator, or an admin can release it."
+                ),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn tell_ephemeral(ctx: &BotCtx, i: &ComponentInteraction, text: &str) -> Result<()> {

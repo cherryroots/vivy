@@ -1,6 +1,6 @@
 # Interactive Cards (`cards`)
 
-Vivy can post live, interactive **Discord Components V2** cards directly into a channel when asked in chat — polls with visual progress bars, event RSVPs with optional headcount caps, and claimable checklists — backed by SQLite so every card keeps working across restarts.
+Vivy can post live, interactive **Discord Components V2** cards directly into a channel when asked in chat — polls, event RSVPs, claimable checklists, live counters/scoreboards, spoiler/paged reveal cards, and team/role lobbies — backed by SQLite so every card keeps working across restarts.
 
 ## Card types
 
@@ -21,6 +21,19 @@ Vivy can post live, interactive **Discord Components V2** cards directly into a 
 - Clicking an unclaimed item claims it; clicking your own claimed item unclaims it.
 - Items claimed by someone else are protected with an ephemeral message, except the card's creator or a bot admin (`admins` in `config.toml`) can click to release them.
 
+### 4. Counter / Scoreboard (`kind = "counter"`)
+- 1 to 6 labeled live counters (`−` / `+` buttons per counter, relative bars when 2+ counters are present, and last updater display).
+- Includes a `🔄 Reset` button (creator or bot admin only) to zero all counts.
+
+### 5. Spoiler / Paged Reveal (`kind = "reveal"`)
+- **1 entry:** acts as a spoiler/trivia card — shows `title` and `description` first, with a `👁️ Reveal` / `🙈 Hide` toggle button.
+- **2 to 12 entries** (up to 1,800 chars each): acts as a multi-page guide or walkthrough with `◀️ Prev` and `Next ▶️` navigation buttons.
+
+### 6. Teams / Role Lobby (`kind = "teams"`)
+- 2 to 8 named teams or roles (e.g., Red/Blue or Tank/Healer/DPS).
+- Single-team by default (clicking another team switches you cleanly; clicking your current team leaves it), or `multi_select = true` for multi-role signup.
+- Optional **per-group capacity** (`capacity`): enforces max members per team/role atomically.
+
 ### Closing cards
 - Pressing **🔒 Close** on the card (or asking Vivy to close it via `close_interactive_card`) locks the card.
 - Only the card's creator or a bot admin can close a card.
@@ -28,14 +41,14 @@ Vivy can post live, interactive **Discord Components V2** cards directly into a 
 
 ## Chat tools
 
-- `create_interactive_card` — posts a `poll`, `rsvp`, or `checklist` card directly into the current channel and returns its numeric card ID and link.
+- `create_interactive_card` — posts a `poll`, `rsvp`, `checklist`, `counter`, `reveal`, or `teams` card directly into the current channel and returns its numeric card ID and link.
 - `close_interactive_card` — closes an existing card by `card_id` (creator or bot admin only) and updates its live Discord message to the closed state.
 
 ## Persistence
 
 Two SQLite tables (migration 1):
 
-- `cards_cards`: card metadata, options JSON, flags (`multi_select`, `anonymous`, `closed`), optional `max_per_option`, creator/channel/message IDs, and timestamps.
+- `cards_cards`: card metadata, options JSON, mutable `state_json` (counter values / active page / spoiler reveal flag), flags (`multi_select`, `anonymous`, `closed`), optional `max_per_option`, creator/channel/message IDs, and timestamps.
 - `cards_responses`: per-user votes, RSVPs, or checklist claims keyed by `(card_id, option_idx, user_id)` with an index on `(card_id)` and `ON DELETE CASCADE`.
 
 ## Control panel stats

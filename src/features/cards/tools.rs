@@ -4,7 +4,9 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use super::store::{self, Card, CardKind, CardView, CloseOutcome, NewCard, RSVP_OPTIONS};
+use super::store::{
+    self, Card, CardKind, CardState, CardView, CloseOutcome, NewCard, RSVP_OPTIONS,
+};
 use super::ui;
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, user_error};
@@ -16,41 +18,55 @@ pub const CLOSE_TOOL: &str = "close_interactive_card";
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
 const MAX_OPTION_CHARS: usize = 100;
+const MAX_REVEAL_PAGE_CHARS: usize = 1800;
 const MIN_POLL_OPTIONS: usize = 2;
 const MAX_POLL_OPTIONS: usize = 8;
 const MIN_CHECKLIST_ITEMS: usize = 1;
 const MAX_CHECKLIST_ITEMS: usize = 10;
+const MIN_COUNTER_ITEMS: usize = 1;
+const MAX_COUNTER_ITEMS: usize = 6;
+const MIN_REVEAL_PAGES: usize = 1;
+const MAX_REVEAL_PAGES: usize = 12;
+const MIN_TEAMS_OPTIONS: usize = 2;
+const MAX_TEAMS_OPTIONS: usize = 8;
 const MAX_CAPACITY: u32 = 1000;
 
 pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: CREATE_TOOL,
-            description: "Posts a live, interactive Components V2 card directly into this channel — either a poll (with progress bars, optional multi-select, and optional anonymous mode), an event RSVP card (Going / Maybe / Can't make it, with optional Going capacity limit), or a claimable checklist. The card itself is posted immediately; keep your chat reply short and don't repeat its options or contents.",
+            description: "Posts a live, interactive Components V2 card directly into this channel: \
+\"poll\" (2-8 options, progress bars, optional multi-select/anonymous), \
+\"rsvp\" (Going/Maybe/Can't make it, optional Going capacity), \
+\"checklist\" (1-10 claimable items), \
+\"counter\" (1-6 live +/- scoreboards/tallies with creator/admin Reset), \
+\"reveal\" (1 hidden spoiler/answer with Reveal/Hide toggle, OR 2-12 browsable pages with Prev/Next), \
+or \"teams\" (2-8 joinable teams/roles with optional per-group capacity and multi-role mode). \
+The card posts immediately; keep your chat reply short and don't repeat its contents.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["poll", "rsvp", "checklist"],
-                        "description": "Type of interactive card: \"poll\", \"rsvp\", or \"checklist\"."
+                        "enum": ["poll", "rsvp", "checklist", "counter", "reveal", "teams"],
+                        "description": "Card type: \"poll\", \"rsvp\", \"checklist\", \"counter\", \"reveal\", or \"teams\"."
                     },
                     "title": {
                         "type": "string",
-                        "description": "Card title or question (at most 200 characters)."
+                        "description": "Card title, question, or headline (at most 200 characters)."
                     },
                     "description": {
                         "type": "string",
-                        "description": "Optional extra details, event time, or instructions (at most 1000 characters)."
+                        "description": "Optional extra details, event time, riddle prompt, or instructions (at most 1000 characters)."
                     },
                     "options": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "2 to 8 choices for \"poll\", 1 to 10 claimable items for \"checklist\". Ignored for \"rsvp\" (which always uses Going / Maybe / Can't make it)."
+                        "description": "2-8 choices for \"poll\", 1-10 items for \"checklist\", 1-6 labels for \"counter\", 1 spoiler or 2-12 pages (up to 1800 chars each) for \"reveal\", 2-8 group names for \"teams\". Ignored for \"rsvp\"."
                     },
                     "multi_select": {
                         "type": "boolean",
-                        "description": "For \"poll\": whether each person can vote for multiple options. Default false."
+                        "description": "For \"poll\" or \"teams\": allow picking multiple options/roles. Default false."
                     },
                     "anonymous": {
                         "type": "boolean",
@@ -58,7 +74,7 @@ pub fn defs() -> Vec<ToolDef> {
                     },
                     "capacity": {
                         "type": "integer",
-                        "description": "For \"rsvp\": optional positive cap on how many people can mark Going."
+                        "description": "For \"rsvp\" (Going cap) or \"teams\" (per-team/role cap): optional positive integer limit."
                     }
                 },
                 "required": ["kind", "title"],
@@ -120,6 +136,7 @@ async fn run_create(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String>
             multi_select: new_card.multi_select,
             anonymous: new_card.anonymous,
             max_per_option: new_card.max_per_option,
+            state: CardState::initial(new_card.kind, new_card.options.len()),
             closed: false,
             created_at: new_card.created_at,
             closed_at: None,
@@ -241,8 +258,10 @@ pub(crate) fn parse_create_args(
     created_at: i64,
 ) -> std::result::Result<NewCard, String> {
     let kind_raw = args["kind"].as_str().unwrap_or_default();
-    let kind = CardKind::parse(kind_raw)
-        .ok_or_else(|| "`kind` must be one of \"poll\", \"rsvp\", or \"checklist\".".to_string())?;
+    let kind = CardKind::parse(kind_raw).ok_or_else(|| {
+        "`kind` must be one of \"poll\", \"rsvp\", \"checklist\", \"counter\", \"reveal\", or \"teams\"."
+            .to_string()
+    })?;
 
     let title = args["title"]
         .as_str()
@@ -279,13 +298,44 @@ pub(crate) fn parse_create_args(
 
     let options = match kind {
         CardKind::Rsvp => RSVP_OPTIONS.iter().map(|s| (*s).to_string()).collect(),
-        CardKind::Poll => parse_options(args, MIN_POLL_OPTIONS, MAX_POLL_OPTIONS, "poll")?,
-        CardKind::Checklist => {
-            parse_options(args, MIN_CHECKLIST_ITEMS, MAX_CHECKLIST_ITEMS, "checklist")?
-        }
+        CardKind::Poll => parse_options(
+            args,
+            MIN_POLL_OPTIONS,
+            MAX_POLL_OPTIONS,
+            MAX_OPTION_CHARS,
+            "poll",
+        )?,
+        CardKind::Checklist => parse_options(
+            args,
+            MIN_CHECKLIST_ITEMS,
+            MAX_CHECKLIST_ITEMS,
+            MAX_OPTION_CHARS,
+            "checklist",
+        )?,
+        CardKind::Counter => parse_options(
+            args,
+            MIN_COUNTER_ITEMS,
+            MAX_COUNTER_ITEMS,
+            MAX_OPTION_CHARS,
+            "counter",
+        )?,
+        CardKind::Reveal => parse_options(
+            args,
+            MIN_REVEAL_PAGES,
+            MAX_REVEAL_PAGES,
+            MAX_REVEAL_PAGE_CHARS,
+            "reveal",
+        )?,
+        CardKind::Teams => parse_options(
+            args,
+            MIN_TEAMS_OPTIONS,
+            MAX_TEAMS_OPTIONS,
+            MAX_OPTION_CHARS,
+            "teams",
+        )?,
     };
 
-    let multi_select = kind == CardKind::Poll
+    let multi_select = matches!(kind, CardKind::Poll | CardKind::Teams)
         && args
             .get("multi_select")
             .and_then(Value::as_bool)
@@ -304,7 +354,7 @@ pub(crate) fn parse_create_args(
             if cap > i64::from(MAX_CAPACITY) {
                 return Err(format!("`capacity` can be at most {MAX_CAPACITY}."));
             }
-            if kind == CardKind::Rsvp {
+            if matches!(kind, CardKind::Rsvp | CardKind::Teams) {
                 Some(cap as u32)
             } else {
                 None
@@ -331,6 +381,7 @@ fn parse_options(
     args: &Value,
     min: usize,
     max: usize,
+    max_chars: usize,
     kind_name: &str,
 ) -> std::result::Result<Vec<String>, String> {
     let raw = args
@@ -353,9 +404,9 @@ fn parse_options(
         if text.is_empty() {
             return Err("Every entry in `options` must be a non-empty string.".to_string());
         }
-        if text.chars().count() > MAX_OPTION_CHARS {
+        if text.chars().count() > max_chars {
             return Err(format!(
-                "Option \"{text}\" is over {MAX_OPTION_CHARS} characters; shorten it."
+                "An entry in `options` is over {max_chars} characters; shorten it."
             ));
         }
         out.push(text);
