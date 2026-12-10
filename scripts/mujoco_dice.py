@@ -84,18 +84,24 @@ def _normalize(v: np.ndarray) -> np.ndarray:
 
 def _flat_mesh_from_polygons(
     polygons: list[list[np.ndarray]],
-) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
-    """Build flat-shaded vertices & triangle indices from convex CCW polygons.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
+    """Build flat-shaded vertices, triangle indices, per-face atlas UVs, and outward normals.
 
-    Duplicating vertices per polygon gives crisp faceted shading on polyhedral dice
-    while preserving the exact convex hull for collision.
-    Returns (vertices [N,3] float32, faces [M,3] int32, face_normals list[np.ndarray]).
+    Duplicating vertices per polygon gives crisp faceted shading AND seam-free
+    per-face UV mapping on polyhedral dice while preserving the exact convex
+    hull for collision.
+    Returns (vertices [N,3] float32, faces [M,3] int32, uvs [N,2] float32, face_normals).
     """
     verts: list[np.ndarray] = []
     tris: list[list[int]] = []
+    uvs: list[list[float]] = []
     normals: list[np.ndarray] = []
 
-    for poly in polygons:
+    n_faces = len(polygons)
+    atlas_cols = 4
+    atlas_rows = max(1, (n_faces + atlas_cols - 1) // atlas_cols)
+
+    for face_idx, poly in enumerate(polygons):
         pts = [np.asarray(p, dtype=np.float64) for p in poly]
         centroid = np.mean(pts, axis=0)
         # Ensure outward winding relative to origin
@@ -106,15 +112,32 @@ def _flat_mesh_from_polygons(
         n = _normalize(n)
         normals.append(n)
 
+        # Local 2D orthonormal frame in the polygon plane:
+        # up_dir points from face centroid toward pts[0]; right_dir completes right-handed frame.
+        up_dir = _normalize(pts[0] - centroid)
+        right_dir = _normalize(np.cross(up_dir, n))
+        max_r = max(float(np.linalg.norm(p - centroid)) for p in pts)
+        max_r = max(max_r, 1e-6)
+
+        col = face_idx % atlas_cols
+        row = face_idx // atlas_cols
+
         base_idx = len(verts)
         for p in pts:
             verts.append(p)
+            rel = p - centroid
+            lu = 0.5 + 0.42 * (float(np.dot(rel, right_dir)) / max_r)
+            lv = 0.5 - 0.42 * (float(np.dot(rel, up_dir)) / max_r)
+            u = (col + lu) / atlas_cols
+            v = (row + lv) / atlas_rows
+            uvs.append([u, v])
         for i in range(1, len(pts) - 1):
             tris.append([base_idx, base_idx + i, base_idx + i + 1])
 
     return (
         np.asarray(verts, dtype=np.float32),
         np.asarray(tris, dtype=np.int32),
+        np.asarray(uvs, dtype=np.float32),
         normals,
     )
 
@@ -147,7 +170,9 @@ def _pair_opposite_normals(normals: list[np.ndarray]) -> list[int]:
     return values
 
 
-def build_d4_geometry(radius: float = 0.028) -> tuple[np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
+def build_d4_geometry(
+    radius: float = 0.028,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
     s = radius / math.sqrt(3.0)
     v = [
         np.array([s, s, s]),
@@ -162,12 +187,14 @@ def build_d4_geometry(radius: float = 0.028) -> tuple[np.ndarray, np.ndarray, li
         [v[0], v[1], v[3]],
         [v[0], v[2], v[1]],
     ]
-    verts, tris, normals = _flat_mesh_from_polygons(polys)
+    verts, tris, uvs, normals = _flat_mesh_from_polygons(polys)
     face_table = [(i + 1, normals[i]) for i in range(4)]
-    return verts, tris, face_table
+    return verts, tris, uvs, face_table
 
 
-def build_d8_geometry(radius: float = 0.029) -> tuple[np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
+def build_d8_geometry(
+    radius: float = 0.029,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
     px = np.array([radius, 0.0, 0.0])
     nx = np.array([-radius, 0.0, 0.0])
     py = np.array([0.0, radius, 0.0])
@@ -184,12 +211,14 @@ def build_d8_geometry(radius: float = 0.029) -> tuple[np.ndarray, np.ndarray, li
         [ny, nx, nz],
         [px, ny, nz],
     ]
-    verts, tris, normals = _flat_mesh_from_polygons(polys)
+    verts, tris, uvs, normals = _flat_mesh_from_polygons(polys)
     values = _pair_opposite_normals(normals)
-    return verts, tris, list(zip(values, normals))
+    return verts, tris, uvs, list(zip(values, normals))
 
 
-def build_d10_geometry(radius: float = 0.028) -> tuple[np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
+def build_d10_geometry(
+    radius: float = 0.028,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
     """Exact planar-kite pentagonal trapezohedron."""
     h = radius * 0.96
     cos36 = (1.0 + math.sqrt(5.0)) / 4.0
@@ -218,12 +247,14 @@ def build_d10_geometry(radius: float = 0.028) -> tuple[np.ndarray, np.ndarray, l
     for k in range(5):
         polys.append([south, lower[k], upper[(k + 1) % 5], lower[(k + 1) % 5]])
 
-    verts, tris, normals = _flat_mesh_from_polygons(polys)
+    verts, tris, uvs, normals = _flat_mesh_from_polygons(polys)
     values = _pair_opposite_normals(normals)
-    return verts, tris, list(zip(values, normals))
+    return verts, tris, uvs, list(zip(values, normals))
 
 
-def build_d12_geometry(radius: float = 0.028) -> tuple[np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
+def build_d12_geometry(
+    radius: float = 0.028,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
     phi = (1.0 + math.sqrt(5.0)) / 2.0
     inv_phi = 1.0 / phi
     raw_verts = []
@@ -259,12 +290,14 @@ def build_d12_geometry(radius: float = 0.028) -> tuple[np.ndarray, np.ndarray, l
         pent.sort(key=lambda p: math.atan2(float(np.dot(p - center, bitan)), float(np.dot(p - center, ref))))
         polys.append(pent)
 
-    verts, tris, normals = _flat_mesh_from_polygons(polys)
+    verts, tris, uvs, normals = _flat_mesh_from_polygons(polys)
     values = _pair_opposite_normals(normals)
-    return verts, tris, list(zip(values, normals))
+    return verts, tris, uvs, list(zip(values, normals))
 
 
-def build_d20_geometry(radius: float = 0.030) -> tuple[np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
+def build_d20_geometry(
+    radius: float = 0.030,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, np.ndarray]]]:
     phi = (1.0 + math.sqrt(5.0)) / 2.0
     raw = []
     for s1 in (-1.0, 1.0):
@@ -289,9 +322,63 @@ def build_d20_geometry(radius: float = 0.030) -> tuple[np.ndarray, np.ndarray, l
                 ):
                     polys.append([pts[i], pts[j], pts[k]])
 
-    verts, tris, normals = _flat_mesh_from_polygons(polys)
+    verts, tris, uvs, normals = _flat_mesh_from_polygons(polys)
     values = _pair_opposite_normals(normals)
-    return verts, tris, list(zip(values, normals))
+    return verts, tris, uvs, list(zip(values, normals))
+
+
+def _make_poly_die_atlas(
+    sides: int,
+    values: list[int],
+    base_rgba: list[float],
+    path: Path,
+) -> None:
+    """Generate a crisp numbered UV texture atlas for a polyhedral die (d4/d8/d10/d12/d20)."""
+    cell = 128
+    cols = 4
+    rows = max(1, (len(values) + cols - 1) // cols)
+    w, h = cols * cell, rows * cell
+
+    br = int(round(base_rgba[0] * 255))
+    bg = int(round(base_rgba[1] * 255))
+    bb = int(round(base_rgba[2] * 255))
+
+    img = Image.new("RGB", (w, h), (br, bg, bb))
+    draw = ImageDraw.Draw(img)
+
+    edge_col = (max(0, br - 36), max(0, bg - 36), max(0, bb - 36))
+    ink_col = (252, 246, 222)  # Warm ivory-gold engraved numeral
+    shadow_col = (max(0, br - 75), max(0, bg - 75), max(0, bb - 75))
+
+    font_size = 46 if sides <= 10 else (42 if sides == 12 else 36)
+    font = _load_font(font_size)
+
+    for idx, val in enumerate(values):
+        c = idx % cols
+        r = idx // cols
+        x0 = c * cell
+        y0 = r * cell
+        cx = x0 + cell // 2
+        cy = y0 + cell // 2
+
+        draw.rectangle([x0 + 2, y0 + 2, x0 + cell - 3, y0 + cell - 3], outline=edge_col, width=4)
+
+        label = str(val)
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        tx = cx - tw // 2 - bbox[0]
+        ty = cy - th // 2 - bbox[1] - (3 if (sides >= 10 and val in (6, 9)) else 0)
+
+        draw.text((tx + 2, ty + 2), label, fill=shadow_col, font=font)
+        draw.text((tx, ty), label, fill=ink_col, font=font)
+
+        if sides >= 10 and val in (6, 9):
+            bar_w = max(14, tw // 2 + 4)
+            bar_y = cy + th // 2 + 4
+            draw.line([(cx - bar_w // 2, bar_y), (cx + bar_w // 2, bar_y)], fill=ink_col, width=4)
+
+    img.save(path, format="PNG")
 
 
 def d6_face_table() -> list[tuple[int, np.ndarray]]:
@@ -601,7 +688,7 @@ def build_scene(
         shininess=0.9,
     )
 
-    # Metallic gold rim & glossy jewel materials per die type
+    # Metallic gold coin & ivory d6 materials; polyhedral dice get per-face numbered atlases below
     for s, col in DIE_COLORS.items():
         if s == 2:
             spec.add_material(
@@ -610,7 +697,7 @@ def build_scene(
                 specular=0.95,
                 shininess=0.9,
             )
-        else:
+        elif s == 6:
             spec.add_material(
                 name=f"die_mat_d{s}",
                 rgba=col,
@@ -723,7 +810,7 @@ def build_scene(
             solref=[0.008, 0.55],
         )
 
-    # Register polyhedron meshes once per needed die type
+    # Register UV-mapped numbered polyhedron meshes & texture atlases once per needed die type
     mesh_builders = {
         4: build_d4_geometry,
         8: build_d8_geometry,
@@ -735,11 +822,28 @@ def build_scene(
     needed_sides = {int(d["sides"]) for d in dice_specs}
     for s in sorted(needed_sides):
         if s in mesh_builders:
-            verts, tris, face_table = mesh_builders[s]()
+            verts, tris, uvs, face_table = mesh_builders[s]()
+            values = [v for v, _ in face_table]
+            atlas_path = tex_dir / f"die_atlas_d{s}.png"
+            _make_poly_die_atlas(s, values, DIE_COLORS[s], atlas_path)
+            tex_name = f"die_tex_d{s}"
+            spec.add_texture(
+                name=tex_name,
+                type=mujoco.mjtTexture.mjTEXTURE_2D,
+                file=str(atlas_path),
+            )
+            spec.add_material(
+                name=f"die_mat_d{s}",
+                textures=["", tex_name, "", "", "", "", "", "", "", ""],
+                rgba=[1.0, 1.0, 1.0, 1.0],
+                specular=0.75,
+                shininess=0.8,
+            )
             spec.add_mesh(
                 name=f"mesh_d{s}",
                 uservert=verts.flatten(),
                 userface=tris.flatten(),
+                usertexcoord=uvs.flatten(),
             )
             poly_face_tables[s] = face_table
 
