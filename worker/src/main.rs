@@ -19,22 +19,26 @@ mod server;
 mod startup;
 #[cfg(target_os = "windows")]
 mod tray;
+mod updater;
 
 use std::sync::Arc;
 use std::thread;
 
 use hot_pool::HotPool;
 use server::{ReadyRuntime, WorkerPhase, WorkerState};
+use updater::UpdateState;
 
 fn main() {
+    updater::cleanup_old_binary();
     let data_dir = config::data_dir();
     if let Err(e) = log::init(&data_dir) {
         eprintln!("vivy-worker: failed to initialize logger: {e}");
     }
 
     log::info(&format!(
-        "Vivy Worker {} starting (data dir: {})",
+        "Vivy Worker {} ({}) starting (data dir: {})",
         env!("CARGO_PKG_VERSION"),
+        updater::current_short_sha(),
         data_dir.display()
     ));
 
@@ -69,6 +73,54 @@ fn main() {
     };
 
     let state = WorkerState::new(cfg.clone());
+    let updates = Arc::new(UpdateState::new());
+
+    // Periodically check GitHub Releases for a newer verified `vivy-worker.exe`.
+    let upd_state = Arc::clone(&updates);
+    let upd_worker = Arc::clone(&state);
+    let auto_update = cfg.auto_update;
+    thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_secs(10));
+        loop {
+            match updater::check_for_update() {
+                Ok(Some(manifest)) => {
+                    log::info(&format!(
+                        "Update available from GitHub Releases: {}",
+                        manifest.short_sha
+                    ));
+                    if auto_update {
+                        #[cfg(target_os = "windows")]
+                        {
+                            upd_state.set(updater::UpdateStatus::Installing(
+                                manifest.short_sha.clone(),
+                            ));
+                            upd_worker
+                                .shutdown
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            upd_worker.shutdown_pool();
+                            match updater::download_and_apply(&manifest) {
+                                Ok(()) => std::process::exit(0),
+                                Err(e) => {
+                                    log::warn(&format!("Auto-update failed: {e}"));
+                                    upd_state.set(updater::UpdateStatus::Failed(e));
+                                }
+                            }
+                        }
+                    } else {
+                        upd_state.set(updater::UpdateStatus::Available(manifest));
+                    }
+                }
+                Ok(None) => {
+                    upd_state.set(updater::UpdateStatus::UpToDate);
+                }
+                Err(e) => {
+                    log::info(&format!("Update check skipped: {e}"));
+                }
+            }
+            let _ = &upd_worker;
+            thread::sleep(std::time::Duration::from_secs(6 * 3600));
+        }
+    });
 
     // Start the HTTP server immediately so `/health` reports live setup progress
     // (HTTP 503 while bootstrapping, HTTP 200 once ready).
@@ -130,7 +182,7 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        if let Err(e) = tray::run_tray(Arc::clone(&state), data_dir, config_path) {
+        if let Err(e) = tray::run_tray(Arc::clone(&state), updates, data_dir, config_path) {
             log::error(&format!("Tray UI error: {e}"));
         }
         state.shutdown_pool();
