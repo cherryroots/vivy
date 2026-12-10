@@ -41,7 +41,7 @@ const REMOTE_OUTPUT_KEYS: [&str; 5] = [
 ];
 
 /// Default frame rate for `render_mjcf`.
-const DEFAULT_FPS: u32 = 30;
+const DEFAULT_FPS: u32 = 24;
 
 /// Relative path to the headless MuJoCo render script.
 const RENDER_SCRIPT: &str = "scripts/mujoco_render.py";
@@ -452,8 +452,8 @@ async fn run_script_local(
 pub struct RenderRequest<'a> {
     pub xml: &'a str,
     pub duration: f64,
-    pub width: u32,
-    pub height: u32,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     pub camera: Option<&'a str>,
     pub initial_velocities: &'a Value,
     pub controls: &'a Value,
@@ -463,6 +463,8 @@ pub struct RenderRequest<'a> {
 pub struct RenderResult {
     pub mp4: Vec<u8>,
     pub keyframes: Vec<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Validates `req.xml`, renders a headless MuJoCo simulation to a temporary MP4 file (plus
@@ -490,7 +492,19 @@ pub async fn render_mjcf(runner: &Runner, req: &RenderRequest<'_>) -> anyhow::Re
         "final_keyframe_png": final_png.to_string_lossy(),
     });
 
-    run_script(runner, RENDER_SCRIPT, &payload).await?;
+    let res = run_script(runner, RENDER_SCRIPT, &payload).await?;
+    let width = res
+        .get("width")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or(req.width)
+        .unwrap_or(640);
+    let height = res
+        .get("height")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or(req.height)
+        .unwrap_or(480);
 
     let mp4 = tokio::fs::read(&output_mp4)
         .await
@@ -516,7 +530,12 @@ pub async fn render_mjcf(runner: &Runner, req: &RenderRequest<'_>) -> anyhow::Re
         }
     }
 
-    Ok(RenderResult { mp4, keyframes })
+    Ok(RenderResult {
+        mp4,
+        keyframes,
+        width,
+        height,
+    })
 }
 
 #[cfg(test)]

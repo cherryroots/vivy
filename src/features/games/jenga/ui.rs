@@ -368,7 +368,7 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
         game.blocks.len(),
     );
 
-    let options = (1..=MAX_PULLABLE_ROW).map(|r| {
+    let options = (1..=MAX_PULLABLE_ROW).rev().map(|r| {
         let label = format!("Row {r} ({})", game.format_row_slots(r));
         menu_option(label, r.to_string()).default(r == row)
     });
@@ -797,6 +797,25 @@ mod tests {
             Component::MediaGallery(_)
         ));
         assert!(matches!(container.components[2], Component::Separator(_)));
+
+        // Verify row selector lists rows top-to-bottom (10 down to 1) to match the tower image.
+        let Component::ActionRow(menu_action_row) = &container.components[3] else {
+            panic!("expected ActionRow for row selector");
+        };
+        let Component::SelectMenu(select) = &menu_action_row.components[0] else {
+            panic!("expected SelectMenu for row selector");
+        };
+        let values: Vec<&str> = select
+            .options
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|o| o.value.as_str())
+            .collect();
+        assert_eq!(
+            values,
+            vec!["10", "9", "8", "7", "6", "5", "4", "3", "2", "1"]
+        );
 
         // Verify the pulled center slot button is disabled while Left and Right stay enabled.
         let Component::ActionRow(btn_row) = &container.components[4] else {

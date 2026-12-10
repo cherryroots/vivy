@@ -69,11 +69,12 @@ SLOT_CODES = ("l", "c", "r")
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
 FPS = mujoco_gpu.gpu_fps(24, 24)
-TIMESTEP = 0.004  # 250 Hz physics (fast & rock-solid for Jenga stacking)
+TIMESTEP = 0.0025  # 400 Hz physics (fast & rock-solid for 12-layer stacking)
 
-# Realistic per-block milling tolerances (±0.28 mm) & wood-grain friction variation
-# so some blocks in each row are naturally loose while load-bearing ones pinch.
-_TOLERANCE_PATTERN_DH = (-0.00028, 0.0, 0.00028)
+# Realistic per-block milling tolerances (±0.12 mm) & wood-grain friction variation
+# so some blocks in each row are naturally loose while load-bearing ones pinch
+# without creating seesaw rocking.
+_TOLERANCE_PATTERN_DH = (-0.00012, 0.0, 0.00012)
 _TOLERANCE_PATTERN_MU = (0.22, 0.27, 0.33)
 
 
@@ -253,7 +254,7 @@ def build_spec(
     spec = mujoco.MjSpec()
     spec.modelname = "jenga_tower"
 
-    # Physics tuning (250 Hz implicitfast, elliptic cones, tuned for fast & crisp Jenga contacts)
+    # Physics tuning (400 Hz implicitfast, elliptic cones, overdamped contacts for zero jiggle)
     spec.option.timestep = TIMESTEP
     spec.option.gravity = [0.0, 0.0, -9.81]
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
@@ -261,11 +262,11 @@ def build_spec(
     spec.option.solmix = mujoco.mjtSolMix.mjSOLMIX_SERIES
     spec.option.impratio = 10.0
     spec.option.fricmix = mujoco.mjtFricMix.mjFRICMIX_GEOMETRIC
-    spec.option.iterations = 45
-    spec.option.noslip_iterations = 2
+    spec.option.iterations = 60
+    spec.option.noslip_iterations = 4
 
-    # Default geom contact parameters (critically damped for 4ms timestep)
-    spec.default.geom.solref = [0.008, 1.0]
+    # Slightly overdamped contacts (dampratio=1.35) eliminate stack micro-jiggle
+    spec.default.geom.solref = [0.010, 1.35]
     spec.default.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
     # Single visual configuration block (4x MSAA + 2048 shadows + studio horizon fog)
@@ -400,7 +401,7 @@ def build_spec(
     wood_cls.geom.density = BLOCK_DENSITY
     wood_cls.geom.condim = 4
     wood_cls.geom.friction = [0.27, 0.005, 0.0005]
-    wood_cls.geom.solref = [0.008, 1.0]
+    wood_cls.geom.solref = [0.010, 1.35]
     wood_cls.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
     for blk in blocks:
@@ -516,21 +517,37 @@ def annotate_preview(
     else:
         right = np.array([1.0, 0.0, 0.0])
 
-    # Project each row's side anchor to screen space for clean 1..12 labels
+    # Project the actual settled rightmost block of each row so every tick hits
+    # dead-center on that row's visible right edge (even after settling or leaning).
     present_rows = {b["row"] for b in blocks}
-    margin_x = 34.0 * scale
     margin_y = 20.0 * scale
-    row_step = BLOCK_H + max(_TOLERANCE_PATTERN_DH)
+    tick_gap = 6.0 * scale
+    tick_len = 18.0 * scale
+    pill_w = int(round(42 * scale))
+    pad_y = int(round(4 * scale))
+
+    row_points: list[tuple[int, float, float]] = []
+    max_edge_x = 0.0
     for row in range(1, NUM_ROWS + 1):
-        z = (row - 0.5) * row_step
-        anchor_3d = right * (BLOCK_L * 0.74) + np.array([0.0, 0.0, z])
+        row_blks = [b for b in blocks if b["row"] == row]
+        if not row_blks:
+            continue
+        # Average settled Z of this row's blocks, anchored at the rightmost visible edge
+        avg_z = float(np.mean([b["pos"][2] for b in row_blks]))
+        # Use the corner of the tower footprint closest to +right (and slightly toward the camera
+        # so the tick points right at the center of the visible right-hand block face).
+        anchor_3d = right * (BLOCK_L * 0.68) - forward * (BLOCK_L * 0.12) + np.array([0.0, 0.0, avg_z])
         pt = project_point(gl_cam, anchor_3d)
         if pt is None:
             continue
         px, py = pt
-        px = max(margin_x, min(WIDTH - margin_x - 8.0 * scale, px))
         py = max(margin_y, min(HEIGHT - margin_y, py))
+        row_points.append((row, px, py))
+        max_edge_x = max(max_edge_x, px)
 
+    col_rx0 = min(WIDTH - pill_w - 10.0 * scale, max_edge_x + tick_gap + tick_len)
+
+    for row, edge_x, py in row_points:
         is_sel = selected_row is not None and row == selected_row
         is_top_locked = row > NUM_ROWS - 2
 
@@ -538,11 +555,9 @@ def annotate_preview(
         bbox = draw.textbbox((0, 0), label, font=font_num)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
-        pad_x = int(round(9 * scale))
-        pad_y = int(round(4 * scale))
-        rx0 = px - tw / 2 - pad_x
+        rx0 = col_rx0
+        rx1 = rx0 + pill_w
         ry0 = py - th / 2 - pad_y
-        rx1 = px + tw / 2 + pad_x
         ry1 = py + th / 2 + pad_y
 
         if is_sel:
@@ -560,9 +575,9 @@ def annotate_preview(
         else:
             continue
 
-        tick_len = int(round(14 * scale))
+        tick_x0 = min(rx0 - 6.0 * scale, edge_x + tick_gap)
         draw.line(
-            [(rx0 - tick_len, py), (rx0 - 2, py)],
+            [(tick_x0, py), (rx0 - 2, py)],
             fill=outline,
             width=max(2, int(round((2.5 if is_sel else 1.5) * scale))),
         )
@@ -573,7 +588,8 @@ def annotate_preview(
             outline=outline,
             width=max(2, int(round((2.5 if is_sel else 1.5) * scale))),
         )
-        draw.text((px - tw / 2 - bbox[0], py - th / 2 - bbox[1]), label, font=font_num, fill=text_color)
+        cx = rx0 + pill_w / 2.0
+        draw.text((cx - tw / 2 - bbox[0], py - th / 2 - bbox[1]), label, font=font_num, fill=text_color)
 
     # Top-left compact HUD badge showing angle and selected row slots
     hud_lines = [f"View: {int(round(angle_deg)) % 360}°"]
@@ -794,19 +810,24 @@ def run_pull(req: dict) -> dict:
     tug_lat_jerk = float(rng.uniform(-16.0, 16.0)) if is_tug else 0.0
 
     # Phase timing (snappy while keeping real physical extraction & wobble):
-    # - steady: 0.10s lead-in -> up to 1.60s smooth pull -> up to 1.35s settle (early-exits if calm)
-    # - tug:    0.08s lead-in -> up to 0.75s fast risky yank -> up to 1.25s settle (early-exits if calm)
+    # - steady: 0.10s lead-in -> up to 1.60s smooth pull -> 1.35s base settle (early-exits if calm,
+    #           or dynamically extends up to 4.50s if the tower is still leaning/tipping!)
+    # - tug:    0.08s lead-in -> up to 0.75s fast risky yank -> 1.25s base settle (same rules)
     lead_in_time = 0.08 if is_tug else 0.10
     max_pull_time = 0.75 if is_tug else 1.60
     settle_duration = 1.25 if is_tug else 1.35
+    max_settle_duration = 4.50
+    collapse_tail_duration = 1.10
     # Pull until trailing edge is 0.65 * BLOCK_L clear of the tower face (1.65 * BLOCK_L from start center)
     clear_distance = BLOCK_L * 1.65
 
     phase = "lead_in"  # "lead_in" -> "pull" -> "carry" (or "settle" if jammed)
     clear_time: float | None = None
+    collapse_seen_time: float | None = None
     pull_int = 0.0
     calm_elapsed = 0.0
-    total_sim_end = lead_in_time + max_pull_time + settle_duration
+    pan_duration = lead_in_time + max_pull_time + settle_duration
+    total_sim_end = pan_duration
 
     # Precompute block geom -> joint dof mapping for contact-driven wood clack & collapse audio
     block_geom_dof: dict[int, int] = {}
@@ -1057,8 +1078,8 @@ def run_pull(req: dict) -> dict:
                             kind = "wood_clack" if (d1 is not None and d2 is not None) else "table_thud"
                             audio_events.append((sim_t, kind, intensity, pan))
 
-                # Gentle cinematic camera pan (+14 deg over the move)
-                progress = min(1.0, target_time / max(0.5, total_sim_end))
+                # Gentle cinematic camera pan (+14 deg over the nominal move, then holds if settle extends)
+                progress = min(1.0, target_time / max(0.5, pan_duration))
                 cam.azimuth = angle_deg + 14.0 * progress
 
                 disp = target_body.xpos - start_pos
@@ -1068,21 +1089,49 @@ def run_pull(req: dict) -> dict:
                     _emit_jenga_frame(ready[0], ready[1])
                 frame_idx += 1
 
-                # Early-exit once the freed block has cleared and the standing tower is calm
-                if clear_time is not None and (float(data.time) - clear_time) >= 0.55:
+                # Post-clear stability check:
+                # 1) Early-exit once the tower is genuinely still (both linear & angular speeds low)
+                # 2) If the tower is still leaning/tipping near total_sim_end, dynamically extend
+                #    so a slow collapse finishes on THIS turn instead of carrying over to the next!
+                if clear_time is not None:
+                    sim_now = float(data.time)
+                    target_dof = int(model.joint(target_jnt_name).dofadr[0])
                     tower_calm = True
                     for gid_dof in block_geom_dof.values():
-                        if gid_dof == int(model.joint(target_jnt_name).dofadr[0]):
+                        if gid_dof == target_dof:
                             continue
-                        if float(np.linalg.norm(data.qvel[gid_dof : gid_dof + 3])) > 0.025:
+                        lin_spd = float(np.linalg.norm(data.qvel[gid_dof : gid_dof + 3]))
+                        ang_spd = float(np.linalg.norm(data.qvel[gid_dof + 3 : gid_dof + 6]))
+                        if lin_spd > 0.012 or ang_spd > 0.030:
                             tower_calm = False
                             break
+
                     if tower_calm:
-                        calm_elapsed += 1.0 / float(FPS)
-                        if calm_elapsed >= 0.25:
-                            break
+                        if (sim_now - clear_time) >= 0.55:
+                            calm_elapsed += 1.0 / float(FPS)
+                            if calm_elapsed >= 0.30:
+                                break
                     else:
                         calm_elapsed = 0.0
+                        if collapse_seen_time is None and frame_idx % 4 == 0:
+                            live_collapsed, _ = detect_collapse(
+                                extract_blocks(data, blocks, exclude_id=t_id)
+                            )
+                            if live_collapsed:
+                                collapse_seen_time = sim_now
+                                total_sim_end = min(
+                                    clear_time + max_settle_duration,
+                                    max(total_sim_end, collapse_seen_time + collapse_tail_duration),
+                                )
+                        if (
+                            collapse_seen_time is None
+                            and target_time + 0.15 >= total_sim_end
+                            and total_sim_end < clear_time + max_settle_duration
+                        ):
+                            total_sim_end = min(
+                                clear_time + max_settle_duration,
+                                total_sim_end + 0.50,
+                            )
 
             tail = renderer.flush()
             if tail is not None:
