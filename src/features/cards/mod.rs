@@ -74,6 +74,9 @@ impl Feature for Cards {
             bail!("unknown cards action {action:?}");
         };
 
+        let guild_id = i.guild_id.map(|g| g.get());
+        let channel_id = i.channel_id.get();
+        let message_id = i.message.id.get();
         let user_id = i.user.id.get();
         let is_admin = ctx.is_admin(i.user.id);
         let now = Utc::now().timestamp();
@@ -87,7 +90,16 @@ impl Feature for Cards {
                     .db
                     .call(move |conn| {
                         Ok(store::apply_option_click(
-                            conn, card_id, idx, user_id, &user_name, is_admin, now,
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                            idx,
+                            user_id,
+                            &user_name,
+                            is_admin,
+                            now,
                         )?)
                     })
                     .await?;
@@ -136,7 +148,18 @@ impl Feature for Cards {
             Action::Close { card_id } => {
                 let outcome = ctx
                     .db
-                    .call(move |conn| Ok(store::close_card(conn, card_id, user_id, is_admin, now)?))
+                    .call(move |conn| {
+                        Ok(store::close_card(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                            user_id,
+                            is_admin,
+                            now,
+                        )?)
+                    })
                     .await?;
                 match outcome {
                     CloseOutcome::Closed(view) => {

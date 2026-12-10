@@ -26,14 +26,15 @@ use tokio::sync::Notify;
 use tracing::{info, warn};
 use twilight_model::channel::message::MessageFlags;
 
-use self::scheduler::RunOutcome;
+use self::scheduler::{InFlight, RunOutcome};
 use self::ui::Action;
 use crate::ai::ToolDef;
 use crate::core::{
     Asker, BotCtx, Command, ComponentInteraction, Feature, Respond as _, Response, Result, Stat,
     settings as user_settings, user_error,
 };
-use crate::util::discord::Draft;
+use crate::util::discord::{Draft, no_pings};
+use crate::util::shorten;
 
 /// `[features.routines]` settings.
 #[derive(Debug, Clone, Deserialize)]
@@ -87,6 +88,8 @@ pub(super) fn job_name(cfg: &'static Settings) -> &'static str {
 pub struct Routines {
     /// Wakes the scheduler whenever a routine is added, resumed, paused, or deleted.
     wake: Arc<Notify>,
+    /// Shared per-task in-flight guard between the scheduler loop and manual `Run` clicks.
+    in_flight: InFlight,
 }
 
 #[async_trait]
@@ -147,7 +150,7 @@ impl Feature for Routines {
     }
 
     async fn start(&self, ctx: &BotCtx) -> Result<()> {
-        scheduler::spawn(ctx, self.wake.clone());
+        scheduler::spawn(ctx, self.wake.clone(), self.in_flight.clone());
         Ok(())
     }
 
@@ -184,7 +187,10 @@ impl Routines {
         } else {
             let updated =
                 ui::with_status_line(&i.message.content, &format!("⏸️ Routine #{id} paused."));
-            let draft = Draft::new().content(updated).components(Vec::new());
+            let draft = Draft::new()
+                .content(updated)
+                .components(Vec::new())
+                .allowed_mentions(no_pings());
             i.create_response(ctx, Response::UpdateMessage(draft))
                 .await?;
         }
@@ -236,7 +242,10 @@ impl Routines {
         } else {
             let updated =
                 ui::with_status_line(&i.message.content, &format!("🗑 Routine #{id} cancelled."));
-            let draft = Draft::new().content(updated).components(Vec::new());
+            let draft = Draft::new()
+                .content(updated)
+                .components(Vec::new())
+                .allowed_mentions(no_pings());
             i.create_response(ctx, Response::UpdateMessage(draft))
                 .await?;
         }
@@ -250,7 +259,7 @@ impl Routines {
         }
         // Running a routine calls the AI model and may take longer than Discord's 3s window.
         i.defer(ctx).await?;
-        let note = match scheduler::run_now(ctx, task).await {
+        let note = match scheduler::run_now(ctx, task, &self.in_flight).await {
             Ok(RunOutcome::Notified) => format!("⚡ Ran routine #{id} and posted to the channel."),
             Ok(RunOutcome::Silent) => {
                 format!("🤫 Ran routine #{id} — nothing new to report (`NO_NOTIFY`).")
@@ -261,7 +270,16 @@ impl Routines {
             Ok(RunOutcome::Disabled) => {
                 format!("⚠️ Routine #{id} skipped: routines are disabled in that channel.")
             }
-            Err(err) => format!("⚠️ Routine #{id} failed: {err:#}"),
+            Ok(RunOutcome::AlreadyRunning) => {
+                format!("⏳ Routine #{id} is already running right now.")
+            }
+            Ok(RunOutcome::Skipped) => {
+                format!("⏭️ Routine #{id} was cancelled or paused while running.")
+            }
+            Err(err) => format!(
+                "⚠️ Routine #{id} failed: {}",
+                shorten(&format!("{err:#}"), 300)
+            ),
         };
         self.wake.notify_one();
         let draft = render_list(ctx, i, Some(&note)).await?;
@@ -270,7 +288,7 @@ impl Routines {
     }
 }
 
-/// Loads routine `id` and enforces creator-or-admin authorization.
+/// Loads routine `id` and enforces guild-scope match and creator-or-admin authorization.
 async fn load_managed_task(
     ctx: &BotCtx,
     i: &ComponentInteraction,
@@ -281,6 +299,11 @@ async fn load_managed_task(
         .call(move |conn| Ok(store::get(conn, id)?))
         .await?
         .ok_or_else(|| user_error("That routine has already finished or been cancelled."))?;
+    if task.guild_id != i.guild_id.map(|g| g.get()) {
+        return Err(user_error(
+            "That routine has already finished or been cancelled.",
+        ));
+    }
     let is_admin = ctx.is_admin(i.user.id);
     if !store::can_manage(&task, i.user.id.get(), is_admin) {
         return Err(user_error(format!(
@@ -318,7 +341,10 @@ async fn render_list(ctx: &BotCtx, i: &ComponentInteraction, note: Option<&str>)
         .await?
         .unwrap_or(Tz::UTC);
     let (text, rows) = ui::list_message(&tasks, note, zone, show_owners);
-    Ok(Draft::new().content(text).components(rows))
+    Ok(Draft::new()
+        .content(text)
+        .components(rows)
+        .allowed_mentions(no_pings()))
 }
 
 #[cfg(test)]

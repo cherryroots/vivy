@@ -213,9 +213,13 @@ pub fn get_card_view(conn: &Connection, card_id: i64) -> rusqlite::Result<Option
 ///   `max_per_option` on `Going` (index 0) when adding a new Going response.
 /// - `checklist`: claims an unclaimed item; unclaims if claimed by the same user; releases if
 ///   clicked by the card creator or a bot admin; otherwise returns `ClaimedByOther`.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_option_click(
     conn: &mut Connection,
     card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
     option_idx: usize,
     user_id: u64,
     user_name: &str,
@@ -226,6 +230,12 @@ pub fn apply_option_click(
     let Some(card) = get_card(&tx, card_id)? else {
         return Ok(ToggleOutcome::NotFound);
     };
+    if card.guild_id != expected_guild
+        || card.channel_id != expected_channel
+        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
+    {
+        return Ok(ToggleOutcome::NotFound);
+    }
     if card.closed {
         return Ok(ToggleOutcome::Closed);
     }
@@ -329,10 +339,17 @@ pub fn apply_option_click(
     Ok(ToggleOutcome::Updated(CardView { card, responses }))
 }
 
-/// Atomically closes `card_id` if `actor_id` is the creator or a bot admin.
+/// Atomically closes `card_id` if it belongs to `(expected_guild, expected_channel)` (and
+/// `expected_message` when provided) and `actor_id` is the creator or a bot admin.
+/// Mismatched guild/channel/message returns `CloseOutcome::NotFound` to prevent cross-guild
+/// enumeration and private title leaks.
+#[allow(clippy::too_many_arguments)]
 pub fn close_card(
     conn: &mut Connection,
     card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
     actor_id: u64,
     is_admin: bool,
     now: i64,
@@ -341,6 +358,12 @@ pub fn close_card(
     let Some(mut card) = get_card(&tx, card_id)? else {
         return Ok(CloseOutcome::NotFound);
     };
+    if card.guild_id != expected_guild
+        || card.channel_id != expected_channel
+        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
+    {
+        return Ok(CloseOutcome::NotFound);
+    }
     if card.closed {
         return Ok(CloseOutcome::AlreadyClosed);
     }
@@ -534,9 +557,19 @@ mod tests {
         set_message_id(&conn, id, 999).unwrap();
 
         // User 10 votes for Pizza (0).
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 0, 10, "Alice", false, 1_010).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            Some(999),
+            0,
+            10,
+            "Alice",
+            false,
+            1_010,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert_eq!(view.card.message_id, Some(999));
@@ -544,26 +577,56 @@ mod tests {
         assert_eq!(view.responses[0].option_idx, 0);
 
         // User 10 clicks Ramen (1) -> replaces previous vote.
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 1, 10, "Alice", false, 1_020).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            Some(999),
+            1,
+            10,
+            "Alice",
+            false,
+            1_020,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert_eq!(view.responses.len(), 1);
         assert_eq!(view.responses[0].option_idx, 1);
 
         // User 20 votes for Pizza (0) -> both users present.
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 0, 20, "Bob", false, 1_025).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            Some(999),
+            0,
+            20,
+            "Bob",
+            false,
+            1_025,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert_eq!(view.responses.len(), 2);
 
         // User 10 clicks Ramen (1) again -> un-votes, leaving only Bob.
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 1, 10, "Alice", false, 1_030).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            Some(999),
+            1,
+            10,
+            "Alice",
+            false,
+            1_030,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert_eq!(view.responses.len(), 1);
@@ -577,19 +640,51 @@ mod tests {
         let id = create_card(&conn, &poll_card(true, false)).unwrap();
 
         // User 10 selects Pizza (0) and Tacos (2).
-        apply_option_click(&mut conn, id, 0, 10, "Alice", false, 1_010).unwrap();
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 2, 10, "Alice", false, 1_020).unwrap()
-        else {
+        apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            0,
+            10,
+            "Alice",
+            false,
+            1_010,
+        )
+        .unwrap();
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            2,
+            10,
+            "Alice",
+            false,
+            1_020,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         let picks: Vec<usize> = view.responses.iter().map(|r| r.option_idx).collect();
         assert_eq!(picks, vec![0, 2]);
 
         // Clicking Pizza (0) removes only Pizza; Tacos (2) stays.
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 0, 10, "Alice", false, 1_030).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            0,
+            10,
+            "Alice",
+            false,
+            1_030,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         let picks: Vec<usize> = view.responses.iter().map(|r| r.option_idx).collect();
@@ -603,17 +698,53 @@ mod tests {
 
         // Two users fill Going (0).
         assert!(matches!(
-            apply_option_click(&mut conn, id, 0, 10, "Alice", false, 1_010).unwrap(),
+            apply_option_click(
+                &mut conn,
+                id,
+                Some(100),
+                200,
+                None,
+                0,
+                10,
+                "Alice",
+                false,
+                1_010
+            )
+            .unwrap(),
             ToggleOutcome::Updated(_)
         ));
         assert!(matches!(
-            apply_option_click(&mut conn, id, 0, 20, "Bob", false, 1_020).unwrap(),
+            apply_option_click(
+                &mut conn,
+                id,
+                Some(100),
+                200,
+                None,
+                0,
+                20,
+                "Bob",
+                false,
+                1_020
+            )
+            .unwrap(),
             ToggleOutcome::Updated(_)
         ));
 
         // Third user cannot click Going when full.
         assert_eq!(
-            apply_option_click(&mut conn, id, 0, 30, "Cara", false, 1_030).unwrap(),
+            apply_option_click(
+                &mut conn,
+                id,
+                Some(100),
+                200,
+                None,
+                0,
+                30,
+                "Cara",
+                false,
+                1_030
+            )
+            .unwrap(),
             ToggleOutcome::OptionFull {
                 option_label: "Going".into(),
                 limit: 2,
@@ -621,23 +752,55 @@ mod tests {
         );
 
         // Third user CAN still choose Maybe (1) or Can't make it (2).
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 1, 30, "Cara", false, 1_040).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            1,
+            30,
+            "Cara",
+            false,
+            1_040,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert_eq!(view.responses.len(), 3);
 
         // Alice clicks Going (0) again to un-RSVP, freeing one spot.
         assert!(matches!(
-            apply_option_click(&mut conn, id, 0, 10, "Alice", false, 1_050).unwrap(),
+            apply_option_click(
+                &mut conn,
+                id,
+                Some(100),
+                200,
+                None,
+                0,
+                10,
+                "Alice",
+                false,
+                1_050
+            )
+            .unwrap(),
             ToggleOutcome::Updated(_)
         ));
 
         // Now Cara can switch from Maybe (1) to Going (0).
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 0, 30, "Cara", false, 1_060).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            0,
+            30,
+            "Cara",
+            false,
+            1_060,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         let going: Vec<u64> = view
@@ -655,9 +818,19 @@ mod tests {
         let id = create_card(&conn, &checklist_card()).unwrap();
 
         // User 10 claims Snacks (0).
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 0, 10, "Alice", false, 1_010).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            0,
+            10,
+            "Alice",
+            false,
+            1_010,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert_eq!(view.responses.len(), 1);
@@ -665,7 +838,19 @@ mod tests {
 
         // Another regular user (20) cannot steal or unclaim Snacks (0).
         assert_eq!(
-            apply_option_click(&mut conn, id, 0, 20, "Bob", false, 1_020).unwrap(),
+            apply_option_click(
+                &mut conn,
+                id,
+                Some(100),
+                200,
+                None,
+                0,
+                20,
+                "Bob",
+                false,
+                1_020
+            )
+            .unwrap(),
             ToggleOutcome::ClaimedByOther {
                 item_label: "Snacks".into(),
                 claimant_name: "Alice".into(),
@@ -674,27 +859,81 @@ mod tests {
         );
 
         // User 10 can unclaim their own item.
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 0, 10, "Alice", false, 1_030).unwrap()
-        else {
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            0,
+            10,
+            "Alice",
+            false,
+            1_030,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert!(view.responses.is_empty());
 
         // User 20 claims Snacks (0); creator (1) can release it.
-        apply_option_click(&mut conn, id, 0, 20, "Bob", false, 1_040).unwrap();
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 0, 1, "Creator", false, 1_050).unwrap()
-        else {
+        apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            0,
+            20,
+            "Bob",
+            false,
+            1_040,
+        )
+        .unwrap();
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            0,
+            1,
+            "Creator",
+            false,
+            1_050,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert!(view.responses.is_empty());
 
         // User 20 claims Drinks (1); bot admin (99) can release it.
-        apply_option_click(&mut conn, id, 1, 20, "Bob", false, 1_060).unwrap();
-        let ToggleOutcome::Updated(view) =
-            apply_option_click(&mut conn, id, 1, 99, "Admin", true, 1_070).unwrap()
-        else {
+        apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            1,
+            20,
+            "Bob",
+            false,
+            1_060,
+        )
+        .unwrap();
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            None,
+            1,
+            99,
+            "Admin",
+            true,
+            1_070,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         assert!(view.responses.is_empty());
@@ -704,40 +943,174 @@ mod tests {
     fn close_authorization_and_closed_card_rejects_clicks() {
         let mut conn = conn();
         let poll_id = create_card(&conn, &poll_card(false, false)).unwrap();
+        set_message_id(&conn, poll_id, 555).unwrap();
         let rsvp_id = create_card(&conn, &rsvp_card(None)).unwrap();
 
-        apply_option_click(&mut conn, poll_id, 0, 10, "Alice", false, 1_010).unwrap();
+        apply_option_click(
+            &mut conn,
+            poll_id,
+            Some(100),
+            200,
+            Some(555),
+            0,
+            10,
+            "Alice",
+            false,
+            1_010,
+        )
+        .unwrap();
+
+        // Cross-guild, cross-channel, and wrong-message requests return NotFound
+        // (even for creator or bot admin) to prevent enumeration and title leaks.
+        assert_eq!(
+            close_card(&mut conn, poll_id, Some(999), 200, None, 1, true, 1_045).unwrap(),
+            CloseOutcome::NotFound
+        );
+        assert_eq!(
+            close_card(&mut conn, poll_id, None, 200, None, 1, true, 1_045).unwrap(),
+            CloseOutcome::NotFound
+        );
+        assert_eq!(
+            close_card(&mut conn, poll_id, Some(100), 201, None, 1, true, 1_045).unwrap(),
+            CloseOutcome::NotFound
+        );
+        assert_eq!(
+            close_card(
+                &mut conn,
+                poll_id,
+                Some(100),
+                200,
+                Some(777),
+                1,
+                true,
+                1_045
+            )
+            .unwrap(),
+            CloseOutcome::NotFound
+        );
+        assert_eq!(
+            apply_option_click(
+                &mut conn,
+                poll_id,
+                Some(999),
+                200,
+                Some(555),
+                1,
+                20,
+                "Bob",
+                false,
+                1_046
+            )
+            .unwrap(),
+            ToggleOutcome::NotFound
+        );
+        assert_eq!(
+            apply_option_click(
+                &mut conn,
+                poll_id,
+                Some(100),
+                201,
+                Some(555),
+                1,
+                20,
+                "Bob",
+                false,
+                1_046
+            )
+            .unwrap(),
+            ToggleOutcome::NotFound
+        );
+        assert_eq!(
+            apply_option_click(
+                &mut conn,
+                poll_id,
+                Some(100),
+                200,
+                Some(777),
+                1,
+                20,
+                "Bob",
+                false,
+                1_046
+            )
+            .unwrap(),
+            ToggleOutcome::NotFound
+        );
+        // None of those rejected clicks mutated the card.
+        assert_eq!(
+            get_card_view(&conn, poll_id)
+                .unwrap()
+                .unwrap()
+                .responses
+                .len(),
+            1
+        );
 
         // Non-creator non-admin cannot close.
         assert_eq!(
-            close_card(&mut conn, poll_id, 10, false, 1_050).unwrap(),
+            close_card(
+                &mut conn,
+                poll_id,
+                Some(100),
+                200,
+                Some(555),
+                10,
+                false,
+                1_050
+            )
+            .unwrap(),
             CloseOutcome::NotAuthorized { creator_id: 1 }
         );
 
-        // Creator can close.
-        let CloseOutcome::Closed(view) = close_card(&mut conn, poll_id, 1, false, 1_060).unwrap()
-        else {
+        // Creator can close in the card's own guild/channel/message.
+        let CloseOutcome::Closed(view) = close_card(
+            &mut conn,
+            poll_id,
+            Some(100),
+            200,
+            Some(555),
+            1,
+            false,
+            1_060,
+        )
+        .unwrap() else {
             panic!("expected Closed");
         };
         assert!(view.card.closed);
         assert_eq!(view.card.closed_at, Some(1_060));
         assert_eq!(view.responses.len(), 1);
 
-        // Closing again returns AlreadyClosed.
+        // Closing again returns AlreadyClosed in the right channel, but still NotFound elsewhere.
         assert_eq!(
-            close_card(&mut conn, poll_id, 1, false, 1_070).unwrap(),
+            close_card(&mut conn, poll_id, Some(100), 200, None, 1, false, 1_070).unwrap(),
             CloseOutcome::AlreadyClosed
+        );
+        assert_eq!(
+            close_card(&mut conn, poll_id, Some(999), 200, None, 1, true, 1_070).unwrap(),
+            CloseOutcome::NotFound
         );
 
         // Clicking an option on a closed card returns Closed.
         assert_eq!(
-            apply_option_click(&mut conn, poll_id, 1, 20, "Bob", false, 1_080).unwrap(),
+            apply_option_click(
+                &mut conn,
+                poll_id,
+                Some(100),
+                200,
+                Some(555),
+                1,
+                20,
+                "Bob",
+                false,
+                1_080
+            )
+            .unwrap(),
             ToggleOutcome::Closed
         );
 
-        // Bot admin can close someone else's card.
+        // Bot admin can close someone else's card in the same guild/channel.
         assert!(matches!(
-            close_card(&mut conn, rsvp_id, 99, true, 1_090).unwrap(),
+            close_card(&mut conn, rsvp_id, Some(100), 200, None, 99, true, 1_090).unwrap(),
             CloseOutcome::Closed(_)
         ));
     }
@@ -746,24 +1119,84 @@ mod tests {
     fn stats_invalid_ids_and_delete_cascade() {
         let mut conn = conn();
         assert_eq!(
-            apply_option_click(&mut conn, 404, 0, 10, "Alice", false, 1_000).unwrap(),
+            apply_option_click(
+                &mut conn,
+                404,
+                Some(100),
+                200,
+                None,
+                0,
+                10,
+                "Alice",
+                false,
+                1_000
+            )
+            .unwrap(),
             ToggleOutcome::NotFound
         );
         assert_eq!(
-            close_card(&mut conn, 404, 1, true, 1_000).unwrap(),
+            close_card(&mut conn, 404, Some(100), 200, None, 1, true, 1_000).unwrap(),
             CloseOutcome::NotFound
         );
 
         let id1 = create_card(&conn, &poll_card(true, false)).unwrap();
         let id2 = create_card(&conn, &checklist_card()).unwrap();
         assert_eq!(
-            apply_option_click(&mut conn, id1, 99, 10, "Alice", false, 1_000).unwrap(),
+            apply_option_click(
+                &mut conn,
+                id1,
+                Some(100),
+                200,
+                None,
+                99,
+                10,
+                "Alice",
+                false,
+                1_000
+            )
+            .unwrap(),
             ToggleOutcome::InvalidOption
         );
 
-        apply_option_click(&mut conn, id1, 0, 10, "Alice", false, 1_010).unwrap();
-        apply_option_click(&mut conn, id1, 1, 10, "Alice", false, 1_011).unwrap();
-        apply_option_click(&mut conn, id2, 0, 20, "Bob", false, 1_012).unwrap();
+        apply_option_click(
+            &mut conn,
+            id1,
+            Some(100),
+            200,
+            None,
+            0,
+            10,
+            "Alice",
+            false,
+            1_010,
+        )
+        .unwrap();
+        apply_option_click(
+            &mut conn,
+            id1,
+            Some(100),
+            200,
+            None,
+            1,
+            10,
+            "Alice",
+            false,
+            1_011,
+        )
+        .unwrap();
+        apply_option_click(
+            &mut conn,
+            id2,
+            Some(100),
+            200,
+            None,
+            0,
+            20,
+            "Bob",
+            false,
+            1_012,
+        )
+        .unwrap();
         assert_eq!(
             stats(&conn).unwrap(),
             Stats {
@@ -772,7 +1205,7 @@ mod tests {
             }
         );
 
-        close_card(&mut conn, id1, 1, false, 1_020).unwrap();
+        close_card(&mut conn, id1, Some(100), 200, None, 1, false, 1_020).unwrap();
         assert_eq!(
             stats(&conn).unwrap(),
             Stats {

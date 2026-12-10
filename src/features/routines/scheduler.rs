@@ -5,8 +5,8 @@
 //! with web search + safe read-only tools, suppresses notifications on `NO_NOTIFY` for
 //! quiet watchers, and auto-pauses tasks after 5 consecutive failures.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -34,31 +34,61 @@ pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 const KEEP_RUNS_SECS: i64 = 30 * 24 * 60 * 60;
 /// Maximum characters stored in `last_summary` and `routines_runs.summary`.
 const MAX_SUMMARY_CHARS: usize = 600;
+/// Discord epoch in milliseconds (2015-01-01T00:00:00Z).
+const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
-/// Tools explicitly forbidden during routine runs: no recursive scheduling, no reminders,
-/// no media generation, no voice messages, no cards, no server/memory mutations.
-pub const EXCLUDED_TOOLS: &[&str] = &[
-    // Scheduling & reminders (no recursive scheduling loops)
-    "schedule_routine",
-    "cancel_routine",
-    "create_reminder",
-    "edit_reminder",
-    "cancel_reminder",
-    // Media, voice, cards, physics (expensive or side-effecting)
-    "draw_picture",
-    "send_voice_message",
-    "create_interactive_card",
-    "close_interactive_card",
-    "edit_media",
-    "render_chart",
-    "simulate_physics",
-    "roll_physics_dice",
-    // Discord and bot state mutations
-    "react_to_message",
-    "create_poll",
-    "manage_blocklist",
-    "set_mood",
-    "memory",
+/// Shared set of routine task IDs currently executing (either scheduled or manual `Run`).
+pub type InFlight = Arc<Mutex<HashSet<i64>>>;
+
+struct InFlightGuard {
+    in_flight: InFlight,
+    task_id: i64,
+}
+
+impl InFlightGuard {
+    fn acquire(in_flight: &InFlight, task_id: i64) -> Option<Self> {
+        let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(task_id) {
+            return None;
+        }
+        Some(Self {
+            in_flight: in_flight.clone(),
+            task_id,
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut set = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.task_id);
+    }
+}
+
+/// Strictly read-only tools allowed during routine runs.
+///
+/// Using an explicit allowlist (fail-closed) guarantees that `ai_blocklist`, scheduling,
+/// reminders, media, voice, cards, physics, mood, memory writes, and any future
+/// side-effecting tool can never be invoked by an untrusted routine prompt.
+pub const ALLOWED_TOOLS: &[&str] = &[
+    "tinyfish_search",
+    "tinyfish_fetch",
+    "get_current_time",
+    "get_channel_info",
+    "list_channels",
+    "get_user_info",
+    "get_bot_owner",
+    "get_pinned_messages",
+    "list_server_events",
+    "get_message",
+    "read_recent_messages",
+    "search_messages",
+    "list_server_emoji",
+    "describe_server_emoji",
+    "get_wheel_status",
+    "list_reminders",
+    "list_routines",
+    "recall_memory",
 ];
 
 const SYSTEM_PROMPT: &str = "\
@@ -82,19 +112,25 @@ pub enum RunOutcome {
     BudgetExceeded,
     /// Skipped because the feature is disabled for this guild/channel.
     Disabled,
+    /// Skipped because another execution of this same routine is already in flight.
+    AlreadyRunning,
+    /// Skipped because the routine was cancelled or paused before posting.
+    Skipped,
 }
 
-pub fn spawn(ctx: &BotCtx, wake: Arc<Notify>) {
+pub fn spawn(ctx: &BotCtx, wake: Arc<Notify>, in_flight: InFlight) {
     let ctx = ctx.clone();
     let span = info_span!("scheduler", feature = "routines");
-    ctx.tasks.clone().spawn(run(ctx, wake).instrument(span));
+    ctx.tasks
+        .clone()
+        .spawn(run(ctx, wake, in_flight).instrument(span));
 }
 
-async fn run(ctx: BotCtx, wake: Arc<Notify>) {
+async fn run(ctx: BotCtx, wake: Arc<Notify>, in_flight: InFlight) {
     let timer = ctx.timers.add("Routines", "at the next routine");
     loop {
         timer.running();
-        let backoff = match run_due(&ctx).await {
+        let backoff = match run_due(&ctx, &in_flight).await {
             Ok(backoff) => backoff,
             Err(err) => {
                 error!("running due routines: {err:#}");
@@ -122,7 +158,7 @@ async fn run(ctx: BotCtx, wake: Arc<Notify>) {
 
 /// Runs all currently due routines. Returns an optional backoff duration if no AI model is
 /// currently available.
-async fn run_due(ctx: &BotCtx) -> Result<Option<Duration>> {
+async fn run_due(ctx: &BotCtx, in_flight: &InFlight) -> Result<Option<Duration>> {
     let now = Utc::now().timestamp();
     let due = ctx
         .db
@@ -146,7 +182,7 @@ async fn run_due(ctx: &BotCtx) -> Result<Option<Duration>> {
             break;
         }
         let id = task.id;
-        if let Err(err) = execute_task(ctx, task, false).await {
+        if let Err(err) = execute_task(ctx, task, false, in_flight).await {
             error!(routine = id, "unexpected routine scheduler error: {err:#}");
         }
     }
@@ -154,11 +190,38 @@ async fn run_due(ctx: &BotCtx) -> Result<Option<Duration>> {
 }
 
 /// Runs a routine immediately on demand (from the `/routines` Run button).
-pub async fn run_now(ctx: &BotCtx, task: RoutineTask) -> Result<RunOutcome> {
-    execute_task(ctx, task, true).await
+pub async fn run_now(ctx: &BotCtx, task: RoutineTask, in_flight: &InFlight) -> Result<RunOutcome> {
+    execute_task(ctx, task, true, in_flight).await
 }
 
-async fn execute_task(ctx: &BotCtx, task: RoutineTask, manual: bool) -> Result<RunOutcome> {
+async fn execute_task(
+    ctx: &BotCtx,
+    task: RoutineTask,
+    manual: bool,
+    in_flight: &InFlight,
+) -> Result<RunOutcome> {
+    let Some(_guard) = InFlightGuard::acquire(in_flight, task.id) else {
+        info!(
+            routine = task.id,
+            manual, "routine is already running; skipping"
+        );
+        return Ok(RunOutcome::AlreadyRunning);
+    };
+
+    // Re-fetch fresh DB state after acquiring the per-task guard so stale snapshots
+    // (cancelled, paused, or updated `run_count`) never execute.
+    let task_id = task.id;
+    let Some(task) = ctx
+        .db
+        .call(move |conn| Ok(store::get(conn, task_id)?))
+        .await?
+    else {
+        return Ok(RunOutcome::Skipped);
+    };
+    if !manual && task.paused {
+        return Ok(RunOutcome::Skipped);
+    }
+
     let now = Utc::now().timestamp();
     let guild = task.guild_id.map(GuildId::new);
     let channel = ChannelId::new(task.channel_id);
@@ -180,33 +243,41 @@ async fn execute_task(ctx: &BotCtx, task: RoutineTask, manual: bool) -> Result<R
         return Ok(RunOutcome::Disabled);
     }
 
-    // Daily budget check per guild/scope.
+    // Atomically check and reserve the daily budget slot in `routines_runs` BEFORE calling
+    // the AI model so concurrent runs cannot race past `max_runs_per_day`.
     let scope = task.scope();
-    if cfg.max_runs_per_day > 0 {
-        let day_start = utc_day_start(now);
-        let scope_q = scope.clone();
-        let runs_today = ctx
-            .db
-            .call(move |conn| Ok(store::count_runs_since(conn, &scope_q, day_start)?))
-            .await?;
-        if runs_today >= cfg.max_runs_per_day {
-            warn!(
-                routine = task.id,
-                scope = %scope,
-                runs_today,
-                limit = cfg.max_runs_per_day,
-                "daily routine run budget reached"
-            );
-            if !manual {
-                let tomorrow = next_utc_day_start(now);
-                let id = task.id;
-                ctx.db
-                    .call(move |conn| Ok(store::defer_next_run(conn, id, tomorrow)?))
-                    .await?;
-            }
-            return Ok(RunOutcome::BudgetExceeded);
+    let day_start = utc_day_start(now);
+    let max_runs_per_day = cfg.max_runs_per_day;
+    let scope_q = scope.clone();
+    let reserved = ctx
+        .db
+        .call(move |conn| {
+            Ok(store::reserve_run_slot(
+                conn,
+                task_id,
+                &scope_q,
+                now,
+                day_start,
+                max_runs_per_day,
+            )?)
+        })
+        .await?;
+    let Some(run_id) = reserved else {
+        warn!(
+            routine = task.id,
+            scope = %scope,
+            limit = cfg.max_runs_per_day,
+            "daily routine run budget reached"
+        );
+        if !manual {
+            let tomorrow = next_utc_day_start(now);
+            let id = task.id;
+            ctx.db
+                .call(move |conn| Ok(store::defer_next_run(conn, id, tomorrow)?))
+                .await?;
         }
-    }
+        return Ok(RunOutcome::BudgetExceeded);
+    };
 
     // Run the one-shot agent turn and post to Discord if triggered.
     let next_scheduled = if manual {
@@ -233,6 +304,7 @@ async fn execute_task(ctx: &BotCtx, task: RoutineTask, manual: bool) -> Result<R
                         store::record_success(
                             conn,
                             id,
+                            Some(run_id),
                             &scope,
                             now,
                             false,
@@ -249,12 +321,32 @@ async fn execute_task(ctx: &BotCtx, task: RoutineTask, manual: bool) -> Result<R
                 return Ok(RunOutcome::Silent);
             }
 
+            // Re-check `(exists, paused)` right before posting so a routine cancelled (or
+            // paused during a scheduled run) while the AI turn was in flight never posts.
+            let state = ctx
+                .db
+                .call(move |conn| Ok(store::task_state(conn, task_id)?))
+                .await?;
+            let skip_reason = match state {
+                None => Some("skipped: routine cancelled while running"),
+                Some(true) if !manual => Some("skipped: routine paused while running"),
+                _ => None,
+            };
+            if let Some(reason) = skip_reason {
+                ctx.db
+                    .call(move |conn| Ok(store::finish_skipped_run(conn, run_id, reason)?))
+                    .await?;
+                info!(routine = task.id, reason, "skipping routine post");
+                return Ok(RunOutcome::Skipped);
+            }
+
             let body = raw_text.trim();
             let zone = task_zone(ctx, &task).await;
             let drafts = ui::fired_messages(&task, body, zone, next_scheduled.is_some());
             for draft in drafts {
                 if let Err(err) = draft.send(&ctx.http, channel).await {
-                    record_task_failure(ctx, &task, &scope, now, &err, manual).await?;
+                    record_task_failure(ctx, &task, Some(run_id), &scope, now, &err, manual)
+                        .await?;
                     return Err(err);
                 }
             }
@@ -266,6 +358,7 @@ async fn execute_task(ctx: &BotCtx, task: RoutineTask, manual: bool) -> Result<R
                     store::record_success(
                         conn,
                         id,
+                        Some(run_id),
                         &scope,
                         now,
                         true,
@@ -280,7 +373,7 @@ async fn execute_task(ctx: &BotCtx, task: RoutineTask, manual: bool) -> Result<R
             Ok(RunOutcome::Notified)
         }
         Err(err) => {
-            record_task_failure(ctx, &task, &scope, now, &err, manual).await?;
+            record_task_failure(ctx, &task, Some(run_id), &scope, now, &err, manual).await?;
             if manual {
                 Err(err)
             } else {
@@ -293,6 +386,7 @@ async fn execute_task(ctx: &BotCtx, task: RoutineTask, manual: bool) -> Result<R
 async fn record_task_failure(
     ctx: &BotCtx,
     task: &RoutineTask,
+    run_id: Option<i64>,
     scope: &str,
     now: i64,
     err: &anyhow::Error,
@@ -313,6 +407,7 @@ async fn record_task_failure(
             Ok(store::record_failure(
                 conn,
                 id,
+                run_id,
                 &scope,
                 now,
                 &err_text,
@@ -337,6 +432,17 @@ async fn record_task_failure(
     Ok(())
 }
 
+/// Synthesizes a Discord snowflake at the end of `now_unix_secs` so `read_recent_messages`
+/// (which queries `before(asker.message)`) and `look_back_at_answers` see messages up to now.
+pub fn synthetic_message_id(now_unix_secs: i64) -> MessageId {
+    let ms = now_unix_secs
+        .saturating_mul(1000)
+        .saturating_sub(DISCORD_EPOCH_MS)
+        .max(0) as u64;
+    let raw = ((ms << 22) | 0x3f_ffff).max(1);
+    MessageId::new(raw)
+}
+
 /// Runs a clean one-shot agent turn with web search + safe read-only tools.
 async fn run_agent_turn(ctx: &BotCtx, task: &RoutineTask, now: i64) -> Result<String> {
     let provider = ctx.ai.chat().context("no AI model configured")?;
@@ -345,7 +451,7 @@ async fn run_agent_turn(ctx: &BotCtx, task: &RoutineTask, now: i64) -> Result<St
         user: UserId::new(task.user_id),
         guild: task.guild_id.map(GuildId::new),
         channel: ChannelId::new(task.channel_id),
-        message: MessageId::new(1),
+        message: synthetic_message_id(now),
         posted: Default::default(),
     };
     let (tools, owners) = safe_tools_for(ctx, &asker);
@@ -413,9 +519,9 @@ pub fn build_user_prompt(task: &RoutineTask, now: i64, zone: Tz) -> String {
     prompt
 }
 
-/// Returns whether `tool_name` is safe for a routine to invoke.
+/// Returns whether `tool_name` is in the strict read-only allowlist for routine runs.
 pub fn is_tool_allowed(tool_name: &str) -> bool {
-    !EXCLUDED_TOOLS.contains(&tool_name)
+    ALLOWED_TOOLS.contains(&tool_name)
 }
 
 /// Filters a list of tool definitions to only safe read-only tools.
@@ -686,8 +792,10 @@ mod tests {
     }
 
     #[test]
-    fn excluded_tools_blocks_all_forbidden_and_allows_read_only() {
+    fn allowed_tools_fail_closed_and_allow_only_read_only() {
         let forbidden = [
+            "ai_blocklist",
+            "manage_blocklist",
             "schedule_routine",
             "cancel_routine",
             "create_reminder",
@@ -696,30 +804,22 @@ mod tests {
             "draw_picture",
             "send_voice_message",
             "create_interactive_card",
+            "close_interactive_card",
             "edit_media",
+            "render_chart",
+            "simulate_physics",
+            "roll_physics_dice",
             "react_to_message",
             "create_poll",
             "set_mood",
             "memory",
+            "some_future_mutating_tool",
         ];
         for name in forbidden {
-            assert!(!is_tool_allowed(name), "{name} should be excluded");
+            assert!(!is_tool_allowed(name), "{name} must NOT be allowed");
         }
 
-        let allowed = [
-            "tinyfish_search",
-            "tinyfish_fetch",
-            "get_current_time",
-            "read_recent_messages",
-            "search_messages",
-            "get_message",
-            "get_pinned_messages",
-            "list_server_events",
-            "get_wheel_status",
-            "list_reminders",
-            "list_routines",
-        ];
-        for name in allowed {
+        for &name in ALLOWED_TOOLS {
             assert!(is_tool_allowed(name), "{name} should be allowed");
         }
 
@@ -730,14 +830,49 @@ mod tests {
         };
         let filtered = filter_safe_tools(vec![
             def("schedule_routine"),
+            def("ai_blocklist"),
             def("tinyfish_search"),
             def("draw_picture"),
             def("get_current_time"),
+            def("recall_memory"),
             def("edit_media"),
             def("create_interactive_card"),
+            def("unknown_tool"),
         ]);
         let names: Vec<&str> = filtered.iter().map(|t| t.name).collect();
-        assert_eq!(names, ["tinyfish_search", "get_current_time"]);
+        assert_eq!(
+            names,
+            ["tinyfish_search", "get_current_time", "recall_memory"]
+        );
+    }
+
+    #[test]
+    fn synthetic_message_id_encodes_current_discord_timestamp() {
+        let now = 1_771_837_200; // 2026-02-23T09:00:00Z
+        let id = synthetic_message_id(now);
+        assert!(id.get() > 1);
+        let decoded_ms = ((id.get() >> 22) as i64) + DISCORD_EPOCH_MS;
+        assert_eq!(decoded_ms, now * 1000);
+        // Low 22 bits set so `before(id)` includes every message in that millisecond.
+        assert_eq!(id.get() & 0x3f_ffff, 0x3f_ffff);
+
+        // Pre-epoch timestamp still yields a valid non-zero MessageId without panicking.
+        let pre_epoch = synthetic_message_id(0);
+        assert_eq!(pre_epoch.get(), 0x3f_ffff);
+    }
+
+    #[test]
+    fn in_flight_guard_serializes_same_task_and_releases_on_drop() {
+        let in_flight: InFlight = Default::default();
+        let g1 = InFlightGuard::acquire(&in_flight, 7).expect("first acquire");
+        assert!(InFlightGuard::acquire(&in_flight, 7).is_none());
+        // Different task IDs can run concurrently.
+        let g2 = InFlightGuard::acquire(&in_flight, 8).expect("different task");
+        drop(g1);
+        let g1_again = InFlightGuard::acquire(&in_flight, 7).expect("re-acquire after drop");
+        drop(g2);
+        drop(g1_again);
+        assert!(in_flight.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -14,6 +14,8 @@ use crate::util::split::{DISCORD_LIMIT, split_message};
 const MAX_BUTTON_ROWS: usize = 5;
 /// Room reserved in the last chunk of a delivered routine message for the footer line.
 const FOOTER_ROOM: usize = 180;
+/// Maximum characters for the optional status note at the top of `/routines`.
+const MAX_NOTE_CHARS: usize = 350;
 
 /// Every button this feature makes. Custom IDs are built and parsed only here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +65,9 @@ pub fn list_message(
     zone: Tz,
     show_owners: bool,
 ) -> (String, Vec<Component>) {
-    let mut text = note.map(|n| format!("{n}\n")).unwrap_or_default();
+    let mut text = note
+        .map(|n| format!("{}\n", shorten(n, MAX_NOTE_CHARS)))
+        .unwrap_or_default();
     if tasks.is_empty() {
         if show_owners {
             text.push_str("There are no scheduled routines in this server.");
@@ -140,6 +144,10 @@ pub fn list_message(
         }
     } else if shown_count > MAX_BUTTON_ROWS {
         text.push_str("-# Buttons shown for the first 5 routines.");
+    }
+
+    if text.chars().count() > DISCORD_LIMIT {
+        text = shorten(&text, DISCORD_LIMIT);
     }
 
     let rows: Vec<Component> = tasks
@@ -358,5 +366,22 @@ mod tests {
         assert!(text.contains("**Server routines**"));
         assert!(text.contains("<@42>"));
         assert!(text.contains("Buttons shown for the first 5"));
+    }
+
+    #[test]
+    fn list_message_truncates_huge_error_note_within_discord_limit() {
+        let huge_note = format!("⚠️ Routine #1 failed: {}", "upstream error ".repeat(400));
+        let (empty_text, _) = list_message(&[], Some(&huge_note), Tz::UTC, false);
+        assert!(empty_text.chars().count() <= DISCORD_LIMIT);
+        assert!(empty_text.chars().count() <= MAX_NOTE_CHARS + 100);
+
+        let tasks: Vec<RoutineTask> = (1..=15).map(sample_task).collect();
+        let (text, rows) = list_message(&tasks, Some(&huge_note), Tz::UTC, true);
+        assert!(
+            text.chars().count() <= DISCORD_LIMIT,
+            "list exceeded limit: {}",
+            text.chars().count()
+        );
+        assert_eq!(rows.len(), MAX_BUTTON_ROWS);
     }
 }
