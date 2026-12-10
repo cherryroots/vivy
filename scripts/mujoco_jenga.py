@@ -591,13 +591,61 @@ def annotate_preview(
         cx = rx0 + pill_w / 2.0
         draw.text((cx - tw / 2 - bbox[0], py - th / 2 - bbox[1]), label, font=font_num, fill=text_color)
 
-    # Top-left compact HUD badge showing angle and selected row slots
+    # Stamp crisp L / C / R tags directly onto the visible end-caps of the selected row
+    # (ordered strictly screen-left -> center -> screen-right to match the Discord pull buttons).
+    visual_order = (0, 1, 2)
+    if selected_row is not None:
+        angle_idx = int(round((angle_deg - 45.0) / 90.0)) % 4
+        is_odd = (selected_row % 2) == 1
+        reversed_lr = (angle_idx in (0, 3)) if is_odd else (angle_idx in (2, 3))
+        visual_order = (2, 1, 0) if reversed_lr else (0, 1, 2)
+        slot_to_tag = {visual_order[0]: "L", visual_order[1]: "C", visual_order[2]: "R"}
+
+        cam_pos = np.array(gl_cam.pos, dtype=np.float64)
+        font_slot = load_font(int(round(13 * scale)))
+        local_x = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        for blk in blocks:
+            if blk["row"] != selected_row:
+                continue
+            tag = slot_to_tag.get(blk["slot"])
+            if not tag:
+                continue
+            b_pos = np.array(blk["pos"], dtype=np.float64)
+            b_quat = np.array(blk["quat"], dtype=np.float64)
+            axis_x = np.zeros(3, dtype=np.float64)
+            mujoco.mju_rotVecQuat(axis_x, local_x, b_quat)
+            if float(np.dot(axis_x, cam_pos - b_pos)) < 0.0:
+                axis_x = -axis_x
+            end_cap = b_pos + axis_x * (BLOCK_L * 0.505)
+            pt = project_point(gl_cam, end_cap)
+            if pt is None:
+                continue
+            spx, spy = pt
+            bb = draw.textbbox((0, 0), tag, font=font_slot)
+            stw = bb[2] - bb[0]
+            sth = bb[3] - bb[1]
+            r_tag = max(stw, sth) * 0.5 + 4.5 * scale
+            draw.rounded_rectangle(
+                [spx - r_tag, spy - r_tag, spx + r_tag, spy + r_tag],
+                radius=int(round(5 * scale)),
+                fill=(18, 20, 28, 215),
+                outline=(255, 240, 185, 245),
+                width=max(1, int(round(1.5 * scale))),
+            )
+            draw.text(
+                (spx - stw / 2.0 - bb[0], spy - sth / 2.0 - bb[1]),
+                tag,
+                font=font_slot,
+                fill=(255, 224, 118, 255),
+            )
+
+    # Top-left compact HUD badge showing angle and selected row slots (screen-left to right)
     hud_lines = [f"View: {int(round(angle_deg)) % 360}°"]
     if selected_row is not None:
         row_slots = {b["slot"] for b in blocks if b["row"] == selected_row}
         slot_str = " · ".join(
-            name if idx in row_slots else "—"
-            for idx, name in enumerate(("L", "C", "R"))
+            name if slot_idx in row_slots else "—"
+            for slot_idx, name in zip(visual_order, ("L", "C", "R"))
         )
         hud_lines.append(f"Row {selected_row}:  {slot_str}")
 

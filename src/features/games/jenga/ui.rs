@@ -34,8 +34,6 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [Slot; 3] = [Slot::Left, Slot::Center, Slot::Right];
-
     pub fn index(self) -> u8 {
         self as u8
     }
@@ -45,14 +43,6 @@ impl Slot {
             Slot::Left => "Left",
             Slot::Center => "Center",
             Slot::Right => "Right",
-        }
-    }
-
-    pub fn short(self) -> &'static str {
-        match self {
-            Slot::Left => "L",
-            Slot::Center => "C",
-            Slot::Right => "R",
         }
     }
 }
@@ -218,13 +208,46 @@ impl GameState {
         true
     }
 
-    /// Formats the remaining slots in `row` like `"L · C · R"` or `"— · C · R"`.
+    /// Returns the 3 slots in `row` ordered strictly screen-left -> center -> screen-right
+    /// for the current camera angle, paired with their visual button label (`Left (Near)` /
+    /// `Left (Far)` / `Center` / `Right (Near)` / `Right (Far)`) and short HUD code (`L`/`C`/`R`).
+    pub fn visual_slots(&self, row: u8) -> [(Slot, &'static str, &'static str); 3] {
+        let angle_idx = self.angle_index % CAMERA_ANGLES.len();
+        let is_odd = row % 2 == 1;
+        let reversed = if is_odd {
+            matches!(angle_idx, 0 | 3)
+        } else {
+            matches!(angle_idx, 2 | 3)
+        };
+        let (left_slot, right_slot) = if reversed {
+            (Slot::Right, Slot::Left)
+        } else {
+            (Slot::Left, Slot::Right)
+        };
+        let left_is_near = angle_idx.is_multiple_of(2) != is_odd;
+        let (left_label, right_label) = if left_is_near {
+            ("Left (Near)", "Right (Far)")
+        } else {
+            ("Left (Far)", "Right (Near)")
+        };
+        [
+            (left_slot, left_label, "L"),
+            (Slot::Center, "Center", "C"),
+            (right_slot, right_label, "R"),
+        ]
+    }
+
+    /// Formats the remaining slots in `row` in screen-left-to-right order (`"L · C · R"`).
     pub fn format_row_slots(&self, row: u8) -> String {
-        let present = self.row_slots(row);
-        Slot::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, slot)| if present[i] { slot.short() } else { "—" })
+        self.visual_slots(row)
+            .into_iter()
+            .map(|(slot, _, short)| {
+                if self.has_slot(row, slot) {
+                    short
+                } else {
+                    "—"
+                }
+            })
             .collect::<Vec<_>>()
             .join(" · ")
     }
@@ -395,28 +418,33 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
             ),
         };
 
+    let [
+        (left_slot, left_label, _),
+        (center_slot, center_label, _),
+        (right_slot, right_label, _),
+    ] = game.visual_slots(row);
     let pull_row = buttons([
         button(
-            action_id(game.game_id, Action::Pull(Slot::Left)),
-            format!("{pull_verb} Left"),
+            action_id(game.game_id, Action::Pull(left_slot)),
+            format!("{pull_verb} {left_label}"),
             pull_btn_style,
         )
         .emoji(emoji("⬅️"))
-        .disabled(!game.is_valid_pull(row, Slot::Left)),
+        .disabled(!game.is_valid_pull(row, left_slot)),
         button(
-            action_id(game.game_id, Action::Pull(Slot::Center)),
-            format!("{pull_verb} Center"),
+            action_id(game.game_id, Action::Pull(center_slot)),
+            format!("{pull_verb} {center_label}"),
             pull_btn_style,
         )
         .emoji(emoji("⬆️"))
-        .disabled(!game.is_valid_pull(row, Slot::Center)),
+        .disabled(!game.is_valid_pull(row, center_slot)),
         button(
-            action_id(game.game_id, Action::Pull(Slot::Right)),
-            format!("{pull_verb} Right"),
+            action_id(game.game_id, Action::Pull(right_slot)),
+            format!("{pull_verb} {right_label}"),
             pull_btn_style,
         )
         .emoji(emoji("➡️"))
-        .disabled(!game.is_valid_pull(row, Slot::Right)),
+        .disabled(!game.is_valid_pull(row, right_slot)),
     ]);
 
     let utility_row = buttons([
@@ -745,6 +773,26 @@ mod tests {
         assert_eq!(game.angle_deg(), 315.0);
         game.rotate();
         assert_eq!(game.angle_deg(), 45.0);
+    }
+
+    #[test]
+    fn visual_slots_match_camera_left_to_right_and_near_far() {
+        let mut game = GameState::new(1, 10, None);
+        // 45° (angle_index 0): odd row faces front-left (Left=Far, Right=Near, slots reversed)
+        let r5 = game.visual_slots(5);
+        assert_eq!(r5[0], (Slot::Right, "Left (Far)", "L"));
+        assert_eq!(r5[1], (Slot::Center, "Center", "C"));
+        assert_eq!(r5[2], (Slot::Left, "Right (Near)", "R"));
+        // 45°: even row faces front-right (Left=Near, Right=Far, slots unreversed)
+        let r4 = game.visual_slots(4);
+        assert_eq!(r4[0], (Slot::Left, "Left (Near)", "L"));
+        assert_eq!(r4[1], (Slot::Center, "Center", "C"));
+        assert_eq!(r4[2], (Slot::Right, "Right (Far)", "R"));
+
+        // 135° (angle_index 1): odd flips to Left (Near), even flips to Left (Far)
+        game.rotate();
+        assert_eq!(game.visual_slots(5)[0], (Slot::Left, "Left (Near)", "L"));
+        assert_eq!(game.visual_slots(4)[0], (Slot::Left, "Left (Far)", "L"));
     }
 
     #[test]
