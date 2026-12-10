@@ -516,21 +516,32 @@ def annotate_preview(
     else:
         right = np.array([1.0, 0.0, 0.0])
 
-    # Project each row's side anchor to screen space for clean 1..12 labels
+    # Project each row's exact rightmost corner (half-diagonal of BLOCK_L square = 0.707 * BLOCK_L)
+    # and place uniform 1..12 pills in a clean column outside the right edge of the tower.
     present_rows = {b["row"] for b in blocks}
-    margin_x = 34.0 * scale
-    margin_y = 20.0 * scale
     row_step = BLOCK_H + max(_TOLERANCE_PATTERN_DH)
+    margin_y = 20.0 * scale
+    tick_gap = 6.0 * scale
+    tick_len = 18.0 * scale
+    pill_w = int(round(42 * scale))
+    pad_y = int(round(4 * scale))
+
+    row_points: list[tuple[int, float, float]] = []
+    max_edge_x = 0.0
     for row in range(1, NUM_ROWS + 1):
         z = (row - 0.5) * row_step
-        anchor_3d = right * (BLOCK_L * 0.74) + np.array([0.0, 0.0, z])
+        anchor_3d = right * (BLOCK_L * 0.72) + np.array([0.0, 0.0, z])
         pt = project_point(gl_cam, anchor_3d)
         if pt is None:
             continue
         px, py = pt
-        px = max(margin_x, min(WIDTH - margin_x - 8.0 * scale, px))
         py = max(margin_y, min(HEIGHT - margin_y, py))
+        row_points.append((row, px, py))
+        max_edge_x = max(max_edge_x, px)
 
+    col_rx0 = min(WIDTH - pill_w - 10.0 * scale, max_edge_x + tick_gap + tick_len)
+
+    for row, edge_x, py in row_points:
         is_sel = selected_row is not None and row == selected_row
         is_top_locked = row > NUM_ROWS - 2
 
@@ -538,11 +549,9 @@ def annotate_preview(
         bbox = draw.textbbox((0, 0), label, font=font_num)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
-        pad_x = int(round(9 * scale))
-        pad_y = int(round(4 * scale))
-        rx0 = px - tw / 2 - pad_x
+        rx0 = col_rx0
+        rx1 = rx0 + pill_w
         ry0 = py - th / 2 - pad_y
-        rx1 = px + tw / 2 + pad_x
         ry1 = py + th / 2 + pad_y
 
         if is_sel:
@@ -560,9 +569,9 @@ def annotate_preview(
         else:
             continue
 
-        tick_len = int(round(14 * scale))
+        tick_x0 = min(rx0 - 6.0 * scale, edge_x + tick_gap)
         draw.line(
-            [(rx0 - tick_len, py), (rx0 - 2, py)],
+            [(tick_x0, py), (rx0 - 2, py)],
             fill=outline,
             width=max(2, int(round((2.5 if is_sel else 1.5) * scale))),
         )
@@ -573,7 +582,8 @@ def annotate_preview(
             outline=outline,
             width=max(2, int(round((2.5 if is_sel else 1.5) * scale))),
         )
-        draw.text((px - tw / 2 - bbox[0], py - th / 2 - bbox[1]), label, font=font_num, fill=text_color)
+        cx = rx0 + pill_w / 2.0
+        draw.text((cx - tw / 2 - bbox[0], py - th / 2 - bbox[1]), label, font=font_num, fill=text_color)
 
     # Top-left compact HUD badge showing angle and selected row slots
     hud_lines = [f"View: {int(round(angle_deg)) % 360}°"]
