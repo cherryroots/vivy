@@ -516,10 +516,9 @@ def annotate_preview(
     else:
         right = np.array([1.0, 0.0, 0.0])
 
-    # Project each row's exact rightmost corner (half-diagonal of BLOCK_L square = 0.707 * BLOCK_L)
-    # and place uniform 1..12 pills in a clean column outside the right edge of the tower.
+    # Project the actual settled rightmost block of each row so every tick hits
+    # dead-center on that row's visible right edge (even after settling or leaning).
     present_rows = {b["row"] for b in blocks}
-    row_step = BLOCK_H + max(_TOLERANCE_PATTERN_DH)
     margin_y = 20.0 * scale
     tick_gap = 6.0 * scale
     tick_len = 18.0 * scale
@@ -529,8 +528,14 @@ def annotate_preview(
     row_points: list[tuple[int, float, float]] = []
     max_edge_x = 0.0
     for row in range(1, NUM_ROWS + 1):
-        z = (row - 0.5) * row_step
-        anchor_3d = right * (BLOCK_L * 0.72) + np.array([0.0, 0.0, z])
+        row_blks = [b for b in blocks if b["row"] == row]
+        if not row_blks:
+            continue
+        # Average settled Z of this row's blocks, anchored at the rightmost visible edge
+        avg_z = float(np.mean([b["pos"][2] for b in row_blks]))
+        # Use the corner of the tower footprint closest to +right (and slightly toward the camera
+        # so the tick points right at the center of the visible right-hand block face).
+        anchor_3d = right * (BLOCK_L * 0.68) - forward * (BLOCK_L * 0.12) + np.array([0.0, 0.0, avg_z])
         pt = project_point(gl_cam, anchor_3d)
         if pt is None:
             continue
