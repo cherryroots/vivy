@@ -350,7 +350,7 @@ def _make_poly_die_atlas(
     ink_col = (252, 246, 222)  # Warm ivory-gold engraved numeral
     shadow_col = (max(0, br - 75), max(0, bg - 75), max(0, bb - 75))
 
-    font_size = 46 if sides <= 10 else (42 if sides == 12 else 36)
+    font_size = 56 if sides <= 10 else (52 if sides == 12 else 44)
     font = _load_font(font_size)
 
     for idx, val in enumerate(values):
@@ -478,19 +478,7 @@ def _make_coin_texture(path: Path, is_heads: bool) -> None:
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+    return mujoco_gpu.load_font(size, bold=True)
 
 
 def _add_d6_pips(body: Any, half: float) -> None:
@@ -1021,12 +1009,17 @@ def _overlay_settled_hud(rgb: np.ndarray, rolls: list[dict[str, Any]]) -> np.nda
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    font = _load_font(17)
-    pill_h = 32
-    dot_space = 18
-    pad_left = 10
-    pad_right = 12
-    gap = 8
+    scale = HEIGHT / 480.0
+    font = _load_font(int(round(23 * scale)))
+    pill_h = int(round(44 * scale))
+    dot_r = int(round(7 * scale))
+    dot_space = int(round(24 * scale))
+    pad_left = int(round(14 * scale))
+    pad_right = int(round(16 * scale))
+    gap = int(round(10 * scale))
+    row_gap = int(round(9 * scale))
+    radius = int(round(12 * scale))
+    border_w = max(2, int(round(2.5 * scale)))
 
     items: list[tuple[str, tuple[int, int, int], int]] = []
     for r in rolls:
@@ -1037,7 +1030,7 @@ def _overlay_settled_hud(rgb: np.ndarray, rolls: list[dict[str, Any]]) -> np.nda
         items.append((text, DIE_BADGE_RGB[sides], pad_left + dot_space + tw + pad_right))
 
     rows: list[list[tuple[str, tuple[int, int, int], int]]] = [[]]
-    max_row_w = WIDTH - 24
+    max_row_w = WIDTH - int(round(28 * scale))
     cur_w = 0
     for item in items:
         w = item[2]
@@ -1050,22 +1043,26 @@ def _overlay_settled_hud(rgb: np.ndarray, rolls: list[dict[str, Any]]) -> np.nda
             rows[-1].append(item)
             cur_w += w
 
-    total_h = len(rows) * pill_h + (len(rows) - 1) * 7
-    y_start = HEIGHT - total_h - 12
+    total_h = len(rows) * pill_h + (len(rows) - 1) * row_gap
+    y_start = HEIGHT - total_h - int(round(14 * scale))
 
     for r_idx, row in enumerate(rows):
         row_w = sum(it[2] for it in row) + gap * (len(row) - 1)
         x = (WIDTH - row_w) // 2
-        y = y_start + r_idx * (pill_h + 7)
+        y = y_start + r_idx * (pill_h + row_gap)
         for text, rgb_col, w in row:
             draw.rounded_rectangle(
                 [x, y, x + w, y + pill_h],
-                radius=10,
-                fill=(16, 20, 24, 210),
-                outline=(*rgb_col, 235),
-                width=2,
+                radius=radius,
+                fill=(16, 20, 24, 222),
+                outline=(*rgb_col, 245),
+                width=border_w,
             )
-            draw.ellipse([x + pad_left, y + 11, x + pad_left + 10, y + 21], fill=(*rgb_col, 255))
+            dot_cy = y + pill_h // 2
+            draw.ellipse(
+                [x + pad_left, dot_cy - dot_r, x + pad_left + dot_r * 2, dot_cy + dot_r],
+                fill=(*rgb_col, 255),
+            )
             bbox = draw.textbbox((0, 0), text, font=font)
             th = bbox[3] - bbox[1]
             draw.text(

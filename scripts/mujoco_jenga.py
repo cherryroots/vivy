@@ -470,19 +470,7 @@ def project_point(gl_cam: mujoco.MjvGLCamera, world_pt: np.ndarray) -> tuple[flo
 
 
 def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/System/Library/Fonts/SFNS.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+    return mujoco_gpu.load_font(size, bold=True)
 
 
 def annotate_preview(
@@ -497,9 +485,10 @@ def annotate_preview(
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    font_num = load_font(13)
-    font_hud = load_font(14)
-    font_small = load_font(12)
+    scale = HEIGHT / 480.0
+    font_num = load_font(int(round(18 * scale)))
+    font_hud = load_font(int(round(20 * scale)))
+    font_small = load_font(int(round(16 * scale)))
 
     forward = np.array(gl_cam.forward, dtype=np.float64)
     up = np.array(gl_cam.up, dtype=np.float64)
@@ -512,15 +501,17 @@ def annotate_preview(
 
     # Project each row's side anchor to screen space for clean 1..12 labels
     present_rows = {b["row"] for b in blocks}
+    margin_x = 34.0 * scale
+    margin_y = 20.0 * scale
     for row in range(1, NUM_ROWS + 1):
         z = (row - 0.5) * BLOCK_H
-        anchor_3d = right * (BLOCK_L * 0.72) + np.array([0.0, 0.0, z])
+        anchor_3d = right * (BLOCK_L * 0.74) + np.array([0.0, 0.0, z])
         pt = project_point(gl_cam, anchor_3d)
         if pt is None:
             continue
         px, py = pt
-        px = max(24.0, min(WIDTH - 34.0, px))
-        py = max(16.0, min(HEIGHT - 16.0, py))
+        px = max(margin_x, min(WIDTH - margin_x - 8.0 * scale, px))
+        py = max(margin_y, min(HEIGHT - margin_y, py))
 
         is_sel = selected_row is not None and row == selected_row
         is_top_locked = row > NUM_ROWS - 2
@@ -529,32 +520,42 @@ def annotate_preview(
         bbox = draw.textbbox((0, 0), label, font=font_num)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
-        pad_x = 7
-        pad_y = 3
+        pad_x = int(round(9 * scale))
+        pad_y = int(round(4 * scale))
         rx0 = px - tw / 2 - pad_x
         ry0 = py - th / 2 - pad_y
         rx1 = px + tw / 2 + pad_x
         ry1 = py + th / 2 + pad_y
 
         if is_sel:
-            fill = (245, 185, 45, 240)
+            fill = (245, 185, 45, 245)
             outline = (255, 242, 190, 255)
             text_color = (22, 18, 12, 255)
         elif is_top_locked:
-            fill = (35, 40, 52, 175)
-            outline = (95, 105, 125, 160)
-            text_color = (155, 165, 185, 220)
+            fill = (35, 40, 52, 185)
+            outline = (95, 105, 125, 175)
+            text_color = (165, 175, 195, 230)
         elif row in present_rows:
-            fill = (24, 30, 42, 205)
-            outline = (120, 138, 165, 200)
-            text_color = (238, 242, 248, 255)
+            fill = (24, 30, 42, 218)
+            outline = (130, 148, 178, 215)
+            text_color = (242, 246, 252, 255)
         else:
             continue
 
-        # Subtle tick line pointing toward the tower
-        draw.line([(rx0 - 12, py), (rx0 - 2, py)], fill=outline, width=2 if is_sel else 1)
-        draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=6, fill=fill, outline=outline, width=2 if is_sel else 1)
-        draw.text((px - tw / 2, py - th / 2 - 1), label, font=font_num, fill=text_color)
+        tick_len = int(round(14 * scale))
+        draw.line(
+            [(rx0 - tick_len, py), (rx0 - 2, py)],
+            fill=outline,
+            width=max(2, int(round((2.5 if is_sel else 1.5) * scale))),
+        )
+        draw.rounded_rectangle(
+            [rx0, ry0, rx1, ry1],
+            radius=int(round(7 * scale)),
+            fill=fill,
+            outline=outline,
+            width=max(2, int(round((2.5 if is_sel else 1.5) * scale))),
+        )
+        draw.text((px - tw / 2 - bbox[0], py - th / 2 - bbox[1]), label, font=font_num, fill=text_color)
 
     # Top-left compact HUD badge showing angle and selected row slots
     hud_lines = [f"View: {int(round(angle_deg)) % 360}°"]
@@ -566,30 +567,35 @@ def annotate_preview(
         )
         hud_lines.append(f"Row {selected_row}:  {slot_str}")
 
-    pad = 10
+    pad = int(round(13 * scale))
+    line_gap = int(round(6 * scale))
+    hud_x = int(round(14 * scale))
+    hud_y = int(round(14 * scale))
     line_heights = []
+    line_y_offsets = []
     max_w = 0
     for i, line in enumerate(hud_lines):
         f = font_hud if i == 1 else font_small
         bb = draw.textbbox((0, 0), line, font=f)
         max_w = max(max_w, bb[2] - bb[0])
         line_heights.append(bb[3] - bb[1])
+        line_y_offsets.append(bb[1])
 
     box_w = max_w + pad * 2
-    box_h = sum(line_heights) + pad * 2 + (4 if len(hud_lines) > 1 else 0)
+    box_h = sum(line_heights) + pad * 2 + (line_gap if len(hud_lines) > 1 else 0)
     draw.rounded_rectangle(
-        [12, 12, 12 + box_w, 12 + box_h],
-        radius=8,
-        fill=(18, 22, 32, 205),
-        outline=(245, 185, 45, 200) if selected_row is not None else (110, 125, 150, 180),
-        width=1,
+        [hud_x, hud_y, hud_x + box_w, hud_y + box_h],
+        radius=int(round(10 * scale)),
+        fill=(18, 22, 32, 220),
+        outline=(245, 185, 45, 225) if selected_row is not None else (110, 125, 150, 200),
+        width=max(2, int(round(1.5 * scale))),
     )
-    cy = 12 + pad
+    cy = hud_y + pad
     for i, line in enumerate(hud_lines):
         f = font_hud if i == 1 else font_small
-        color = (255, 212, 96, 255) if i == 1 else (190, 204, 224, 240)
-        draw.text((12 + pad, cy), line, font=f, fill=color)
-        cy += line_heights[i] + 4
+        color = (255, 212, 96, 255) if i == 1 else (205, 218, 236, 245)
+        draw.text((hud_x + pad, cy - line_y_offsets[i]), line, font=f, fill=color)
+        cy += line_heights[i] + line_gap
 
     out = Image.alpha_composite(img, overlay).convert("RGB")
     return out

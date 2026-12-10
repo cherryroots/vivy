@@ -233,28 +233,7 @@ def generate_parlor_backboard_texture(width: int = 512, height: int = 768) -> np
 
 
 def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = (
-        [
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        ]
-        if bold
-        else [
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        ]
-    )
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+    return mujoco_gpu.load_font(size, bold=bold)
 
 
 def board_rot_matrix() -> np.ndarray:
@@ -803,28 +782,29 @@ def draw_pocket_labels(
 ) -> None:
     draw = ImageDraw.Draw(img, "RGBA")
     lit = lit_pockets or set()
+    scale = WIDTH / 480.0
     for idx, (cx, cy) in enumerate(anchors):
         pocket = POCKETS[idx]
         is_jackpot = pocket["multiplier"] == 10
         is_lit = idx in lit
         text = pocket["short"]
-        pill_w = 50 if is_jackpot else 38
-        pill_h = 22 if is_jackpot else 20
+        pill_w = int(round((66 if is_jackpot else 50) * scale))
+        pill_h = int(round((30 if is_jackpot else 27) * scale))
         x0 = max(3, min(WIDTH - pill_w - 3, cx - pill_w // 2))
-        y0 = max(4, min(HEIGHT - pill_h - 15, cy - pill_h // 2 - 2))
+        y0 = max(4, min(HEIGHT - pill_h - int(round(22 * scale)), cy - pill_h // 2 - 2))
         r, g, b = pocket["pill"]
-        fill = (min(255, r + 48), min(255, g + 48), min(255, b + 48), 248) if is_lit else (r, g, b, 232)
-        outline = (255, 246, 172, 255) if (is_jackpot or is_lit) else (255, 255, 255, 175)
+        fill = (min(255, r + 48), min(255, g + 48), min(255, b + 48), 248) if is_lit else (r, g, b, 236)
+        outline = (255, 246, 172, 255) if (is_jackpot or is_lit) else (255, 255, 255, 190)
         draw.rounded_rectangle(
             [x0, y0, x0 + pill_w, y0 + pill_h],
-            radius=6,
+            radius=int(round(8 * scale)),
             fill=fill,
             outline=outline,
-            width=2 if (is_jackpot or is_lit) else 1,
+            width=max(2, int(round((2.5 if (is_jackpot or is_lit) else 1.5) * scale))),
         )
         bbox = draw.textbbox((0, 0), text, font=font_sm)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        tx = x0 + (pill_w - tw) / 2
+        tx = x0 + (pill_w - tw) / 2 - bbox[0]
         ty = y0 + (pill_h - th) / 2 - bbox[1]
         text_color = (24, 14, 2, 255) if is_jackpot else (255, 255, 255, 255)
         draw.text((tx, ty), text, font=font_sm, fill=text_color)
@@ -833,9 +813,9 @@ def draw_pocket_labels(
             jp_text = "JACKPOT"
             jbox = draw.textbbox((0, 0), jp_text, font=font_xs)
             jw = jbox[2] - jbox[0]
-            jx = cx - jw / 2
-            jy = y0 + pill_h + 2
-            draw.text((jx + 1, jy + 1), jp_text, font=font_xs, fill=(0, 0, 0, 235))
+            jx = cx - jw / 2 - jbox[0]
+            jy = y0 + pill_h + int(round(3 * scale)) - jbox[1]
+            draw.text((jx + 2, jy + 2), jp_text, font=font_xs, fill=(0, 0, 0, 240))
             draw.text((jx, jy), jp_text, font=font_xs, fill=(255, 226, 74, 255))
 
 
@@ -847,16 +827,21 @@ def draw_preview_hud(
     fonts: dict,
 ) -> Image.Image:
     draw = ImageDraw.Draw(img, "RGBA")
-    draw.rectangle([0, 0, WIDTH, 38], fill=(12, 8, 22, 220))
-    draw.line([(0, 38), (WIDTH, 38)], fill=(245, 194, 58, 190), width=2)
+    scale = WIDTH / 480.0
+    bar_h = int(round(52 * scale))
+    pad_x = int(round(14 * scale))
+    draw.rectangle([0, 0, WIDTH, bar_h], fill=(12, 8, 22, 226))
+    draw.line([(0, bar_h), (WIDTH, bar_h)], fill=(245, 194, 58, 205), width=max(2, int(round(2.5 * scale))))
 
-    draw.text((12, 8), "PACHINKO", font=fonts["title"], fill=(255, 214, 78, 255))
+    tbox = draw.textbbox((0, 0), "PACHINKO", font=fonts["title"])
+    th = tbox[3] - tbox[1]
+    draw.text((pad_x, (bar_h - th) / 2 - tbox[1]), "PACHINKO", font=fonts["title"], fill=(255, 214, 78, 255))
 
     power_cfg = POWER_CONFIGS[power]
     info = f"{LANE_NAMES[lane]}  •  {power_cfg['label']}"
     bbox = draw.textbbox((0, 0), info, font=fonts["hud"])
-    iw = bbox[2] - bbox[0]
-    draw.text((WIDTH - iw - 12, 11), info, font=fonts["hud"], fill=(240, 242, 252, 255))
+    iw, ih = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text((WIDTH - iw - pad_x, (bar_h - ih) / 2 - bbox[1]), info, font=fonts["hud"], fill=(240, 242, 252, 255))
 
     draw_pocket_labels(img, anchors, fonts["pill"], fonts["tiny"])
     return img
@@ -874,16 +859,21 @@ def draw_drop_hud(
     fonts: dict,
 ) -> Image.Image:
     draw = ImageDraw.Draw(img, "RGBA")
-    draw.rectangle([0, 0, WIDTH, 38], fill=(12, 8, 22, 222))
-    draw.line([(0, 38), (WIDTH, 38)], fill=(245, 194, 58, 200), width=2)
+    scale = WIDTH / 480.0
+    bar_h = int(round(52 * scale))
+    pad_x_bar = int(round(14 * scale))
+    draw.rectangle([0, 0, WIDTH, bar_h], fill=(12, 8, 22, 228))
+    draw.line([(0, bar_h), (WIDTH, bar_h)], fill=(245, 194, 58, 215), width=max(2, int(round(2.5 * scale))))
 
-    draw.text((12, 8), "PACHINKO", font=fonts["title"], fill=(255, 214, 78, 255))
+    tbox = draw.textbbox((0, 0), "PACHINKO", font=fonts["title"])
+    th = tbox[3] - tbox[1]
+    draw.text((pad_x_bar, (bar_h - th) / 2 - tbox[1]), "PACHINKO", font=fonts["title"], fill=(255, 214, 78, 255))
 
     settled_count = len(settled_pockets)
-    status = f"Balls: {settled_count}/{num_balls}  •  {total_points:,} pts"
+    status = f"{settled_count}/{num_balls}  •  {total_points:,} pts"
     bbox = draw.textbbox((0, 0), status, font=fonts["hud"])
-    sw = bbox[2] - bbox[0]
-    draw.text((WIDTH - sw - 12, 11), status, font=fonts["hud"], fill=(245, 248, 255, 255))
+    sw, sh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text((WIDTH - sw - pad_x_bar, (bar_h - sh) / 2 - bbox[1]), status, font=fonts["hud"], fill=(245, 248, 255, 255))
 
     draw_pocket_labels(img, anchors, fonts["pill"], fonts["tiny"], set(settled_pockets.values()))
 
@@ -895,16 +885,16 @@ def draw_drop_hud(
         banner = "★ JACKPOT! ★" if jackpot_count <= 1 else f"★ JACKPOT! ×{jackpot_count} ★"
         bb = draw.textbbox((0, 0), banner, font=fonts["banner"])
         bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-        pad_x, pad_y = 20, 9
+        pad_x, pad_y = int(round(24 * scale)), int(round(12 * scale))
         bx0 = (WIDTH - bw) / 2 - pad_x
-        by0 = 48
+        by0 = bar_h + int(round(14 * scale))
         bx1 = (WIDTH + bw) / 2 + pad_x
         by1 = by0 + bh + pad_y * 2
-        fill = (255, 196, 28, 245) if pulse else (240, 152, 16, 232)
+        fill = (255, 196, 28, 248) if pulse else (240, 152, 16, 236)
         outline = (255, 255, 220, 255) if pulse else (255, 232, 128, 255)
-        draw.rounded_rectangle([bx0 - 3, by0 - 3, bx1 + 3, by1 + 3], radius=13, outline=(255, 214, 60, 140), width=3)
-        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=10, fill=fill, outline=outline, width=2)
-        draw.text((bx0 + pad_x, by0 + pad_y - bb[1]), banner, font=fonts["banner"], fill=(26, 12, 2, 255))
+        draw.rounded_rectangle([bx0 - 4, by0 - 4, bx1 + 4, by1 + 4], radius=int(round(15 * scale)), outline=(255, 214, 60, 150), width=4)
+        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=int(round(12 * scale)), fill=fill, outline=outline, width=3)
+        draw.text((bx0 + pad_x - bb[0], by0 + pad_y - bb[1]), banner, font=fonts["banner"], fill=(26, 12, 2, 255))
     elif is_final_hold:
         if hit_jackpot:
             banner = f"★ JACKPOT! ×{jackpot_count} ★" if jackpot_count > 1 else "★ JACKPOT! ★"
@@ -912,16 +902,16 @@ def draw_drop_hud(
             banner = f"TOTAL: {total_points:,} PTS"
         bb = draw.textbbox((0, 0), banner, font=fonts["banner"])
         bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-        pad_x, pad_y = 20, 10
+        pad_x, pad_y = int(round(24 * scale)), int(round(12 * scale))
         bx0 = (WIDTH - bw) / 2 - pad_x
-        by0 = 48
+        by0 = bar_h + int(round(14 * scale))
         bx1 = (WIDTH + bw) / 2 + pad_x
         by1 = by0 + bh + pad_y * 2
-        fill = (248, 184, 20, 240) if hit_jackpot else (20, 16, 36, 232)
-        outline = (255, 250, 196, 255) if hit_jackpot else (245, 194, 58, 225)
+        fill = (248, 184, 20, 244) if hit_jackpot else (20, 16, 36, 236)
+        outline = (255, 250, 196, 255) if hit_jackpot else (245, 194, 58, 235)
         text_col = (26, 14, 2, 255) if hit_jackpot else (255, 230, 120, 255)
-        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=10, fill=fill, outline=outline, width=2)
-        draw.text((bx0 + pad_x, by0 + pad_y - bb[1]), banner, font=fonts["banner"], fill=text_col)
+        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=int(round(12 * scale)), fill=fill, outline=outline, width=3)
+        draw.text((bx0 + pad_x - bb[0], by0 + pad_y - bb[1]), banner, font=fonts["banner"], fill=text_col)
 
     return img
 
@@ -1071,11 +1061,12 @@ def render_preview(req: dict) -> dict:
     with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
         rgb = renderer.render_frame(data, camera="main", scene_option=opt).copy()
 
+    scale = WIDTH / 480.0
     fonts = {
-        "title": load_font(17, bold=True),
-        "hud": load_font(13, bold=True),
-        "pill": load_font(12, bold=True),
-        "tiny": load_font(9, bold=True),
+        "title": load_font(int(round(24 * scale)), bold=True),
+        "hud": load_font(int(round(19 * scale)), bold=True),
+        "pill": load_font(int(round(17 * scale)), bold=True),
+        "tiny": load_font(int(round(13 * scale)), bold=True),
     }
     img = Image.fromarray(rgb)
     draw_preview_hud(img, lane, power, anchors, fonts)
@@ -1158,12 +1149,13 @@ def render_drop(req: dict) -> dict:
     opt = mujoco.MjvOption()
     opt.geomgroup[2] = False  # Hide collision-only front glass
 
+    scale = WIDTH / 480.0
     fonts = {
-        "title": load_font(17, bold=True),
-        "hud": load_font(13, bold=True),
-        "pill": load_font(12, bold=True),
-        "tiny": load_font(9, bold=True),
-        "banner": load_font(20, bold=True),
+        "title": load_font(int(round(24 * scale)), bold=True),
+        "hud": load_font(int(round(19 * scale)), bold=True),
+        "pill": load_font(int(round(17 * scale)), bold=True),
+        "tiny": load_font(int(round(13 * scale)), bold=True),
+        "banner": load_font(int(round(30 * scale)), bold=True),
     }
 
     steps_per_frame = max(1, int(round(1.0 / (FPS * TIMESTEP))))
