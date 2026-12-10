@@ -69,7 +69,20 @@ SLOT_CODES = ("l", "c", "r")
 WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
 IS_OSMESA = mujoco_gpu.IS_OSMESA
 FPS = mujoco_gpu.gpu_fps(24, 24)
-TIMESTEP = 0.002  # 2ms physics step
+TIMESTEP = 0.004  # 250 Hz physics (fast & rock-solid for Jenga stacking)
+
+# Realistic per-block milling tolerances (±0.28 mm) & wood-grain friction variation
+# so some blocks in each row are naturally loose while load-bearing ones pinch.
+_TOLERANCE_PATTERN_DH = (-0.00028, 0.0, 0.00028)
+_TOLERANCE_PATTERN_MU = (0.22, 0.27, 0.33)
+
+
+def _block_tolerance(row: int, slot: int) -> tuple[float, float]:
+    """Return deterministic `(dh_meters, friction_mu)` for a block's `(row, slot)`."""
+    perm = ((0, 1, 2), (2, 0, 1), (1, 2, 0), (1, 0, 2), (2, 1, 0), (0, 2, 1))
+    p = perm[(row * 5 + 1) % len(perm)]
+    idx = p[slot % 3]
+    return _TOLERANCE_PATTERN_DH[idx], _TOLERANCE_PATTERN_MU[idx]
 
 # Warm natural wood palette (RGBA) so adjacent blocks are visually distinct.
 WOOD_PALETTE = [
@@ -176,8 +189,9 @@ def initial_blocks() -> list[dict]:
     s45 = math.sqrt(0.5)
     q_y = [s45, 0.0, 0.0, s45]  # +90 deg around Z
 
+    row_step = BLOCK_H + max(_TOLERANCE_PATTERN_DH)
     for row in range(1, NUM_ROWS + 1):
-        z = (row - 0.5) * BLOCK_H
+        z = (row - 0.5) * row_step
         odd = (row % 2) == 1
         for slot in range(SLOTS_PER_ROW):
             offset = (slot - 1) * pitch
@@ -239,7 +253,7 @@ def build_spec(
     spec = mujoco.MjSpec()
     spec.modelname = "jenga_tower"
 
-    # Physics tuning (implicitfast, elliptic cones, tight contacts for rock-solid stacking)
+    # Physics tuning (250 Hz implicitfast, elliptic cones, tuned for fast & crisp Jenga contacts)
     spec.option.timestep = TIMESTEP
     spec.option.gravity = [0.0, 0.0, -9.81]
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
@@ -247,11 +261,11 @@ def build_spec(
     spec.option.solmix = mujoco.mjtSolMix.mjSOLMIX_SERIES
     spec.option.impratio = 10.0
     spec.option.fricmix = mujoco.mjtFricMix.mjFRICMIX_GEOMETRIC
-    spec.option.iterations = 80
-    spec.option.noslip_iterations = 6
+    spec.option.iterations = 45
+    spec.option.noslip_iterations = 2
 
-    # Default geom contact parameters
-    spec.default.geom.solref = [0.004, 1.0]
+    # Default geom contact parameters (critically damped for 4ms timestep)
+    spec.default.geom.solref = [0.008, 1.0]
     spec.default.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
     # Single visual configuration block (4x MSAA + 2048 shadows + studio horizon fog)
@@ -385,14 +399,15 @@ def build_spec(
     wood_cls.geom.size = [BLOCK_L / 2.0, BLOCK_W / 2.0, BLOCK_H / 2.0]
     wood_cls.geom.density = BLOCK_DENSITY
     wood_cls.geom.condim = 4
-    wood_cls.geom.friction = [0.26, 0.005, 0.0005]
-    wood_cls.geom.solref = [0.004, 1.0]
+    wood_cls.geom.friction = [0.27, 0.005, 0.0005]
+    wood_cls.geom.solref = [0.008, 1.0]
     wood_cls.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
     for blk in blocks:
         bid = blk["id"]
         row = blk["row"]
         slot = blk["slot"]
+        dh, mu = _block_tolerance(row, slot)
         body = spec.worldbody.add_body(
             name=bid,
             pos=blk["pos"],
@@ -410,6 +425,8 @@ def build_spec(
         body.add_geom(
             wood_cls,
             name=f"{bid}_geom",
+            size=[BLOCK_L / 2.0, BLOCK_W / 2.0, (BLOCK_H + dh) / 2.0],
+            friction=[mu, 0.005, 0.0005],
             material=mat_name,
         )
 
@@ -470,19 +487,7 @@ def project_point(gl_cam: mujoco.MjvGLCamera, world_pt: np.ndarray) -> tuple[flo
 
 
 def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/System/Library/Fonts/SFNS.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+    return mujoco_gpu.load_font(size, bold=True)
 
 
 def annotate_preview(
@@ -497,9 +502,10 @@ def annotate_preview(
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    font_num = load_font(13)
-    font_hud = load_font(14)
-    font_small = load_font(12)
+    scale = HEIGHT / 480.0
+    font_num = load_font(int(round(18 * scale)))
+    font_hud = load_font(int(round(20 * scale)))
+    font_small = load_font(int(round(16 * scale)))
 
     forward = np.array(gl_cam.forward, dtype=np.float64)
     up = np.array(gl_cam.up, dtype=np.float64)
@@ -512,15 +518,18 @@ def annotate_preview(
 
     # Project each row's side anchor to screen space for clean 1..12 labels
     present_rows = {b["row"] for b in blocks}
+    margin_x = 34.0 * scale
+    margin_y = 20.0 * scale
+    row_step = BLOCK_H + max(_TOLERANCE_PATTERN_DH)
     for row in range(1, NUM_ROWS + 1):
-        z = (row - 0.5) * BLOCK_H
-        anchor_3d = right * (BLOCK_L * 0.72) + np.array([0.0, 0.0, z])
+        z = (row - 0.5) * row_step
+        anchor_3d = right * (BLOCK_L * 0.74) + np.array([0.0, 0.0, z])
         pt = project_point(gl_cam, anchor_3d)
         if pt is None:
             continue
         px, py = pt
-        px = max(24.0, min(WIDTH - 34.0, px))
-        py = max(16.0, min(HEIGHT - 16.0, py))
+        px = max(margin_x, min(WIDTH - margin_x - 8.0 * scale, px))
+        py = max(margin_y, min(HEIGHT - margin_y, py))
 
         is_sel = selected_row is not None and row == selected_row
         is_top_locked = row > NUM_ROWS - 2
@@ -529,32 +538,42 @@ def annotate_preview(
         bbox = draw.textbbox((0, 0), label, font=font_num)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
-        pad_x = 7
-        pad_y = 3
+        pad_x = int(round(9 * scale))
+        pad_y = int(round(4 * scale))
         rx0 = px - tw / 2 - pad_x
         ry0 = py - th / 2 - pad_y
         rx1 = px + tw / 2 + pad_x
         ry1 = py + th / 2 + pad_y
 
         if is_sel:
-            fill = (245, 185, 45, 240)
+            fill = (245, 185, 45, 245)
             outline = (255, 242, 190, 255)
             text_color = (22, 18, 12, 255)
         elif is_top_locked:
-            fill = (35, 40, 52, 175)
-            outline = (95, 105, 125, 160)
-            text_color = (155, 165, 185, 220)
+            fill = (35, 40, 52, 185)
+            outline = (95, 105, 125, 175)
+            text_color = (165, 175, 195, 230)
         elif row in present_rows:
-            fill = (24, 30, 42, 205)
-            outline = (120, 138, 165, 200)
-            text_color = (238, 242, 248, 255)
+            fill = (24, 30, 42, 218)
+            outline = (130, 148, 178, 215)
+            text_color = (242, 246, 252, 255)
         else:
             continue
 
-        # Subtle tick line pointing toward the tower
-        draw.line([(rx0 - 12, py), (rx0 - 2, py)], fill=outline, width=2 if is_sel else 1)
-        draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=6, fill=fill, outline=outline, width=2 if is_sel else 1)
-        draw.text((px - tw / 2, py - th / 2 - 1), label, font=font_num, fill=text_color)
+        tick_len = int(round(14 * scale))
+        draw.line(
+            [(rx0 - tick_len, py), (rx0 - 2, py)],
+            fill=outline,
+            width=max(2, int(round((2.5 if is_sel else 1.5) * scale))),
+        )
+        draw.rounded_rectangle(
+            [rx0, ry0, rx1, ry1],
+            radius=int(round(7 * scale)),
+            fill=fill,
+            outline=outline,
+            width=max(2, int(round((2.5 if is_sel else 1.5) * scale))),
+        )
+        draw.text((px - tw / 2 - bbox[0], py - th / 2 - bbox[1]), label, font=font_num, fill=text_color)
 
     # Top-left compact HUD badge showing angle and selected row slots
     hud_lines = [f"View: {int(round(angle_deg)) % 360}°"]
@@ -566,30 +585,35 @@ def annotate_preview(
         )
         hud_lines.append(f"Row {selected_row}:  {slot_str}")
 
-    pad = 10
+    pad = int(round(13 * scale))
+    line_gap = int(round(6 * scale))
+    hud_x = int(round(14 * scale))
+    hud_y = int(round(14 * scale))
     line_heights = []
+    line_y_offsets = []
     max_w = 0
     for i, line in enumerate(hud_lines):
         f = font_hud if i == 1 else font_small
         bb = draw.textbbox((0, 0), line, font=f)
         max_w = max(max_w, bb[2] - bb[0])
         line_heights.append(bb[3] - bb[1])
+        line_y_offsets.append(bb[1])
 
     box_w = max_w + pad * 2
-    box_h = sum(line_heights) + pad * 2 + (4 if len(hud_lines) > 1 else 0)
+    box_h = sum(line_heights) + pad * 2 + (line_gap if len(hud_lines) > 1 else 0)
     draw.rounded_rectangle(
-        [12, 12, 12 + box_w, 12 + box_h],
-        radius=8,
-        fill=(18, 22, 32, 205),
-        outline=(245, 185, 45, 200) if selected_row is not None else (110, 125, 150, 180),
-        width=1,
+        [hud_x, hud_y, hud_x + box_w, hud_y + box_h],
+        radius=int(round(10 * scale)),
+        fill=(18, 22, 32, 220),
+        outline=(245, 185, 45, 225) if selected_row is not None else (110, 125, 150, 200),
+        width=max(2, int(round(1.5 * scale))),
     )
-    cy = 12 + pad
+    cy = hud_y + pad
     for i, line in enumerate(hud_lines):
         f = font_hud if i == 1 else font_small
-        color = (255, 212, 96, 255) if i == 1 else (190, 204, 224, 240)
-        draw.text((12 + pad, cy), line, font=f, fill=color)
-        cy += line_heights[i] + 4
+        color = (255, 212, 96, 255) if i == 1 else (205, 218, 236, 245)
+        draw.text((hud_x + pad, cy - line_y_offsets[i]), line, font=f, fill=color)
+        cy += line_heights[i] + line_gap
 
     out = Image.alpha_composite(img, overlay).convert("RGB")
     return out
@@ -769,18 +793,19 @@ def run_pull(req: dict) -> dict:
     # Risky lateral jerk during the opening yank of a tug move
     tug_lat_jerk = float(rng.uniform(-16.0, 16.0)) if is_tug else 0.0
 
-    # Phase timing:
-    # - steady: 0.20s lead-in -> up to 2.40s smooth pull -> 2.20s carry-off & settle
-    # - tug:    0.12s lead-in -> up to 0.95s fast risky yank -> 1.80s carry-off & settle
-    lead_in_time = 0.12 if is_tug else 0.20
-    max_pull_time = 0.95 if is_tug else 2.40
-    settle_duration = 1.80 if is_tug else 2.20
+    # Phase timing (snappy while keeping real physical extraction & wobble):
+    # - steady: 0.10s lead-in -> up to 1.60s smooth pull -> up to 1.35s settle (early-exits if calm)
+    # - tug:    0.08s lead-in -> up to 0.75s fast risky yank -> up to 1.25s settle (early-exits if calm)
+    lead_in_time = 0.08 if is_tug else 0.10
+    max_pull_time = 0.75 if is_tug else 1.60
+    settle_duration = 1.25 if is_tug else 1.35
     # Pull until trailing edge is 0.65 * BLOCK_L clear of the tower face (1.65 * BLOCK_L from start center)
     clear_distance = BLOCK_L * 1.65
 
     phase = "lead_in"  # "lead_in" -> "pull" -> "carry" (or "settle" if jammed)
     clear_time: float | None = None
     pull_int = 0.0
+    calm_elapsed = 0.0
     total_sim_end = lead_in_time + max_pull_time + settle_duration
 
     # Precompute block geom -> joint dof mapping for contact-driven wood clack & collapse audio
@@ -889,23 +914,24 @@ def run_pull(req: dict) -> dict:
                         v_z = float(vel[2])
 
                         # Smooth PI velocity-controlled pull force along the block's long axis.
-                        # Real MuJoCo contact & friction stay active the entire way out;
-                        # "tug" yanks ~3x faster with looser lateral guidance and an initial
-                        # sideways twitch (can whip out pinched blocks via inertia or topple).
+                        # Real MuJoCo Coulomb friction scales with the live normal weight on the
+                        # block: "steady" uses a realistic finger-pull limit (~68 N) so loose
+                        # blocks glide out while pinched load-bearing blocks resist or drag the
+                        # upper tower; "tug" applies a fast ~165 N impulse to gamble on inertia.
                         if is_tug:
-                            ramp = min(1.0, pull_elapsed / 0.05)
-                            v_target = 1.25 * ramp
-                            f_cap = 420.0
+                            ramp = min(1.0, pull_elapsed / 0.04)
+                            v_target = 1.35 * ramp
+                            f_cap = 165.0
                         else:
-                            ramp = min(1.0, pull_elapsed / 0.25)
-                            v_target = 0.38 * ramp
-                            f_cap = 220.0
+                            ramp = min(1.0, pull_elapsed / 0.18)
+                            v_target = 0.52 * ramp
+                            f_cap = 68.0
                         v_err = v_target - v_along
                         if v_err >= 0.0:
                             pull_int = min(1.2, pull_int + v_err * TIMESTEP)
                         else:
                             pull_int = max(0.0, pull_int + 2.5 * v_err * TIMESTEP)
-                        f_pull = max(0.0, min(f_cap, 340.0 * v_err + 260.0 * pull_int))
+                        f_pull = max(0.0, min(f_cap, 260.0 * v_err + 210.0 * pull_int))
 
                         # Lateral finger guidance (tight for steady, looser + twitchy for tug)
                         if is_tug:
@@ -1041,6 +1067,22 @@ def run_pull(req: dict) -> dict:
                 if ready is not None:
                     _emit_jenga_frame(ready[0], ready[1])
                 frame_idx += 1
+
+                # Early-exit once the freed block has cleared and the standing tower is calm
+                if clear_time is not None and (float(data.time) - clear_time) >= 0.55:
+                    tower_calm = True
+                    for gid_dof in block_geom_dof.values():
+                        if gid_dof == int(model.joint(target_jnt_name).dofadr[0]):
+                            continue
+                        if float(np.linalg.norm(data.qvel[gid_dof : gid_dof + 3])) > 0.025:
+                            tower_calm = False
+                            break
+                    if tower_calm:
+                        calm_elapsed += 1.0 / float(FPS)
+                        if calm_elapsed >= 0.25:
+                            break
+                    else:
+                        calm_elapsed = 0.0
 
             tail = renderer.flush()
             if tail is not None:
