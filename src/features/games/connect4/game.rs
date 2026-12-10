@@ -257,8 +257,8 @@ fn evaluate(board: &Board, player: Piece) -> i32 {
     let mut score = 0i32;
 
     // Strong center-column preference.
-    for r in 0..ROWS {
-        match board.cells[r][COLS / 2] {
+    for row in &board.cells {
+        match row[COLS / 2] {
             Some(p) if p == player => score += 4,
             Some(p) if p == opp => score -= 4,
             _ => {}
