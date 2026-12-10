@@ -5,7 +5,7 @@ use twilight_interactions::command::{CommandModel, CreateCommand};
 
 use super::{store, ui};
 use crate::core::{Command, CommandCtx, Result, settings};
-use crate::util::discord::Draft;
+use crate::util::discord::{Draft, no_pings};
 
 #[derive(CommandModel, CreateCommand)]
 #[command(
@@ -42,7 +42,12 @@ async fn list(ctx: CommandCtx) -> Result<()> {
         .await?
         .unwrap_or(Tz::UTC);
     let (text, rows) = ui::list_message(&tasks, None, zone, show_owners);
-    ctx.send(Draft::new().content(text).components(rows))
-        .await?;
+    ctx.send(
+        Draft::new()
+            .content(text)
+            .components(rows)
+            .allowed_mentions(no_pings()),
+    )
+    .await?;
     Ok(())
 }

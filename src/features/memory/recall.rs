@@ -7,11 +7,14 @@
 //! or the embedding API is temporarily unreachable.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use chrono::Utc;
+use rusqlite::TransactionBehavior;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use text_splitter::{ChunkConfig, MarkdownSplitter};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
 use super::store::{self, NewEmbedding, StoredEmbedding};
@@ -38,6 +41,10 @@ const RRF_K: f64 = 60.0;
 pub const MIN_SEMANTIC_SIMILARITY: f32 = 0.25;
 /// Maximum FTS5 query tokens extracted from a user/model query.
 const MAX_FTS_TOKENS: usize = 16;
+/// Maximum characters per extracted FTS5 token.
+const MAX_FTS_TOKEN_CHARS: usize = 64;
+/// Maximum characters accepted for a `recall_memory` query (bounds Gemini embed input).
+pub const MAX_QUERY_CHARS: usize = 500;
 /// Maximum unindexed/stale files lazily embedded during a single `recall_memory` call.
 const MAX_LAZY_FILES_PER_RECALL: usize = 8;
 /// Maximum stale files backfilled per hourly upkeep tick across all scopes.
@@ -230,8 +237,19 @@ pub fn chunk_markdown(content: &str) -> Vec<Chunk> {
     chunks
 }
 
-/// Extracts clean Unicode alphanumeric tokens from `query`, deduplicated case-insensitively
-/// and capped at [`MAX_FTS_TOKENS`].
+/// Normalizes and caps a `recall_memory` query to [`MAX_QUERY_CHARS`], returning `None` if empty.
+pub fn normalize_query(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(MAX_QUERY_CHARS).collect();
+    let final_q = capped.trim();
+    (!final_q.is_empty()).then(|| final_q.to_string())
+}
+
+/// Extracts clean Unicode alphanumeric tokens from `query`, each capped at [`MAX_FTS_TOKEN_CHARS`],
+/// deduplicated case-insensitively, and capped at [`MAX_FTS_TOKENS`].
 fn extract_query_tokens(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut tokens = Vec::new();
@@ -239,9 +257,10 @@ fn extract_query_tokens(query: &str) -> Vec<String> {
         if token.is_empty() {
             continue;
         }
-        let key = token.to_lowercase();
+        let capped: String = token.chars().take(MAX_FTS_TOKEN_CHARS).collect();
+        let key = capped.to_lowercase();
         if seen.insert(key) {
-            tokens.push(token.to_string());
+            tokens.push(capped);
             if tokens.len() >= MAX_FTS_TOKENS {
                 break;
             }
@@ -499,8 +518,26 @@ fn plan_chunk_indexing(
     plan
 }
 
+/// Returns a per-scope async mutex so concurrent `recall_memory` / `refresh_paths_bg` /
+/// `backfill_upkeep` calls serialize per scope and never duplicate `:batchEmbedContents` spend.
+/// Dead entries are pruned automatically via `Weak`.
+fn scope_index_lock(scope: &str) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, w| w.strong_count() > 0);
+    if let Some(existing) = map.get(scope).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(AsyncMutex::new(()));
+    map.insert(scope.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
 /// Indexes up to `max_files` stale/unindexed files in `scope` (optionally limited to
-/// `only_paths`), skipping unchanged chunk hashes. Returns the number of chunks embedded.
+/// `only_paths`), skipping unchanged chunk hashes. Returns the number of chunks saved.
 async fn index_scope_files(
     ctx: &BotCtx,
     scope: &str,
@@ -511,6 +548,12 @@ async fn index_scope_files(
     if !embed::has_api_key() || max_files == 0 {
         return Ok(0);
     }
+    let scope_lock = scope_index_lock(scope);
+    let _guard = scope_lock.lock().await;
+    if ctx.shutdown.is_cancelled() {
+        return Ok(0);
+    }
+
     let owned_scope = scope.to_string();
     let owned_model = model.to_string();
     let filter: Option<HashSet<String>> = only_paths.map(|ps| ps.iter().cloned().collect());
@@ -550,7 +593,6 @@ async fn index_scope_files(
         return Ok(0);
     };
 
-    let embedded_count = vectors.len();
     let packed: Vec<(String, Chunk, usize, Vec<u8>)> = plan
         .to_embed
         .into_iter()
@@ -566,9 +608,10 @@ async fn index_scope_files(
     let save_model = model.to_string();
     let now = Utc::now().timestamp();
 
-    ctx.db
+    let saved = ctx
+        .db
         .call(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let count_refs: Vec<(&str, usize)> =
                 counts.iter().map(|(p, c)| (p.as_str(), *c)).collect();
             let row_refs: Vec<NewEmbedding<'_>> = packed
@@ -582,13 +625,14 @@ async fn index_scope_files(
                     vector: blob.as_slice(),
                 })
                 .collect();
-            store::save_embeddings(&tx, &save_scope, &save_model, &count_refs, &row_refs, now)?;
+            let saved =
+                store::save_embeddings(&tx, &save_scope, &save_model, &count_refs, &row_refs, now)?;
             tx.commit()?;
-            Ok(())
+            Ok(saved)
         })
         .await?;
 
-    Ok(embedded_count)
+    Ok(saved)
 }
 
 /// Spawns a non-blocking background task to refresh embeddings for recently changed paths,
@@ -690,10 +734,10 @@ pub fn format_results(hits: &[FusedHit]) -> String {
 pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     let args: Args = serde_json::from_value(args.clone())
         .map_err(|err| user_error(format!("not valid recall_memory arguments: {err}")))?;
-    let query = args.query.trim();
-    if query.is_empty() {
+    let Some(query) = normalize_query(&args.query) else {
         return Err(user_error("query cannot be empty"));
-    }
+    };
+    let query = query.as_str();
     let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let scope = store::scope(asker.guild.map(|g| g.get()), asker.user.get());
     let settings: Settings = ctx.config.feature_part("memory").unwrap_or_default();
@@ -1180,5 +1224,116 @@ mod tests {
             "description too wordy: {}",
             def.description
         );
+    }
+
+    #[test]
+    fn save_embeddings_never_resurrects_deleted_or_edited_files_and_join_hides_orphans() {
+        let conn = db();
+        let mut initial = Folder::new();
+        initial.insert(
+            "/memories/users/1/secret.md".into(),
+            "My private phone number is 555-0199".into(),
+        );
+        initial.insert(
+            "/memories/users/1/bio.md".into(),
+            "Old unredacted bio secret".into(),
+        );
+        store::save(&conn, "server:1", &Folder::new(), &initial, 1, 100).unwrap();
+
+        // Simulate chunks computed before an async `embed_batch` HTTP call starts.
+        let secret_chunks = chunk_markdown(&initial["/memories/users/1/secret.md"]);
+        let bio_chunks = chunk_markdown(&initial["/memories/users/1/bio.md"]);
+        let vec_blob = embed::pack_vector(&[1.0, 0.0, 0.0]);
+
+        // While `embed_batch` is in flight: `/memory forget` deletes secret.md and
+        // redacts bio.md.
+        let mut after_forget = Folder::new();
+        after_forget.insert(
+            "/memories/users/1/bio.md".into(),
+            "Redacted safe bio".into(),
+        );
+        store::save(&conn, "server:1", &initial, &after_forget, 1, 200).unwrap();
+
+        // Now the stale `embed_batch` finishes and tries to save both files' old chunks.
+        let saved = store::save_embeddings(
+            &conn,
+            "server:1",
+            embed::DEFAULT_MODEL,
+            &[
+                ("/memories/users/1/secret.md", secret_chunks.len()),
+                ("/memories/users/1/bio.md", bio_chunks.len()),
+            ],
+            &[
+                NewEmbedding {
+                    path: "/memories/users/1/secret.md",
+                    chunk_idx: 0,
+                    chunk_text: &secret_chunks[0].text,
+                    content_hash: &secret_chunks[0].hash,
+                    dims: 3,
+                    vector: &vec_blob,
+                },
+                NewEmbedding {
+                    path: "/memories/users/1/bio.md",
+                    chunk_idx: 0,
+                    chunk_text: &bio_chunks[0].text,
+                    content_hash: &bio_chunks[0].hash,
+                    dims: 3,
+                    vector: &vec_blob,
+                },
+            ],
+            250,
+        )
+        .unwrap();
+        assert_eq!(saved, 0, "stale deleted/edited chunks must be skipped");
+        assert!(
+            store::embeddings_in_scope(&conn, "server:1", embed::DEFAULT_MODEL)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Even if an orphaned row somehow exists directly in `memory_embeddings`,
+        // `embeddings_in_scope`'s INNER JOIN with `memory_files` must never return it.
+        conn.execute(
+            "INSERT INTO memory_embeddings
+                (scope, path, chunk_idx, chunk_text, content_hash, model, dims, vector, updated_at)
+             VALUES ('server:1', '/memories/users/1/ghost.md', 0, 'forgotten secret', 'h', ?1, 3, ?2, 300)",
+            rusqlite::params![embed::DEFAULT_MODEL, vec_blob],
+        )
+        .unwrap();
+        assert!(
+            store::embeddings_in_scope(&conn, "server:1", embed::DEFAULT_MODEL)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn query_and_fts_token_lengths_are_capped() {
+        assert_eq!(normalize_query("   "), None);
+        let huge = "a".repeat(1200);
+        let norm = normalize_query(&huge).unwrap();
+        assert_eq!(norm.chars().count(), MAX_QUERY_CHARS);
+
+        let long_tok = format!("{} {}", "x".repeat(200), "y".repeat(150));
+        let tokens = extract_query_tokens(&long_tok);
+        assert_eq!(tokens.len(), 2);
+        assert!(
+            tokens
+                .iter()
+                .all(|t| t.chars().count() <= MAX_FTS_TOKEN_CHARS)
+        );
+    }
+
+    #[test]
+    fn scope_index_lock_coalesces_same_scope_and_separates_others() {
+        let a1 = scope_index_lock("server:test-lock-1");
+        let a2 = scope_index_lock("server:test-lock-1");
+        let b1 = scope_index_lock("server:test-lock-2");
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b1));
+        assert!(a1.try_lock().is_ok());
+        let _held = a1.try_lock().unwrap();
+        assert!(a2.try_lock().is_err());
+        assert!(b1.try_lock().is_ok());
     }
 }

@@ -15,11 +15,11 @@ Configured under `[features.routines]` in `config.toml` (plus the common feature
 
 | Key | Default | What it controls |
 |---|---|---|
-| `max_active_per_user` | `5` | Maximum active (non-paused) routines per user (enforced on create and resume). |
+| `max_active_per_user` | `5` | Maximum active (non-paused) routines per user (enforced on create and resume). Total routines (active + paused) are also capped at `max(max_active_per_user * 2, 10)`. |
 | `max_runs_per_day` | `24` | Daily UTC execution budget per server (or per user in DMs). `0` disables the cap. |
 | `min_interval_minutes` | `30` | Minimum allowed interval for recurring schedules. |
 | `max_tool_rounds` | `4` | Maximum tool-call rounds during a single routine run. |
-| `job` | `None` (`"routines"`) | Optional AI job name under `[ai.<provider>.jobs.<job>]`. Built-in `"routines"` enables web search and disables code execution and batch mode. |
+| `job` | `None` (`"routines"`) | Optional AI job name under `[ai.<provider>.jobs.<job>]`. Built-in `"routines"` enables web search and disables code execution and batch mode. Note: a custom job name defaults to `code = true` unless `code = false` is explicitly set in that job's TOML section. |
 
 ## Files
 
@@ -36,11 +36,12 @@ All in `src/features/routines/`, sharing the natural-language time parser in `sr
 
 ## Safety & guardrails
 
-- **No recursive scheduling or side-effect loops**: routine runs explicitly exclude `schedule_routine`, `cancel_routine`, `create_reminder`, `edit_reminder`, `cancel_reminder`, `draw_picture`, `send_voice_message`, `create_interactive_card`, `edit_media`, physics renders, reactions, polls, blocklist, mood, and memory writes (`scheduler::EXCLUDED_TOOLS`). Tool arguments are also filtered to declared schema properties.
-- **Minimum interval enforcement**: recurring schedules faster than `min_interval_minutes` are rejected at creation time.
+- **Fail-closed read-only tool allowlist**: routine runs only expose tools explicitly listed in `scheduler::ALLOWED_TOOLS` (web search/fetch, time, read-only channel/message/server/emoji/wheel/reminder/routine queries, and `recall_memory`). Mutating or expensive tools (`ai_blocklist`, scheduling, reminders, media, voice, cards, physics, reactions, polls, mood, memory writes, and any future tools) are never exposed. Tool arguments are also filtered to declared schema properties.
+- **Per-task concurrency & pre-send re-check**: a shared in-flight guard (`Mutex<HashSet<i64>>`) prevents overlapping scheduled and manual runs of the same routine, daily budget slots are reserved atomically in SQLite (`TransactionBehavior::Immediate`) before the AI turn runs, `(exists, paused)` is re-checked right before posting to Discord, and `max_runs` deletion happens atomically inside `store::record_success`.
+- **Minimum interval & per-user caps**: recurring schedules faster than `min_interval_minutes` are rejected at creation time; active routines are capped at `max_active_per_user` and total (active + paused) routines at `max(max_active_per_user * 2, 10)`.
 - **Daily budget**: once a server or DM scope hits `max_runs_per_day`, further due runs are deferred until the next UTC day.
 - **Auto-pause on repeated failures**: after 5 consecutive failures (`MAX_CONSECUTIVE_FAILURES`), the routine is automatically paused and a warning is logged. Resuming clears the failure counter.
-- **Authorization**: only the creator or a user in `admins` (`config.toml`) can pause, resume, run, or cancel a routine.
+- **Authorization & guild scoping**: only the creator or a user in `admins` (`config.toml`) in the routine's own guild/DM scope can pause, resume, run, or cancel a routine.
 
 ## Custom IDs
 

@@ -14,6 +14,12 @@ use crate::util::shorten;
 /// Maximum prompt length for a scheduled routine.
 const MAX_PROMPT_CHARS: usize = 1000;
 
+/// Maximum total (active + paused) routines one user may store: `max_active_per_user * 2`,
+/// with a floor of `10` so paused routines cannot be created without bound.
+pub fn max_total_per_user(max_active_per_user: usize) -> usize {
+    max_active_per_user.saturating_mul(2).max(10)
+}
+
 pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -135,14 +141,25 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
             let max_runs = parse_max_runs(args)?;
             let parsed = parse_schedule(when, Utc::now(), home, cfg.min_interval_minutes)?;
 
-            let active = ctx
+            let (active, total) = ctx
                 .db
-                .call(move |conn| Ok(store::count_active_for_user(conn, user)?))
+                .call(move |conn| {
+                    Ok((
+                        store::count_active_for_user(conn, user)?,
+                        store::count_total_for_user(conn, user)?,
+                    ))
+                })
                 .await?;
             if active >= cfg.max_active_per_user {
                 return Err(user_error(format!(
                     "The asker already has {active} active routines (limit: {}). Pause or cancel one first with /routines.",
                     cfg.max_active_per_user
+                )));
+            }
+            let max_total = max_total_per_user(cfg.max_active_per_user);
+            if total >= max_total {
+                return Err(user_error(format!(
+                    "The asker already has {total} routines including paused ones (limit: {max_total}). Cancel one first with /routines."
                 )));
             }
 
@@ -243,6 +260,9 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
             let Some(task) = task else {
                 return Err(user_error(format!("There is no routine #{id}.")));
             };
+            if task.guild_id != asker.guild.map(|g| g.get()) {
+                return Err(user_error(format!("There is no routine #{id}.")));
+            }
             if !store::can_manage(&task, user, is_admin) {
                 return Err(user_error(format!(
                     "Only <@{}> or a bot admin can cancel routine #{id}.",
@@ -369,5 +389,10 @@ mod tests {
         assert_eq!(id_arg(&json!({"id": 7})).unwrap(), 7);
         assert_eq!(id_arg(&json!({"id": " 7 "})).unwrap(), 7);
         assert!(id_arg(&json!({"id": "nope"})).is_err());
+
+        assert_eq!(max_total_per_user(0), 10);
+        assert_eq!(max_total_per_user(3), 10);
+        assert_eq!(max_total_per_user(5), 10);
+        assert_eq!(max_total_per_user(8), 16);
     }
 }

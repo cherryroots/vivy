@@ -24,6 +24,9 @@ pub const ACCENT_CLOSED: u32 = 0x6E7681;
 const BAR_WIDTH: usize = 10;
 const MAX_BUTTON_LABEL_CHARS: usize = 40;
 const MAX_NAMES_SHOWN: usize = 12;
+/// Combined character budget across all Components V2 `TextDisplay` blocks in one card
+/// (leaves 100 chars of headroom below Discord's hard 4,000-character limit).
+pub const MAX_V2_TEXT_CHARS: usize = 3900;
 
 /// Parsed button action routed from `Cards::on_component`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,24 +109,26 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
     let total_votes = responses.len();
     let unique_voters: HashSet<u64> = responses.iter().map(|r| r.user_id).collect();
 
-    let mut body_lines = Vec::with_capacity(card.options.len() * 2 + 1);
-    for (idx, option) in card.options.iter().enumerate() {
-        let voters: Vec<&str> = responses
-            .iter()
-            .filter(|r| r.option_idx == idx)
-            .map(|r| r.user_name.as_str())
-            .collect();
-        let (bar, pct) = progress_bar(voters.len(), total_votes, BAR_WIDTH);
-        body_lines.push(format!(
-            "{}. **{}** — `{bar}` {pct}% ({})",
-            idx + 1,
-            sanitize_inline(option),
-            voters.len()
-        ));
-        if !card.anonymous && !voters.is_empty() {
-            body_lines.push(format!("   ↳ {}", format_names(&voters, MAX_NAMES_SHOWN)));
-        }
-    }
+    let option_rows: Vec<(String, Vec<&str>)> = card
+        .options
+        .iter()
+        .enumerate()
+        .map(|(idx, option)| {
+            let voters: Vec<&str> = responses
+                .iter()
+                .filter(|r| r.option_idx == idx)
+                .map(|r| r.user_name.as_str())
+                .collect();
+            let (bar, pct) = progress_bar(voters.len(), total_votes, BAR_WIDTH);
+            let line = format!(
+                "{}. **{}** — `{bar}` {pct}% ({})",
+                idx + 1,
+                sanitize_inline(option),
+                voters.len()
+            );
+            (line, voters)
+        })
+        .collect();
 
     let vote_word = plural(total_votes, "vote", "votes");
     let voter_word = plural(unique_voters.len(), "voter", "voters");
@@ -140,13 +145,16 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
             unique_voters.len()
         )
     };
-    body_lines.push(String::new());
-    body_lines.push(footer);
+
+    let header_chars = header.chars().count();
+    let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header_chars);
+    let mut body = build_poll_body(&option_rows, &footer, card.anonymous, body_budget);
+    clamp_v2_texts(&mut header, &mut body);
 
     let mut children = vec![
         v2_text(header),
         v2_separator(),
-        v2_text(body_lines.join("\n")),
+        v2_text(body),
         v2_separator(),
     ];
 
@@ -235,17 +243,9 @@ fn build_rsvp_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
         )
     };
 
-    let body = format!(
-        "{going_heading}\n{}\n\n\
-         ❔ **Maybe** ({})\n{}\n\n\
-         ❌ **Can't make it** ({})\n{}\n\n\
-         {footer}",
-        format_group_names(&going),
-        maybe.len(),
-        format_group_names(&maybe),
-        cant.len(),
-        format_group_names(&cant),
-    );
+    let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
+    let mut body = build_rsvp_body(&going_heading, &going, &maybe, &cant, &footer, body_budget);
+    clamp_v2_texts(&mut header, &mut body);
 
     let rsvp_row = buttons([
         button(
@@ -340,10 +340,13 @@ fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Comp
     lines.push(String::new());
     lines.push(footer);
 
+    let mut body = lines.join("\n");
+    clamp_v2_texts(&mut header, &mut body);
+
     let mut children = vec![
         v2_text(header),
         v2_separator(),
-        v2_text(lines.join("\n")),
+        v2_text(body),
         v2_separator(),
     ];
 
@@ -441,6 +444,9 @@ fn sanitize_inline(text: &str) -> String {
 }
 
 fn format_names(names: &[&str], limit: usize) -> String {
+    if limit == 0 {
+        return format!("(+{} more)", names.len());
+    }
     let shown: Vec<String> = names
         .iter()
         .take(limit)
@@ -453,11 +459,177 @@ fn format_names(names: &[&str], limit: usize) -> String {
     }
 }
 
-fn format_group_names(names: &[&str]) -> String {
+/// Formats up to `max_names` names from `names` within `max_chars`, falling back to
+/// `(+N more)` if even the first name does not fit, or `None` if nothing fits.
+fn format_names_fitted(names: &[&str], max_names: usize, max_chars: usize) -> Option<String> {
+    if names.is_empty() || max_chars == 0 {
+        return None;
+    }
+    let mut shown = String::new();
+    let mut count = 0usize;
+    for name in names.iter().take(max_names) {
+        let clean = sanitize_inline(name);
+        let sep = if count == 0 { "" } else { ", " };
+        let remaining = names.len().saturating_sub(count + 1);
+        let suffix_len = if remaining > 0 {
+            format!(" (+{remaining} more)").chars().count()
+        } else {
+            0
+        };
+        let next_len = shown.chars().count() + sep.len() + clean.chars().count() + suffix_len;
+        if next_len > max_chars {
+            break;
+        }
+        shown.push_str(sep);
+        shown.push_str(&clean);
+        count += 1;
+    }
+    if count > 0 {
+        let remaining = names.len().saturating_sub(count);
+        if remaining > 0 {
+            Some(format!("{shown} (+{remaining} more)"))
+        } else {
+            Some(shown)
+        }
+    } else {
+        let summary = format!("(+{} more)", names.len());
+        (summary.chars().count() <= max_chars).then_some(summary)
+    }
+}
+
+/// Builds the poll body within `body_budget` characters, dynamically lowering the number of
+/// displayed voter names per option before falling back to per-option char fitting or counts-only.
+fn build_poll_body(
+    option_rows: &[(String, Vec<&str>)],
+    footer: &str,
+    anonymous: bool,
+    body_budget: usize,
+) -> String {
+    let render_with_limit = |limit: usize| -> String {
+        let mut lines = Vec::with_capacity(option_rows.len() * 2 + 2);
+        for (line, voters) in option_rows {
+            lines.push(line.clone());
+            if !anonymous && !voters.is_empty() && limit > 0 {
+                lines.push(format!("   ↳ {}", format_names(voters, limit)));
+            }
+        }
+        lines.push(String::new());
+        lines.push(footer.to_string());
+        lines.join("\n")
+    };
+
+    if anonymous {
+        return render_with_limit(0);
+    }
+
+    // Pass 1: try decreasing displayed names per option evenly so all options stay balanced.
+    for limit in (1..=MAX_NAMES_SHOWN).rev() {
+        let candidate = render_with_limit(limit);
+        if candidate.chars().count() <= body_budget {
+            return candidate;
+        }
+    }
+
+    // Pass 2: fit voter lines into the exact remaining character budget (or omit them cleanly
+    // when space is exhausted; counts remain visible on every option line).
+    let counts_only = render_with_limit(0);
+    let base_chars = counts_only.chars().count();
+    let non_empty = option_rows.iter().filter(|(_, v)| !v.is_empty()).count();
+    if non_empty == 0 || base_chars >= body_budget {
+        return counts_only;
+    }
+    let prefix_cost = "\n   ↳ ".chars().count();
+    let per_opt_budget = (body_budget - base_chars) / non_empty;
+    if per_opt_budget <= prefix_cost {
+        return counts_only;
+    }
+    let name_cap = per_opt_budget - prefix_cost;
+
+    let mut lines = Vec::with_capacity(option_rows.len() * 2 + 2);
+    for (line, voters) in option_rows {
+        lines.push(line.clone());
+        if let Some(fitted) = format_names_fitted(voters, MAX_NAMES_SHOWN, name_cap) {
+            lines.push(format!("   ↳ {fitted}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push(footer.to_string());
+    let candidate = lines.join("\n");
+    if candidate.chars().count() <= body_budget {
+        candidate
+    } else {
+        counts_only
+    }
+}
+
+/// Builds the RSVP body within `body_budget` characters, shrinking group name lists if needed.
+fn build_rsvp_body(
+    going_heading: &str,
+    going: &[&str],
+    maybe: &[&str],
+    cant: &[&str],
+    footer: &str,
+    body_budget: usize,
+) -> String {
+    let render = |limit: usize| -> String {
+        format!(
+            "{going_heading}\n{}\n\n\
+             ❔ **Maybe** ({})\n{}\n\n\
+             ❌ **Can't make it** ({})\n{}\n\n\
+             {footer}",
+            format_group_names(going, limit),
+            maybe.len(),
+            format_group_names(maybe, limit),
+            cant.len(),
+            format_group_names(cant, limit),
+        )
+    };
+    for limit in (0..=MAX_NAMES_SHOWN).rev() {
+        let candidate = render(limit);
+        if candidate.chars().count() <= body_budget {
+            return candidate;
+        }
+    }
+    render(0)
+}
+
+/// Final safety net guaranteeing `header + body <= MAX_V2_TEXT_CHARS` across all card types.
+fn clamp_v2_texts(header: &mut String, body: &mut String) {
+    let h_len = header.chars().count();
+    let b_len = body.chars().count();
+    if h_len + b_len <= MAX_V2_TEXT_CHARS {
+        return;
+    }
+    let max_header = MAX_V2_TEXT_CHARS / 2;
+    if h_len > max_header {
+        *header = truncate_chars(header, max_header);
+    }
+    let remaining = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
+    if body.chars().count() > remaining {
+        *body = truncate_chars(body, remaining);
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_group_names(names: &[&str], limit: usize) -> String {
     if names.is_empty() {
         "*None yet*".to_string()
     } else {
-        format_names(names, MAX_NAMES_SHOWN)
+        format_names(names, limit)
     }
 }
 
@@ -784,5 +956,88 @@ mod tests {
         assert_eq!(progress_bar(0, 0, 10), ("░░░░░░░░░░".into(), 0));
         assert_eq!(progress_bar(4, 6, 10), ("███████░░░".into(), 67));
         assert_eq!(progress_bar(6, 6, 10), ("██████████".into(), 100));
+    }
+
+    #[test]
+    fn worst_case_poll_stays_under_v2_text_budget() {
+        // Max title (200 chars) + max description (1000 chars) + 8 x 100-char options
+        // + 12 x 32-char voters on EVERY option (96 total votes).
+        let title = "T".repeat(200);
+        let description = Some("D".repeat(1000));
+        let options: Vec<String> = (1..=8)
+            .map(|i| format!("O{i}-{}", "x".repeat(97)))
+            .collect();
+        let mut responses = Vec::with_capacity(8 * 12);
+        for opt in 0..8 {
+            for voter in 0..12 {
+                responses.push(CardResponse {
+                    option_idx: opt,
+                    user_id: (opt * 100 + voter + 1) as u64,
+                    user_name: format!("User{opt:02}_{voter:02}_{}", "n".repeat(22)),
+                    updated_at: 100 + voter as i64,
+                });
+            }
+        }
+        let mut view = CardView {
+            card: Card {
+                id: 999,
+                guild_id: Some(1),
+                channel_id: 2,
+                message_id: Some(3),
+                creator_id: 42,
+                kind: CardKind::Poll,
+                title,
+                description,
+                options,
+                multi_select: true,
+                anonymous: false,
+                max_per_option: None,
+                closed: false,
+                created_at: 100,
+                closed_at: None,
+            },
+            responses,
+        };
+
+        // Open worst-case poll fits strictly within MAX_V2_TEXT_CHARS (3900 <= 4000).
+        let draft = render_card(&view);
+        let (_, texts, _, _) = assert_v2_invariants(&draft);
+        let total_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+        assert!(
+            total_chars <= MAX_V2_TEXT_CHARS,
+            "open worst-case poll total_chars={total_chars} > {MAX_V2_TEXT_CHARS}"
+        );
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("(+"),
+            "expected truncated voter overflow marker"
+        );
+        assert!(
+            joined.contains("(12)"),
+            "expected full vote counts preserved"
+        );
+
+        // Closing the worst-case poll must also stay <= MAX_V2_TEXT_CHARS.
+        view.card.closed = true;
+        view.card.closed_at = Some(200);
+        let closed_draft = render_card(&view);
+        let (_, closed_texts, _, _) = assert_v2_invariants(&closed_draft);
+        let closed_total: usize = closed_texts.iter().map(|t| t.chars().count()).sum();
+        assert!(
+            closed_total <= MAX_V2_TEXT_CHARS,
+            "closed worst-case poll total_chars={closed_total} > {MAX_V2_TEXT_CHARS}"
+        );
+
+        // Even pathological 200-char usernames on every option gracefully fall back within budget.
+        for r in &mut view.responses {
+            r.user_name = "W".repeat(200);
+        }
+        let extreme_draft = render_card(&view);
+        let (_, extreme_texts, _, _) = assert_v2_invariants(&extreme_draft);
+        let extreme_total: usize = extreme_texts.iter().map(|t| t.chars().count()).sum();
+        assert!(
+            extreme_total <= MAX_V2_TEXT_CHARS,
+            "extreme worst-case poll total_chars={extreme_total} > {MAX_V2_TEXT_CHARS}"
+        );
     }
 }

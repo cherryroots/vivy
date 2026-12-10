@@ -211,16 +211,19 @@ pub fn search_fts(
     rows.collect()
 }
 
-/// All cached embeddings in `scope` produced by `model`.
+/// All cached embeddings in `scope` produced by `model`, joined against `memory_files`
+/// so deleted or forgotten files can never leak out of `memory_embeddings`.
 pub fn embeddings_in_scope(
     conn: &Connection,
     scope: &str,
     model: &str,
 ) -> rusqlite::Result<Vec<StoredEmbedding>> {
     let mut stmt = conn.prepare(
-        "SELECT path, chunk_idx, chunk_text, vector
-         FROM memory_embeddings
-         WHERE scope = ?1 AND model = ?2",
+        "SELECT e.path, e.chunk_idx, e.chunk_text, e.vector
+         FROM memory_embeddings e
+         INNER JOIN memory_files f
+             ON f.scope = e.scope AND f.path = e.path
+         WHERE e.scope = ?1 AND e.model = ?2",
     )?;
     let rows = stmt.query_map(params![scope, model], |row| {
         Ok(StoredEmbedding {
@@ -267,8 +270,11 @@ pub struct NewEmbedding<'a> {
     pub vector: &'a [u8],
 }
 
-/// Saves newly embedded chunks for `scope` and prunes any leftover chunks past each file's
-/// current chunk count (`file_chunk_counts`).
+/// Saves newly embedded chunks for `scope` while verifying inside the caller's transaction
+/// that each `(scope, path)` still exists in `memory_files` and that every chunk's hash still
+/// matches the current file content. Skips any chunk whose file was deleted or modified while
+/// embedding was in flight, and prunes stale/overshoot chunk rows. Returns how many chunks
+/// were actually written.
 pub fn save_embeddings(
     conn: &Connection,
     scope: &str,
@@ -276,14 +282,46 @@ pub fn save_embeddings(
     file_chunk_counts: &[(&str, usize)],
     rows: &[NewEmbedding<'_>],
     now: i64,
-) -> rusqlite::Result<()> {
-    for &(path, count) in file_chunk_counts {
-        conn.execute(
-            "DELETE FROM memory_embeddings
-             WHERE scope = ?1 AND path = ?2 AND (chunk_idx >= ?3 OR model != ?4)",
-            params![scope, path, count as i64, model],
-        )?;
+) -> rusqlite::Result<usize> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut paths: HashSet<&str> = file_chunk_counts.iter().map(|&(p, _)| p).collect();
+    for row in rows {
+        paths.insert(row.path);
     }
+
+    // Re-read current content for every touched path so an in-flight delete or redaction edit
+    // can never be resurrected by a slow embedding batch.
+    let mut live_hashes: HashMap<(&str, usize), String> = HashMap::new();
+    for path in paths {
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT content FROM memory_files WHERE scope = ?1 AND path = ?2",
+                params![scope, path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match current {
+            None => {
+                conn.execute(
+                    "DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2",
+                    params![scope, path],
+                )?;
+            }
+            Some(content) => {
+                let chunks = super::recall::chunk_markdown(&content);
+                conn.execute(
+                    "DELETE FROM memory_embeddings
+                     WHERE scope = ?1 AND path = ?2 AND (chunk_idx >= ?3 OR model != ?4)",
+                    params![scope, path, chunks.len() as i64, model],
+                )?;
+                for chunk in chunks {
+                    live_hashes.insert((path, chunk.idx), chunk.hash);
+                }
+            }
+        }
+    }
+
     let mut stmt = conn.prepare(
         "INSERT INTO memory_embeddings
             (scope, path, chunk_idx, chunk_text, content_hash, model, dims, vector, updated_at)
@@ -296,7 +334,14 @@ pub fn save_embeddings(
             vector = excluded.vector,
             updated_at = excluded.updated_at",
     )?;
+    let mut saved = 0usize;
     for row in rows {
+        let matches_live = live_hashes
+            .get(&(row.path, row.chunk_idx))
+            .is_some_and(|h| h == row.content_hash);
+        if !matches_live {
+            continue;
+        }
         stmt.execute(params![
             scope,
             row.path,
@@ -308,8 +353,9 @@ pub fn save_embeddings(
             row.vector,
             now
         ])?;
+        saved += 1;
     }
-    Ok(())
+    Ok(saved)
 }
 
 /// The paths and sizes (in bytes) of a folder's files, without their contents.

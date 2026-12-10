@@ -1,7 +1,7 @@
 //! The routines tables and every query on them. Plain synchronous `rusqlite`; async code
 //! runs these through `ctx.db.call(...)`, and unit tests run on an in-memory database.
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 pub const MIGRATIONS: &[&str] = &[
     // 1
@@ -167,6 +167,67 @@ pub fn count_active_for_user(conn: &Connection, user_id: u64) -> rusqlite::Resul
     )
 }
 
+/// How many total routines (active + paused) `user_id` currently has across all channels.
+pub fn count_total_for_user(conn: &Connection, user_id: u64) -> rusqlite::Result<usize> {
+    conn.query_row(
+        "SELECT count(*) FROM routines_tasks WHERE user_id = ?1",
+        [user_id],
+        |row| row.get(0),
+    )
+}
+
+/// Returns `Some(paused)` if routine `id` still exists, or `None` if it was deleted.
+pub fn task_state(conn: &Connection, id: i64) -> rusqlite::Result<Option<bool>> {
+    conn.query_row(
+        "SELECT paused FROM routines_tasks WHERE id = ?1",
+        [id],
+        |row| Ok(row.get::<_, i64>(0)? != 0),
+    )
+    .optional()
+}
+
+/// Atomically checks the daily scope budget (`max_runs_per_day`, 0 = unlimited) and reserves
+/// a `routines_runs` slot before an AI turn begins. Returns `Some(run_id)` on success or
+/// `None` if the daily budget is already exhausted.
+pub fn reserve_run_slot(
+    conn: &mut Connection,
+    task_id: i64,
+    scope: &str,
+    ran_at: i64,
+    day_start: i64,
+    max_runs_per_day: usize,
+) -> rusqlite::Result<Option<i64>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if max_runs_per_day > 0 {
+        let runs_today: usize = tx.query_row(
+            "SELECT count(*) FROM routines_runs WHERE scope = ?1 AND ran_at >= ?2",
+            params![scope, day_start],
+            |row| row.get(0),
+        )?;
+        if runs_today >= max_runs_per_day {
+            return Ok(None);
+        }
+    }
+    tx.execute(
+        "INSERT INTO routines_runs (task_id, scope, ran_at, notified, summary, error)
+         VALUES (?1, ?2, ?3, 0, NULL, NULL)",
+        params![task_id, scope, ran_at],
+    )?;
+    let run_id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(Some(run_id))
+}
+
+/// Finalizes a reserved `routines_runs` row when execution was skipped before posting
+/// (e.g. the task was cancelled or paused while the AI turn was in flight).
+pub fn finish_skipped_run(conn: &Connection, run_id: i64, reason: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE routines_runs SET notified = 0, summary = ?2, error = NULL WHERE id = ?1",
+        params![run_id, reason],
+    )?;
+    Ok(())
+}
+
 /// Lists `user_id`'s routines in the current server (`Some(guild_id)`) or in DMs (`None`),
 /// active first then paused, soonest first.
 pub fn list_for_user(
@@ -276,13 +337,14 @@ pub fn defer_next_run(conn: &Connection, id: i64, next_run_at: i64) -> rusqlite:
     Ok(changed > 0)
 }
 
-/// Records a successful run in `routines_runs` and either schedules the next occurrence
-/// (`Some(next_run_at)`) or removes the finished routine (`None`, for one-offs or when
-/// `max_runs` is reached).
+/// Records a successful run in `routines_runs` (updating an already-reserved `run_id` row if
+/// present, otherwise inserting) and either schedules the next occurrence (`Some(next_run_at)`)
+/// or removes the finished routine (`None` for one-offs, or atomically when `run_count + 1 >= max_runs`).
 #[allow(clippy::too_many_arguments)]
 pub fn record_success(
     conn: &mut Connection,
     id: i64,
+    run_id: Option<i64>,
     scope: &str,
     ran_at: i64,
     notified: bool,
@@ -290,50 +352,87 @@ pub fn record_success(
     new_last_summary: Option<&str>,
     next_run_at: Option<i64>,
 ) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT INTO routines_runs (task_id, scope, ran_at, notified, summary, error)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-        params![id, scope, ran_at, i64::from(notified), run_summary],
-    )?;
-    match next_run_at {
-        Some(next) => {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match run_id {
+        Some(rid) => {
             tx.execute(
-                "UPDATE routines_tasks
-                 SET last_run_at = ?2,
-                     last_summary = coalesce(?3, last_summary),
-                     run_count = run_count + 1,
-                     next_run_at = ?4,
-                     consecutive_failures = 0
+                "UPDATE routines_runs
+                 SET notified = ?2, summary = ?3, error = NULL
                  WHERE id = ?1",
-                params![id, ran_at, new_last_summary, next],
+                params![rid, i64::from(notified), run_summary],
             )?;
         }
         None => {
-            tx.execute("DELETE FROM routines_tasks WHERE id = ?1", [id])?;
+            tx.execute(
+                "INSERT INTO routines_runs (task_id, scope, ran_at, notified, summary, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![id, scope, ran_at, i64::from(notified), run_summary],
+            )?;
+        }
+    }
+    let current: Option<(u32, Option<u32>)> = tx
+        .query_row(
+            "SELECT run_count, max_runs FROM routines_tasks WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((run_count, max_runs)) = current {
+        let hit_max = max_runs.is_some_and(|max| run_count.saturating_add(1) >= max);
+        match next_run_at {
+            Some(next) if !hit_max => {
+                tx.execute(
+                    "UPDATE routines_tasks
+                     SET last_run_at = ?2,
+                         last_summary = coalesce(?3, last_summary),
+                         run_count = run_count + 1,
+                         next_run_at = ?4,
+                         consecutive_failures = 0
+                     WHERE id = ?1",
+                    params![id, ran_at, new_last_summary, next],
+                )?;
+            }
+            _ => {
+                tx.execute("DELETE FROM routines_tasks WHERE id = ?1", [id])?;
+            }
         }
     }
     tx.commit()?;
     Ok(())
 }
 
-/// Records a failed run in `routines_runs`, increments `consecutive_failures`, and
-/// auto-pauses the task once failures reach `max_failures`. Returns `true` if auto-paused.
+/// Records a failed run in `routines_runs` (updating an already-reserved `run_id` row if
+/// present, otherwise inserting), increments `consecutive_failures`, and auto-pauses the task
+/// once failures reach `max_failures`. Returns `true` if auto-paused.
+#[allow(clippy::too_many_arguments)]
 pub fn record_failure(
     conn: &mut Connection,
     id: i64,
+    run_id: Option<i64>,
     scope: &str,
     ran_at: i64,
     error: &str,
     retry_at: i64,
     max_failures: u32,
 ) -> rusqlite::Result<bool> {
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT INTO routines_runs (task_id, scope, ran_at, notified, summary, error)
-         VALUES (?1, ?2, ?3, 0, NULL, ?4)",
-        params![id, scope, ran_at, error],
-    )?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match run_id {
+        Some(rid) => {
+            tx.execute(
+                "UPDATE routines_runs
+                 SET notified = 0, summary = NULL, error = ?2
+                 WHERE id = ?1",
+                params![rid, error],
+            )?;
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO routines_runs (task_id, scope, ran_at, notified, summary, error)
+                 VALUES (?1, ?2, ?3, 0, NULL, ?4)",
+                params![id, scope, ran_at, error],
+            )?;
+        }
+    }
     let failures: Option<u32> = tx
         .query_row(
             "SELECT consecutive_failures FROM routines_tasks WHERE id = ?1",
@@ -367,6 +466,7 @@ pub fn record_failure(
 }
 
 /// Counts recorded runs for `scope` since `since` (typically UTC midnight for `max_runs_per_day`).
+#[cfg(test)]
 pub fn count_runs_since(conn: &Connection, scope: &str, since: i64) -> rusqlite::Result<usize> {
     conn.query_row(
         "SELECT count(*) FROM routines_runs WHERE scope = ?1 AND ran_at >= ?2",
@@ -512,12 +612,16 @@ mod tests {
         assert_eq!(all_guild, [id_other, id2, id1]);
 
         assert_eq!(count_active_for_user(&conn, 1).unwrap(), 3);
+        assert_eq!(count_total_for_user(&conn, 1).unwrap(), 3);
 
         // Pause and resume.
         assert!(pause(&conn, id1).unwrap());
         assert!(!pause(&conn, id1).unwrap()); // already paused
         assert_eq!(count_active_for_user(&conn, 1).unwrap(), 2);
+        assert_eq!(count_total_for_user(&conn, 1).unwrap(), 3);
         assert!(get(&conn, id1).unwrap().unwrap().paused);
+        assert_eq!(task_state(&conn, id1).unwrap(), Some(true));
+        assert_eq!(task_state(&conn, id2).unwrap(), Some(false));
 
         assert!(resume(&conn, id1, Some(3_000)).unwrap());
         assert!(!resume(&conn, id1, None).unwrap()); // already active
@@ -529,6 +633,8 @@ mod tests {
         assert!(delete(&conn, id2).unwrap());
         assert!(!delete(&conn, id2).unwrap());
         assert!(get(&conn, id2).unwrap().is_none());
+        assert_eq!(task_state(&conn, id2).unwrap(), None);
+        assert_eq!(count_total_for_user(&conn, 1).unwrap(), 2);
     }
 
     #[test]
@@ -541,6 +647,7 @@ mod tests {
         record_success(
             &mut conn,
             id,
+            None,
             &scope,
             1_000,
             false,
@@ -559,6 +666,7 @@ mod tests {
         record_success(
             &mut conn,
             id,
+            None,
             &scope,
             2_000,
             true,
@@ -586,6 +694,7 @@ mod tests {
         record_success(
             &mut conn,
             id,
+            None,
             &scope,
             3_000,
             true,
@@ -613,6 +722,7 @@ mod tests {
             let paused = record_failure(
                 &mut conn,
                 id,
+                None,
                 &scope,
                 1_000 + i64::from(attempt) * 60,
                 "timeout",
@@ -627,7 +737,8 @@ mod tests {
         }
 
         // 5th consecutive failure auto-pauses the task.
-        let paused = record_failure(&mut conn, id, &scope, 1_300, "timeout", 1_600, 5).unwrap();
+        let paused =
+            record_failure(&mut conn, id, None, &scope, 1_300, "timeout", 1_600, 5).unwrap();
         assert!(paused);
         let task = get(&conn, id).unwrap().unwrap();
         assert!(task.paused);
@@ -653,6 +764,7 @@ mod tests {
         record_success(
             &mut conn,
             active_id,
+            None,
             &scope,
             1_000,
             true,
@@ -664,6 +776,7 @@ mod tests {
         record_success(
             &mut conn,
             active_id,
+            None,
             &scope,
             9_000,
             true,
@@ -685,5 +798,94 @@ mod tests {
 
         assert_eq!(purge_old_runs(&conn, 5_000).unwrap(), 1);
         assert_eq!(runs_for_task(&conn, active_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reserve_run_slot_enforces_daily_budget_and_updates_in_place() {
+        let mut conn = conn();
+        let id = add(&conn, &sample_task(1, Some(10), 1_000)).unwrap();
+        let scope = scope_key(Some(10), 1);
+
+        // Daily cap of 2: first two reservations succeed, third is rejected immediately
+        // even before the first two have finished recording outcomes.
+        let r1 = reserve_run_slot(&mut conn, id, &scope, 1_000, 0, 2)
+            .unwrap()
+            .expect("first slot");
+        let r2 = reserve_run_slot(&mut conn, id, &scope, 1_001, 0, 2)
+            .unwrap()
+            .expect("second slot");
+        assert_eq!(
+            reserve_run_slot(&mut conn, id, &scope, 1_002, 0, 2).unwrap(),
+            None
+        );
+
+        // Updating the reserved rows must not insert duplicate rows.
+        record_success(
+            &mut conn,
+            id,
+            Some(r1),
+            &scope,
+            1_000,
+            true,
+            Some("done"),
+            Some("done"),
+            Some(2_000),
+        )
+        .unwrap();
+        finish_skipped_run(&conn, r2, "paused while running").unwrap();
+
+        let runs = runs_for_task(&conn, id).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].notified);
+        assert_eq!(runs[0].summary.as_deref(), Some("done"));
+        assert!(!runs[1].notified);
+        assert_eq!(runs[1].summary.as_deref(), Some("paused while running"));
+    }
+
+    #[test]
+    fn record_success_atomically_deletes_at_max_runs() {
+        let mut conn = conn();
+        let mut task = sample_task(1, Some(10), 1_000);
+        task.max_runs = Some(2);
+        let id = add(&conn, &task).unwrap();
+        let scope = scope_key(Some(10), 1);
+
+        // First run: run_count 0 -> 1 (< 2), task stays scheduled.
+        let r1 = reserve_run_slot(&mut conn, id, &scope, 1_000, 0, 10)
+            .unwrap()
+            .unwrap();
+        record_success(
+            &mut conn,
+            id,
+            Some(r1),
+            &scope,
+            1_000,
+            true,
+            Some("first"),
+            Some("first"),
+            Some(2_000),
+        )
+        .unwrap();
+        assert_eq!(get(&conn, id).unwrap().unwrap().run_count, 1);
+
+        // Second run: even if caller passed Some(3_000), live run_count + 1 == max_runs (2)
+        // causes atomic deletion inside record_success.
+        let r2 = reserve_run_slot(&mut conn, id, &scope, 2_000, 0, 10)
+            .unwrap()
+            .unwrap();
+        record_success(
+            &mut conn,
+            id,
+            Some(r2),
+            &scope,
+            2_000,
+            true,
+            Some("second"),
+            Some("second"),
+            Some(3_000),
+        )
+        .unwrap();
+        assert!(get(&conn, id).unwrap().is_none());
+        assert_eq!(runs_for_task(&conn, id).unwrap().len(), 2);
     }
 }
