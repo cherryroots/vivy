@@ -922,6 +922,8 @@ mod tests {
             "manage_blocklist",
             "schedule_routine",
             "cancel_routine",
+            "pause_routine",
+            "resume_routine",
             "create_reminder",
             "edit_reminder",
             "cancel_reminder",

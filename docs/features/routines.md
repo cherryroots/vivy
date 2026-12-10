@@ -4,7 +4,7 @@ Routines let people ask Vivy to proactively wake up on a schedule (once or recur
 
 ## Using it
 
-- **Chat**: ask Vivy naturally to watch, monitor, or periodically report on something (e.g. "check every morning at 9:00 if a new Rust release dropped, and only ping me if there's something new"). Vivy calls `schedule_routine`, `list_routines`, and `cancel_routine`.
+- **Chat**: ask Vivy naturally to watch, monitor, or periodically report on something (e.g. "check every morning at 9:00 if a new Rust release dropped, and only ping me if there's something new"). Vivy calls `schedule_routine`, `list_routines`, `pause_routine`, `resume_routine`, and `cancel_routine`.
 - **Quiet watcher mode (`only_if_triggered`)**: when enabled, Vivy checks silently and stays quiet when nothing noteworthy or new happened (responding with `NO_NOTIFY`). The check is still recorded in `routines_runs` with `notified = 0`, and her previous notified summary stays intact for the next check.
 - **Zero-cost change watchers (`watch_url`)**: pass an HTTP/HTTPS URL (RSS/Atom feed, GitHub Releases Atom/API, Steam news, changelog, or webpage) on `schedule_routine`. Before waking the AI or spending daily run budget, `watch.rs` polls the URL in Rust with conditional GET (`If-None-Match` / `If-Modified-Since`) and a normalized 128-bit FNV-1a content hash (extracting stable RSS/Atom item IDs/titles or stripping HTML scripts/styles/comments). Unchanged polls cost **\$0**, advance `next_run_at` cleanly, and never consume `max_runs_per_day`. When content actually changes, Vivy receives `<watch_update>` with the previous and current snapshots and summarizes what's new.
 - **`/routines`**: an ephemeral list of your scheduled routines in the current server or DM (or all server routines if you are in `admins` in `config.toml`), with interactive **Pause / Resume**, **Run**, and **Cancel** buttons for up to 5 routines.
@@ -29,7 +29,7 @@ All in `src/features/routines/`, sharing the natural-language time parser in `sr
 | File | What it holds |
 |---|---|
 | `store.rs` | SQLite migrations and queries for `routines_tasks` and `routines_runs`, plus creator/admin auth (`can_manage`). |
-| `tools.rs` | Chat tools (`schedule_routine`, `list_routines`, `cancel_routine`) and schedule / `min_interval_minutes` validation. |
+| `tools.rs` | Chat tools (`schedule_routine`, `list_routines`, `pause_routine`, `resume_routine`, `cancel_routine`) and schedule / `min_interval_minutes` validation. |
 | `commands.rs` | The `/routines` slash command. |
 | `ui.rs` | Plain Discord notification formatting, `/routines` list rendering, interactive buttons, and custom IDs (`Action`). |
 | `scheduler.rs` | Background scheduler loop, zero-cost `watch_url` pre-check, daily budget and feature gate checks, safe read-only tool runner, `NO_NOTIFY` detection, and auto-pause after 5 consecutive failures. |

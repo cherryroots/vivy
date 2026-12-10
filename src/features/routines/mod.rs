@@ -115,6 +115,8 @@ impl Feature for Routines {
         match tool {
             "schedule_routine" => Some("🗓️ Scheduling a routine…"),
             "cancel_routine" => Some("🗓️ Cancelling a routine…"),
+            "pause_routine" => Some("⏸️ Pausing a routine…"),
+            "resume_routine" => Some("▶️ Resuming a routine…"),
             _ => Some("🗓️ Checking routines…"),
         }
     }

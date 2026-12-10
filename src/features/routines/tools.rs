@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
+use super::scheduler;
 use super::settings;
 use super::store::{self, NewTask};
 use super::watch::{self, WatchCheck};
@@ -61,6 +62,28 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef {
             name: "cancel_routine",
             description: "Cancels and deletes a scheduled routine by ID. Only the creator or a bot admin can cancel it.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "Routine ID from list_routines."}
+                },
+                "required": ["id"],
+            }),
+        },
+        ToolDef {
+            name: "pause_routine",
+            description: "Pauses an active scheduled routine or watcher by ID without deleting it, so it can be resumed later. Only the creator or a bot admin can pause it.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "Routine ID from list_routines."}
+                },
+                "required": ["id"],
+            }),
+        },
+        ToolDef {
+            name: "resume_routine",
+            description: "Resumes a paused scheduled routine or watcher by ID. Only the creator or a bot admin can resume it.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -312,27 +335,81 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         }
         "cancel_routine" => {
             let id = id_arg(args)?;
-            let is_admin = ctx.is_admin(asker.user);
-            let task = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
-            let Some(task) = task else {
-                return Err(user_error(format!("There is no routine #{id}.")));
-            };
-            if task.guild_id != asker.guild.map(|g| g.get()) {
-                return Err(user_error(format!("There is no routine #{id}.")));
-            }
-            if !store::can_manage(&task, user, is_admin) {
-                return Err(user_error(format!(
-                    "Only <@{}> or a bot admin can cancel routine #{id}.",
-                    task.user_id
-                )));
-            }
+            let _task = load_managed_task(ctx, asker, id, "cancel").await?;
             ctx.db
                 .call(move |conn| Ok(store::delete(conn, id)?))
                 .await?;
             Ok((true, format!("Routine #{id} cancelled.")))
         }
+        "pause_routine" => {
+            let id = id_arg(args)?;
+            let task = load_managed_task(ctx, asker, id, "pause").await?;
+            if task.paused {
+                return Ok((false, format!("Routine #{id} is already paused.")));
+            }
+            ctx.db.call(move |conn| Ok(store::pause(conn, id)?)).await?;
+            Ok((
+                true,
+                format!(
+                    "Routine #{id} paused. You can resume it anytime in chat or via /routines."
+                ),
+            ))
+        }
+        "resume_routine" => {
+            let id = id_arg(args)?;
+            let task = load_managed_task(ctx, asker, id, "resume").await?;
+            if !task.paused {
+                return Ok((false, format!("Routine #{id} is already active.")));
+            }
+            let owner = task.user_id;
+            let active = ctx
+                .db
+                .call(move |conn| Ok(store::count_active_for_user(conn, owner)?))
+                .await?;
+            if active >= cfg.max_active_per_user {
+                return Err(user_error(format!(
+                    "Cannot resume routine #{id}: active routine limit ({}) reached. Pause or cancel another routine first.",
+                    cfg.max_active_per_user
+                )));
+            }
+            let next = scheduler::next_run_on_resume(&task, Utc::now().timestamp());
+            let effective_next = next.unwrap_or(task.next_run_at);
+            ctx.db
+                .call(move |conn| Ok(store::resume(conn, id, next)?))
+                .await?;
+            Ok((
+                true,
+                format!(
+                    "Routine #{id} resumed. Next run: {} (<t:{effective_next}:f>).",
+                    local(effective_next, home)
+                ),
+            ))
+        }
         _ => Err(user_error(format!("routines has no tool named {name}"))),
     }
+}
+
+async fn load_managed_task(
+    ctx: &BotCtx,
+    asker: &Asker,
+    id: i64,
+    verb: &str,
+) -> Result<store::RoutineTask> {
+    let is_admin = ctx.is_admin(asker.user);
+    let task = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
+    let Some(task) = task else {
+        return Err(user_error(format!("There is no routine #{id}.")));
+    };
+    if task.guild_id != asker.guild.map(|g| g.get()) {
+        return Err(user_error(format!("There is no routine #{id}.")));
+    }
+    if !store::can_manage(&task, asker.user.get(), is_admin) {
+        return Err(user_error(format!(
+            "Only <@{}> or a bot admin can {verb} routine #{id}.",
+            task.user_id
+        )));
+    }
+    Ok(task)
 }
 
 /// Parses optional positive `max_runs`.
@@ -390,7 +467,13 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         assert_eq!(
             names,
-            ["schedule_routine", "list_routines", "cancel_routine"]
+            [
+                "schedule_routine",
+                "list_routines",
+                "cancel_routine",
+                "pause_routine",
+                "resume_routine",
+            ]
         );
         for tool in &tools {
             assert!(!tool.description.is_empty());
@@ -411,8 +494,10 @@ mod tests {
         }
         assert_eq!(sched.parameters["required"], json!(["when", "prompt"]));
 
-        // Check cancel_routine requires id.
+        // Check cancel/pause/resume require id.
         assert_eq!(tools[2].parameters["required"], json!(["id"]));
+        assert_eq!(tools[3].parameters["required"], json!(["id"]));
+        assert_eq!(tools[4].parameters["required"], json!(["id"]));
     }
 
     #[test]
