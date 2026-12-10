@@ -810,19 +810,24 @@ def run_pull(req: dict) -> dict:
     tug_lat_jerk = float(rng.uniform(-16.0, 16.0)) if is_tug else 0.0
 
     # Phase timing (snappy while keeping real physical extraction & wobble):
-    # - steady: 0.10s lead-in -> up to 1.60s smooth pull -> up to 1.35s settle (early-exits if calm)
-    # - tug:    0.08s lead-in -> up to 0.75s fast risky yank -> up to 1.25s settle (early-exits if calm)
+    # - steady: 0.10s lead-in -> up to 1.60s smooth pull -> 1.35s base settle (early-exits if calm,
+    #           or dynamically extends up to 4.50s if the tower is still leaning/tipping!)
+    # - tug:    0.08s lead-in -> up to 0.75s fast risky yank -> 1.25s base settle (same rules)
     lead_in_time = 0.08 if is_tug else 0.10
     max_pull_time = 0.75 if is_tug else 1.60
     settle_duration = 1.25 if is_tug else 1.35
+    max_settle_duration = 4.50
+    collapse_tail_duration = 1.10
     # Pull until trailing edge is 0.65 * BLOCK_L clear of the tower face (1.65 * BLOCK_L from start center)
     clear_distance = BLOCK_L * 1.65
 
     phase = "lead_in"  # "lead_in" -> "pull" -> "carry" (or "settle" if jammed)
     clear_time: float | None = None
+    collapse_seen_time: float | None = None
     pull_int = 0.0
     calm_elapsed = 0.0
-    total_sim_end = lead_in_time + max_pull_time + settle_duration
+    pan_duration = lead_in_time + max_pull_time + settle_duration
+    total_sim_end = pan_duration
 
     # Precompute block geom -> joint dof mapping for contact-driven wood clack & collapse audio
     block_geom_dof: dict[int, int] = {}
@@ -1073,8 +1078,8 @@ def run_pull(req: dict) -> dict:
                             kind = "wood_clack" if (d1 is not None and d2 is not None) else "table_thud"
                             audio_events.append((sim_t, kind, intensity, pan))
 
-                # Gentle cinematic camera pan (+14 deg over the move)
-                progress = min(1.0, target_time / max(0.5, total_sim_end))
+                # Gentle cinematic camera pan (+14 deg over the nominal move, then holds if settle extends)
+                progress = min(1.0, target_time / max(0.5, pan_duration))
                 cam.azimuth = angle_deg + 14.0 * progress
 
                 disp = target_body.xpos - start_pos
@@ -1084,21 +1089,49 @@ def run_pull(req: dict) -> dict:
                     _emit_jenga_frame(ready[0], ready[1])
                 frame_idx += 1
 
-                # Early-exit once the freed block has cleared and the standing tower is calm
-                if clear_time is not None and (float(data.time) - clear_time) >= 0.55:
+                # Post-clear stability check:
+                # 1) Early-exit once the tower is genuinely still (both linear & angular speeds low)
+                # 2) If the tower is still leaning/tipping near total_sim_end, dynamically extend
+                #    so a slow collapse finishes on THIS turn instead of carrying over to the next!
+                if clear_time is not None:
+                    sim_now = float(data.time)
+                    target_dof = int(model.joint(target_jnt_name).dofadr[0])
                     tower_calm = True
                     for gid_dof in block_geom_dof.values():
-                        if gid_dof == int(model.joint(target_jnt_name).dofadr[0]):
+                        if gid_dof == target_dof:
                             continue
-                        if float(np.linalg.norm(data.qvel[gid_dof : gid_dof + 3])) > 0.025:
+                        lin_spd = float(np.linalg.norm(data.qvel[gid_dof : gid_dof + 3]))
+                        ang_spd = float(np.linalg.norm(data.qvel[gid_dof + 3 : gid_dof + 6]))
+                        if lin_spd > 0.012 or ang_spd > 0.030:
                             tower_calm = False
                             break
+
                     if tower_calm:
-                        calm_elapsed += 1.0 / float(FPS)
-                        if calm_elapsed >= 0.25:
-                            break
+                        if (sim_now - clear_time) >= 0.55:
+                            calm_elapsed += 1.0 / float(FPS)
+                            if calm_elapsed >= 0.30:
+                                break
                     else:
                         calm_elapsed = 0.0
+                        if collapse_seen_time is None and frame_idx % 4 == 0:
+                            live_collapsed, _ = detect_collapse(
+                                extract_blocks(data, blocks, exclude_id=t_id)
+                            )
+                            if live_collapsed:
+                                collapse_seen_time = sim_now
+                                total_sim_end = min(
+                                    clear_time + max_settle_duration,
+                                    max(total_sim_end, collapse_seen_time + collapse_tail_duration),
+                                )
+                        if (
+                            collapse_seen_time is None
+                            and target_time + 0.15 >= total_sim_end
+                            and total_sim_end < clear_time + max_settle_duration
+                        ):
+                            total_sim_end = min(
+                                clear_time + max_settle_duration,
+                                total_sim_end + 0.50,
+                            )
 
             tail = renderer.flush()
             if tail is not None:
