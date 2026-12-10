@@ -6,11 +6,15 @@
 //! Python on the VPS.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use reqwest::Url;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -29,6 +33,11 @@ const MEDIA_SCRIPT: &str = "scripts/media_studio.py";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 90;
 /// Default maximum size of a single downloaded Discord attachment (25 MB).
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 25 * 1024 * 1024;
+/// Cumulative byte cap across all downloaded inputs in one `edit_media` call (32 MB,
+/// keeping base64 JSON safely under the remote worker's 48 MB body limit).
+pub const MAX_TOTAL_INPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Download timeout for Discord CDN attachments.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum input images allowed in a collage.
 const MAX_COLLAGE_INPUTS: usize = 6;
 /// How many recent messages in the same channel to scan when no explicit source is given.
@@ -135,6 +144,146 @@ pub fn validate_discord_cdn_url(raw_url: &str) -> std::result::Result<Url, Strin
     // Defense in depth: also run the shared public-address URL check.
     media::check_url(trimmed)?;
     Ok(parsed)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && ip.octets()[2] == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240)
+        }
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            let o = ip.octets();
+            let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            if s[..6] == [0; 6] && !(ip.is_unspecified() || ip.is_loopback()) {
+                return is_public_ip(IpAddr::V4(tail));
+            }
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public_ip(IpAddr::V4(tail));
+            }
+            if s[0] == 0x2002 {
+                return is_public_ip(IpAddr::V4(Ipv4Addr::new(o[2], o[3], o[4], o[5])));
+            }
+            let first = s[0];
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+struct PublicOnlyDns;
+
+impl Resolve for PublicOnlyDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|address| is_public_ip(address.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err(format!("{host} only leads to local or private addresses").into());
+            }
+            let addrs: Addrs = Box::new(found.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Redirect policy that re-validates every redirect hop against [`validate_discord_cdn_url`],
+/// preventing off-domain redirects or HTTPS-to-HTTP downgrades.
+fn cdn_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if let Err(err) = validate_discord_cdn_url(attempt.url().as_str()) {
+            attempt.error(format!("redirect blocked: {err}"))
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+static DISCORD_CDN_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::util::http::client_builder()
+        .dns_resolver(Arc::new(PublicOnlyDns))
+        .redirect(cdn_redirect_policy())
+        .no_proxy()
+        .build()
+        .expect("building Discord CDN download client")
+});
+
+async fn fetch_with_cap(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut response = client
+        .get(url)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?;
+    if let Some(length) = response.content_length()
+        && length > max_bytes as u64
+    {
+        bail!(
+            "the file is {:.1} MB, over the {:.1} MB remaining limit",
+            length as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        data.extend_from_slice(&chunk);
+        if data.len() > max_bytes {
+            bail!(
+                "the file exceeds the {:.1} MB remaining limit",
+                max_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
+    Ok(data)
+}
+
+/// Downloads a Discord CDN URL using the dedicated redirect-safe, `no_proxy()` client.
+async fn download_discord_cdn(url: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    validate_discord_cdn_url(url).map_err(anyhow::Error::msg)?;
+    fetch_with_cap(&DISCORD_CDN_CLIENT, url, max_bytes).await
+}
+
+/// Computes the per-file byte limit for the next input given the per-file max and cumulative total.
+fn next_input_byte_cap(
+    max_per_file: usize,
+    total_downloaded: usize,
+    total_cap: usize,
+) -> std::result::Result<usize, String> {
+    let remaining = total_cap.saturating_sub(total_downloaded);
+    if remaining == 0 {
+        return Err(format!(
+            "Total downloaded input size exceeds the {} MB cumulative limit.",
+            total_cap / (1024 * 1024)
+        ));
+    }
+    Ok(max_per_file.min(remaining))
 }
 
 /// Extracts a safe lowercase ASCII file extension from a filename or URL path, if present.
@@ -937,15 +1086,21 @@ async fn run_edit_media(
     let want_multiple = op == MediaOp::EditImage && payload_map.contains_key("layout");
 
     let sources = resolve_input_urls(ctx, asker, op, args, want_multiple).await?;
-    let max_input = settings.max_input_bytes.max(1024 * 1024);
+    let max_input = settings
+        .max_input_bytes
+        .clamp(1024 * 1024, MAX_TOTAL_INPUT_BYTES);
 
     let dir = tempfile::tempdir().context("creating temp dir for media_studio")?;
     let mut local_inputs = Vec::with_capacity(sources.len());
+    let mut total_downloaded: usize = 0;
     for (idx, (url, ext)) in sources.iter().enumerate() {
-        let bytes = media::download(url, max_input).await.map_err(|err| {
+        let cap = next_input_byte_cap(max_input, total_downloaded, MAX_TOTAL_INPUT_BYTES)
+            .map_err(user_error)?;
+        let bytes = download_discord_cdn(url, cap).await.map_err(|err| {
             warn!(channel = %asker.channel, url, "media_studio download failed: {err:#}");
             user_error(format!("Could not download attachment: {err:#}"))
         })?;
+        total_downloaded = total_downloaded.saturating_add(bytes.len());
         let dest = dir.path().join(format!("input_{idx}.{ext}"));
         tokio::fs::write(&dest, bytes)
             .await
@@ -1215,5 +1370,92 @@ mod tests {
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].name, "edit_media");
         assert_eq!(tools[1].name, "render_chart");
+    }
+
+    #[test]
+    fn cumulative_input_byte_cap_limits_total_downloads() {
+        let mb = 1024 * 1024;
+        // First file gets up to per-file cap (25 MB)
+        assert_eq!(
+            next_input_byte_cap(25 * mb, 0, MAX_TOTAL_INPUT_BYTES).unwrap(),
+            25 * mb
+        );
+        // After 20 MB downloaded, only 12 MB remain under 32 MB total cap
+        assert_eq!(
+            next_input_byte_cap(25 * mb, 20 * mb, MAX_TOTAL_INPUT_BYTES).unwrap(),
+            12 * mb
+        );
+        // Once 32 MB reached, additional downloads are rejected
+        assert!(next_input_byte_cap(25 * mb, 32 * mb, MAX_TOTAL_INPUT_BYTES).is_err());
+    }
+
+    #[tokio::test]
+    async fn cdn_redirect_policy_blocks_off_domain_and_http_downgrade() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+
+        for location in [
+            "https://example.com/evil.png",
+            "http://cdn.discordapp.com/attachments/1/2/downgrade.png",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let loc = location.to_string();
+            let server = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let client = reqwest::Client::builder()
+                .redirect(cdn_redirect_policy())
+                .no_proxy()
+                .build()
+                .unwrap();
+            let url = format!("http://{addr}/start");
+            let err = fetch_with_cap(&client, &url, 1024).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("redirect blocked"),
+                "expected redirect blocked for {location}, got: {msg}"
+            );
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_with_cap_enforces_byte_limit() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let payload = vec![b'x'; 2048];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/big");
+        let err = fetch_with_cap(&client, &url, 1024).await.unwrap_err();
+        assert!(
+            err.to_string().contains("limit"),
+            "expected limit error, got: {err:#}"
+        );
+        let _ = server.await;
     }
 }

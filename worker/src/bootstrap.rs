@@ -21,7 +21,7 @@ pub struct RuntimeEnv {
     pub python_exe: PathBuf,
     pub scripts_dir: PathBuf,
     /// Optional directory (e.g. `<data_dir>/tools`) prepended to `PATH` so
-    /// bundled `ffmpeg.exe` is found automatically by the Python scripts.
+    /// bundled `ffmpeg.exe` and `ffprobe.exe` are found automatically by the Python scripts.
     pub extra_path_dir: Option<PathBuf>,
     pub mujoco_version: String,
 }
@@ -153,6 +153,15 @@ fn ensure_uv(tools_dir: &Path, on_progress: &mut impl FnMut(&str)) -> Result<Pat
     Ok(local_uv)
 }
 
+fn has_cmd_on_path(cmd_name: &str) -> bool {
+    hidden_cmd(cmd_name)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn ensure_ffmpeg(
     tools_dir: &Path,
     cfg: &Config,
@@ -168,19 +177,29 @@ fn ensure_ffmpeg(
     } else {
         "ffmpeg"
     };
+    let ffprobe_name = if cfg!(target_os = "windows") {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
     let local_ffmpeg = tools_dir.join(ffmpeg_name);
+    let local_ffprobe = tools_dir.join(ffprobe_name);
+
     if local_ffmpeg.exists() {
-        log::info(&format!("Using bundled ffmpeg: {}", local_ffmpeg.display()));
+        if local_ffprobe.exists() || has_cmd_on_path(ffprobe_name) || !cfg!(target_os = "windows") {
+            log::info(&format!("Using bundled ffmpeg: {}", local_ffmpeg.display()));
+            return Ok(Some(tools_dir.to_path_buf()));
+        }
+        on_progress("Downloading FFprobe (one-time setup)…");
+        log::info(&format!(
+            "Bundled ffmpeg found without ffprobe; extracting ffprobe.exe from {FFMPEG_WIN_ZIP_URL}"
+        ));
+        download_and_extract_binaries(FFMPEG_WIN_ZIP_URL, &[("ffprobe.exe", &local_ffprobe)])?;
+        log::info(&format!("Installed ffprobe to {}", local_ffprobe.display()));
         return Ok(Some(tools_dir.to_path_buf()));
     }
 
-    if hidden_cmd(ffmpeg_name)
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
+    if has_cmd_on_path(ffmpeg_name) {
         log::info("Using system ffmpeg from PATH");
         return Ok(None);
     }
@@ -191,10 +210,21 @@ fn ensure_ffmpeg(
         );
     }
 
-    on_progress("Downloading FFmpeg (one-time setup)…");
-    log::info(&format!("Downloading FFmpeg from {FFMPEG_WIN_ZIP_URL}"));
-    download_and_extract_binary(FFMPEG_WIN_ZIP_URL, "ffmpeg.exe", &local_ffmpeg)?;
-    log::info(&format!("Installed ffmpeg to {}", local_ffmpeg.display()));
+    on_progress("Downloading FFmpeg & FFprobe (one-time setup)…");
+    log::info(&format!(
+        "Downloading FFmpeg & FFprobe from {FFMPEG_WIN_ZIP_URL}"
+    ));
+    download_and_extract_binaries(
+        FFMPEG_WIN_ZIP_URL,
+        &[
+            ("ffmpeg.exe", &local_ffmpeg),
+            ("ffprobe.exe", &local_ffprobe),
+        ],
+    )?;
+    log::info(&format!(
+        "Installed ffmpeg and ffprobe to {}",
+        tools_dir.display()
+    ));
     Ok(Some(tools_dir.to_path_buf()))
 }
 
@@ -203,6 +233,10 @@ fn download_and_extract_binary(
     wanted_filename: &str,
     dest: &Path,
 ) -> Result<(), String> {
+    download_and_extract_binaries(url, &[(wanted_filename, dest)])
+}
+
+fn download_and_extract_binaries(url: &str, targets: &[(&str, &Path)]) -> Result<(), String> {
     let response = ureq::get(url)
         .call()
         .map_err(|e| format!("download {url} failed: {e}"))?;
@@ -213,32 +247,61 @@ fn download_and_extract_binary(
     tmp.rewind()
         .map_err(|e| format!("rewind temp zip {url}: {e}"))?;
 
-    let mut archive = zip::ZipArchive::new(tmp).map_err(|e| format!("open zip from {url}: {e}"))?;
+    extract_binaries_from_zip(tmp, url, targets)
+}
+
+fn extract_binaries_from_zip<R: io::Read + Seek>(
+    reader: R,
+    source_label: &str,
+    targets: &[(&str, &Path)],
+) -> Result<(), String> {
+    let mut archive =
+        zip::ZipArchive::new(reader).map_err(|e| format!("open zip from {source_label}: {e}"))?;
+    let mut extracted = vec![false; targets.len()];
 
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("read zip entry: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
         let name = entry.name().replace('\\', "/");
-        let matches = name.eq_ignore_ascii_case(wanted_filename)
-            || name
-                .rsplit('/')
-                .next()
-                .is_some_and(|base| base.eq_ignore_ascii_case(wanted_filename));
-        if matches {
-            let tmp_dest = dest.with_extension("tmp");
-            let mut out =
-                File::create(&tmp_dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
-            io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("extract {wanted_filename}: {e}"))?;
-            drop(out);
-            fs::rename(&tmp_dest, dest)
-                .map_err(|e| format!("move {} into place: {e}", dest.display()))?;
+        let base = name.rsplit('/').next().unwrap_or(&name);
+
+        for (idx, (wanted_filename, dest)) in targets.iter().enumerate() {
+            if extracted[idx] {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(wanted_filename)
+                || base.eq_ignore_ascii_case(wanted_filename)
+            {
+                let tmp_dest = dest.with_extension("tmp");
+                let mut out = File::create(&tmp_dest)
+                    .map_err(|e| format!("create {}: {e}", dest.display()))?;
+                io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("extract {wanted_filename}: {e}"))?;
+                drop(out);
+                fs::rename(&tmp_dest, dest)
+                    .map_err(|e| format!("move {} into place: {e}", dest.display()))?;
+                extracted[idx] = true;
+                break;
+            }
+        }
+        if extracted.iter().all(|&done| done) {
             return Ok(());
         }
     }
 
-    Err(format!("{wanted_filename} not found inside {url}"))
+    let missing: Vec<&str> = targets
+        .iter()
+        .zip(extracted.iter())
+        .filter_map(|((wanted, _), &done)| (!done).then_some(*wanted))
+        .collect();
+    Err(format!(
+        "{} not found inside {source_label}",
+        missing.join(", ")
+    ))
 }
 
 fn probe_mujoco_version(python_exe: &Path) -> Result<String, String> {
