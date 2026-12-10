@@ -841,15 +841,19 @@ def run_pull(req: dict) -> dict:
     else:
         world_axis /= norm
 
-    # Use MuJoCo's actual camera position so the block always pulls toward the viewer
+    # Use MuJoCo's actual camera position so "pull" moves toward the viewer and "push"
+    # pushes out the opposite (far) side of the tower.
     cam = make_camera(angle_deg)
     cam_pos = np.array(mujoco.mjv_camera2GLCamera(model, data, cam).pos, dtype=np.float64)
     to_cam = cam_pos - target_body.xpos
     to_cam[2] = 0.0
     if float(np.dot(world_axis, to_cam)) < 0.0:
         world_axis = -world_axis
+    direction = str(req.get("direction", "pull")).strip().lower()
+    if direction == "push":
+        world_axis = -world_axis
 
-    # Lateral unit vector perpendicular to pull direction
+    # Lateral unit vector perpendicular to pull/push direction
     lat_axis = np.array([-world_axis[1], world_axis[0], 0.0], dtype=np.float64)
 
     target_body_id = int(model.body(t_id).id)
