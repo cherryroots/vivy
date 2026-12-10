@@ -24,7 +24,7 @@ Settings live under `[features.media_studio]` in `config.toml`:
 - `enabled`: turn the feature on or off (plus the standard `guilds`, `deny_guilds`, `channels`, `deny_channels` gates).
 - `python`: optional path to the Python binary. If omitted, uses `VIVY_MUJOCO_PYTHON` from the environment or `"python3"`.
 - `timeout_secs`: maximum wall-clock seconds a media job may run before being killed (default `90`).
-- `max_input_bytes`: maximum size in bytes per downloaded Discord attachment (default `26214400` / 25 MB).
+- `max_input_bytes`: maximum size in bytes per downloaded Discord attachment (default `209715200` / 200 MB, up to 500 MB cumulative).
 
 ## Security & safety caps
 

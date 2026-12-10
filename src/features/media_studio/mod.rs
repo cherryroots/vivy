@@ -31,13 +31,12 @@ const MEDIA_SCRIPT: &str = "scripts/media_studio.py";
 
 /// Default wall-clock timeout for media processing scripts.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 90;
-/// Default maximum size of a single downloaded Discord attachment (25 MB).
-pub const DEFAULT_MAX_INPUT_BYTES: usize = 25 * 1024 * 1024;
-/// Cumulative byte cap across all downloaded inputs in one `edit_media` call (32 MB,
-/// keeping base64 JSON safely under the remote worker's 48 MB body limit).
-pub const MAX_TOTAL_INPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Default maximum size of a single downloaded Discord attachment (200 MB).
+pub const DEFAULT_MAX_INPUT_BYTES: usize = 200 * 1024 * 1024;
+/// Cumulative byte cap across all downloaded inputs in one `edit_media` call (500 MB).
+pub const MAX_TOTAL_INPUT_BYTES: usize = 500 * 1024 * 1024;
 /// Download timeout for Discord CDN attachments.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum input images allowed in a collage.
 const MAX_COLLAGE_INPUTS: usize = 6;
 /// How many recent messages in the same channel to scan when no explicit source is given.
@@ -1364,7 +1363,7 @@ mod tests {
         let settings = Settings::default();
         assert!(settings.python.is_none());
         assert_eq!(settings.timeout_secs, 90);
-        assert_eq!(settings.max_input_bytes, 25 * 1024 * 1024);
+        assert_eq!(settings.max_input_bytes, 200 * 1024 * 1024);
 
         let tools = MediaStudio.tools();
         assert_eq!(tools.len(), 2);
@@ -1375,18 +1374,18 @@ mod tests {
     #[test]
     fn cumulative_input_byte_cap_limits_total_downloads() {
         let mb = 1024 * 1024;
-        // First file gets up to per-file cap (25 MB)
+        // First file gets up to per-file cap (200 MB)
         assert_eq!(
-            next_input_byte_cap(25 * mb, 0, MAX_TOTAL_INPUT_BYTES).unwrap(),
-            25 * mb
+            next_input_byte_cap(200 * mb, 0, MAX_TOTAL_INPUT_BYTES).unwrap(),
+            200 * mb
         );
-        // After 20 MB downloaded, only 12 MB remain under 32 MB total cap
+        // After 420 MB downloaded, only 80 MB remain under 500 MB total cap
         assert_eq!(
-            next_input_byte_cap(25 * mb, 20 * mb, MAX_TOTAL_INPUT_BYTES).unwrap(),
-            12 * mb
+            next_input_byte_cap(200 * mb, 420 * mb, MAX_TOTAL_INPUT_BYTES).unwrap(),
+            80 * mb
         );
-        // Once 32 MB reached, additional downloads are rejected
-        assert!(next_input_byte_cap(25 * mb, 32 * mb, MAX_TOTAL_INPUT_BYTES).is_err());
+        // Once 500 MB reached, additional downloads are rejected
+        assert!(next_input_byte_cap(200 * mb, 500 * mb, MAX_TOTAL_INPUT_BYTES).is_err());
     }
 
     #[tokio::test]

@@ -32,8 +32,8 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Maximum serialized HTTP JSON body sent to the remote GPU worker (safely under the worker's
-/// 48 MB `MAX_BODY_BYTES` limit). Larger jobs skip remote upload and run locally instead.
-const MAX_REMOTE_BODY_BYTES: usize = 46 * 1024 * 1024;
+/// 280 MB `MAX_BODY_BYTES` limit). Larger jobs skip remote upload and run locally instead.
+const MAX_REMOTE_BODY_BYTES: usize = 275 * 1024 * 1024;
 
 /// Top-level payload keys whose values are local output file paths to transfer back from a remote worker.
 const REMOTE_OUTPUT_KEYS: [&str; 8] = [

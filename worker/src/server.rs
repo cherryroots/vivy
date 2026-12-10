@@ -27,7 +27,7 @@ use crate::hot_pool::HotPool;
 use crate::log;
 use crate::scripts;
 
-const MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 280 * 1024 * 1024;
 
 /// Fixed allowlist of top-level payload keys that may hold worker output file paths.
 const ALLOWED_OUTPUT_KEYS: [&str; 8] = [

@@ -39,7 +39,7 @@ ALLOWED_OUTPUT_KEYS = frozenset({
     "final_keyframe_png",
 })
 
-MAX_BODY_BYTES = 48 * 1024 * 1024
+MAX_BODY_BYTES = 280 * 1024 * 1024
 MAX_CONCURRENT = 2
 SCRIPTS_DIR = Path(__file__).resolve().parent
 

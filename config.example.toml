@@ -324,7 +324,7 @@ enabled = true
 # Maximum seconds a media processing job may run before being killed.
 timeout_secs = 90
 # Maximum bytes allowed per downloaded Discord input attachment (default 25 MB).
-max_input_bytes = 26214400
+max_input_bytes = 209715200
 
 [features.tinyfish]
 # Web search with TinyFish: chat's `tinyfish_search` and `tinyfish_fetch` tools, with every
