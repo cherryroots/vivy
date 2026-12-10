@@ -190,6 +190,11 @@ chime_react_chance = 0.40
 [features.reminders]
 enabled = true
 
+[features.cards]
+# Interactive Discord Components V2 cards (polls, event RSVPs, and claimable checklists)
+# created through chat's `create_interactive_card` and `close_interactive_card` tools.
+enabled = true
+
 [features.wheel]
 # The movie wheel betting game. Admin actions use `admins` above.
 # guilds = [122962330165313536]
