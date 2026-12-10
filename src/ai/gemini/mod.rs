@@ -23,6 +23,7 @@
 //! streaming: <https://ai.google.dev/gemini-api/docs/streaming>,
 //! videos: <https://ai.google.dev/gemini-api/docs/video-understanding>
 
+pub mod embed;
 mod files;
 mod price;
 mod starter;

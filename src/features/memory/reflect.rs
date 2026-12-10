@@ -17,7 +17,7 @@ use tracing::{Instrument as _, error, info, info_span, warn};
 use super::check::{self, ReflectRunner};
 use super::folder::{self, Command};
 use super::retry::{RETRY_SECS, RetryLater};
-use super::{banner, diary, face, mood, store, sweep, tool};
+use super::{banner, diary, face, mood, recall, store, sweep, tool};
 use crate::ai::{ChatRequest, Input, Part, Role, Turn, complete};
 use crate::core::{BotCtx, Result};
 use crate::util::shorten;
@@ -85,6 +85,9 @@ async fn run(ctx: BotCtx) {
         }
         if let Err(err) = prune_changes(&ctx).await {
             error!("pruning old memory changes: {err:#}");
+        }
+        if let Err(err) = recall::backfill_upkeep(&ctx).await {
+            error!("backfilling memory embeddings: {err:#}");
         }
         timer.sleeping(CHECK);
         tokio::select! {

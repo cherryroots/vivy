@@ -226,6 +226,11 @@ face_center = 0.5
 # rereads, a different slice each day, so the whole folder gets looked over every week or
 # two. 0 turns it off.
 sweep_chars = 12000
+# Whether `recall_memory` combines Gemini semantic embeddings with SQLite FTS5 keyword search
+# (when `GEMINI_API_KEY` is in .env). False uses FTS5 keyword search only.
+semantic_recall = true
+# Gemini embedding model used for semantic memory recall.
+embed_model = "gemini-embedding-001"
 
 [features.voice]
 # Voice messages: Vivy can answer with a Discord voice message in her own voice, made with
