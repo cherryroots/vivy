@@ -71,11 +71,11 @@ IS_OSMESA = mujoco_gpu.IS_OSMESA
 FPS = mujoco_gpu.gpu_fps(24, 24)
 TIMESTEP = 0.0025  # 400 Hz physics (fast & rock-solid for 12-layer stacking)
 
-# Realistic per-block milling tolerances (±0.12 mm) & wood-grain friction variation
-# so some blocks in each row are naturally loose while load-bearing ones pinch
-# without creating seesaw rocking.
-_TOLERANCE_PATTERN_DH = (-0.00012, 0.0, 0.00012)
-_TOLERANCE_PATTERN_MU = (0.22, 0.27, 0.33)
+# Subtle per-block milling tolerances (±0.01 mm, within contact compliance so full rows
+# share weight naturally) & smooth varnished wood friction variation so blocks pull cleanly
+# out of full rows while weight shifts genuinely pinch load-bearing blocks as the tower thins.
+_TOLERANCE_PATTERN_DH = (-0.00001, 0.0, 0.00001)
+_TOLERANCE_PATTERN_MU = (0.14, 0.18, 0.22)
 
 
 def _block_tolerance(row: int, slot: int) -> tuple[float, float]:
@@ -391,7 +391,7 @@ def build_spec(
         size=[10.0, 10.0, 0.05],
         material="table_mat",
         condim=4,
-        friction=[0.55, 0.01, 0.001],
+        friction=[0.24, 0.006, 0.001],
     )
 
     # Wood block default class
@@ -400,7 +400,7 @@ def build_spec(
     wood_cls.geom.size = [BLOCK_L / 2.0, BLOCK_W / 2.0, BLOCK_H / 2.0]
     wood_cls.geom.density = BLOCK_DENSITY
     wood_cls.geom.condim = 4
-    wood_cls.geom.friction = [0.27, 0.005, 0.0005]
+    wood_cls.geom.friction = [0.22, 0.005, 0.0005]
     wood_cls.geom.solref = [0.010, 1.35]
     wood_cls.geom.solimp = [0.92, 0.98, 0.001, 0.5, 2.0]
 
@@ -814,7 +814,7 @@ def run_pull(req: dict) -> dict:
     #           or dynamically extends up to 4.50s if the tower is still leaning/tipping!)
     # - tug:    0.08s lead-in -> up to 0.75s fast risky yank -> 1.25s base settle (same rules)
     lead_in_time = 0.08 if is_tug else 0.10
-    max_pull_time = 0.75 if is_tug else 1.60
+    max_pull_time = 0.90 if is_tug else 2.00
     settle_duration = 1.25 if is_tug else 1.35
     max_settle_duration = 4.50
     collapse_tail_duration = 1.10
@@ -936,23 +936,23 @@ def run_pull(req: dict) -> dict:
 
                         # Smooth PI velocity-controlled pull force along the block's long axis.
                         # Real MuJoCo Coulomb friction scales with the live normal weight on the
-                        # block: "steady" uses a realistic finger-pull limit (~68 N) so loose
-                        # blocks glide out while pinched load-bearing blocks resist or drag the
-                        # upper tower; "tug" applies a fast ~165 N impulse to gamble on inertia.
+                        # block: "steady" uses enough force (~160 N) to slide even Row 1 blocks
+                        # all the way out cleanly while pinched load-bearing blocks drag/tip the
+                        # upper tower; "tug" applies a fast ~280 N impulse to gamble on inertia.
                         if is_tug:
                             ramp = min(1.0, pull_elapsed / 0.04)
-                            v_target = 1.35 * ramp
-                            f_cap = 165.0
+                            v_target = 1.40 * ramp
+                            f_cap = 280.0
                         else:
                             ramp = min(1.0, pull_elapsed / 0.18)
-                            v_target = 0.52 * ramp
-                            f_cap = 68.0
+                            v_target = 0.56 * ramp
+                            f_cap = 160.0
                         v_err = v_target - v_along
                         if v_err >= 0.0:
-                            pull_int = min(1.2, pull_int + v_err * TIMESTEP)
+                            pull_int = min(1.8, pull_int + v_err * TIMESTEP)
                         else:
                             pull_int = max(0.0, pull_int + 2.5 * v_err * TIMESTEP)
-                        f_pull = max(0.0, min(f_cap, 260.0 * v_err + 210.0 * pull_int))
+                        f_pull = max(0.0, min(f_cap, 340.0 * v_err + 280.0 * pull_int))
 
                         # Lateral finger guidance (tight for steady, looser + twitchy for tug)
                         if is_tug:
