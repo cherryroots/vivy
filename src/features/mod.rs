@@ -8,6 +8,7 @@ mod chat;
 mod control_panel;
 mod drawing;
 mod games;
+mod media_studio;
 mod memory;
 mod physics;
 mod reminders;
@@ -31,6 +32,7 @@ pub fn all() -> Vec<Arc<dyn Feature>> {
         Arc::new(voice::Voice::default()),
         Arc::new(drawing::Drawing::default()),
         Arc::new(physics::Physics),
+        Arc::new(media_studio::MediaStudio),
         Arc::new(games::Games),
         Arc::new(tinyfish::TinyFish),
         Arc::new(chat::Chat::default()),
@@ -50,6 +52,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
         "control_panel",
         "drawing",
         "games",
+        "media_studio",
         "memory",
         "physics",
         "reminders",
@@ -70,6 +73,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
     config.feature::<control_panel::Settings>("control_panel")?;
     config.feature::<drawing::Settings>("drawing")?;
     config.feature::<games::Settings>("games")?;
+    config.feature::<media_studio::Settings>("media_studio")?;
     memory::check_settings(config)?;
     config.feature::<physics::Settings>("physics")?;
     config.feature::<GateOnly>("reminders")?;

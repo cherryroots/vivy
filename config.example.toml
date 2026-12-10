@@ -297,6 +297,19 @@ timeout_secs = 60
 # Maximum simulation length Vivy can request, in seconds (capped at 10.0).
 max_duration_secs = 10.0
 
+[features.media_studio]
+# Media & File Transformation Studio: `edit_media` (video-to-GIF, video/audio/image edits,
+# 2–6 image collages) and `render_chart` (dark-Discord-themed bar/hbar/line/pie charts).
+# Needs Python with `pillow` plus `ffmpeg`/`ffprobe` on PATH; automatically offloads to the
+# optional Tailscale GPU worker (`h264_amf`) when configured.
+enabled = true
+# Path to the Python executable. Left out, uses `VIVY_MUJOCO_PYTHON` or `"python3"`.
+# python = "/path/to/venv/bin/python"
+# Maximum seconds a media processing job may run before being killed.
+timeout_secs = 90
+# Maximum bytes allowed per downloaded Discord input attachment (default 25 MB).
+max_input_bytes = 26214400
+
 [features.tinyfish]
 # Web search with TinyFish: chat's `tinyfish_search` and `tinyfish_fetch` tools, with every
 # provider, next to their own web tools. TinyFish reaches sites those often can't, like
