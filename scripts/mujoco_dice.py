@@ -1004,87 +1004,172 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
     out_path = Path(output_mp4)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    ffmpeg_cmd = [
-        "ffmpeg",
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{WIDTH}x{HEIGHT}",
-        "-r",
-        str(FPS),
-        "-i",
-        "-",
-        "-an",
-        *mujoco_gpu.ffmpeg_h264_args(crf=21),
-        str(out_path),
-    ]
+    # Precompute geom IDs for realistic contact-driven stereo audio
+    die_geom_sides: dict[int, int] = {}
+    die_geom_jnt: dict[int, int] = {}
+    for rec in die_records:
+        gname = f"{rec['body_name']}_geom"
+        try:
+            gid = int(model.geom(gname).id)
+            die_geom_sides[gid] = int(rec["sides"])
+            die_geom_jnt[gid] = int(model.joint(rec["joint_name"]).dofadr[0])
+        except KeyError:
+            pass
 
-    writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
+    audio_events: list[tuple[float, str, float, float]] = []
+    last_pair_sfx: dict[tuple[int, int], float] = {}
+    rendered_frames = 0
+    step_count = 0
 
-    frame_dt = 1.0 / FPS
-    next_frame_t = 0.0
-    settled_elapsed = 0.0
+    with tempfile.TemporaryDirectory(prefix="vivy-dice-av-") as av_tmp:
+        raw_video_mp4 = str(Path(av_tmp) / "raw_video.mp4")
+        audio_wav = str(Path(av_tmp) / "audio.wav")
 
-    try:
-        with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
-            while data.time < MAX_SIM_SECONDS:
-                if data.time >= next_frame_t - 1e-9:
-                    ready = renderer.submit_frame(data, camera="tray_cam")
-                    if ready is not None:
-                        writer.write(ready[0])
-                    next_frame_t += frame_dt
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{WIDTH}x{HEIGHT}",
+            "-r",
+            str(FPS),
+            "-i",
+            "-",
+            "-an",
+            *mujoco_gpu.ffmpeg_h264_args(crf=20),
+            raw_video_mp4,
+        ]
 
-                mujoco.mj_step(model, data)
+        writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
 
-                # Check if all dice are settled
-                all_calm = True
-                for rec in die_records:
-                    qvel = data.joint(rec["joint_name"]).qvel
-                    lin_speed = float(np.linalg.norm(qvel[:3]))
-                    ang_speed = float(np.linalg.norm(qvel[3:]))
-                    if lin_speed > SETTLE_LIN_VEL or ang_speed > SETTLE_ANG_VEL:
-                        all_calm = False
-                        break
+        frame_dt = 1.0 / FPS
+        next_frame_t = 0.0
+        settled_elapsed = 0.0
 
-                if all_calm:
-                    settled_elapsed += TIMESTEP
-                    if settled_elapsed >= SETTLE_DURATION:
-                        break
-                else:
-                    settled_elapsed = 0.0
+        try:
+            with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
+                while data.time < MAX_SIM_SECONDS:
+                    if data.time >= next_frame_t - 1e-9:
+                        ready = renderer.submit_frame(data, camera="tray_cam")
+                        if ready is not None:
+                            writer.write(ready[0])
+                            rendered_frames += 1
+                        next_frame_t += frame_dt
 
-            tail = renderer.flush()
-            if tail is not None:
-                writer.write(tail[0])
+                    mujoco.mj_step(model, data)
+                    step_count += 1
 
-            # Read final settled faces from physics state
-            rolls = [read_resting_face(data, rec) for rec in die_records]
+                    # Sample real contacts at 250 Hz for felt thuds, wood knocks & die clatter
+                    if step_count % 2 == 0 and data.ncon > 0:
+                        sim_t = float(data.time)
+                        for c_idx in range(data.ncon):
+                            con = data.contact[c_idx]
+                            g1 = int(con.geom1)
+                            g2 = int(con.geom2)
+                            s1 = die_geom_sides.get(g1)
+                            s2 = die_geom_sides.get(g2)
+                            if s1 is None and s2 is None:
+                                continue
+                            pair = (min(g1, g2), max(g1, g2))
+                            if sim_t - last_pair_sfx.get(pair, -1.0) < 0.045:
+                                continue
 
-            # Render final settled frame with crisp HUD pill bar and hold ~0.8s
-            final_rgb = renderer.render_frame(data, camera="tray_cam").copy()
-            hud_rgb = _overlay_settled_hud(final_rgb, rolls)
+                            # Estimate impact speed from die linear velocity
+                            v1 = (
+                                data.qvel[die_geom_jnt[g1] : die_geom_jnt[g1] + 3]
+                                if g1 in die_geom_jnt
+                                else np.zeros(3)
+                            )
+                            v2 = (
+                                data.qvel[die_geom_jnt[g2] : die_geom_jnt[g2] + 3]
+                                if g2 in die_geom_jnt
+                                else np.zeros(3)
+                            )
+                            rel_speed = float(np.linalg.norm(v1 - v2))
+                            if rel_speed < 0.14:
+                                continue
 
-            hold_frames = max(1, int(round(HOLD_SECONDS * FPS)))
-            hud_bytes = hud_rgb.tobytes()
-            for _ in range(hold_frames):
-                writer.write(hud_bytes)
+                            last_pair_sfx[pair] = sim_t
+                            pan = float(con.pos[0]) / max(TRAY_APOTHEM, 0.1)
+                            intensity = min(1.0, (rel_speed - 0.08) / 1.45)
 
-            if isinstance(keyframe_png, str) and keyframe_png:
-                kf_path = Path(keyframe_png)
-                kf_path.parent.mkdir(parents=True, exist_ok=True)
-                Image.fromarray(hud_rgb, mode="RGB").save(kf_path)
-    except BaseException:
-        writer.abort()
-        raise
+                            if s1 is not None and s2 is not None:
+                                kind = "coin_clink" if (s1 == 2 or s2 == 2) else "dice_clack"
+                            else:
+                                other_gid = g2 if s1 is not None else g1
+                                die_s = s1 if s1 is not None else s2
+                                other_name = (
+                                    mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, other_gid)
+                                    or ""
+                                )
+                                if die_s == 2 and rel_speed > 0.30:
+                                    kind = "coin_clink"
+                                elif "wall" in other_name or "rim" in other_name:
+                                    kind = "wood_rim"
+                                else:
+                                    kind = "felt_thud"
+                            audio_events.append((sim_t, kind, intensity, pan))
 
-    writer.close()
+                    # Check if all dice are settled
+                    all_calm = True
+                    for rec in die_records:
+                        qvel = data.joint(rec["joint_name"]).qvel
+                        lin_speed = float(np.linalg.norm(qvel[:3]))
+                        ang_speed = float(np.linalg.norm(qvel[3:]))
+                        if lin_speed > SETTLE_LIN_VEL or ang_speed > SETTLE_ANG_VEL:
+                            all_calm = False
+                            break
+
+                    if all_calm:
+                        settled_elapsed += TIMESTEP
+                        if settled_elapsed >= SETTLE_DURATION:
+                            break
+                    else:
+                        settled_elapsed = 0.0
+
+                tail = renderer.flush()
+                if tail is not None:
+                    writer.write(tail[0])
+                    rendered_frames += 1
+
+                # Read final settled faces from physics state
+                rolls = [read_resting_face(data, rec) for rec in die_records]
+
+                # Render final settled frame with crisp HUD pill bar and hold ~0.8s
+                final_rgb = renderer.render_frame(data, camera="tray_cam").copy()
+                hud_rgb = _overlay_settled_hud(final_rgb, rolls)
+
+                hold_frames = max(1, int(round(HOLD_SECONDS * FPS)))
+                hud_bytes = hud_rgb.tobytes()
+                for _ in range(hold_frames):
+                    writer.write(hud_bytes)
+                    rendered_frames += 1
+
+                if isinstance(keyframe_png, str) and keyframe_png:
+                    kf_path = Path(keyframe_png)
+                    kf_path.parent.mkdir(parents=True, exist_ok=True)
+                    Image.fromarray(hud_rgb, mode="RGB").save(kf_path)
+        except BaseException:
+            writer.abort()
+            raise
+
+        writer.close()
+
+        duration_s = rendered_frames / float(FPS)
+        mujoco_gpu.synthesize_contact_wav(
+            audio_events,
+            duration_s,
+            audio_wav,
+            seed=int(rng.integers(1, 1_000_000)),
+        )
+        mujoco_gpu.mux_wav_into_mp4(raw_video_mp4, audio_wav, str(out_path))
 
     return {
         "ok": True,

@@ -25,6 +25,7 @@ import queue
 import subprocess
 import sys
 import threading
+import wave
 from typing import Any, Callable
 
 if sys.platform.startswith("linux") and "MUJOCO_GL" not in os.environ:
@@ -656,3 +657,178 @@ class SceneRenderer:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+
+def synthesize_contact_wav(
+    events: list[tuple[float, str, float, float]],
+    duration_s: float,
+    wav_path: str,
+    *,
+    seed: int = 42,
+    sample_rate: int = 44100,
+) -> None:
+    """Synthesize physics contact events into a 44.1 kHz 16-bit stereo WAV file.
+
+    Each event is `(time_s, kind, intensity_0_to_1, pan_neg1_to_pos1)`.
+    Supported kinds:
+      - Dice: `felt_thud`, `wood_rim`, `dice_clack`, `coin_clink`
+      - Jenga: `wood_slide`, `wood_clack`, `table_thud`, `tug_whoosh`
+    """
+    n_samples = max(sample_rate // 2, int(round((duration_s + 0.25) * sample_rate)))
+    left = np.zeros(n_samples, dtype=np.float32)
+    right = np.zeros(n_samples, dtype=np.float32)
+    rng = np.random.default_rng(seed)
+
+    for ev_t, kind, intensity, pan in events:
+        start = int(ev_t * sample_rate)
+        if start < 0 or start >= n_samples:
+            continue
+        amp = float(np.clip(intensity, 0.05, 1.0))
+        pan_c = float(np.clip(pan, -0.85, 0.85))
+        gain_l = amp * float(np.sqrt(0.5 * (1.0 - pan_c)))
+        gain_r = amp * float(np.sqrt(0.5 * (1.0 + pan_c)))
+
+        if kind == "felt_thud":
+            dur = 0.045
+            n = int(dur * sample_rate)
+            t = np.arange(n, dtype=np.float32) / sample_rate
+            f0 = float(rng.uniform(135.0, 195.0))
+            env = np.exp(-t * 85.0)
+            noise = rng.normal(0.0, 0.25, n).astype(np.float32)
+            # Soft 1-pole low-pass on noise for felt warmth
+            noise = np.convolve(noise, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="same")
+            sig = (0.75 * np.sin(2.0 * np.pi * f0 * t) + noise) * env * 0.55
+        elif kind == "wood_rim":
+            dur = 0.055
+            n = int(dur * sample_rate)
+            t = np.arange(n, dtype=np.float32) / sample_rate
+            f1 = float(rng.uniform(480.0, 620.0))
+            f2 = f1 * float(rng.uniform(2.1, 2.4))
+            env = np.exp(-t * 70.0)
+            click = rng.normal(0.0, 0.35, n).astype(np.float32) * np.exp(-t * 280.0)
+            sig = (
+                0.65 * np.sin(2.0 * np.pi * f1 * t)
+                + 0.35 * np.sin(2.0 * np.pi * f2 * t)
+                + click
+            ) * env * 0.62
+        elif kind == "dice_clack":
+            dur = 0.030
+            n = int(dur * sample_rate)
+            t = np.arange(n, dtype=np.float32) / sample_rate
+            f1 = float(rng.uniform(1750.0, 2550.0))
+            f2 = f1 * float(rng.uniform(1.8, 2.25))
+            env = np.exp(-t * 145.0)
+            click = rng.normal(0.0, 0.4, n).astype(np.float32) * np.exp(-t * 420.0)
+            sig = (
+                0.55 * np.sin(2.0 * np.pi * f1 * t)
+                + 0.30 * np.sin(2.0 * np.pi * f2 * t)
+                + click
+            ) * env * 0.58
+        elif kind == "coin_clink":
+            dur = 0.22
+            n = int(dur * sample_rate)
+            t = np.arange(n, dtype=np.float32) / sample_rate
+            f1 = float(rng.uniform(3300.0, 3850.0))
+            f2 = f1 * 1.54
+            f3 = f1 * 2.31
+            sig = (
+                0.55 * np.sin(2.0 * np.pi * f1 * t) * np.exp(-t * 16.0)
+                + 0.30 * np.sin(2.0 * np.pi * f2 * t) * np.exp(-t * 24.0)
+                + 0.18 * np.sin(2.0 * np.pi * f3 * t) * np.exp(-t * 36.0)
+            ) * 0.50
+        elif kind == "wood_slide":
+            dur = 0.065
+            n = int(dur * sample_rate)
+            t = np.arange(n, dtype=np.float32) / sample_rate
+            env = np.sin(np.pi * t / dur) ** 1.5
+            raw = rng.normal(0.0, 1.0, n).astype(np.float32)
+            # Warm wooden scrape band (~700-1100 Hz)
+            carrier = np.sin(2.0 * np.pi * float(rng.uniform(720.0, 1080.0)) * t)
+            smooth = np.convolve(raw, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same")
+            sig = (0.45 * smooth * carrier + 0.25 * smooth) * env * 0.22
+        elif kind == "wood_clack":
+            dur = 0.050
+            n = int(dur * sample_rate)
+            t = np.arange(n, dtype=np.float32) / sample_rate
+            f1 = float(rng.uniform(720.0, 960.0))
+            f2 = f1 * float(rng.uniform(2.05, 2.35))
+            f3 = f1 * 3.45
+            env = np.exp(-t * 82.0)
+            click = rng.normal(0.0, 0.35, n).astype(np.float32) * np.exp(-t * 320.0)
+            sig = (
+                0.55 * np.sin(2.0 * np.pi * f1 * t)
+                + 0.30 * np.sin(2.0 * np.pi * f2 * t)
+                + 0.15 * np.sin(2.0 * np.pi * f3 * t) * np.exp(-t * 140.0)
+                + click
+            ) * env * 0.62
+        elif kind == "table_thud":
+            dur = 0.075
+            n = int(dur * sample_rate)
+            t = np.arange(n, dtype=np.float32) / sample_rate
+            f1 = float(rng.uniform(210.0, 290.0))
+            f2 = f1 * 2.6
+            env = np.exp(-t * 52.0)
+            click = rng.normal(0.0, 0.3, n).astype(np.float32) * np.exp(-t * 240.0)
+            sig = (
+                0.70 * np.sin(2.0 * np.pi * f1 * t)
+                + 0.30 * np.sin(2.0 * np.pi * f2 * t) * np.exp(-t * 90.0)
+                + click
+            ) * env * 0.68
+        elif kind == "tug_whoosh":
+            dur = 0.090
+            n = int(dur * sample_rate)
+            t = np.arange(n, dtype=np.float32) / sample_rate
+            env = np.sin(np.pi * t / dur) * np.exp(-t * 14.0)
+            raw = rng.normal(0.0, 1.0, n).astype(np.float32)
+            sweep = np.sin(2.0 * np.pi * (420.0 + 900.0 * (t / dur)) * t)
+            sig = (0.35 * raw * sweep + 0.30 * sweep) * env * 0.35
+        else:
+            continue
+
+        end = min(n_samples, start + len(sig))
+        seg = sig[: end - start]
+        left[start:end] += seg * gain_l
+        right[start:end] += seg * gain_r
+
+    # Soft tanh limiter so dense clatters/collapses never clip harshly
+    left = np.tanh(left * 1.15) * 0.88
+    right = np.tanh(right * 1.15) * 0.88
+
+    stereo = np.empty(n_samples * 2, dtype=np.int16)
+    stereo[0::2] = np.clip(left * 32767.0, -32768, 32767).astype(np.int16)
+    stereo[1::2] = np.clip(right * 32767.0, -32768, 32767).astype(np.int16)
+
+    with wave.open(wav_path, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(stereo.tobytes())
+
+
+def mux_wav_into_mp4(raw_video_mp4: str, wav_path: str, output_mp4: str) -> None:
+    """Losslessly copy H.264 video stream and mux 44.1 kHz stereo AAC audio."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        raw_video_mp4,
+        "-i",
+        wav_path,
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        "-shortest",
+        output_mp4,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg audio mux failed (exit {res.returncode}): {err}")

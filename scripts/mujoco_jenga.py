@@ -32,8 +32,10 @@ Writes a single JSON object to stdout:
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 # Configure headless OpenGL on Linux BEFORE importing mujoco.
 # On macOS, leave MUJOCO_GL unset so the native CGL backend is used.
@@ -781,6 +783,27 @@ def run_pull(req: dict) -> dict:
     pull_int = 0.0
     total_sim_end = lead_in_time + max_pull_time + settle_duration
 
+    # Precompute block geom -> joint dof mapping for contact-driven wood clack & collapse audio
+    block_geom_dof: dict[int, int] = {}
+    for b in blocks:
+        bid = b["id"]
+        try:
+            gid = int(model.geom(f"{bid}_geom").id)
+            dof = int(model.joint(f"{bid}_jnt").dofadr[0])
+            block_geom_dof[gid] = dof
+        except KeyError:
+            pass
+
+    audio_events: list[tuple[float, str, float, float]] = []
+    last_pair_sfx: dict[tuple[int, int], float] = {}
+    last_slide_t = -1.0
+    tug_whoosh_emitted = False
+    step_count = 0
+
+    av_tmp = tempfile.mkdtemp(prefix="vivy-jenga-av-")
+    raw_video_mp4 = str(Path(av_tmp) / "raw_video.mp4")
+    audio_wav = str(Path(av_tmp) / "audio.wav")
+
     ffmpeg_cmd = [
         "ffmpeg",
         "-y",
@@ -797,8 +820,9 @@ def run_pull(req: dict) -> dict:
         str(FPS),
         "-i",
         "-",
-        *mujoco_gpu.ffmpeg_h264_args(crf=21),
-        output_mp4,
+        "-an",
+        *mujoco_gpu.ffmpeg_h264_args(crf=20),
+        raw_video_mp4,
     ]
 
     writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
@@ -967,6 +991,45 @@ def run_pull(req: dict) -> dict:
                         data.xfrc_applied[target_body_id, 3:6] = np.clip(torque_world, -2.5, 2.5)
 
                     mujoco.mj_step2(model, data)
+                    step_count += 1
+
+                    # Contact-driven stereo wood audio (sliding friction + block clacks + collapse cascade)
+                    if phase == "pull":
+                        if is_tug and not tug_whoosh_emitted:
+                            tug_whoosh_emitted = True
+                            audio_events.append((float(data.time), "tug_whoosh", 0.75, 0.0))
+                        jnt_v = data.joint(target_jnt_name).qvel[:3]
+                        slide_spd = float(np.linalg.norm(jnt_v))
+                        sim_t = float(data.time)
+                        if slide_spd > 0.08 and sim_t - last_slide_t >= 0.055:
+                            last_slide_t = sim_t
+                            audio_events.append(
+                                (sim_t, "wood_slide", min(0.85, slide_spd * 0.9), 0.0)
+                            )
+
+                    if step_count % 2 == 0 and data.ncon > 0:
+                        sim_t = float(data.time)
+                        for c_idx in range(data.ncon):
+                            con = data.contact[c_idx]
+                            g1 = int(con.geom1)
+                            g2 = int(con.geom2)
+                            d1 = block_geom_dof.get(g1)
+                            d2 = block_geom_dof.get(g2)
+                            if d1 is None and d2 is None:
+                                continue
+                            pair = (min(g1, g2), max(g1, g2))
+                            if sim_t - last_pair_sfx.get(pair, -1.0) < 0.055:
+                                continue
+                            v1 = data.qvel[d1 : d1 + 3] if d1 is not None else np.zeros(3)
+                            v2 = data.qvel[d2 : d2 + 3] if d2 is not None else np.zeros(3)
+                            rel_spd = float(np.linalg.norm(v1 - v2))
+                            if rel_spd < 0.22:
+                                continue
+                            last_pair_sfx[pair] = sim_t
+                            pan = float(np.dot(con.pos, lat_axis)) / 0.45
+                            intensity = min(1.0, (rel_spd - 0.14) / 1.4)
+                            kind = "wood_clack" if (d1 is not None and d2 is not None) else "table_thud"
+                            audio_events.append((sim_t, kind, intensity, pan))
 
                 # Gentle cinematic camera pan (+14 deg over the move)
                 progress = min(1.0, target_time / max(0.5, total_sim_end))
@@ -992,9 +1055,21 @@ def run_pull(req: dict) -> dict:
 
     except BaseException:
         writer.abort()
+        shutil.rmtree(av_tmp, ignore_errors=True)
         raise
 
-    writer.close()
+    try:
+        writer.close()
+        duration_s = frame_idx / float(FPS)
+        mujoco_gpu.synthesize_contact_wav(
+            audio_events,
+            duration_s,
+            audio_wav,
+            seed=int(rng.integers(1, 1_000_000)),
+        )
+        mujoco_gpu.mux_wav_into_mp4(raw_video_mp4, audio_wav, output_mp4)
+    finally:
+        shutil.rmtree(av_tmp, ignore_errors=True)
 
     # Extract final state of remaining blocks and detect collapse
     blocks_after = extract_blocks(data, blocks, exclude_id=t_id)
