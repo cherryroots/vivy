@@ -408,3 +408,7 @@ timeout_secs = 60
 # Channel with the status message the bot keeps up to date. The bot must be a member of it.
 # status_channel = 123456789012345678
 status_interval_seconds = 60
+
+[features.help]
+# /help: interactive command category browser.
+enabled = true

@@ -27,6 +27,8 @@ What Vivy does today, where each feature lives in the code, what happened to eac
 | [features/who-said-it.md](features/who-said-it.md) | Who said it?: the game, where quotes come from, why it isn't an Activity |
 | [features/hunger-games.md](features/hunger-games.md) | The Hunger Games: the Reaping, rounds Vivy writes, the rules that check them |
 | [features/jenga.md](features/jenga.md) | Jenga: 3D MuJoCo persistent wooden tower with Components V2 row/slot controls |
+| [features/connect4.md](features/connect4.md) | Connect 4: 7×6 Components V2 board game against Vivy's alpha-beta AI or 1v1 PvP, plus stats and leaderboard |
+| [features/help.md](features/help.md) | Help: interactive `/help` Components V2 category browser and command directory |
 | [features/physics.md](features/physics.md) | Physics: headless MuJoCo `simulate_physics` tool and 3D Physics Dice Tray (`/roll`, `roll_physics_dice`) |
 
 ## Features
@@ -47,7 +49,8 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 | Snails | `snails/` | Quietly notes every link and picture, so reposts can be found and counted | "Check Snail" (right-click a message → Apps), `/snails top`, `/snails reset`, `/snails backfill` |
 | Control panel | `control_panel/` | A status picture kept up to date in a channel | Watching the channel |
 | TinyFish | `tinyfish/` | Vivy searches the web and reads pages (Reddit too) with TinyFish, with any chat provider | The `tinyfish_search` and `tinyfish_fetch` chat tools |
-| Games | `games/` | `/games` and its games: who said it?, Hunger Games, and Jenga | `/games whosaidit`, `/games hungergames`, `/games jenga`, `/games leaderboard` |
+| Games | `games/` | `/games` and its games: who said it?, Hunger Games, Jenga, and Connect 4 | `/games whosaidit`, `/games hungergames`, `/games jenga`, `/games connect4`, `/games leaderboard`, `/games resetleaderboard` |
+| Help | `help/` | Interactive Components V2 category browser listing every enabled command, subcommand, and chat tool | `/help` and its category select menu |
 | Physics | `physics/` | Headless MuJoCo physics simulations (`simulate_physics`) and 3D Physics Dice Tray (`/roll`, `roll_physics_dice`) | `/roll`, `simulate_physics` and `roll_physics_dice` chat tools |
 
 Not features, but parts of the core everyone uses: the **log channel** (`src/core/logging.rs`), the **AI providers** (`src/ai/`), and the **shared helpers** (`src/util/`).
@@ -91,7 +94,7 @@ One SQLite file. Each feature owns its tables and migrations; the names start wi
 | drawing | `drawings` |
 | snails | `snail_messages`, `snail_links`, `snail_pictures`, `snail_crawl`, `snail_backfills`, `snail_caught`, `snail_failures`, `snail_dropped`, `snail_link_cleanup` |
 | control_panel | `control_panel_state`, `control_panel_samples` |
-| games | `games_hunger_games`, `games_hunger_tributes`, `games_hunger_kills` |
+| games | `games_hunger_games`, `games_hunger_tributes`, `games_hunger_kills`, `games_connect4_matches`, `games_jenga_matches` |
 
 ## Decisions
 
@@ -329,6 +332,7 @@ The port went in stages, one pull request each, all merged into `main`.
 | #203 | | MuJoCo Physics Suite: shared headless MuJoCo runner (`src/util/mujoco.rs`, `scripts/mujoco_render.py` with `MUJOCO_GL=osmesa` on Linux, MJCF XML safety validation, concurrency/timeout/step caps); `physics/` feature with `simulate_physics` chat tool, `/roll` slash command and `roll_physics_dice` chat tool (`scripts/mujoco_dice.py` 3D wooden felt dice tray with d2–d20 meshes and quaternion resting-face readout); and `/games sumo` 3D Ragdoll Sumo arena (`src/features/games/sumo/`, `scripts/mujoco_sumo.py` with Discord avatar textures, sweeper bar & boulder hazards, instant 1v1 duels or 2–8 player lobbies). |
 | | | MuJoCo Arcade (Components V2): add Discord Components V2 helpers (`Draft::v2`, `v2_container`, `v2_text`, `v2_media`, `v2_separator`) in `src/util/discord.rs`, plus two interactive 3D MuJoCo games under `/games`: `/games pachinko` (tall Japanese pachinko parlor board with dense brass nail pegs, cascading chrome balls, contact-driven synthesized arcade audio, spinning pinwheels, and `0x`–`10x JACKPOT` pockets) and `/games jenga` (persistent 12-layer wooden tower with row select menu, L/C/R full-extraction pulls, rotate view, and survival/collapse MP4s). |
 | | | Fundamental upgrades (`routines`, `cards`, `media_studio`, hybrid `memory` recall): add proactive scheduled agent tasks (`routines/`, `routines_tasks`, `routines_runs`, `/routines`, `schedule_routine`/`list_routines`/`cancel_routine`, read-only `ALLOWED_TOOLS` allowlist, `NO_NOTIFY` quiet watchers, atomic daily budget reservation, per-task in-flight lock, auto-pause after 5 failures, shared `util/schedule.rs`); add live SQLite-backed Discord Components V2 interactive cards (`cards/`, `cards_cards`, `cards_responses`, `create_interactive_card`/`close_interactive_card` for polls, capacity-capped RSVPs, claimable checklists, live counters, spoiler/paged reveal cards, and team lobbies, with strict 3,900-char V2 budget and guild/channel/message scoping); add `media_studio/` (`edit_media` and `render_chart` tools backed by `scripts/media_studio.py` with local + Tailscale GPU worker offload); and add hybrid FTS5 + Gemini semantic memory recall (`memory/recall.rs`, `ai/gemini/embed.rs`, `recall_memory`, migration 6 `memory_fts` + `memory_embeddings`, RRF fusion, per-scope indexing lock, and stale-write race guards). |
+| | | Connect 4, multi-game leaderboards, and `/help`: add `/games connect4` (`games/connect4/`, 7×6 Components V2 board with 2× retina SVG→PNG rendering, 1v1 PvP, in-process Rust alpha-beta AI, and `games_connect4_matches` migration 5); add Jenga stats (`games_jenga_matches` migration 6); add a `game` selection option (`Hunger Games` / `Connect 4` / `Jenga`) to `/games leaderboard` and `/games resetleaderboard`; and add `/help` (`help/`, interactive Components V2 category menu dynamically listing enabled commands, subcommands, App commands, and chat tools). |
 
 ## Not built yet
 

@@ -134,6 +134,7 @@ pub struct GameState {
     pub turn_index: usize,
     pub turn_number: u32,
     pub pulls_completed: u32,
+    pub pulls_by_player: [u32; 2],
     pub selected_row: u8,
     pub angle_index: usize,
     pub pull_style: PullStyle,
@@ -155,6 +156,7 @@ impl GameState {
             turn_index: 0,
             turn_number: 1,
             pulls_completed: 0,
+            pulls_by_player: [0, 0],
             selected_row: 5,
             angle_index: 0,
             pull_style: PullStyle::Steady,
@@ -303,6 +305,11 @@ impl GameState {
             };
         } else {
             self.pulls_completed += 1;
+            if let Some(pos) = self.players.iter().position(|&id| id == actor)
+                && pos < self.pulls_by_player.len()
+            {
+                self.pulls_by_player[pos] += 1;
+            }
             self.turn_number += 1;
             self.turn_index = (self.turn_index + 1) % self.players.len();
             self.ensure_selected_row_has_blocks();
