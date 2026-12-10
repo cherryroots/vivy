@@ -360,11 +360,6 @@ victor_picture_quality = "high"
 # Its model and effort come from [ai.<provider>.jobs.hunger_games].
 provider = "openai"
 
-[features.games.pachinko]
-# /games pachinko: 3D MuJoCo Japanese pachinko board with Components V2 controls.
-# python = "/path/to/venv/bin/python"
-timeout_secs = 60
-
 [features.games.jenga]
 # /games jenga: 3D MuJoCo persistent wooden Jenga tower with Components V2 controls.
 # python = "/path/to/venv/bin/python"

@@ -41,7 +41,6 @@ import mujoco_gpu  # noqa: E402
 SCRIPT_MODULES: dict[str, str] = {
     "mujoco_render.py": "mujoco_render",
     "mujoco_dice.py": "mujoco_dice",
-    "mujoco_pachinko.py": "mujoco_pachinko",
     "mujoco_jenga.py": "mujoco_jenga",
 }
 
@@ -56,7 +55,7 @@ def main() -> int:
     renderer = mujoco_gpu.renderer_backend_name()
     encoder = mujoco_gpu.detect_h264_encoder()
 
-    # Pre-import all 5 render script modules so first render is instant.
+    # Pre-import all render script modules so first render is instant.
     loaded: dict[str, Any] = {}
     for script_name, mod_name in SCRIPT_MODULES.items():
         loaded[script_name] = importlib.import_module(mod_name)
