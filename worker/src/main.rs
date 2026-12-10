@@ -102,7 +102,7 @@ fn main() {
                                 Ok(()) => std::process::exit(0),
                                 Err(e) => {
                                     log::warn(&format!("Auto-update failed: {e}"));
-                                    upd_state.set(updater::UpdateStatus::Failed(e));
+                                    upd_state.set(updater::UpdateStatus::Failed);
                                 }
                             }
                         }

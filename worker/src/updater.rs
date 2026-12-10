@@ -49,7 +49,7 @@ pub enum UpdateStatus {
     UpToDate,
     Available(ReleaseManifest),
     Installing(String),
-    Failed(String),
+    Failed,
 }
 
 pub struct UpdateState {

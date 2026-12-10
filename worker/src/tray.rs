@@ -130,7 +130,7 @@ pub fn run_tray(
                                 Ok(()) => std::process::exit(0),
                                 Err(e) => {
                                     log::warn(&format!("Manual update failed: {e}"));
-                                    up.set(UpdateStatus::Failed(e));
+                                    up.set(UpdateStatus::Failed);
                                 }
                             }
                         });
@@ -149,7 +149,7 @@ pub fn run_tray(
                             }
                             Err(e) => {
                                 log::warn(&format!("Update check failed: {e}"));
-                                up.set(UpdateStatus::Failed(e));
+                                up.set(UpdateStatus::Failed);
                             }
                         });
                     }
@@ -182,7 +182,7 @@ pub fn run_tray(
             ),
             UpdateStatus::Available(m) => format!("Install update ({})", m.short_sha),
             UpdateStatus::Installing(sha) => format!("Installing update ({sha})…"),
-            UpdateStatus::Failed(_) => "Update check failed — Retry".into(),
+            UpdateStatus::Failed => "Update check failed — Retry".into(),
         };
         if update_text != last_update_text {
             update_item.set_text(&update_text);
