@@ -14,6 +14,7 @@ mod scheduler;
 mod store;
 mod tools;
 mod ui;
+mod watch;
 
 use std::sync::{Arc, OnceLock};
 
@@ -114,6 +115,8 @@ impl Feature for Routines {
         match tool {
             "schedule_routine" => Some("🗓️ Scheduling a routine…"),
             "cancel_routine" => Some("🗓️ Cancelling a routine…"),
+            "pause_routine" => Some("⏸️ Pausing a routine…"),
+            "resume_routine" => Some("▶️ Resuming a routine…"),
             _ => Some("🗓️ Checking routines…"),
         }
     }
@@ -263,6 +266,9 @@ impl Routines {
             Ok(RunOutcome::Notified) => format!("⚡ Ran routine #{id} and posted to the channel."),
             Ok(RunOutcome::Silent) => {
                 format!("🤫 Ran routine #{id} — nothing new to report (`NO_NOTIFY`).")
+            }
+            Ok(RunOutcome::Unchanged) => {
+                format!("🔍 Checked watch URL for routine #{id} — nothing changed ($0 AI cost).")
             }
             Ok(RunOutcome::BudgetExceeded) => {
                 format!("⚠️ Routine #{id} skipped: daily run budget reached for this scope.")

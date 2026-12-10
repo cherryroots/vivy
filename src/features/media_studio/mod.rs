@@ -5,6 +5,8 @@
 //! offload to the optional Tailscale GPU worker (`h264_amf`) and fall back seamlessly to local
 //! Python on the VPS.
 
+mod apps;
+
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -20,8 +22,10 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
-use crate::core::{Asker, BotCtx, Feature, Result, user_error};
-use crate::util::discord::{Message, MessageId, Page, get_message, get_messages};
+use crate::core::{
+    Asker, BotCtx, Command, ComponentInteraction, Feature, ModalInteraction, Result, user_error,
+};
+use crate::util::discord::{ChannelId, Message, MessageId, Page, get_message, get_messages};
 use crate::util::media::{self, ModelImage};
 use crate::util::mujoco::{self, MAX_VIDEO_BYTES, Runner};
 
@@ -875,6 +879,28 @@ impl Feature for MediaStudio {
         "media_studio"
     }
 
+    fn commands(&self) -> Vec<Command> {
+        vec![apps::media_studio_app()]
+    }
+
+    async fn on_component(
+        &self,
+        ctx: &BotCtx,
+        interaction: &ComponentInteraction,
+        action: &str,
+    ) -> Result<()> {
+        apps::on_component(ctx, interaction, action).await
+    }
+
+    async fn on_modal(
+        &self,
+        ctx: &BotCtx,
+        interaction: &ModalInteraction,
+        action: &str,
+    ) -> Result<()> {
+        apps::on_modal(ctx, interaction, action).await
+    }
+
     fn tools(&self) -> Vec<ToolDef> {
         vec![
             ToolDef {
@@ -1064,27 +1090,27 @@ async fn run_render_chart(runner: &Runner, asker: &Asker, args: &Value) -> Resul
     })
 }
 
-async fn run_edit_media(
-    ctx: &BotCtx,
+/// Processed media output returned by [`execute_edit_media_for_sources`].
+struct ProcessedMedia {
+    pub out_name: String,
+    pub data: Vec<u8>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub preview_png: Option<Vec<u8>>,
+}
+
+/// Downloads validated Discord CDN `sources`, invokes `scripts/media_studio.py`, and returns
+/// the validated output bytes and optional preview PNG. Shared by the `edit_media` chat tool
+/// and right-click `Apps → Media Studio` quick actions.
+async fn execute_edit_media_for_sources(
     settings: &Settings,
     runner: &Runner,
-    asker: &Asker,
-    args: &Value,
-) -> Result<ToolReply> {
-    let op_str = args
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| user_error("`op` is required"))?;
-    let op = MediaOp::parse(op_str).ok_or_else(|| {
-        user_error(format!(
-            "unsupported `op` '{op_str}' (use 'video_to_gif', 'edit_video', 'edit_audio', or 'edit_image')"
-        ))
-    })?;
-
-    let (mut payload_map, out_ext) = validate_edit_media_params(op, args).map_err(user_error)?;
-    let want_multiple = op == MediaOp::EditImage && payload_map.contains_key("layout");
-
-    let sources = resolve_input_urls(ctx, asker, op, args, want_multiple).await?;
+    channel: ChannelId,
+    op: MediaOp,
+    mut payload_map: serde_json::Map<String, Value>,
+    out_ext: &'static str,
+    sources: &[(String, String)],
+) -> Result<ProcessedMedia> {
     let max_input = settings
         .max_input_bytes
         .clamp(1024 * 1024, MAX_TOTAL_INPUT_BYTES);
@@ -1096,7 +1122,7 @@ async fn run_edit_media(
         let cap = next_input_byte_cap(max_input, total_downloaded, MAX_TOTAL_INPUT_BYTES)
             .map_err(user_error)?;
         let bytes = download_discord_cdn(url, cap).await.map_err(|err| {
-            warn!(channel = %asker.channel, url, "media_studio download failed: {err:#}");
+            warn!(%channel, url, "media_studio download failed: {err:#}");
             user_error(format!("Could not download attachment: {err:#}"))
         })?;
         total_downloaded = total_downloaded.saturating_add(bytes.len());
@@ -1138,7 +1164,7 @@ async fn run_edit_media(
     let res = match mujoco::run_script(runner, MEDIA_SCRIPT, &payload).await {
         Ok(res) => res,
         Err(err) => {
-            warn!(channel = %asker.channel, op = op.as_str(), "media_studio failed: {err:#}");
+            warn!(%channel, op = op.as_str(), "media_studio failed: {err:#}");
             return Err(user_error(format!("Media processing failed: {err:#}")));
         }
     };
@@ -1156,19 +1182,17 @@ async fn run_edit_media(
         )));
     }
 
-    let mut images = Vec::new();
-    if op != MediaOp::EditAudio
-        && let Ok(preview_bytes) = tokio::fs::read(&preview_path).await
-        && !preview_bytes.is_empty()
+    let preview_png = if op != MediaOp::EditAudio
+        && let Ok(bytes) = tokio::fs::read(&preview_path).await
+        && !bytes.is_empty()
     {
-        images.push(ModelImage {
-            mime: "image/png",
-            data: preview_bytes,
-        });
-    }
+        Some(bytes)
+    } else {
+        None
+    };
 
     info!(
-        channel = %asker.channel,
+        %channel,
         op = op.as_str(),
         inputs = local_inputs.len(),
         out_name,
@@ -1176,11 +1200,57 @@ async fn run_edit_media(
         "processed media"
     );
 
-    let size_kb = (data.len() as f64) / 1024.0;
-    let dims = match (
-        res.get("width").and_then(Value::as_u64),
-        res.get("height").and_then(Value::as_u64),
-    ) {
+    Ok(ProcessedMedia {
+        out_name,
+        data,
+        width: res.get("width").and_then(Value::as_u64),
+        height: res.get("height").and_then(Value::as_u64),
+        preview_png,
+    })
+}
+
+async fn run_edit_media(
+    ctx: &BotCtx,
+    settings: &Settings,
+    runner: &Runner,
+    asker: &Asker,
+    args: &Value,
+) -> Result<ToolReply> {
+    let op_str = args
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| user_error("`op` is required"))?;
+    let op = MediaOp::parse(op_str).ok_or_else(|| {
+        user_error(format!(
+            "unsupported `op` '{op_str}' (use 'video_to_gif', 'edit_video', 'edit_audio', or 'edit_image')"
+        ))
+    })?;
+
+    let (payload_map, out_ext) = validate_edit_media_params(op, args).map_err(user_error)?;
+    let want_multiple = op == MediaOp::EditImage && payload_map.contains_key("layout");
+
+    let sources = resolve_input_urls(ctx, asker, op, args, want_multiple).await?;
+    let processed = execute_edit_media_for_sources(
+        settings,
+        runner,
+        asker.channel,
+        op,
+        payload_map,
+        out_ext,
+        &sources,
+    )
+    .await?;
+
+    let mut images = Vec::new();
+    if let Some(preview_bytes) = processed.preview_png {
+        images.push(ModelImage {
+            mime: "image/png",
+            data: preview_bytes,
+        });
+    }
+
+    let size_kb = (processed.data.len() as f64) / 1024.0;
+    let dims = match (processed.width, processed.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => format!(", {w}x{h}"),
         _ => String::new(),
     };
@@ -1192,14 +1262,19 @@ async fn run_edit_media(
 
     Ok(ToolReply {
         text: format!(
-            "Finished `{}` and attached `{out_name}` ({size_kb:.0} KB{dims}) to your reply.{preview_note} Keep your message brief.",
-            op.as_str()
+            "Finished `{}` and attached `{}` ({size_kb:.0} KB{dims}) to your reply.{preview_note} Keep your message brief.",
+            op.as_str(),
+            processed.out_name,
         ),
         images,
         files: vec![ReplyFile {
-            name: out_name.clone(),
-            data,
-            note: format!("[Media Studio {} output: {out_name}]", op.as_str()),
+            name: processed.out_name.clone(),
+            data: processed.data,
+            note: format!(
+                "[Media Studio {} output: {}]",
+                op.as_str(),
+                processed.out_name
+            ),
         }],
         opened: Vec::new(),
     })

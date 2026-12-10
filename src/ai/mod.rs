@@ -393,7 +393,7 @@ impl Job {
                 code: off,
                 batch: None,
             },
-            "catch_up" | "explain" | "translate" | "curt" => Job {
+            "catch_up" | "explain" | "translate" | "transcribe" | "curt" => Job {
                 model: cheap_model.map(str::to_string),
                 effort: Some("low".to_string()),
                 web: off,

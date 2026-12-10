@@ -101,9 +101,13 @@ mod tests {
     #[test]
     fn every_command_fits_discords_rules() {
         let mut names = std::collections::HashSet::new();
+        let mut message_commands = 0usize;
         for feature in all() {
             for command in feature.commands() {
                 let definition = &command.definition;
+                if definition.kind == twilight_model::application::command::CommandType::Message {
+                    message_commands += 1;
+                }
                 if let Err(err) = twilight_validate::command::command(definition) {
                     panic!("/{} doesn't fit: {err}", definition.name);
                 }
@@ -122,5 +126,9 @@ mod tests {
                 );
             }
         }
+        assert!(
+            message_commands <= 5,
+            "Discord allows at most 5 global Message context-menu commands, found {message_commands}"
+        );
     }
 }

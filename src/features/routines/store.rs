@@ -39,7 +39,22 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX routines_runs_task ON routines_runs (task_id, ran_at);
     CREATE INDEX routines_runs_scope_day ON routines_runs (scope, ran_at);
     CREATE INDEX routines_runs_day ON routines_runs (ran_at);",
+    // 2: optional zero-cost HTTP/RSS/Atom change watcher state per routine.
+    "ALTER TABLE routines_tasks ADD COLUMN watch_url TEXT;
+    ALTER TABLE routines_tasks ADD COLUMN watch_etag TEXT;
+    ALTER TABLE routines_tasks ADD COLUMN watch_last_modified TEXT;
+    ALTER TABLE routines_tasks ADD COLUMN watch_hash TEXT;
+    ALTER TABLE routines_tasks ADD COLUMN watch_snippet TEXT;",
 ];
+
+/// Persisted change-watcher metadata updated atomically when a watched URL is checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchUpdate {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub hash: Option<String>,
+    pub snippet: Option<String>,
+}
 
 /// What's needed to create a scheduled routine.
 #[derive(Debug, Clone)]
@@ -55,6 +70,11 @@ pub struct NewTask {
     pub next_run_at: i64,
     pub max_runs: Option<u32>,
     pub created_at: i64,
+    pub watch_url: Option<String>,
+    pub watch_etag: Option<String>,
+    pub watch_last_modified: Option<String>,
+    pub watch_hash: Option<String>,
+    pub watch_snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +96,11 @@ pub struct RoutineTask {
     pub paused: bool,
     pub created_at: i64,
     pub consecutive_failures: u32,
+    pub watch_url: Option<String>,
+    pub watch_etag: Option<String>,
+    pub watch_last_modified: Option<String>,
+    pub watch_hash: Option<String>,
+    pub watch_snippet: Option<String>,
 }
 
 impl RoutineTask {
@@ -126,8 +151,9 @@ pub fn add(conn: &Connection, new: &NewTask) -> rusqlite::Result<i64> {
     conn.execute(
         "INSERT INTO routines_tasks (
             guild_id, channel_id, user_id, prompt, only_if_triggered,
-            schedule_text, repeat_rule, tz, next_run_at, max_runs, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            schedule_text, repeat_rule, tz, next_run_at, max_runs, created_at,
+            watch_url, watch_etag, watch_last_modified, watch_hash, watch_snippet
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             new.guild_id,
             new.channel_id,
@@ -140,18 +166,25 @@ pub fn add(conn: &Connection, new: &NewTask) -> rusqlite::Result<i64> {
             new.next_run_at,
             new.max_runs,
             new.created_at,
+            new.watch_url,
+            new.watch_etag,
+            new.watch_last_modified,
+            new.watch_hash,
+            new.watch_snippet,
         ],
     )?;
     Ok(conn.last_insert_rowid())
 }
 
+const SELECT_TASK_COLS: &str = "id, guild_id, channel_id, user_id, prompt, only_if_triggered, \
+    schedule_text, repeat_rule, tz, next_run_at, last_run_at, last_summary, \
+    run_count, max_runs, paused, created_at, consecutive_failures, \
+    watch_url, watch_etag, watch_last_modified, watch_hash, watch_snippet";
+
 /// Looks up one routine by ID.
 pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<RoutineTask>> {
     conn.query_row(
-        "SELECT id, guild_id, channel_id, user_id, prompt, only_if_triggered,
-                schedule_text, repeat_rule, tz, next_run_at, last_run_at, last_summary,
-                run_count, max_runs, paused, created_at, consecutive_failures
-         FROM routines_tasks WHERE id = ?1",
+        &format!("SELECT {SELECT_TASK_COLS} FROM routines_tasks WHERE id = ?1"),
         [id],
         task_from_row,
     )
@@ -237,26 +270,20 @@ pub fn list_for_user(
 ) -> rusqlite::Result<Vec<RoutineTask>> {
     match guild_id {
         Some(guild) => {
-            let mut stmt = conn.prepare(
-                "SELECT id, guild_id, channel_id, user_id, prompt, only_if_triggered,
-                        schedule_text, repeat_rule, tz, next_run_at, last_run_at, last_summary,
-                        run_count, max_runs, paused, created_at, consecutive_failures
-                 FROM routines_tasks
-                 WHERE user_id = ?1 AND guild_id = ?2
-                 ORDER BY paused ASC, next_run_at ASC",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SELECT_TASK_COLS} FROM routines_tasks \
+                 WHERE user_id = ?1 AND guild_id = ?2 \
+                 ORDER BY paused ASC, next_run_at ASC"
+            ))?;
             stmt.query_map(params![user_id, guild], task_from_row)?
                 .collect()
         }
         None => {
-            let mut stmt = conn.prepare(
-                "SELECT id, guild_id, channel_id, user_id, prompt, only_if_triggered,
-                        schedule_text, repeat_rule, tz, next_run_at, last_run_at, last_summary,
-                        run_count, max_runs, paused, created_at, consecutive_failures
-                 FROM routines_tasks
-                 WHERE user_id = ?1 AND guild_id IS NULL
-                 ORDER BY paused ASC, next_run_at ASC",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SELECT_TASK_COLS} FROM routines_tasks \
+                 WHERE user_id = ?1 AND guild_id IS NULL \
+                 ORDER BY paused ASC, next_run_at ASC"
+            ))?;
             stmt.query_map([user_id], task_from_row)?.collect()
         }
     }
@@ -264,28 +291,22 @@ pub fn list_for_user(
 
 /// Lists all routines in a server (for bot admins), active first then paused, soonest first.
 pub fn list_for_guild(conn: &Connection, guild_id: u64) -> rusqlite::Result<Vec<RoutineTask>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, guild_id, channel_id, user_id, prompt, only_if_triggered,
-                schedule_text, repeat_rule, tz, next_run_at, last_run_at, last_summary,
-                run_count, max_runs, paused, created_at, consecutive_failures
-         FROM routines_tasks
-         WHERE guild_id = ?1
-         ORDER BY paused ASC, next_run_at ASC",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SELECT_TASK_COLS} FROM routines_tasks \
+         WHERE guild_id = ?1 \
+         ORDER BY paused ASC, next_run_at ASC"
+    ))?;
     stmt.query_map([guild_id], task_from_row)?.collect()
 }
 
 /// Active routines that are due at or before `now`, oldest first.
 pub fn due(conn: &Connection, now: i64) -> rusqlite::Result<Vec<RoutineTask>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, guild_id, channel_id, user_id, prompt, only_if_triggered,
-                schedule_text, repeat_rule, tz, next_run_at, last_run_at, last_summary,
-                run_count, max_runs, paused, created_at, consecutive_failures
-         FROM routines_tasks
-         WHERE paused = 0 AND next_run_at <= ?1
-         ORDER BY next_run_at ASC
-         LIMIT 20",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SELECT_TASK_COLS} FROM routines_tasks \
+         WHERE paused = 0 AND next_run_at <= ?1 \
+         ORDER BY next_run_at ASC \
+         LIMIT 20"
+    ))?;
     stmt.query_map([now], task_from_row)?.collect()
 }
 
@@ -337,6 +358,45 @@ pub fn defer_next_run(conn: &Connection, id: i64, next_run_at: i64) -> rusqlite:
     Ok(changed > 0)
 }
 
+/// Moves `next_run_at` without recording an AI run (used when a zero-cost `watch_url`
+/// check finds no change or seeds an initial baseline, so it never consumes daily AI budget).
+pub fn record_watch_unchanged(
+    conn: &Connection,
+    id: i64,
+    ran_at: i64,
+    next_run_at: Option<i64>,
+    watch: &WatchUpdate,
+) -> rusqlite::Result<()> {
+    match next_run_at {
+        Some(next) => {
+            conn.execute(
+                "UPDATE routines_tasks
+                 SET last_run_at = ?2,
+                     next_run_at = ?3,
+                     consecutive_failures = 0,
+                     watch_etag = coalesce(?4, watch_etag),
+                     watch_last_modified = coalesce(?5, watch_last_modified),
+                     watch_hash = coalesce(?6, watch_hash),
+                     watch_snippet = coalesce(?7, watch_snippet)
+                 WHERE id = ?1",
+                params![
+                    id,
+                    ran_at,
+                    next,
+                    watch.etag,
+                    watch.last_modified,
+                    watch.hash,
+                    watch.snippet,
+                ],
+            )?;
+        }
+        None => {
+            conn.execute("DELETE FROM routines_tasks WHERE id = ?1", [id])?;
+        }
+    }
+    Ok(())
+}
+
 /// Records a successful run in `routines_runs` (updating an already-reserved `run_id` row if
 /// present, otherwise inserting) and either schedules the next occurrence (`Some(next_run_at)`)
 /// or removes the finished routine (`None` for one-offs, or atomically when `run_count + 1 >= max_runs`).
@@ -351,6 +411,7 @@ pub fn record_success(
     run_summary: Option<&str>,
     new_last_summary: Option<&str>,
     next_run_at: Option<i64>,
+    watch: Option<&WatchUpdate>,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match run_id {
@@ -381,15 +442,29 @@ pub fn record_success(
         let hit_max = max_runs.is_some_and(|max| run_count.saturating_add(1) >= max);
         match next_run_at {
             Some(next) if !hit_max => {
+                let w = watch.cloned().unwrap_or_default();
                 tx.execute(
                     "UPDATE routines_tasks
                      SET last_run_at = ?2,
                          last_summary = coalesce(?3, last_summary),
                          run_count = run_count + 1,
                          next_run_at = ?4,
-                         consecutive_failures = 0
+                         consecutive_failures = 0,
+                         watch_etag = coalesce(?5, watch_etag),
+                         watch_last_modified = coalesce(?6, watch_last_modified),
+                         watch_hash = coalesce(?7, watch_hash),
+                         watch_snippet = coalesce(?8, watch_snippet)
                      WHERE id = ?1",
-                    params![id, ran_at, new_last_summary, next],
+                    params![
+                        id,
+                        ran_at,
+                        new_last_summary,
+                        next,
+                        w.etag,
+                        w.last_modified,
+                        w.hash,
+                        w.snippet,
+                    ],
                 )?;
             }
             _ => {
@@ -542,6 +617,11 @@ fn task_from_row(row: &Row) -> rusqlite::Result<RoutineTask> {
         paused: row.get::<_, i64>(14)? != 0,
         created_at: row.get(15)?,
         consecutive_failures: row.get(16)?,
+        watch_url: row.get(17)?,
+        watch_etag: row.get(18)?,
+        watch_last_modified: row.get(19)?,
+        watch_hash: row.get(20)?,
+        watch_snippet: row.get(21)?,
     })
 }
 
@@ -567,6 +647,11 @@ mod tests {
             next_run_at,
             max_runs: None,
             created_at: 1_000,
+            watch_url: None,
+            watch_etag: None,
+            watch_last_modified: None,
+            watch_hash: None,
+            watch_snippet: None,
         }
     }
 
@@ -654,6 +739,7 @@ mod tests {
             Some("Nothing new"),
             None,
             Some(2_000),
+            None,
         )
         .unwrap();
         let after_silent = get(&conn, id).unwrap().unwrap();
@@ -673,6 +759,7 @@ mod tests {
             Some("Rust 1.90 released"),
             Some("Rust 1.90 released"),
             Some(3_000),
+            None,
         )
         .unwrap();
         let after_notified = get(&conn, id).unwrap().unwrap();
@@ -700,6 +787,7 @@ mod tests {
             true,
             Some("Final run"),
             Some("Final run"),
+            None,
             None,
         )
         .unwrap();
@@ -771,6 +859,7 @@ mod tests {
             Some("old"),
             None,
             Some(5_000),
+            None,
         )
         .unwrap();
         record_success(
@@ -783,6 +872,7 @@ mod tests {
             Some("today"),
             None,
             Some(5_000),
+            None,
         )
         .unwrap();
 
@@ -830,6 +920,7 @@ mod tests {
             Some("done"),
             Some("done"),
             Some(2_000),
+            None,
         )
         .unwrap();
         finish_skipped_run(&conn, r2, "paused while running").unwrap();
@@ -864,6 +955,7 @@ mod tests {
             Some("first"),
             Some("first"),
             Some(2_000),
+            None,
         )
         .unwrap();
         assert_eq!(get(&conn, id).unwrap().unwrap().run_count, 1);
@@ -883,9 +975,41 @@ mod tests {
             Some("second"),
             Some("second"),
             Some(3_000),
+            None,
         )
         .unwrap();
         assert!(get(&conn, id).unwrap().is_none());
         assert_eq!(runs_for_task(&conn, id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn watch_unchanged_advances_schedule_without_consuming_ai_budget() {
+        let conn = conn();
+        let mut t = sample_task(1, Some(10), 1_000);
+        t.watch_url = Some("https://example.com/feed.xml".into());
+        t.watch_hash = Some("abc".into());
+        let id = add(&conn, &t).unwrap();
+        let scope = scope_key(Some(10), 1);
+
+        record_watch_unchanged(
+            &conn,
+            id,
+            1_000,
+            Some(2_800),
+            &WatchUpdate {
+                etag: Some("\"v2\"".into()),
+                last_modified: None,
+                hash: None,
+                snippet: None,
+            },
+        )
+        .unwrap();
+
+        let updated = get(&conn, id).unwrap().unwrap();
+        assert_eq!(updated.next_run_at, 2_800);
+        assert_eq!(updated.watch_etag.as_deref(), Some("\"v2\""));
+        assert_eq!(updated.watch_hash.as_deref(), Some("abc"));
+        // Zero AI runs recorded -> daily budget untouched!
+        assert_eq!(count_runs_since(&conn, &scope, 0).unwrap(), 0);
     }
 }

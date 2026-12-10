@@ -4,8 +4,10 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
+use super::scheduler;
 use super::settings;
 use super::store::{self, NewTask};
+use super::watch::{self, WatchCheck};
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, settings as user_settings, user_error};
 use crate::util::schedule::{self, Repeat, When};
@@ -38,7 +40,11 @@ pub fn defs() -> Vec<ToolDef> {
                     },
                     "only_if_triggered": {
                         "type": "boolean",
-                        "description": "When true, Vivy stays silent unless something noteworthy or new is found since the last run. Default false."
+                        "description": "When true, Vivy stays silent unless something noteworthy or new is found since the last run. Defaults to true when `watch_url` is set, otherwise false."
+                    },
+                    "watch_url": {
+                        "type": "string",
+                        "description": "Optional public http(s) URL (RSS/Atom feed, GitHub releases Atom/API, Steam news, changelog, or webpage) to pre-check cheaply in Rust via ETag/content hash before waking the AI. When unchanged, costs $0 and stays silent. Prefer setting this for release, patch-note, feed, or page watchers!"
                     },
                     "max_runs": {
                         "type": "integer",
@@ -56,6 +62,28 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef {
             name: "cancel_routine",
             description: "Cancels and deletes a scheduled routine by ID. Only the creator or a bot admin can cancel it.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "Routine ID from list_routines."}
+                },
+                "required": ["id"],
+            }),
+        },
+        ToolDef {
+            name: "pause_routine",
+            description: "Pauses an active scheduled routine or watcher by ID without deleting it, so it can be resumed later. Only the creator or a bot admin can pause it.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "Routine ID from list_routines."}
+                },
+                "required": ["id"],
+            }),
+        },
+        ToolDef {
+            name: "resume_routine",
+            description: "Resumes a paused scheduled routine or watcher by ID. Only the creator or a bot admin can resume it.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -137,7 +165,16 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                     "`prompt` is too long (max {MAX_PROMPT_CHARS} characters)."
                 )));
             }
-            let only_if_triggered = args["only_if_triggered"].as_bool().unwrap_or(false);
+            let watch_url = match args.get("watch_url").and_then(Value::as_str).map(str::trim) {
+                Some(raw) if !raw.is_empty() => {
+                    watch::validate_watch_url(raw).map_err(user_error)?;
+                    Some(raw.to_string())
+                }
+                _ => None,
+            };
+            let only_if_triggered = args["only_if_triggered"]
+                .as_bool()
+                .unwrap_or(watch_url.is_some());
             let max_runs = parse_max_runs(args)?;
             let parsed = parse_schedule(when, Utc::now(), home, cfg.min_interval_minutes)?;
 
@@ -163,6 +200,40 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 )));
             }
 
+            // Best-effort initial baseline probe for zero-cost watchers so the first scheduled
+            // poll already knows what is currently live.
+            let mut watch_etag = None;
+            let mut watch_last_modified = None;
+            let mut watch_hash = None;
+            let mut watch_snippet = None;
+            let mut seed_note = None;
+            if let Some(url) = watch_url.as_deref() {
+                match watch::check_url(url, None, None, None, watch::SEED_TIMEOUT).await {
+                    Ok(WatchCheck::Changed(snap)) => {
+                        let detail = match snap.item_count {
+                            Some(n) => format!("{n} {} items", snap.kind.label()),
+                            None => snap.kind.label().to_string(),
+                        };
+                        seed_note = Some(format!(
+                            " Zero-cost watcher seeded from `{}` ({detail}) — unchanged polls cost $0.",
+                            watch::display_host(url)
+                        ));
+                        watch_etag = snap.etag;
+                        watch_last_modified = snap.last_modified;
+                        watch_hash = Some(snap.hash);
+                        watch_snippet = Some(snap.snippet);
+                    }
+                    Ok(WatchCheck::Unchanged { .. }) => {}
+                    Err(err) => {
+                        seed_note = Some(format!(
+                            " Zero-cost watcher set for `{}` (baseline will be seeded on first poll; initial probe failed: {}).",
+                            watch::display_host(url),
+                            shorten(&format!("{err:#}"), 120)
+                        ));
+                    }
+                }
+            }
+
             let new = NewTask {
                 guild_id: asker.guild.map(|g| g.get()),
                 channel_id: asker.channel.get(),
@@ -175,6 +246,11 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 next_run_at: parsed.next_run_at,
                 max_runs,
                 created_at: Utc::now().timestamp(),
+                watch_url,
+                watch_etag,
+                watch_last_modified,
+                watch_hash,
+                watch_snippet,
             };
             let id = ctx.db.call(move |conn| Ok(store::add(conn, &new)?)).await?;
 
@@ -189,7 +265,9 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                     schedule::repeat_for_display(rule, home)
                 ));
             }
-            if only_if_triggered {
+            if let Some(note) = seed_note {
+                text.push_str(&note);
+            } else if only_if_triggered {
                 text.push_str(
                     " Quiet watcher mode: will only post if something noteworthy or new is found.",
                 );
@@ -229,10 +307,12 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                         Some(r) => format!("repeats {}", schedule::repeat_for_display(r, home)),
                         None => "one-off".to_string(),
                     };
-                    let mode = if t.only_if_triggered {
-                        ", quiet watcher"
-                    } else {
-                        ""
+                    let mode = match (&t.watch_url, t.only_if_triggered) {
+                        (Some(url), _) => {
+                            format!(", watches {}", watch::display_host(url))
+                        }
+                        (None, true) => ", quiet watcher".to_string(),
+                        (None, false) => String::new(),
                     };
                     let runs = match t.max_runs {
                         Some(max) => format!(", {}/{max} runs", t.run_count),
@@ -255,27 +335,81 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         }
         "cancel_routine" => {
             let id = id_arg(args)?;
-            let is_admin = ctx.is_admin(asker.user);
-            let task = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
-            let Some(task) = task else {
-                return Err(user_error(format!("There is no routine #{id}.")));
-            };
-            if task.guild_id != asker.guild.map(|g| g.get()) {
-                return Err(user_error(format!("There is no routine #{id}.")));
-            }
-            if !store::can_manage(&task, user, is_admin) {
-                return Err(user_error(format!(
-                    "Only <@{}> or a bot admin can cancel routine #{id}.",
-                    task.user_id
-                )));
-            }
+            let _task = load_managed_task(ctx, asker, id, "cancel").await?;
             ctx.db
                 .call(move |conn| Ok(store::delete(conn, id)?))
                 .await?;
             Ok((true, format!("Routine #{id} cancelled.")))
         }
+        "pause_routine" => {
+            let id = id_arg(args)?;
+            let task = load_managed_task(ctx, asker, id, "pause").await?;
+            if task.paused {
+                return Ok((false, format!("Routine #{id} is already paused.")));
+            }
+            ctx.db.call(move |conn| Ok(store::pause(conn, id)?)).await?;
+            Ok((
+                true,
+                format!(
+                    "Routine #{id} paused. You can resume it anytime in chat or via /routines."
+                ),
+            ))
+        }
+        "resume_routine" => {
+            let id = id_arg(args)?;
+            let task = load_managed_task(ctx, asker, id, "resume").await?;
+            if !task.paused {
+                return Ok((false, format!("Routine #{id} is already active.")));
+            }
+            let owner = task.user_id;
+            let active = ctx
+                .db
+                .call(move |conn| Ok(store::count_active_for_user(conn, owner)?))
+                .await?;
+            if active >= cfg.max_active_per_user {
+                return Err(user_error(format!(
+                    "Cannot resume routine #{id}: active routine limit ({}) reached. Pause or cancel another routine first.",
+                    cfg.max_active_per_user
+                )));
+            }
+            let next = scheduler::next_run_on_resume(&task, Utc::now().timestamp());
+            let effective_next = next.unwrap_or(task.next_run_at);
+            ctx.db
+                .call(move |conn| Ok(store::resume(conn, id, next)?))
+                .await?;
+            Ok((
+                true,
+                format!(
+                    "Routine #{id} resumed. Next run: {} (<t:{effective_next}:f>).",
+                    local(effective_next, home)
+                ),
+            ))
+        }
         _ => Err(user_error(format!("routines has no tool named {name}"))),
     }
+}
+
+async fn load_managed_task(
+    ctx: &BotCtx,
+    asker: &Asker,
+    id: i64,
+    verb: &str,
+) -> Result<store::RoutineTask> {
+    let is_admin = ctx.is_admin(asker.user);
+    let task = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
+    let Some(task) = task else {
+        return Err(user_error(format!("There is no routine #{id}.")));
+    };
+    if task.guild_id != asker.guild.map(|g| g.get()) {
+        return Err(user_error(format!("There is no routine #{id}.")));
+    }
+    if !store::can_manage(&task, asker.user.get(), is_admin) {
+        return Err(user_error(format!(
+            "Only <@{}> or a bot admin can {verb} routine #{id}.",
+            task.user_id
+        )));
+    }
+    Ok(task)
 }
 
 /// Parses optional positive `max_runs`.
@@ -333,7 +467,13 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         assert_eq!(
             names,
-            ["schedule_routine", "list_routines", "cancel_routine"]
+            [
+                "schedule_routine",
+                "list_routines",
+                "cancel_routine",
+                "pause_routine",
+                "resume_routine",
+            ]
         );
         for tool in &tools {
             assert!(!tool.description.is_empty());
@@ -343,13 +483,21 @@ mod tests {
         // Check schedule_routine required and optional properties.
         let sched = &tools[0];
         let props = sched.parameters["properties"].as_object().unwrap();
-        for key in ["when", "prompt", "only_if_triggered", "max_runs"] {
+        for key in [
+            "when",
+            "prompt",
+            "only_if_triggered",
+            "watch_url",
+            "max_runs",
+        ] {
             assert!(props.contains_key(key), "missing property {key}");
         }
         assert_eq!(sched.parameters["required"], json!(["when", "prompt"]));
 
-        // Check cancel_routine requires id.
+        // Check cancel/pause/resume require id.
         assert_eq!(tools[2].parameters["required"], json!(["id"]));
+        assert_eq!(tools[3].parameters["required"], json!(["id"]));
+        assert_eq!(tools[4].parameters["required"], json!(["id"]));
     }
 
     #[test]

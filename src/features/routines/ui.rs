@@ -5,6 +5,7 @@ use chrono_tz::Tz;
 use twilight_model::channel::message::component::{ButtonStyle, Component};
 
 use super::store::RoutineTask;
+use super::watch;
 use crate::util::discord::{Draft, UserId, button, buttons, no_pings, ping_users};
 use crate::util::schedule;
 use crate::util::shorten;
@@ -100,7 +101,9 @@ pub fn list_message(
             format!("next <t:{}:R>", task.next_run_at)
         };
         let mut extras = Vec::new();
-        if task.only_if_triggered {
+        if let Some(url) = task.watch_url.as_deref() {
+            extras.push(format!("👁️ {}", watch::display_host(url)));
+        } else if task.only_if_triggered {
             extras.push("quiet".to_string());
         }
         if let Some(max) = task.max_runs {
@@ -311,6 +314,11 @@ mod tests {
             paused: false,
             created_at: 1_700_000_000,
             consecutive_failures: 0,
+            watch_url: None,
+            watch_etag: None,
+            watch_last_modified: None,
+            watch_hash: None,
+            watch_snippet: None,
         }
     }
 
