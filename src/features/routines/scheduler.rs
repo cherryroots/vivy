@@ -1,0 +1,783 @@
+//! Background scheduler and one-shot runner for proactive routines.
+//!
+//! One background loop runs all due routines, enforces gating and the per-scope daily run
+//! budget (`max_runs_per_day`), runs a clean one-shot agent turn via `crate::ai::complete`
+//! with web search + safe read-only tools, suppresses notifications on `NO_NOTIFY` for
+//! quiet watchers, and auto-pauses tasks after 5 consecutive failures.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use tokio::sync::Notify;
+use tracing::{Instrument as _, error, info, info_span, warn};
+
+use super::store::{self, RoutineTask};
+use super::{job_name, settings, ui};
+use crate::ai::{
+    ChatRequest, Input, Part, Role, ToolCall, ToolDef, ToolReply, ToolRunner, Turn, complete,
+};
+use crate::core::errors::is_user_error;
+use crate::core::{Asker, BotCtx, Feature, Result, settings as user_settings};
+use crate::util::discord::{ChannelId, GuildId, MessageId, UserId};
+use crate::util::schedule;
+use crate::util::shorten;
+use crate::util::text::break_boundary_tags;
+
+/// Auto-pause a routine after this many consecutive failures.
+pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+/// How long run history rows are kept in SQLite (30 days).
+const KEEP_RUNS_SECS: i64 = 30 * 24 * 60 * 60;
+/// Maximum characters stored in `last_summary` and `routines_runs.summary`.
+const MAX_SUMMARY_CHARS: usize = 600;
+
+/// Tools explicitly forbidden during routine runs: no recursive scheduling, no reminders,
+/// no media generation, no voice messages, no cards, no server/memory mutations.
+pub const EXCLUDED_TOOLS: &[&str] = &[
+    // Scheduling & reminders (no recursive scheduling loops)
+    "schedule_routine",
+    "cancel_routine",
+    "create_reminder",
+    "edit_reminder",
+    "cancel_reminder",
+    // Media, voice, cards, physics (expensive or side-effecting)
+    "draw_picture",
+    "send_voice_message",
+    "create_interactive_card",
+    "close_interactive_card",
+    "edit_media",
+    "render_chart",
+    "simulate_physics",
+    "roll_physics_dice",
+    // Discord and bot state mutations
+    "react_to_message",
+    "create_poll",
+    "manage_blocklist",
+    "set_mood",
+    "memory",
+];
+
+const SYSTEM_PROMPT: &str = "\
+You are Vivy, a Discord bot running a scheduled background routine that a user asked you to perform.
+
+Guidelines:
+- Complete the user's routine prompt concisely and directly using web search and the read-only tools available to you.
+- Write a clean, plain Discord message (no bloated preambles or filler). Cite URLs as masked links `[label](<url>)` when helpful.
+- If a previous run summary is provided in `<previous_run>`, focus on what is new or changed since then.
+- If `only_if_triggered` mode is active and there is nothing noteworthy, new, or matching the user's condition since the last run, reply starting with `NO_NOTIFY` (optionally followed by a one-line internal note of what you checked). When you reply starting with `NO_NOTIFY`, nothing is posted to Discord.
+- Never claim to have scheduled, edited, or cancelled reminders or routines; you only have read-only tools here.";
+
+/// Result of running a single routine immediately (from the scheduler or the Run button).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// Posted a notification to Discord.
+    Notified,
+    /// Quiet watcher returned `NO_NOTIFY`; nothing posted.
+    Silent,
+    /// Skipped because the daily budget cap for this scope was reached.
+    BudgetExceeded,
+    /// Skipped because the feature is disabled for this guild/channel.
+    Disabled,
+}
+
+pub fn spawn(ctx: &BotCtx, wake: Arc<Notify>) {
+    let ctx = ctx.clone();
+    let span = info_span!("scheduler", feature = "routines");
+    ctx.tasks.clone().spawn(run(ctx, wake).instrument(span));
+}
+
+async fn run(ctx: BotCtx, wake: Arc<Notify>) {
+    let timer = ctx.timers.add("Routines", "at the next routine");
+    loop {
+        timer.running();
+        let backoff = match run_due(&ctx).await {
+            Ok(backoff) => backoff,
+            Err(err) => {
+                error!("running due routines: {err:#}");
+                Some(Duration::from_secs(60))
+            }
+        };
+        let sleep = match backoff {
+            Some(wait) => wait,
+            None => match ctx.db.call(|conn| Ok(store::next_run_at(conn)?)).await {
+                Ok(next) => sleep_duration(next, Utc::now().timestamp()),
+                Err(err) => {
+                    error!("finding the next routine: {err:#}");
+                    Duration::from_secs(60)
+                }
+            },
+        };
+        timer.sleeping(sleep);
+        tokio::select! {
+            () = tokio::time::sleep(sleep) => {}
+            () = wake.notified() => {}
+            () = ctx.shutdown.cancelled() => break,
+        }
+    }
+}
+
+/// Runs all currently due routines. Returns an optional backoff duration if no AI model is
+/// currently available.
+async fn run_due(ctx: &BotCtx) -> Result<Option<Duration>> {
+    let now = Utc::now().timestamp();
+    let due = ctx
+        .db
+        .call(move |conn| {
+            store::purge_old_runs(conn, now - KEEP_RUNS_SECS)?;
+            Ok(store::due(conn, now)?)
+        })
+        .await?;
+    if due.is_empty() {
+        return Ok(None);
+    }
+    if ctx.ai.chat().is_none() {
+        warn!(
+            "routines due ({}), but no AI model is configured",
+            due.len()
+        );
+        return Ok(Some(Duration::from_secs(15 * 60)));
+    }
+    for task in due {
+        if ctx.shutdown.is_cancelled() {
+            break;
+        }
+        let id = task.id;
+        if let Err(err) = execute_task(ctx, task, false).await {
+            error!(routine = id, "unexpected routine scheduler error: {err:#}");
+        }
+    }
+    Ok(None)
+}
+
+/// Runs a routine immediately on demand (from the `/routines` Run button).
+pub async fn run_now(ctx: &BotCtx, task: RoutineTask) -> Result<RunOutcome> {
+    execute_task(ctx, task, true).await
+}
+
+async fn execute_task(ctx: &BotCtx, task: RoutineTask, manual: bool) -> Result<RunOutcome> {
+    let now = Utc::now().timestamp();
+    let guild = task.guild_id.map(GuildId::new);
+    let channel = ChannelId::new(task.channel_id);
+    let cfg = settings(ctx);
+
+    // Gate check: feature must be allowed in this guild/channel.
+    if !ctx.allows("routines", guild, channel) {
+        if !manual {
+            let deferred = next_run_after(&task, now).unwrap_or(now + 3600);
+            let id = task.id;
+            ctx.db
+                .call(move |conn| Ok(store::defer_next_run(conn, id, deferred)?))
+                .await?;
+            info!(
+                routine = task.id,
+                "routines disabled in this channel/guild; deferring"
+            );
+        }
+        return Ok(RunOutcome::Disabled);
+    }
+
+    // Daily budget check per guild/scope.
+    let scope = task.scope();
+    if cfg.max_runs_per_day > 0 {
+        let day_start = utc_day_start(now);
+        let scope_q = scope.clone();
+        let runs_today = ctx
+            .db
+            .call(move |conn| Ok(store::count_runs_since(conn, &scope_q, day_start)?))
+            .await?;
+        if runs_today >= cfg.max_runs_per_day {
+            warn!(
+                routine = task.id,
+                scope = %scope,
+                runs_today,
+                limit = cfg.max_runs_per_day,
+                "daily routine run budget reached"
+            );
+            if !manual {
+                let tomorrow = next_utc_day_start(now);
+                let id = task.id;
+                ctx.db
+                    .call(move |conn| Ok(store::defer_next_run(conn, id, tomorrow)?))
+                    .await?;
+            }
+            return Ok(RunOutcome::BudgetExceeded);
+        }
+    }
+
+    // Run the one-shot agent turn and post to Discord if triggered.
+    let next_scheduled = if manual {
+        // Manual run on a recurring task keeps its existing scheduled slot unless it is
+        // already in the past or this run hits `max_runs`.
+        next_run_after_manual(&task, now)
+    } else {
+        next_run_after(&task, now)
+    };
+
+    match run_agent_turn(ctx, &task, now).await {
+        Ok(raw_text) => {
+            if task.only_if_triggered
+                && let Some(note) = parse_no_notify(&raw_text)
+            {
+                let run_summary = if note.is_empty() {
+                    Some("NO_NOTIFY".to_string())
+                } else {
+                    Some(shorten(note, MAX_SUMMARY_CHARS))
+                };
+                let id = task.id;
+                ctx.db
+                    .call(move |conn| {
+                        store::record_success(
+                            conn,
+                            id,
+                            &scope,
+                            now,
+                            false,
+                            run_summary.as_deref(),
+                            // Keep previous notified `last_summary` intact so future checks
+                            // still know what was last reported to the user.
+                            None,
+                            next_scheduled,
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                info!(routine = task.id, "routine checked silently (NO_NOTIFY)");
+                return Ok(RunOutcome::Silent);
+            }
+
+            let body = raw_text.trim();
+            let zone = task_zone(ctx, &task).await;
+            let drafts = ui::fired_messages(&task, body, zone, next_scheduled.is_some());
+            for draft in drafts {
+                if let Err(err) = draft.send(&ctx.http, channel).await {
+                    record_task_failure(ctx, &task, &scope, now, &err, manual).await?;
+                    return Err(err);
+                }
+            }
+
+            let summary = shorten(body, MAX_SUMMARY_CHARS);
+            let id = task.id;
+            ctx.db
+                .call(move |conn| {
+                    store::record_success(
+                        conn,
+                        id,
+                        &scope,
+                        now,
+                        true,
+                        Some(&summary),
+                        Some(&summary),
+                        next_scheduled,
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            info!(routine = task.id, "routine ran and notified channel");
+            Ok(RunOutcome::Notified)
+        }
+        Err(err) => {
+            record_task_failure(ctx, &task, &scope, now, &err, manual).await?;
+            if manual {
+                Err(err)
+            } else {
+                Ok(RunOutcome::Silent)
+            }
+        }
+    }
+}
+
+async fn record_task_failure(
+    ctx: &BotCtx,
+    task: &RoutineTask,
+    scope: &str,
+    now: i64,
+    err: &anyhow::Error,
+    manual: bool,
+) -> Result<()> {
+    let err_text = shorten(&format!("{err:#}"), MAX_SUMMARY_CHARS);
+    let next_failures = task.consecutive_failures.saturating_add(1);
+    let retry_at = if manual {
+        task.next_run_at
+    } else {
+        now + retry_delay(next_failures)
+    };
+    let id = task.id;
+    let scope = scope.to_string();
+    let auto_paused = ctx
+        .db
+        .call(move |conn| {
+            Ok(store::record_failure(
+                conn,
+                id,
+                &scope,
+                now,
+                &err_text,
+                retry_at,
+                MAX_CONSECUTIVE_FAILURES,
+            )?)
+        })
+        .await?;
+    if auto_paused {
+        warn!(
+            routine = task.id,
+            user = task.user_id,
+            "auto-paused routine after {MAX_CONSECUTIVE_FAILURES} consecutive failures: {err:#}"
+        );
+    } else {
+        warn!(
+            routine = task.id,
+            attempt = next_failures,
+            "routine run failed (will retry <t:{retry_at}:R>): {err:#}"
+        );
+    }
+    Ok(())
+}
+
+/// Runs a clean one-shot agent turn with web search + safe read-only tools.
+async fn run_agent_turn(ctx: &BotCtx, task: &RoutineTask, now: i64) -> Result<String> {
+    let provider = ctx.ai.chat().context("no AI model configured")?;
+    let cfg = settings(ctx);
+    let asker = Asker {
+        user: UserId::new(task.user_id),
+        guild: task.guild_id.map(GuildId::new),
+        channel: ChannelId::new(task.channel_id),
+        message: MessageId::new(1),
+        posted: Default::default(),
+    };
+    let (tools, owners) = safe_tools_for(ctx, &asker);
+    let zone = task_zone(ctx, task).await;
+    let user_prompt = build_user_prompt(task, now, zone);
+
+    let request = ChatRequest {
+        system: SYSTEM_PROMPT.to_string(),
+        input: Input::Full(vec![Turn {
+            role: Role::User,
+            parts: vec![Part::Text(user_prompt)],
+        }]),
+        tools: tools.clone(),
+        cache_key: format!("routines:{}", task.channel_id),
+        job: job_name(cfg),
+        answer_now: false,
+    };
+    let runner = RoutineToolRunner {
+        ctx: ctx.clone(),
+        asker,
+        tools,
+        owners,
+    };
+    let completed = complete(provider.as_ref(), request, &runner, cfg.max_tool_rounds).await?;
+    Ok(completed.text)
+}
+
+/// Builds the per-run user message, including current local time, the routine prompt,
+/// `last_summary` (if any), and the `NO_NOTIFY` reminder for quiet watchers.
+pub fn build_user_prompt(task: &RoutineTask, now: i64, zone: Tz) -> String {
+    let now_dt = DateTime::from_timestamp(now, 0).unwrap_or_default();
+    let local_now = now_dt.with_timezone(&zone).format("%A %Y-%m-%d %H:%M");
+    let mut prompt = format!(
+        "Current time: {local_now} {}.\nSchedule: {}\n\n<routine_prompt>\n{}\n</routine_prompt>",
+        zone.name(),
+        task.schedule_text,
+        break_boundary_tags(&task.prompt),
+    );
+    if let Some(summary) = &task.last_summary
+        && !summary.trim().is_empty()
+    {
+        let when = task
+            .last_run_at
+            .and_then(|ts| DateTime::from_timestamp(ts, 0))
+            .map(|dt| {
+                format!(
+                    "{} {}",
+                    dt.with_timezone(&zone).format("%Y-%m-%d %H:%M"),
+                    zone.name()
+                )
+            })
+            .unwrap_or_else(|| "previous run".to_string());
+        prompt.push_str(&format!(
+            "\n\n<previous_run at=\"{when}\">\n{}\n</previous_run>",
+            break_boundary_tags(summary),
+        ));
+    }
+    if task.only_if_triggered {
+        prompt.push_str(
+            "\n\nQuiet watcher mode (`only_if_triggered = true`): if nothing noteworthy or new \
+             has happened since the previous run (or the condition is not met), reply starting \
+             with `NO_NOTIFY` so nothing is posted to Discord.",
+        );
+    }
+    prompt
+}
+
+/// Returns whether `tool_name` is safe for a routine to invoke.
+pub fn is_tool_allowed(tool_name: &str) -> bool {
+    !EXCLUDED_TOOLS.contains(&tool_name)
+}
+
+/// Filters a list of tool definitions to only safe read-only tools.
+pub fn filter_safe_tools(tools: Vec<ToolDef>) -> Vec<ToolDef> {
+    tools
+        .into_iter()
+        .filter(|tool| is_tool_allowed(tool.name))
+        .collect()
+}
+
+/// Collects safe read-only tools from features enabled in `asker`'s guild/channel.
+fn safe_tools_for(
+    ctx: &BotCtx,
+    asker: &Asker,
+) -> (Vec<ToolDef>, HashMap<&'static str, Arc<dyn Feature>>) {
+    let mut tools = Vec::new();
+    let mut owners = HashMap::new();
+    for feature in ctx.features.iter() {
+        if !ctx.allows(feature.name(), asker.guild, asker.channel) {
+            continue;
+        }
+        for tool in filter_safe_tools(feature.tools()) {
+            owners.insert(tool.name, feature.clone());
+            tools.push(tool);
+        }
+    }
+    (tools, owners)
+}
+
+/// Keeps only arguments declared in `tool.parameters["properties"]`.
+fn filter_tool_args(tool: &ToolDef, args: &serde_json::Value) -> serde_json::Value {
+    let Some(allowed) = tool
+        .parameters
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return serde_json::json!({});
+    };
+    let Some(given) = args.as_object() else {
+        return serde_json::json!({});
+    };
+    let filtered: serde_json::Map<String, serde_json::Value> = given
+        .iter()
+        .filter(|(key, _)| allowed.contains_key(*key))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    serde_json::Value::Object(filtered)
+}
+
+struct RoutineToolRunner {
+    ctx: BotCtx,
+    asker: Asker,
+    tools: Vec<ToolDef>,
+    owners: HashMap<&'static str, Arc<dyn Feature>>,
+}
+
+#[async_trait]
+impl ToolRunner for RoutineToolRunner {
+    async fn run(&self, call: &ToolCall) -> ToolReply {
+        if !is_tool_allowed(&call.name) {
+            return format!(
+                "Error: {} is not allowed inside a scheduled routine.",
+                call.name
+            )
+            .into();
+        }
+        let Some(feature) = self.owners.get(call.name.as_str()) else {
+            return format!("Error: there is no tool named {}.", call.name).into();
+        };
+        let args = match self.tools.iter().find(|t| t.name == call.name) {
+            Some(def) => filter_tool_args(def, &call.args),
+            None => serde_json::json!({}),
+        };
+        match feature
+            .run_tool_with_pictures(&self.ctx, &self.asker, &call.name, &args)
+            .await
+        {
+            Ok(reply) => {
+                info!(tool = call.name, "ran a routine tool");
+                reply
+            }
+            Err(err) => {
+                if !is_user_error(&err) {
+                    warn!(tool = call.name, "routine tool failed: {err:#}");
+                }
+                format!("Error: {err:#}").into()
+            }
+        }
+    }
+}
+
+/// Checks if `text` starts with the `NO_NOTIFY` sentinel (case-insensitive, tolerating
+/// leading whitespace, quotes, or markdown emphasis like `**NO_NOTIFY**`). Returns the
+/// trailing note (if any) when matched.
+pub fn parse_no_notify(text: &str) -> Option<&str> {
+    let trimmed = text
+        .trim_start()
+        .trim_start_matches(['*', '`', '_', '"', '\'']);
+    let prefix = trimmed.get(..9)?;
+    if !prefix.eq_ignore_ascii_case("NO_NOTIFY") {
+        return None;
+    }
+    let rest = &trimmed[9..];
+    // Require a word boundary after NO_NOTIFY so "NO_NOTIFY_FOO" doesn't match.
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let note = rest
+        .trim_start_matches([
+            '*', '`', '_', '"', '\'', ':', '-', '—', '–', '.', '!', ',', ' ',
+        ])
+        .trim();
+    Some(note)
+}
+
+/// Convenience boolean check for the `NO_NOTIFY` sentinel.
+#[cfg(test)]
+pub fn is_no_notify(text: &str) -> bool {
+    parse_no_notify(text).is_some()
+}
+
+/// Computes the next run timestamp after a scheduled run completes, or `None` if finished
+/// (one-off or `max_runs` reached).
+pub fn next_run_after(task: &RoutineTask, now: i64) -> Option<i64> {
+    let next_count = task.run_count.saturating_add(1);
+    if task.max_runs.is_some_and(|max| next_count >= max) {
+        return None;
+    }
+    let rule = task.repeat_rule.as_deref()?;
+    let Some(repeat) = schedule::parse_repeat(rule) else {
+        warn!(
+            routine = task.id,
+            "cannot parse saved repeat rule {rule:?}; stopping"
+        );
+        return None;
+    };
+    let zone = task.tz.parse::<Tz>().unwrap_or(Tz::UTC);
+    let scheduled = DateTime::from_timestamp(task.next_run_at, 0)?;
+    let now_dt = DateTime::from_timestamp(now, 0)?;
+    match schedule::next_repeat_after(&repeat, scheduled, now_dt, zone) {
+        Ok(next) => Some(next.timestamp()),
+        Err(err) => {
+            warn!(
+                routine = task.id,
+                "cannot compute next run for {rule:?}: {err}"
+            );
+            None
+        }
+    }
+}
+
+/// Computes `next_run_at` after a manual "Run now" press: keeps a future scheduled time on
+/// recurring routines, or computes the next occurrence if overdue; returns `None` when
+/// one-off or `max_runs` is reached.
+fn next_run_after_manual(task: &RoutineTask, now: i64) -> Option<i64> {
+    let next_count = task.run_count.saturating_add(1);
+    if task.max_runs.is_some_and(|max| next_count >= max) {
+        return None;
+    }
+    task.repeat_rule.as_deref()?;
+    if task.next_run_at > now {
+        Some(task.next_run_at)
+    } else {
+        next_run_after(task, now)
+    }
+}
+
+/// Computes the next run timestamp when resuming a paused task whose `next_run_at` is in
+/// the past. Returns `None` if the existing `next_run_at` is still in the future.
+pub fn next_run_on_resume(task: &RoutineTask, now: i64) -> Option<i64> {
+    if task.next_run_at > now {
+        return None;
+    }
+    if let Some(rule) = task.repeat_rule.as_deref()
+        && let Some(repeat) = schedule::parse_repeat(rule)
+        && let Some(now_dt) = DateTime::from_timestamp(now, 0)
+    {
+        let zone = task.tz.parse::<Tz>().unwrap_or(Tz::UTC);
+        if let Ok(next) = schedule::next_repeat(&repeat, now_dt, zone) {
+            return Some(next.timestamp());
+        }
+    }
+    Some(now + 60)
+}
+
+async fn task_zone(ctx: &BotCtx, task: &RoutineTask) -> Tz {
+    if let Ok(tz) = task.tz.parse::<Tz>() {
+        return tz;
+    }
+    user_settings::timezone(&ctx.db, UserId::new(task.user_id))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(Tz::UTC)
+}
+
+/// Start of the UTC day containing `now`.
+pub fn utc_day_start(now: i64) -> i64 {
+    now - now.rem_euclid(86_400)
+}
+
+/// Start of the next UTC day after `now`.
+pub fn next_utc_day_start(now: i64) -> i64 {
+    utc_day_start(now) + 86_400
+}
+
+/// Sleep duration until `next`, clamped between 1 second and 1 hour.
+fn sleep_duration(next: Option<i64>, now: i64) -> Duration {
+    let secs = next.map_or(3600, |next| (next - now).clamp(1, 3600));
+    Duration::from_secs(secs.unsigned_abs())
+}
+
+/// Retry backoff in seconds after `failures` consecutive failures: 5m, 10m, 20m, 40m, capped at 1h.
+fn retry_delay(failures: u32) -> i64 {
+    let step = 300_i64 << failures.saturating_sub(1).min(4);
+    step.min(3600)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_task() -> RoutineTask {
+        RoutineTask {
+            id: 1,
+            guild_id: Some(10),
+            channel_id: 20,
+            user_id: 30,
+            prompt: "Check if Rust 1.90 is out".into(),
+            only_if_triggered: true,
+            schedule_text: "every 2 hours".into(),
+            repeat_rule: Some("every 2 hours".into()),
+            tz: "UTC".into(),
+            next_run_at: 1_771_837_200,
+            last_run_at: Some(1_771_830_000),
+            last_summary: Some("Latest version is still 1.89.".into()),
+            run_count: 1,
+            max_runs: None,
+            paused: false,
+            created_at: 1_771_800_000,
+            consecutive_failures: 0,
+        }
+    }
+
+    #[test]
+    fn no_notify_sentinel_detection() {
+        assert!(is_no_notify("NO_NOTIFY"));
+        assert!(is_no_notify("no_notify"));
+        assert!(is_no_notify("  No_Notify  "));
+        assert!(is_no_notify("NO_NOTIFY: nothing changed"));
+        assert!(is_no_notify("**NO_NOTIFY**\nStill at 1.89."));
+        assert!(is_no_notify("`NO_NOTIFY` - no new posts"));
+        assert_eq!(
+            parse_no_notify("NO_NOTIFY: still quiet"),
+            Some("still quiet")
+        );
+        assert_eq!(parse_no_notify("NO_NOTIFY"), Some(""));
+
+        // Must NOT trigger on partial word or buried sentinel.
+        assert!(!is_no_notify("NO_NOTIFY_EXTRA"));
+        assert!(!is_no_notify("Rust 1.90 is out! (not NO_NOTIFY)"));
+        assert!(!is_no_notify("Update: something happened."));
+        assert!(!is_no_notify(""));
+    }
+
+    #[test]
+    fn excluded_tools_blocks_all_forbidden_and_allows_read_only() {
+        let forbidden = [
+            "schedule_routine",
+            "cancel_routine",
+            "create_reminder",
+            "edit_reminder",
+            "cancel_reminder",
+            "draw_picture",
+            "send_voice_message",
+            "create_interactive_card",
+            "edit_media",
+            "react_to_message",
+            "create_poll",
+            "set_mood",
+            "memory",
+        ];
+        for name in forbidden {
+            assert!(!is_tool_allowed(name), "{name} should be excluded");
+        }
+
+        let allowed = [
+            "tinyfish_search",
+            "tinyfish_fetch",
+            "get_current_time",
+            "read_recent_messages",
+            "search_messages",
+            "get_message",
+            "get_pinned_messages",
+            "list_server_events",
+            "get_wheel_status",
+            "list_reminders",
+            "list_routines",
+        ];
+        for name in allowed {
+            assert!(is_tool_allowed(name), "{name} should be allowed");
+        }
+
+        let def = |name: &'static str| ToolDef {
+            name,
+            description: "desc",
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        };
+        let filtered = filter_safe_tools(vec![
+            def("schedule_routine"),
+            def("tinyfish_search"),
+            def("draw_picture"),
+            def("get_current_time"),
+            def("edit_media"),
+            def("create_interactive_card"),
+        ]);
+        let names: Vec<&str> = filtered.iter().map(|t| t.name).collect();
+        assert_eq!(names, ["tinyfish_search", "get_current_time"]);
+    }
+
+    #[test]
+    fn next_run_respects_repeat_and_max_runs() {
+        let mut task = sample_task();
+        let base = task.next_run_at;
+        let two_hours = 2 * 3600;
+        assert_eq!(next_run_after(&task, base + 60), Some(base + two_hours));
+
+        // Reaches max_runs: run_count is 1, after this run it becomes 2 == max_runs.
+        task.max_runs = Some(2);
+        assert_eq!(next_run_after(&task, base + 60), None);
+
+        // One-off returns None.
+        task.max_runs = None;
+        task.repeat_rule = None;
+        assert_eq!(next_run_after(&task, base + 60), None);
+    }
+
+    #[test]
+    fn user_prompt_includes_previous_summary_and_quiet_hint() {
+        let task = sample_task();
+        let prompt = build_user_prompt(&task, task.next_run_at, Tz::UTC);
+        assert!(prompt.contains("Check if Rust 1.90 is out"));
+        assert!(prompt.contains("<previous_run"));
+        assert!(prompt.contains("Latest version is still 1.89."));
+        assert!(prompt.contains("NO_NOTIFY"));
+    }
+
+    #[test]
+    fn utc_day_boundaries_and_retries() {
+        // 2026-02-23 09:00 UTC -> 2026-02-23 00:00 UTC
+        assert_eq!(utc_day_start(1_771_837_200), 1_771_804_800);
+        assert_eq!(next_utc_day_start(1_771_837_200), 1_771_804_800 + 86_400);
+        assert_eq!(retry_delay(1), 300);
+        assert_eq!(retry_delay(2), 600);
+        assert_eq!(retry_delay(3), 1200);
+        assert_eq!(retry_delay(4), 2400);
+        assert_eq!(retry_delay(5), 3600);
+        assert_eq!(sleep_duration(None, 0), Duration::from_secs(3600));
+        assert_eq!(sleep_duration(Some(10), 20), Duration::from_secs(1));
+    }
+}

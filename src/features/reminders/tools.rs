@@ -5,10 +5,10 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
-use super::parse;
 use super::store::{self, NewReminder, Reschedule};
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, settings, user_error};
+use crate::util::schedule as parse;
 
 pub fn defs() -> Vec<ToolDef> {
     vec![
