@@ -5,7 +5,6 @@
 //! - `who_said_it/`: `/games whosaidit`, guessing who wrote old messages from the server
 //! - `hunger_games/`: `/games hungergames`, a battle royale between members that Vivy writes,
 //!   and `/games leaderboard`, its wins and kills
-//! - `pachinko/`: `/games pachinko`, 3D MuJoCo Japanese pachinko board (Components V2)
 //! - `jenga/`: `/games jenga`, 3D MuJoCo persistent wooden Jenga tower (Components V2)
 //! - `sources.rs`: which channels games may take quotes from
 //! - `quotes.rs`: reading channel history and cleaning messages into quotes
@@ -15,7 +14,6 @@
 
 mod hunger_games;
 mod jenga;
-mod pachinko;
 mod quotes;
 mod sources;
 mod who_said_it;
@@ -34,8 +32,6 @@ pub struct Settings {
     pub who_said_it: who_said_it::Settings,
     /// `[features.games.hunger_games]`
     pub hunger_games: hunger_games::Settings,
-    /// `[features.games.pachinko]`
-    pub pachinko: pachinko::Settings,
     /// `[features.games.jenga]`
     pub jenga: jenga::Settings,
 }
@@ -68,9 +64,6 @@ impl Feature for Games {
         if action.starts_with("hunger:") {
             return hunger_games::on_component(ctx, interaction, action).await;
         }
-        if let Some(action) = action.strip_prefix("pachinko:") {
-            return pachinko::on_component(ctx, interaction, action).await;
-        }
         if let Some(action) = action.strip_prefix("jenga:") {
             return jenga::on_component(ctx, interaction, action).await;
         }
@@ -94,8 +87,6 @@ pub enum GamesCommand {
     Leaderboard(hunger_games::Leaderboard),
     #[command(name = "resetleaderboard")]
     ResetLeaderboard(hunger_games::ResetLeaderboard),
-    #[command(name = "pachinko")]
-    Pachinko(pachinko::Pachinko),
     #[command(name = "jenga")]
     Jenga(jenga::Jenga),
 }
@@ -113,7 +104,6 @@ async fn run(ctx: CommandCtx) -> Result<()> {
         GamesCommand::ResetLeaderboard(_) => {
             hunger_games::reset_leaderboard(&ctx.ephemeral()).await
         }
-        GamesCommand::Pachinko(args) => pachinko::pachinko(&ctx, args).await,
         GamesCommand::Jenga(args) => jenga::jenga(&ctx, args).await,
     }
 }

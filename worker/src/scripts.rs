@@ -17,10 +17,6 @@ pub const ALLOWED_SCRIPTS: &[(&str, &str)] = &[
         include_str!("../../scripts/mujoco_dice.py"),
     ),
     (
-        "mujoco_pachinko.py",
-        include_str!("../../scripts/mujoco_pachinko.py"),
-    ),
-    (
         "mujoco_jenga.py",
         include_str!("../../scripts/mujoco_jenga.py"),
     ),
@@ -47,7 +43,7 @@ pub fn extract_all(data_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Returns `true` if `name` is one of the 5 whitelisted MuJoCo render scripts.
+/// Returns `true` if `name` is one of the whitelisted MuJoCo render scripts.
 pub fn is_allowed(name: &str) -> bool {
     ALLOWED_SCRIPTS.iter().any(|(allowed, _)| *allowed == name)
 }
@@ -59,7 +55,7 @@ mod tests {
     #[test]
     fn whitelists_only_known_scripts() {
         assert!(is_allowed("mujoco_dice.py"));
-        assert!(is_allowed("mujoco_pachinko.py"));
+        assert!(is_allowed("mujoco_jenga.py"));
         assert!(!is_allowed("mujoco_gpu.py"));
         assert!(!is_allowed("mujoco_hot_worker.py"));
         assert!(!is_allowed("mujoco_remote_worker.py"));
