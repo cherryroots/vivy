@@ -1326,7 +1326,7 @@ def run_request(payload: dict[str, Any]) -> dict[str, Any]:
 
 def main() -> None:
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.buffer.read().decode("utf-8")
         payload = json.loads(raw)
         result = simulate_and_render(payload)
         sys.stdout.write(json.dumps(result) + "\n")
