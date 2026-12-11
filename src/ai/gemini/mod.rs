@@ -315,6 +315,11 @@ impl Gemini {
         if job.batch == Some(true) {
             body["service_tier"] = json!("flex");
         }
+        // Single-shot jobs with no tools never reuse their prompt prefix, so opt out of
+        // Gemini 4 paid cache writes (1.25x from 2027-01-12) to stay at 1.0x base input.
+        if should_disable_cache_writes(request, &tools, previous.is_some()) {
+            body["cache_control"] = json!({"mode": "off"});
+        }
         body
     }
 
@@ -408,6 +413,17 @@ impl Gemini {
 /// to SSD for up to 12 hours.
 fn should_use_starter(request: &ChatRequest, new_conversation: bool) -> bool {
     new_conversation && !request.tools.is_empty()
+}
+
+/// Whether a Gemini request should opt out of new cache writes (`cache_control.mode = "off"`).
+///
+/// Starting 2027-01-12, Gemini 4 charges 1.25× input on cache writes (with a 5-minute TTL).
+/// Single-shot jobs with no tools (`catch_up`, `explain`, `translate`, `transcribe`, `mood`,
+/// `emoji`, `curt`, `hunger_games`) never repeat their prefix, so opting out keeps them at
+/// the 1.0× base input rate while multi-turn `chat` and tool-loop jobs (`chime`,
+/// `reflection`, `diary`, `routines`) keep caching on.
+fn should_disable_cache_writes(request: &ChatRequest, tools: &[Value], has_previous: bool) -> bool {
+    request.job != "chat" && tools.is_empty() && !has_previous
 }
 
 /// The thinking level `model` takes for `wanted`. Only Neon and Hydrogen think at "xhigh";
@@ -1330,6 +1346,85 @@ mod tests {
         assert!(!should_use_starter(&make("chat", Vec::new()), true));
         assert!(should_use_starter(&make("chime", vec![tool]), true));
         assert!(!should_use_starter(&make("chime", Vec::new()), true));
+    }
+
+    #[test]
+    fn disables_cache_writes_only_on_single_shot_no_tool_jobs() {
+        let gemini = Gemini::new(
+            reqwest::Client::new(),
+            "key".into(),
+            GeminiConfig::default(),
+            None,
+        );
+        let tool = ToolDef {
+            name: "memory",
+            description: "Memory.",
+            parameters: json!({"type": "object", "properties": {}}),
+        };
+        let make = |job: &'static str, tools: Vec<ToolDef>, input: Input| ChatRequest {
+            system: "Vivy".into(),
+            input,
+            tools,
+            cache_key: "discord:1".into(),
+            job,
+            answer_now: false,
+        };
+
+        // Single-shot tool-free jobs opt out of paid cache writes.
+        for job in [
+            "catch_up",
+            "explain",
+            "translate",
+            "transcribe",
+            "mood",
+            "emoji",
+            "curt",
+            "hunger_games",
+        ] {
+            let body =
+                gemini.request_body(&make(job, Vec::new(), Input::Full(Vec::new())), &[], true);
+            assert_eq!(
+                body["cache_control"],
+                json!({"mode": "off"}),
+                "expected cache_control off for single-shot job {job}"
+            );
+        }
+
+        // Chat keeps caching on even without bot tools (multi-turn follow-ups + web/code).
+        let chat_body = gemini.request_body(
+            &make("chat", Vec::new(), Input::Full(Vec::new())),
+            &[],
+            false,
+        );
+        assert!(chat_body.get("cache_control").is_none());
+
+        // Multi-round tool-loop jobs keep caching on.
+        for job in ["chime", "reflection", "diary", "routines"] {
+            let body = gemini.request_body(
+                &make(job, vec![tool.clone()], Input::Full(Vec::new())),
+                &[],
+                true,
+            );
+            assert!(
+                body.get("cache_control").is_none(),
+                "expected caching to stay enabled for tool-loop job {job}"
+            );
+        }
+
+        // Continuations with previous_interaction_id never disable caching.
+        let cont_body = gemini.request_body(
+            &make(
+                "mood",
+                Vec::new(),
+                Input::After {
+                    continuation: "int_prev".into(),
+                    new: Vec::new(),
+                },
+            ),
+            &[],
+            true,
+        );
+        assert!(cont_body.get("cache_control").is_none());
     }
 
     #[test]
