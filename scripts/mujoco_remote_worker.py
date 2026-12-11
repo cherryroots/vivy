@@ -242,11 +242,15 @@ def make_handler(token: str, python_exe: str, timeout_secs: int):
                         return
 
                     try:
+                        sub_env = os.environ.copy()
+                        sub_env["PYTHONUTF8"] = "1"
+                        sub_env["PYTHONIOENCODING"] = "utf-8"
                         proc = subprocess.run(
                             [python_exe, str(script_path)],
                             input=json.dumps(payload).encode("utf-8"),
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
+                            env=sub_env,
                             timeout=timeout_secs,
                             check=False,
                         )

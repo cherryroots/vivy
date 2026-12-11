@@ -34,6 +34,8 @@ impl HotProcess {
         let script_path = env.scripts_dir.join("mujoco_hot_worker.py");
         let mut cmd = hidden_cmd(&env.python_exe);
         cmd.arg(&script_path)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

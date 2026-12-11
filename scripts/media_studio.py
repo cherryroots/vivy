@@ -1861,7 +1861,7 @@ def run_request(req: dict[str, Any]) -> dict[str, Any]:
 
 def main() -> int:
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.buffer.read().decode("utf-8")
         if not raw.strip():
             raise ValueError("Empty stdin; expected JSON payload")
         req = json.loads(raw)

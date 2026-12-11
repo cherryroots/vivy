@@ -17,6 +17,7 @@ Protocol (newline-delimited JSON on original stdin/stdout):
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import os
 import sys
@@ -30,6 +31,9 @@ from typing import Any
 _PROTO_FD = os.dup(1)
 os.dup2(2, 1)
 _PROTO_OUT = os.fdopen(_PROTO_FD, "w", encoding="utf-8", buffering=1)
+# Always read newline-delimited JSON requests as UTF-8 (Windows defaults sys.stdin
+# to cp1252, which turns UTF-8 em dashes/smart quotes/emoji into mojibake or errors).
+_PROTO_IN = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -70,7 +74,7 @@ def main() -> int:
         }
     )
 
-    for raw_line in sys.stdin:
+    for raw_line in _PROTO_IN:
         line = raw_line.strip()
         if not line:
             continue

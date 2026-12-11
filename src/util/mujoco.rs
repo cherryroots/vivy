@@ -471,6 +471,8 @@ async fn run_script_local(
     let mut command = Command::new(&runner.python);
     command
         .arg(&script_path)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
