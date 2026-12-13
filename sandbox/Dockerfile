@@ -71,8 +71,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
 COPY vivy_browse.py /opt/venv/lib/python3.12/site-packages/vivy_browse.py
 
 # Dedicated unprivileged user and mount points.
-RUN groupadd --gid 65532 sandbox \
-    && useradd --uid 65532 --gid 65532 --home-dir /tmp --shell /bin/bash --no-create-home sandbox \
+RUN /usr/sbin/groupadd --gid 65532 sandbox \
+    && /usr/sbin/useradd --uid 65532 --gid 65532 --home-dir /tmp --shell /bin/bash --no-create-home sandbox \
     && mkdir -p /work /workspace \
     && chown 65532:65532 /work /workspace
 
