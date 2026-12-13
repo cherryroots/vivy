@@ -14,6 +14,7 @@ mod memory;
 mod physics;
 mod reminders;
 mod routines;
+mod sandbox;
 mod snails;
 mod tinyfish;
 mod voice;
@@ -36,6 +37,7 @@ pub fn all() -> Vec<Arc<dyn Feature>> {
         Arc::new(drawing::Drawing::default()),
         Arc::new(physics::Physics),
         Arc::new(media_studio::MediaStudio),
+        Arc::new(sandbox::Sandbox),
         Arc::new(games::Games),
         Arc::new(help::Help),
         Arc::new(tinyfish::TinyFish),
@@ -62,6 +64,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
         "physics",
         "reminders",
         "routines",
+        "sandbox",
         "snails",
         "tinyfish",
         "voice",
@@ -85,6 +88,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
     config.feature::<physics::Settings>("physics")?;
     config.feature::<GateOnly>("reminders")?;
     config.feature::<routines::Settings>("routines")?;
+    config.feature::<sandbox::Settings>("sandbox")?;
     config.feature::<snails::Settings>("snails")?;
     config.feature::<tinyfish::Settings>("tinyfish")?;
     config.feature::<voice::Settings>("voice")?;

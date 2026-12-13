@@ -10,6 +10,8 @@ pub mod message_links;
 pub mod mujoco;
 pub mod people;
 pub mod reply;
+pub mod sandbox;
+pub mod sandbox_proto;
 pub mod schedule;
 pub mod search;
 pub mod split;

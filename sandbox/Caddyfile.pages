@@ -1,0 +1,34 @@
+# Published interactive pages for Vivy (append to /etc/caddy/Caddyfile).
+# Requires DNS A record: pages.kirei.moe -> VPS IP.
+pages.kirei.moe {
+	encode zstd gzip
+
+	# Locally vendored static JS/CSS libraries (zero third-party CDN requests).
+	handle /vendor/* {
+		root * /var/www/vivy-pages
+		header {
+			X-Content-Type-Options "nosniff"
+			Cache-Control "public, max-age=604800, immutable"
+			Access-Control-Allow-Origin "*"
+		}
+		file_server
+	}
+
+	# Published pages: forced opaque origin (`sandbox allow-scripts`, no `allow-same-origin`),
+	# zero external network (`connect-src 'none'`, `form-action 'none'`), no search indexing.
+	handle /p/* {
+		root * /var/www/vivy-pages
+		header {
+			Content-Security-Policy "sandbox allow-scripts; default-src 'none'; script-src https://pages.kirei.moe/vendor/ https://pages.kirei.moe/p/ 'unsafe-inline'; style-src https://pages.kirei.moe/vendor/ https://pages.kirei.moe/p/ 'unsafe-inline'; img-src https://pages.kirei.moe/p/ https://pages.kirei.moe/vendor/ data: blob:; font-src https://pages.kirei.moe/vendor/ https://pages.kirei.moe/p/ data:; media-src https://pages.kirei.moe/p/ data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			X-Robots-Tag "noindex, nofollow"
+			Cache-Control "public, max-age=300"
+		}
+		file_server
+	}
+
+	handle {
+		respond "Not found" 404
+	}
+}

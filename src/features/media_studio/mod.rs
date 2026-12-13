@@ -1,9 +1,10 @@
-//! Media & File Transformation Studio (`media_studio`): safe video-to-GIF, video/audio/image
-//! editing, multi-image collages, and dark-Discord-themed chart rendering.
+//! Media Studio (`media_studio`): right-click `Apps → Media Studio` quick actions for
+//! video-to-GIF, video/audio/image editing, multi-image collages, and transcription.
 //!
-//! Runs `scripts/media_studio.py` via `crate::util::mujoco::run_script`, so jobs automatically
-//! offload to the optional Tailscale GPU worker (`h264_amf`) and fall back seamlessly to local
-//! Python on the VPS.
+//! Executes `scripts/media_studio.py` inside the offline gVisor sandbox (`vivy-sandboxd`)
+//! whenever available so untrusted media decoding (`ffmpeg`, `ffprobe`, Pillow) is fully
+//! syscall-isolated, falling back to `crate::util::mujoco::run_script` in dev environments
+//! without `vivy-sandboxd`. Chat media/chart requests go through the general `sandbox` tools.
 
 mod apps;
 
@@ -21,38 +22,38 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::ai::{ReplyFile, ToolDef, ToolReply};
 use crate::core::{
-    Asker, BotCtx, Command, ComponentInteraction, Feature, ModalInteraction, Result, user_error,
+    BotCtx, Command, ComponentInteraction, Feature, ModalInteraction, Result, user_error,
 };
-use crate::util::discord::{ChannelId, Message, MessageId, Page, get_message, get_messages};
-use crate::util::media::{self, ModelImage};
-use crate::util::mujoco::{self, MAX_VIDEO_BYTES, Runner};
+use crate::util::discord::{ChannelId, Message};
+use crate::util::media;
+use crate::util::mujoco::{self, Runner};
+use crate::util::sandbox::{InputSource, Language, RunRequest, SandboxClient};
 
-const TOOL_EDIT_MEDIA: &str = "edit_media";
-const TOOL_RENDER_CHART: &str = "render_chart";
 const MEDIA_SCRIPT: &str = "scripts/media_studio.py";
 
 /// Default wall-clock timeout for media processing scripts.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 90;
 /// Default maximum size of a single downloaded Discord attachment (200 MB).
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 200 * 1024 * 1024;
-/// Cumulative byte cap across all downloaded inputs in one `edit_media` call (500 MB).
+/// Cumulative byte cap across all downloaded inputs in one edit call (500 MB).
 pub const MAX_TOTAL_INPUT_BYTES: usize = 500 * 1024 * 1024;
 /// Download timeout for Discord CDN attachments.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum input images allowed in a collage.
 const MAX_COLLAGE_INPUTS: usize = 6;
-/// How many recent messages in the same channel to scan when no explicit source is given.
-const CHANNEL_SCAN_LIMIT: u16 = 15;
 
 /// `[features.media_studio]` settings.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Python executable with `pillow` installed (and optional `mujoco` for GPU helper).
+    /// Fallback Python executable when `vivy-sandboxd` is not running (e.g. local dev).
     /// Left out, uses `VIVY_MUJOCO_PYTHON` from the environment or `"python3"`.
     pub python: Option<String>,
+    /// Run `media_studio.py` inside the offline gVisor sandbox when `vivy-sandboxd` is present.
+    pub use_sandbox: bool,
+    /// Optional override path to the `vivy-sandboxd` Unix socket.
+    pub sandbox_socket: Option<String>,
     /// Maximum seconds a media job may run before being killed.
     pub timeout_secs: u64,
     /// Maximum bytes allowed per downloaded Discord input attachment.
@@ -63,6 +64,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             python: None,
+            use_sandbox: true,
+            sandbox_socket: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
         }
@@ -78,16 +81,6 @@ enum MediaOp {
 }
 
 impl MediaOp {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "video_to_gif" => Some(Self::VideoToGif),
-            "edit_video" => Some(Self::EditVideo),
-            "edit_audio" => Some(Self::EditAudio),
-            "edit_image" => Some(Self::EditImage),
-            _ => None,
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::VideoToGif => "video_to_gif",
@@ -424,146 +417,6 @@ fn message_media_urls(msg: &Message, op: MediaOp) -> Vec<(String, String)> {
     out
 }
 
-/// Resolves input Discord CDN URLs for `edit_media`, strictly enforcing the CDN allowlist
-/// and same-channel scoping.
-async fn resolve_input_urls(
-    ctx: &BotCtx,
-    asker: &Asker,
-    op: MediaOp,
-    args: &Value,
-    want_multiple: bool,
-) -> Result<Vec<(String, String)>> {
-    let max_inputs = op.max_inputs();
-
-    // 1. Explicit `source_urls` (strictly Discord CDN only).
-    if let Some(raw_urls) = args.get("source_urls").and_then(Value::as_array) {
-        let mut urls = Vec::new();
-        for item in raw_urls {
-            let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if let Err(err) = validate_discord_cdn_url(raw) {
-                return Err(user_error(format!("Rejected source URL '{raw}': {err}")));
-            }
-            let ext = extract_ext(raw).unwrap_or_else(|| default_input_ext(op).to_string());
-            urls.push((raw.to_string(), ext));
-            if urls.len() >= max_inputs {
-                break;
-            }
-        }
-        if !urls.is_empty() {
-            return Ok(urls);
-        }
-    }
-
-    // 2. Explicit `message_id` within the SAME channel.
-    if let Some(raw_id) = args.get("message_id") {
-        let id_u64 = match raw_id {
-            Value::String(s) => s.trim().parse::<u64>().ok(),
-            Value::Number(n) => n.as_u64(),
-            _ => None,
-        }
-        .filter(|&id| id != 0)
-        .ok_or_else(|| user_error("`message_id` must be a valid Discord message ID"))?;
-
-        let msg = get_message(&ctx.http, asker.channel, MessageId::new(id_u64))
-            .await
-            .map_err(|err| {
-                user_error(format!(
-                    "Could not read message {id_u64} in this channel: {err:#}"
-                ))
-            })?;
-        let mut found = message_media_urls(&msg, op);
-        if found.is_empty()
-            && let Some(replied) = &msg.referenced_message
-        {
-            found.extend(message_media_urls(replied, op));
-        }
-        found.truncate(max_inputs);
-        if found.is_empty() {
-            return Err(user_error(format!(
-                "Message {id_u64} has no {} attachment.",
-                op.kind_label()
-            )));
-        }
-        return Ok(found);
-    }
-
-    // 3. Automatic discovery: asker's message -> replied message -> recent messages in same channel.
-    let mut found = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Ok(asker_msg) = get_message(&ctx.http, asker.channel, asker.message).await {
-        push_unique(
-            &mut found,
-            &mut seen,
-            message_media_urls(&asker_msg, op),
-            max_inputs,
-        );
-        if let Some(replied) = &asker_msg.referenced_message
-            && (found.is_empty() || (want_multiple && found.len() < 2))
-        {
-            push_unique(
-                &mut found,
-                &mut seen,
-                message_media_urls(replied, op),
-                max_inputs,
-            );
-        }
-    }
-
-    let need_more = found.is_empty() || (want_multiple && found.len() < 2);
-    if need_more
-        && let Ok(recent) = get_messages(
-            &ctx.http,
-            asker.channel,
-            Page::Before(asker.message),
-            CHANNEL_SCAN_LIMIT,
-        )
-        .await
-    {
-        for msg in &recent {
-            let items = message_media_urls(msg, op);
-            if items.is_empty() {
-                continue;
-            }
-            push_unique(&mut found, &mut seen, items, max_inputs);
-            if !want_multiple && !found.is_empty() {
-                break;
-            }
-            if found.len() >= max_inputs {
-                break;
-            }
-        }
-    }
-
-    if found.is_empty() {
-        return Err(user_error(format!(
-            "No {} attachment found in your message, replied message, or recent messages in this channel.",
-            op.kind_label()
-        )));
-    }
-
-    found.truncate(max_inputs);
-    Ok(found)
-}
-
-fn push_unique(
-    found: &mut Vec<(String, String)>,
-    seen: &mut HashSet<String>,
-    items: Vec<(String, String)>,
-    max_inputs: usize,
-) {
-    for (url, ext) in items {
-        if found.len() >= max_inputs {
-            break;
-        }
-        if seen.insert(url.clone()) {
-            found.push((url, ext));
-        }
-    }
-}
-
 /// Validates and builds the JSON payload for `edit_media` (without file paths yet).
 fn validate_edit_media_params(
     op: MediaOp,
@@ -763,114 +616,6 @@ fn copy_caption_fields(args: &Value, map: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// Validates and builds the JSON payload for `render_chart`.
-fn validate_chart_params(
-    args: &Value,
-) -> std::result::Result<serde_json::Map<String, Value>, String> {
-    let chart_type = args
-        .get("chart_type")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .ok_or_else(|| "`chart_type` is required ('bar', 'hbar', 'line', or 'pie')".to_string())?;
-    if !matches!(chart_type.as_str(), "bar" | "hbar" | "line" | "pie") {
-        return Err(format!(
-            "unsupported `chart_type` '{chart_type}' (use 'bar', 'hbar', 'line', or 'pie')"
-        ));
-    }
-
-    let title = args
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "`title` is required".to_string())?;
-
-    let raw_labels = args
-        .get("labels")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "`labels` must be an array of 1 to 30 strings".to_string())?;
-    if raw_labels.is_empty() || raw_labels.len() > 30 {
-        return Err("`labels` must contain between 1 and 30 entries".to_string());
-    }
-    let labels: Vec<String> = raw_labels
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::to_string)
-                .or_else(|| v.as_f64().map(|n| n.to_string()))
-                .ok_or_else(|| "each label in `labels` must be a string".to_string())
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
-    let raw_series = args
-        .get("series")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "`series` must be an array of 1 to 5 series objects".to_string())?;
-    if raw_series.is_empty() || raw_series.len() > 5 {
-        return Err("`series` must contain between 1 and 5 series".to_string());
-    }
-
-    let mut clean_series = Vec::with_capacity(raw_series.len());
-    for (idx, item) in raw_series.iter().enumerate() {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| format!("series[{idx}] must be an object with `name` and `values`"))?;
-        let name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("Series {}", idx + 1));
-        let vals_arr = obj
-            .get("values")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("series[{idx}] is missing `values` array"))?;
-        if vals_arr.len() != labels.len() {
-            return Err(format!(
-                "series[{idx}] ('{name}') has {} values, expected {} to match `labels`",
-                vals_arr.len(),
-                labels.len()
-            ));
-        }
-        let mut vals = Vec::with_capacity(vals_arr.len());
-        for (vi, v) in vals_arr.iter().enumerate() {
-            let num = v
-                .as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| format!("series[{idx}].values[{vi}] must be a finite number"))?;
-            vals.push(num);
-        }
-        if chart_type == "pie" && idx == 0 {
-            if vals.iter().any(|&v| v < 0.0) {
-                return Err("pie chart values must be non-negative".to_string());
-            }
-            if vals.iter().sum::<f64>() <= 0.0 {
-                return Err("pie chart values must sum to a positive number".to_string());
-            }
-        }
-        clean_series.push(json!({ "name": name, "values": vals }));
-    }
-
-    let mut map = serde_json::Map::new();
-    map.insert("op".into(), json!("render_chart"));
-    map.insert("chart_type".into(), json!(chart_type));
-    map.insert("title".into(), json!(title));
-    if let Some(sub) = args.get("subtitle").and_then(Value::as_str).map(str::trim)
-        && !sub.is_empty()
-    {
-        map.insert("subtitle".into(), json!(sub));
-    }
-    if let Some(yl) = args.get("y_label").and_then(Value::as_str).map(str::trim)
-        && !yl.is_empty()
-    {
-        map.insert("y_label".into(), json!(yl));
-    }
-    map.insert("labels".into(), json!(labels));
-    map.insert("series".into(), Value::Array(clean_series));
-    Ok(map)
-}
-
 pub struct MediaStudio;
 
 #[async_trait]
@@ -900,208 +645,18 @@ impl Feature for MediaStudio {
     ) -> Result<()> {
         apps::on_modal(ctx, interaction, action).await
     }
-
-    fn tools(&self) -> Vec<ToolDef> {
-        vec![
-            ToolDef {
-                name: TOOL_EDIT_MEDIA,
-                description: "Transform a Discord attachment from this channel and attach the result to your reply: \
-make a GIF from a video (`video_to_gif`), trim/speed/mute/resize/caption a video (`edit_video`), \
-trim/speed/volume/fade audio (`edit_audio`), or crop/rotate/flip/resize/grayscale/caption/collage 1–6 images (`edit_image`). \
-Leave `source_urls` and `message_id` out to auto-pick from the asker's message, replied message, or recent channel attachments. \
-Only Discord CDN links (`cdn.discordapp.com` / `media.discordapp.net`) are accepted in `source_urls`.",
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "op": {
-                            "type": "string",
-                            "enum": ["video_to_gif", "edit_video", "edit_audio", "edit_image"],
-                            "description": "Transformation to perform."
-                        },
-                        "message_id": {
-                            "type": "string",
-                            "description": "Optional message ID in this same channel whose attachment(s) to edit."
-                        },
-                        "source_urls": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Optional Discord CDN URLs (cdn.discordapp.com or media.discordapp.net only). Up to 6 for edit_image collages."
-                        },
-                        "start": { "type": "number", "description": "Start time in seconds (>= 0)." },
-                        "duration": { "type": "number", "description": "Clip length in seconds (GIF <= 15, video <= 60, audio <= 180)." },
-                        "fps": { "type": "integer", "description": "GIF frame rate (8–24, default 15)." },
-                        "width": { "type": "integer", "description": "Output width in px (GIF 200–640, video 128–1280)." },
-                        "speed": { "type": "number", "description": "Playback speed (video 0.25–4.0, audio 0.5–3.0)." },
-                        "mute": { "type": "boolean", "description": "Drop audio track (edit_video)." },
-                        "volume_db": { "type": "number", "description": "Volume change in dB (-24 to +18, edit_audio)." },
-                        "fade_in": { "type": "number", "description": "Fade-in seconds (edit_audio)." },
-                        "fade_out": { "type": "number", "description": "Fade-out seconds (edit_audio)." },
-                        "format": { "type": "string", "description": "Output format: 'mp3'/'ogg' (audio) or 'png'/'jpg' (image)." },
-                        "resize": { "type": "integer", "description": "Max image dimension in px (64–2048, edit_image)." },
-                        "crop_box": {
-                            "type": "array",
-                            "items": { "type": "number" },
-                            "description": "Normalized crop [x0, y0, x1, y1] in 0..1 (edit_image)."
-                        },
-                        "rotate_deg": { "type": "integer", "enum": [0, 90, 180, 270], "description": "Clockwise rotation degrees (edit_image)." },
-                        "flip": { "type": "string", "enum": ["h", "v"], "description": "Flip horizontally ('h') or vertically ('v') (edit_image)." },
-                        "grayscale": { "type": "boolean", "description": "Convert image to grayscale (edit_image)." },
-                        "layout": { "type": "string", "enum": ["horizontal", "vertical", "grid"], "description": "Collage layout for 2–6 images (edit_image)." },
-                        "padding": { "type": "integer", "description": "Collage padding in px (0–64, edit_image)." },
-                        "top_text": { "type": "string", "description": "Optional top meme caption (GIF, video, or image)." },
-                        "bottom_text": { "type": "string", "description": "Optional bottom meme caption (GIF, video, or image)." }
-                    },
-                    "required": ["op"]
-                }),
-            },
-            ToolDef {
-                name: TOOL_RENDER_CHART,
-                description: "Render a crisp dark-Discord-themed chart PNG (`bar`, `hbar`, `line`, or `pie`) and attach it to your reply. \
-Great for stats, leaderboards, comparisons, and trends. Keep your accompanying text brief.",
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "chart_type": {
-                            "type": "string",
-                            "enum": ["bar", "hbar", "line", "pie"],
-                            "description": "Chart style: vertical bar, horizontal bar, line, or donut pie."
-                        },
-                        "title": { "type": "string", "description": "Main chart title." },
-                        "subtitle": { "type": "string", "description": "Optional subtitle." },
-                        "labels": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Category/axis labels (1–30 items)."
-                        },
-                        "series": {
-                            "type": "array",
-                            "description": "1–5 data series, each {\"name\": \"...\", \"values\": [...]} matching `labels` length.",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "name": { "type": "string" },
-                                    "values": {
-                                        "type": "array",
-                                        "items": { "type": "number" }
-                                    }
-                                },
-                                "required": ["name", "values"]
-                            }
-                        },
-                        "y_label": { "type": "string", "description": "Optional value axis label/unit." }
-                    },
-                    "required": ["chart_type", "title", "labels", "series"]
-                }),
-            },
-        ]
-    }
-
-    fn tool_status(&self, tool: &str, args: &Value) -> Option<&'static str> {
-        match tool {
-            TOOL_RENDER_CHART => Some("📊 Rendering chart…"),
-            TOOL_EDIT_MEDIA => Some(match args.get("op").and_then(Value::as_str) {
-                Some("video_to_gif") => "🎞️ Making GIF…",
-                Some("edit_video") => "🎬 Editing video…",
-                Some("edit_audio") => "🎵 Editing audio…",
-                Some("edit_image") => "🖼️ Editing image…",
-                _ => "🎬 Processing media…",
-            }),
-            _ => None,
-        }
-    }
-
-    async fn run_tool_with_pictures(
-        &self,
-        ctx: &BotCtx,
-        asker: &Asker,
-        name: &str,
-        args: &Value,
-    ) -> Result<ToolReply> {
-        let settings: Settings = ctx.config.feature("media_studio")?;
-        let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
-
-        match name {
-            TOOL_RENDER_CHART => run_render_chart(&runner, asker, args).await,
-            TOOL_EDIT_MEDIA => run_edit_media(ctx, &settings, &runner, asker, args).await,
-            _ => anyhow::bail!("media_studio has no tool named {name}"),
-        }
-    }
-}
-
-async fn run_render_chart(runner: &Runner, asker: &Asker, args: &Value) -> Result<ToolReply> {
-    let mut payload_map = validate_chart_params(args).map_err(user_error)?;
-    let title = payload_map["title"].as_str().unwrap_or("Chart").to_string();
-    let chart_type = payload_map["chart_type"]
-        .as_str()
-        .unwrap_or("bar")
-        .to_string();
-
-    let dir = tempfile::tempdir().context("creating temp dir for chart render")?;
-    let out_png = dir.path().join("chart.png");
-    payload_map.insert(
-        "output_file".into(),
-        json!(out_png.to_string_lossy().as_ref()),
-    );
-    let payload = Value::Object(payload_map);
-
-    let res = match mujoco::run_script(runner, MEDIA_SCRIPT, &payload).await {
-        Ok(res) => res,
-        Err(err) => {
-            warn!(channel = %asker.channel, "render_chart failed: {err:#}");
-            return Err(user_error(format!("Chart rendering failed: {err:#}")));
-        }
-    };
-
-    let png = tokio::fs::read(&out_png)
-        .await
-        .context("reading rendered chart PNG")?;
-    if png.is_empty() {
-        return Err(user_error("Rendered chart PNG was empty."));
-    }
-    if png.len() > MAX_VIDEO_BYTES {
-        return Err(user_error("Rendered chart exceeded Discord's 10 MB limit."));
-    }
-
-    let w = res.get("width").and_then(Value::as_u64).unwrap_or(1100);
-    let h = res.get("height").and_then(Value::as_u64).unwrap_or(680);
-    info!(
-        channel = %asker.channel,
-        chart_type,
-        width = w,
-        height = h,
-        bytes = png.len(),
-        "rendered chart"
-    );
-
-    Ok(ToolReply {
-        text: format!(
-            "Rendered the {chart_type} chart \"{title}\" ({w}x{h}) and attached it as chart.png. You can inspect the returned image preview; keep your reply brief."
-        ),
-        images: vec![ModelImage {
-            mime: "image/png",
-            data: png.clone(),
-        }],
-        files: vec![ReplyFile {
-            name: "chart.png".to_string(),
-            data: png,
-            note: format!("[Chart: {title}]"),
-        }],
-        opened: Vec::new(),
-    })
 }
 
 /// Processed media output returned by [`execute_edit_media_for_sources`].
 struct ProcessedMedia {
     pub out_name: String,
     pub data: Vec<u8>,
-    pub width: Option<u64>,
-    pub height: Option<u64>,
-    pub preview_png: Option<Vec<u8>>,
 }
 
-/// Downloads validated Discord CDN `sources`, invokes `scripts/media_studio.py`, and returns
-/// the validated output bytes and optional preview PNG. Shared by the `edit_media` chat tool
-/// and right-click `Apps → Media Studio` quick actions.
+/// Downloads validated Discord CDN `sources`, executes `scripts/media_studio.py` inside the
+/// offline gVisor sandbox (or falls back to `mujoco::run_script` when `vivy-sandboxd` is not
+/// present), and returns the validated output bytes.
+#[allow(clippy::too_many_arguments)]
 async fn execute_edit_media_for_sources(
     settings: &Settings,
     runner: &Runner,
@@ -1110,13 +665,14 @@ async fn execute_edit_media_for_sources(
     mut payload_map: serde_json::Map<String, Value>,
     out_ext: &'static str,
     sources: &[(String, String)],
+    max_output_bytes: usize,
 ) -> Result<ProcessedMedia> {
     let max_input = settings
         .max_input_bytes
         .clamp(1024 * 1024, MAX_TOTAL_INPUT_BYTES);
 
     let dir = tempfile::tempdir().context("creating temp dir for media_studio")?;
-    let mut local_inputs = Vec::with_capacity(sources.len());
+    let mut staged_paths = Vec::with_capacity(sources.len());
     let mut total_downloaded: usize = 0;
     for (idx, (url, ext)) in sources.iter().enumerate() {
         let cap = next_input_byte_cap(max_input, total_downloaded, MAX_TOTAL_INPUT_BYTES)
@@ -1126,11 +682,12 @@ async fn execute_edit_media_for_sources(
             user_error(format!("Could not download attachment: {err:#}"))
         })?;
         total_downloaded = total_downloaded.saturating_add(bytes.len());
-        let dest = dir.path().join(format!("input_{idx}.{ext}"));
+        let file_name = format!("input_{idx}.{ext}");
+        let dest = dir.path().join(&file_name);
         tokio::fs::write(&dest, bytes)
             .await
             .context("writing downloaded attachment to temp file")?;
-        local_inputs.push(dest.to_string_lossy().into_owned());
+        staged_paths.push((file_name, dest));
     }
 
     let out_name = match op {
@@ -1138,146 +695,157 @@ async fn execute_edit_media_for_sources(
         MediaOp::EditVideo => "edited.mp4".to_string(),
         MediaOp::EditAudio => format!("edited.{out_ext}"),
         MediaOp::EditImage => {
-            if local_inputs.len() >= 2 {
+            if staged_paths.len() >= 2 {
                 format!("collage.{out_ext}")
             } else {
                 format!("edited.{out_ext}")
             }
         }
     };
-    let out_path = dir.path().join(&out_name);
-    let preview_path = dir.path().join("preview.png");
 
-    payload_map.insert("input_files".into(), json!(local_inputs));
-    payload_map.insert(
-        "output_file".into(),
-        json!(out_path.to_string_lossy().as_ref()),
-    );
-    if op != MediaOp::EditAudio {
-        payload_map.insert(
-            "preview_png".into(),
-            json!(preview_path.to_string_lossy().as_ref()),
-        );
-    }
+    payload_map.insert("max_output_bytes".into(), json!(max_output_bytes));
 
-    let payload = Value::Object(payload_map);
-    let res = match mujoco::run_script(runner, MEDIA_SCRIPT, &payload).await {
-        Ok(res) => res,
-        Err(err) => {
-            warn!(%channel, op = op.as_str(), "media_studio failed: {err:#}");
-            return Err(user_error(format!("Media processing failed: {err:#}")));
+    let sandbox = SandboxClient::from_config(settings.sandbox_socket.as_deref());
+    let (_res, data) = if settings.use_sandbox && sandbox.is_configured_and_present() {
+        run_media_studio_in_sandbox(
+            &sandbox,
+            settings.timeout_secs,
+            op,
+            payload_map,
+            &staged_paths,
+            &out_name,
+        )
+        .await
+        .map_err(|err| {
+            warn!(%channel, op = op.as_str(), "sandboxed media_studio failed: {err:#}");
+            user_error(format!("Media processing failed: {err:#}"))
+        })?
+    } else {
+        if settings.use_sandbox {
+            warn!(
+                %channel,
+                socket = %sandbox.socket_path().display(),
+                "vivy-sandboxd not found; falling back to local media_studio runner"
+            );
         }
+        let local_inputs: Vec<String> = staged_paths
+            .iter()
+            .map(|(_, p)| p.to_string_lossy().into_owned())
+            .collect();
+        let out_path = dir.path().join(&out_name);
+        payload_map.insert("input_files".into(), json!(local_inputs));
+        payload_map.insert(
+            "output_file".into(),
+            json!(out_path.to_string_lossy().as_ref()),
+        );
+        let payload = Value::Object(payload_map);
+        let res = match mujoco::run_script(runner, MEDIA_SCRIPT, &payload).await {
+            Ok(res) => res,
+            Err(err) => {
+                warn!(%channel, op = op.as_str(), "media_studio failed: {err:#}");
+                return Err(user_error(format!("Media processing failed: {err:#}")));
+            }
+        };
+        let data = tokio::fs::read(&out_path)
+            .await
+            .context("reading processed media output")?;
+        (res, data)
     };
 
-    let data = tokio::fs::read(&out_path)
-        .await
-        .context("reading processed media output")?;
     if data.is_empty() {
         return Err(user_error("Processed media file was empty."));
     }
-    if data.len() > MAX_VIDEO_BYTES {
+    if data.len() > max_output_bytes {
         return Err(user_error(format!(
-            "Processed file is too large for Discord ({:.1} MB; cap is 10 MB). Try shorter duration or smaller width.",
-            data.len() as f64 / (1024.0 * 1024.0)
+            "Processed file is too large for Discord ({:.1} MiB; server cap is {} MiB). Try shorter duration or smaller width.",
+            data.len() as f64 / (1024.0 * 1024.0),
+            max_output_bytes / (1024 * 1024),
         )));
     }
-
-    let preview_png = if op != MediaOp::EditAudio
-        && let Ok(bytes) = tokio::fs::read(&preview_path).await
-        && !bytes.is_empty()
-    {
-        Some(bytes)
-    } else {
-        None
-    };
 
     info!(
         %channel,
         op = op.as_str(),
-        inputs = local_inputs.len(),
+        inputs = staged_paths.len(),
         out_name,
         bytes = data.len(),
+        sandboxed = settings.use_sandbox && sandbox.is_configured_and_present(),
         "processed media"
     );
 
-    Ok(ProcessedMedia {
-        out_name,
-        data,
-        width: res.get("width").and_then(Value::as_u64),
-        height: res.get("height").and_then(Value::as_u64),
-        preview_png,
-    })
+    Ok(ProcessedMedia { out_name, data })
 }
 
-async fn run_edit_media(
-    ctx: &BotCtx,
-    settings: &Settings,
-    runner: &Runner,
-    asker: &Asker,
-    args: &Value,
-) -> Result<ToolReply> {
-    let op_str = args
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| user_error("`op` is required"))?;
-    let op = MediaOp::parse(op_str).ok_or_else(|| {
-        user_error(format!(
-            "unsupported `op` '{op_str}' (use 'video_to_gif', 'edit_video', 'edit_audio', or 'edit_image')"
-        ))
-    })?;
+async fn run_media_studio_in_sandbox(
+    sandbox: &SandboxClient,
+    timeout_secs: u64,
+    op: MediaOp,
+    mut payload_map: serde_json::Map<String, Value>,
+    staged_paths: &[(String, std::path::PathBuf)],
+    out_name: &str,
+) -> anyhow::Result<(Value, Vec<u8>)> {
+    let script = tokio::fs::read_to_string(MEDIA_SCRIPT)
+        .await
+        .with_context(|| format!("reading {MEDIA_SCRIPT}"))?;
 
-    let (payload_map, out_ext) = validate_edit_media_params(op, args).map_err(user_error)?;
-    let want_multiple = op == MediaOp::EditImage && payload_map.contains_key("layout");
+    let container_inputs: Vec<String> = staged_paths
+        .iter()
+        .map(|(name, _)| format!("/work/inputs/{name}"))
+        .collect();
+    payload_map.insert("input_files".into(), json!(container_inputs));
+    payload_map.insert("output_file".into(), json!(format!("/work/out/{out_name}")));
 
-    let sources = resolve_input_urls(ctx, asker, op, args, want_multiple).await?;
-    let processed = execute_edit_media_for_sources(
-        settings,
-        runner,
-        asker.channel,
-        op,
-        payload_map,
-        out_ext,
-        &sources,
-    )
-    .await?;
+    let fetch_outputs = vec![out_name.to_string()];
+    let _ = op; // Apps flow only needs the primary output file; skip extra preview render.
 
-    let mut images = Vec::new();
-    if let Some(preview_bytes) = processed.preview_png {
-        images.push(ModelImage {
-            mime: "image/png",
-            data: preview_bytes,
-        });
+    let inputs: Vec<InputSource> = staged_paths
+        .iter()
+        .map(|(name, path)| InputSource::File {
+            name: name.clone(),
+            path: path.clone(),
+        })
+        .collect();
+
+    let req = RunRequest {
+        user_id: "media_studio_app".to_string(),
+        workspace_id: None,
+        language: Language::Python,
+        code: script,
+        stdin_text: Some(Value::Object(payload_map).to_string()),
+        network: false,
+        timeout_secs,
+        inputs: Vec::new(),
+        fetch_outputs,
+    };
+
+    let result = sandbox.run(req, inputs).await?;
+    if result.meta.timed_out {
+        bail!("media processing timed out after {timeout_secs}s");
     }
 
-    let size_kb = (processed.data.len() as f64) / 1024.0;
-    let dims = match (processed.width, processed.height) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => format!(", {w}x{h}"),
-        _ => String::new(),
-    };
-    let preview_note = if images.is_empty() {
-        ""
-    } else {
-        " A preview image is attached to this tool result so you can inspect it."
-    };
+    let parsed: Value = serde_json::from_str(result.meta.stdout.trim()).with_context(|| {
+        format!(
+            "parsing media_studio.py JSON (exit {}): stderr={}",
+            result.meta.exit_code,
+            result.meta.stderr.trim()
+        )
+    })?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown media processing error");
+        bail!("{msg}");
+    }
 
-    Ok(ToolReply {
-        text: format!(
-            "Finished `{}` and attached `{}` ({size_kb:.0} KB{dims}) to your reply.{preview_note} Keep your message brief.",
-            op.as_str(),
-            processed.out_name,
-        ),
-        images,
-        files: vec![ReplyFile {
-            name: processed.out_name.clone(),
-            data: processed.data,
-            note: format!(
-                "[Media Studio {} output: {}]",
-                op.as_str(),
-                processed.out_name
-            ),
-        }],
-        opened: Vec::new(),
-    })
+    let data = result
+        .files
+        .into_iter()
+        .find(|f| f.path == out_name)
+        .map(|f| f.data)
+        .context("sandbox did not return expected media output")?;
+
+    Ok((parsed, data))
 }
 
 #[cfg(test)]
@@ -1388,62 +956,16 @@ mod tests {
     }
 
     #[test]
-    fn chart_param_validation_checks_shape_and_pie_rules() {
-        let ok = validate_chart_params(&json!({
-            "chart_type": "bar",
-            "title": "Messages per Day",
-            "labels": ["Mon", "Tue", "Wed"],
-            "series": [{"name": "General", "values": [120, 185, 95]}],
-            "y_label": "Messages"
-        }))
-        .unwrap();
-        assert_eq!(ok["chart_type"], json!("bar"));
-
-        // Mismatched series length
-        assert!(
-            validate_chart_params(&json!({
-                "chart_type": "line",
-                "title": "Bad",
-                "labels": ["A", "B"],
-                "series": [{"name": "S", "values": [1]}]
-            }))
-            .is_err()
-        );
-
-        // Negative pie slice rejected
-        assert!(
-            validate_chart_params(&json!({
-                "chart_type": "pie",
-                "title": "Bad Pie",
-                "labels": ["A", "B"],
-                "series": [{"name": "S", "values": [-5, 10]}]
-            }))
-            .is_err()
-        );
-
-        // Unknown chart type rejected
-        assert!(
-            validate_chart_params(&json!({
-                "chart_type": "radar",
-                "title": "Nope",
-                "labels": ["A"],
-                "series": [{"name": "S", "values": [1]}]
-            }))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn default_settings_and_tools_are_registered() {
+    fn default_settings_and_apps_command_are_registered() {
         let settings = Settings::default();
         assert!(settings.python.is_none());
+        assert!(settings.use_sandbox);
         assert_eq!(settings.timeout_secs, 90);
         assert_eq!(settings.max_input_bytes, 200 * 1024 * 1024);
 
-        let tools = MediaStudio.tools();
-        assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0].name, "edit_media");
-        assert_eq!(tools[1].name, "render_chart");
+        // Chat media/chart tools moved to the general `sandbox` feature; Apps command stays.
+        assert!(MediaStudio.tools().is_empty());
+        assert_eq!(MediaStudio.commands().len(), 1);
     }
 
     #[test]
