@@ -710,7 +710,8 @@ async fn handle_run(
     let timeout_secs = req.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
 
     let mut cmd = Command::new("docker");
-    cmd.arg("run")
+    cmd.env("DOCKER_CONFIG", "/tmp")
+        .arg("run")
         .arg("--rm")
         .arg("--init")
         .arg("-i")
@@ -1130,7 +1131,7 @@ async fn handle_proxy_conn(
     // Authenticate per-job proxy token from Proxy-Authorization: Basic base64("job:<token>").
     let token = extract_proxy_token(&header_lines);
     let Some(job) = token.as_deref().and_then(|t| state.lookup_proxy_token(t)) else {
-        write_http_error(reader.get_mut(), 407, "Proxy Authentication Required").await;
+        write_proxy_auth_required(reader.get_mut()).await;
         return Ok(());
     };
 
@@ -1434,6 +1435,16 @@ fn split_host_port(authority: &str) -> Option<(&str, &str)> {
     } else {
         authority.rsplit_once(':')
     }
+}
+
+async fn write_proxy_auth_required(stream: &mut TcpStream) {
+    let body = "407 Proxy Authentication Required\n";
+    let resp = format!(
+        "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"vivy-sandbox\"\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 async fn write_http_error(stream: &mut TcpStream, code: u16, reason: &str) {
