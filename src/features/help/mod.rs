@@ -145,7 +145,7 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         title: "Media Studio",
         summary: "Right-click any video, audio, or image for instant GIF, caption, trim, or transcribe",
         tip: Some(
-            "Right-click a message → **Apps → Media Studio** for $0 quick edits on the GPU worker, or ask `@Vivy` to render charts.",
+            "Right-click a message → **Apps → Media Studio** for instant sandboxed quick edits, or ask `@Vivy` in chat for custom edits/charts via the sandbox.",
         ),
     },
     CategoryMeta {
@@ -381,9 +381,9 @@ fn enabled_chat_tool_entries(
             "Polls, RSVPs, claimable checklists, live counters, reveal cards, and team lobbies",
         ),
         (
-            "media_studio",
-            "Media Studio & Charts",
-            "Turn videos into GIFs, trim/caption/edit media, make collages, and plot charts",
+            "sandbox",
+            "Code Sandbox & Live Pages",
+            "Run Python/Bash/Node in an isolated gVisor workspace for charts, media edits, PDFs, web scraping, and publish interactive web pages",
         ),
         (
             "drawing",

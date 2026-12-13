@@ -1,0 +1,39 @@
+[Unit]
+Description=Vivy hardened gVisor sandbox runner daemon
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=vivy-sandbox
+Group=vivy
+SupplementaryGroups=docker
+ExecStart=/opt/vivy/vivy-sandboxd
+RuntimeDirectory=vivy-sandbox
+RuntimeDirectoryMode=0750
+StateDirectory=vivy-sandbox
+StateDirectoryMode=0750
+Environment=RUST_LOG=info
+Environment=VIVY_SANDBOX_SOCKET=/run/vivy-sandbox/sandbox.sock
+Environment=VIVY_SANDBOX_STATE_DIR=/var/lib/vivy-sandbox
+Environment=VIVY_SANDBOX_IMAGE=vivy-sandbox:latest
+Environment=VIVY_SANDBOX_RUNTIME=runsc
+Environment=VIVY_SANDBOX_NETWORK=vivy-sandbox-internal
+Environment=VIVY_SANDBOX_PROXY_BIND=172.30.0.1:3128
+Environment=VIVY_SANDBOX_MAX_CONCURRENT=2
+Environment=VIVY_SANDBOX_MAX_PER_USER=1
+Environment=VIVY_SANDBOX_CPUS=2
+Environment=VIVY_SANDBOX_MEMORY=2g
+Environment=VIVY_SANDBOX_PIDS=256
+Environment=VIVY_SANDBOX_WORKSPACE_QUOTA_BYTES=4294967296
+Restart=on-failure
+RestartSec=3
+UMask=0007
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vivy-sandbox /run/vivy-sandbox
+
+[Install]
+WantedBy=multi-user.target
