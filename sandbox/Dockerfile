@@ -61,7 +61,8 @@ RUN python3 -m venv /opt/venv \
         yt-dlp
 
 # Install Playwright Chromium + OS runtime libraries, readable by non-root UID 65532.
-RUN mkdir -p /opt/playwright \
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && mkdir -p /opt/playwright \
     && /opt/venv/bin/playwright install --with-deps chromium \
     && chmod -R a+rX /opt/playwright \
     && rm -rf /var/lib/apt/lists/* /root/.cache
