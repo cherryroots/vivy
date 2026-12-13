@@ -27,7 +27,7 @@ use crate::core::{
 };
 use crate::util::discord::{ChannelId, Message};
 use crate::util::media;
-use crate::util::mujoco::{self, MAX_VIDEO_BYTES, Runner};
+use crate::util::mujoco::{self, Runner};
 use crate::util::sandbox::{InputSource, Language, RunRequest, SandboxClient};
 
 const MEDIA_SCRIPT: &str = "scripts/media_studio.py";
@@ -656,6 +656,7 @@ struct ProcessedMedia {
 /// Downloads validated Discord CDN `sources`, executes `scripts/media_studio.py` inside the
 /// offline gVisor sandbox (or falls back to `mujoco::run_script` when `vivy-sandboxd` is not
 /// present), and returns the validated output bytes.
+#[allow(clippy::too_many_arguments)]
 async fn execute_edit_media_for_sources(
     settings: &Settings,
     runner: &Runner,
@@ -664,6 +665,7 @@ async fn execute_edit_media_for_sources(
     mut payload_map: serde_json::Map<String, Value>,
     out_ext: &'static str,
     sources: &[(String, String)],
+    max_output_bytes: usize,
 ) -> Result<ProcessedMedia> {
     let max_input = settings
         .max_input_bytes
@@ -700,6 +702,8 @@ async fn execute_edit_media_for_sources(
             }
         }
     };
+
+    payload_map.insert("max_output_bytes".into(), json!(max_output_bytes));
 
     let sandbox = SandboxClient::from_config(settings.sandbox_socket.as_deref());
     let (_res, data) = if settings.use_sandbox && sandbox.is_configured_and_present() {
@@ -751,10 +755,11 @@ async fn execute_edit_media_for_sources(
     if data.is_empty() {
         return Err(user_error("Processed media file was empty."));
     }
-    if data.len() > MAX_VIDEO_BYTES {
+    if data.len() > max_output_bytes {
         return Err(user_error(format!(
-            "Processed file is too large for Discord ({:.1} MB; cap is 10 MB). Try shorter duration or smaller width.",
-            data.len() as f64 / (1024.0 * 1024.0)
+            "Processed file is too large for Discord ({:.1} MiB; server cap is {} MiB). Try shorter duration or smaller width.",
+            data.len() as f64 / (1024.0 * 1024.0),
+            max_output_bytes / (1024 * 1024),
         )));
     }
 

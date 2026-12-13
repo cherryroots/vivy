@@ -47,8 +47,6 @@ const MAX_TOTAL_DOWNLOAD_BYTES: usize = 250 * 1024 * 1024;
 const MAX_SEND_FILES: usize = 4;
 /// Maximum images returned for visual inspection by the model in one call.
 const MAX_INSPECT_IMAGES: usize = 4;
-/// Discord standard upload cap per attached file (10 MiB).
-const MAX_DISCORD_ATTACH_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum stdout/stderr characters shown back to the model.
 const MAX_OUTPUT_CHARS: usize = 16_000;
 
@@ -178,7 +176,7 @@ Pass `send_files` to attach `/work/out/...` files to Discord, and `inspect_image
                         "send_files": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Relative paths under `/work/out/` (up to 4 files, <= 10 MiB each) to attach to your Discord reply."
+                            "description": "Relative paths under `/work/out/` (up to 4 files, within the server's Discord upload limit: 20 MiB default / 50 MiB Tier 2 / 100 MiB Tier 3) to attach to your Discord reply."
                         },
                         "inspect_images": {
                             "type": "array",
@@ -390,6 +388,7 @@ async fn run_sandbox(
     let mut files_by_path: std::collections::HashMap<String, Vec<u8>> =
         res.files.into_iter().map(|f| (f.path, f.data)).collect();
 
+    let max_attach = ctx.upload_limit(asker.guild);
     let mut reply_files = Vec::new();
     for path in &send_files {
         let Some(data) = files_by_path.get(path) else {
@@ -400,10 +399,11 @@ async fn run_sandbox(
                 "Output file '/work/out/{path}' was empty."
             )));
         }
-        if data.len() > MAX_DISCORD_ATTACH_BYTES {
+        if data.len() > max_attach {
             return Err(user_error(format!(
-                "Output file '/work/out/{path}' is {:.1} MiB, exceeding Discord's 10 MiB cap. Compress or split it first.",
-                data.len() as f64 / (1024.0 * 1024.0)
+                "Output file '/work/out/{path}' is {:.1} MiB, exceeding this server's {} MiB Discord cap. Compress or split it first.",
+                data.len() as f64 / (1024.0 * 1024.0),
+                max_attach / (1024 * 1024),
             )));
         }
         let file_name = Path::new(path)

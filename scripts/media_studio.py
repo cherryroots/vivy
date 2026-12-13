@@ -53,11 +53,25 @@ try:
 except Exception:  # noqa: BLE001
     mujoco_gpu = None
 
-# Discord upload safety caps (slightly below Discord's 10 MB standard limit).
-MAX_GIF_BYTES = 9_500_000
-MAX_MEDIA_BYTES = 9_800_000
+# Default Discord upload safety caps (20 MiB standard; overridden per-request via
+# `max_output_bytes` for boosted servers: 50 MiB Tier 2, 100 MiB Tier 3).
+DEFAULT_MAX_MEDIA_BYTES = 20 * 1024 * 1024
+HARD_MAX_MEDIA_BYTES = 100 * 1024 * 1024
 MAX_IMAGE_DIM = 2048
 MAX_INPUT_DIM = 8192
+
+
+def _output_limits(req: dict[str, Any]) -> tuple[int, int]:
+    """Return `(gif_target_bytes, hard_max_bytes)` honoring optional `max_output_bytes`."""
+    raw = req.get("max_output_bytes")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        hard = max(1024 * 1024, min(HARD_MAX_MEDIA_BYTES, int(raw)))
+    else:
+        hard = DEFAULT_MAX_MEDIA_BYTES
+    # Leave ~2% headroom so Discord multipart framing never trips the tier ceiling.
+    hard_safe = int(hard * 0.98)
+    gif_target = int(hard * 0.95)
+    return gif_target, hard_safe
 
 # Strict container allowlist / blocklist for untrusted media probed by ffprobe/ffmpeg.
 SAFE_CONTAINER_FORMATS = frozenset({
@@ -179,7 +193,7 @@ def _h264_args(crf: int = 20, preset: str = "fast") -> list[str]:
         "-preset",
         preset,
         "-crf",
-        str(max(16, int(crf))),
+        str(max(16, int(crf) - 2)),
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -608,6 +622,7 @@ def _save_preview_png(src_img: Image.Image, preview_path: str, max_side: int = 1
 
 
 def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
+    gif_target_bytes, max_media_bytes = _output_limits(req)
     input_path = _get_input_files(req, min_count=1, max_count=1)[0]
     output_path = _get_output_path(req, fallback_keys=("output_gif",))
     preview_path = req.get("preview_png")
@@ -709,7 +724,7 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
                 raise RuntimeError("generated GIF is empty")
 
             final_size = os.path.getsize(output_path)
-            if final_size <= MAX_GIF_BYTES:
+            if final_size <= gif_target_bytes:
                 break
             next_w = _even(max(200, int(cur_w * 0.78)))
             next_fps = max(8, cur_fps - 3)
@@ -721,7 +736,7 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
 
         if final_size == 0:
             raise RuntimeError("generated GIF is empty")
-        if final_size > MAX_MEDIA_BYTES:
+        if final_size > max_media_bytes:
             raise RuntimeError(
                 f"GIF is still too large for Discord ({final_size / 1_048_576:.1f} MB); "
                 "try a shorter duration or smaller width"
@@ -759,6 +774,7 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
 
 
 def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
+    _, max_media_bytes = _output_limits(req)
     input_path = _get_input_files(req, min_count=1, max_count=1)[0]
     output_path = _get_output_path(req, fallback_keys=("output_mp4",))
     preview_path = req.get("preview_png")
@@ -866,12 +882,12 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
                 raise RuntimeError("rendered video is empty")
 
             final_size = os.path.getsize(output_path)
-            if final_size <= MAX_MEDIA_BYTES:
+            if final_size <= max_media_bytes:
                 break
 
         if final_size == 0:
             raise RuntimeError("rendered video is empty")
-        if final_size > MAX_MEDIA_BYTES:
+        if final_size > max_media_bytes:
             raise RuntimeError(
                 f"video is still too large for Discord ({final_size / 1_048_576:.1f} MB); "
                 "try trimming duration or lowering width"
@@ -925,6 +941,7 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
 
 
 def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
+    _, max_media_bytes = _output_limits(req)
     input_path = _get_input_files(req, min_count=1, max_count=1)[0]
     output_path = _get_output_path(req, fallback_keys=("output_audio",))
 
@@ -994,7 +1011,7 @@ def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
             encode_audio(["-c:a", "libopus", "-b:a", "128k"])
         except RuntimeError:
             encode_audio(["-c:a", "libvorbis", "-q:a", "4"])
-        if os.path.getsize(output_path) > MAX_MEDIA_BYTES:
+        if os.path.getsize(output_path) > max_media_bytes:
             try:
                 encode_audio(["-c:a", "libopus", "-b:a", "64k"])
             except RuntimeError:
@@ -1002,13 +1019,13 @@ def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
     else:
         for bitrate in ("160k", "96k", "64k"):
             encode_audio(["-c:a", "libmp3lame", "-b:a", bitrate])
-            if os.path.getsize(output_path) <= MAX_MEDIA_BYTES:
+            if os.path.getsize(output_path) <= max_media_bytes:
                 break
 
     final_size = os.path.getsize(output_path)
     if final_size == 0:
         raise RuntimeError("rendered audio is empty")
-    if final_size > MAX_MEDIA_BYTES:
+    if final_size > max_media_bytes:
         raise RuntimeError(
             f"audio file is too large for Discord ({final_size / 1_048_576:.1f} MB); "
             "try a shorter duration"
@@ -1137,6 +1154,7 @@ def _build_collage(images: list[Image.Image], layout: str, padding: int) -> Imag
 
 
 def op_edit_image(req: dict[str, Any]) -> dict[str, Any]:
+    _, max_media_bytes = _output_limits(req)
     input_paths = _get_input_files(req, min_count=1, max_count=6)
     output_path = _get_output_path(req, fallback_keys=("output_png",))
     preview_path = req.get("preview_png")
@@ -1247,7 +1265,7 @@ def op_edit_image(req: dict[str, Any]) -> dict[str, Any]:
         img.save(output_path, format="PNG", optimize=True)
 
     final_size = os.path.getsize(output_path)
-    if final_size > MAX_MEDIA_BYTES and fmt == "png":
+    if final_size > max_media_bytes and fmt == "png":
         # Re-save slightly smaller if PNG somehow exceeded Discord's cap.
         img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
         img.save(output_path, format="PNG", optimize=True)

@@ -771,6 +771,8 @@ async fn run_edit_and_post(
         )));
     }
 
+    let guild = ctx.cache.channel(channel).and_then(|c| c.guild_id);
+    let max_output_bytes = ctx.upload_limit(guild);
     let processed = execute_edit_media_for_sources(
         &settings,
         &runner,
@@ -779,6 +781,7 @@ async fn run_edit_and_post(
         payload_map,
         out_ext,
         &sources,
+        max_output_bytes,
     )
     .await?;
 
@@ -839,6 +842,7 @@ async fn run_transcribe(
             payload_map,
             out_ext,
             &[(url, ext)],
+            MAX_AUDIO_TRANSCRIBE_BYTES,
         )
         .await?;
         (

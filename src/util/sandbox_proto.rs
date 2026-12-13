@@ -22,10 +22,10 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_INPUT_FILE_BYTES: u64 = 250 * 1024 * 1024;
 /// Maximum total streamed input bytes in one request (500 MiB).
 pub const MAX_TOTAL_INPUT_BYTES: u64 = 500 * 1024 * 1024;
-/// Maximum single streamed output file size returned from the sandbox (50 MiB).
-pub const MAX_OUTPUT_FILE_BYTES: u64 = 50 * 1024 * 1024;
-/// Maximum total streamed output bytes returned from one run (100 MiB).
-pub const MAX_TOTAL_OUTPUT_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum single streamed output file size returned from the sandbox (100 MiB, Tier 3 Discord cap).
+pub const MAX_OUTPUT_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum total streamed output bytes returned from one run (150 MiB).
+pub const MAX_TOTAL_OUTPUT_BYTES: u64 = 150 * 1024 * 1024;
 /// Default wall-clock timeout for a sandbox run (seconds).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// Hard maximum wall-clock timeout for a sandbox run (seconds).

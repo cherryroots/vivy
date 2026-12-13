@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::warn;
 use twilight_cache_inmemory::InMemoryCache;
+use twilight_model::guild::PremiumTier;
 use twilight_model::oauth::team::TeamMembershipState;
 use twilight_util::permission_calculator::PermissionCalculator;
 
@@ -103,6 +104,16 @@ impl BotCtx {
             return None;
         }
         channel.name.clone()
+    }
+
+    /// Maximum Discord file attachment size for `guild` based on its boost tier:
+    /// 20 MiB default (no boost / Tier 1 / DM), 50 MiB for Tier 2, 100 MiB for Tier 3.
+    pub fn upload_limit(&self, guild: Option<GuildId>) -> usize {
+        const MIB: usize = 1024 * 1024;
+        let tier = guild
+            .and_then(|id| self.cache.guild(id))
+            .map(|g| g.premium_tier());
+        upload_limit_for_tier(tier) * MIB
     }
 
     /// The name a member goes by in a server, from the cache, else asked from Discord.
@@ -224,6 +235,14 @@ pub async fn app_owners(http: &Http) -> Vec<UserId> {
     }
 }
 
+fn upload_limit_for_tier(tier: Option<PremiumTier>) -> usize {
+    match tier {
+        Some(PremiumTier::Tier3) => 100,
+        Some(PremiumTier::Tier2) => 50,
+        _ => 20,
+    }
+}
+
 /// Resolves a thread's parent channel: prefers a known parent (from an interaction payload),
 /// otherwise looks up the thread in the gateway cache.
 fn resolve_thread_parent(
@@ -272,5 +291,14 @@ mod tests {
 
         // In DMs, there is no thread parent.
         assert_eq!(resolve_thread_parent(&cache, None, thread, parent), None);
+    }
+
+    #[test]
+    fn upload_limit_matches_discord_boost_tiers() {
+        assert_eq!(upload_limit_for_tier(None), 20);
+        assert_eq!(upload_limit_for_tier(Some(PremiumTier::None)), 20);
+        assert_eq!(upload_limit_for_tier(Some(PremiumTier::Tier1)), 20);
+        assert_eq!(upload_limit_for_tier(Some(PremiumTier::Tier2)), 50);
+        assert_eq!(upload_limit_for_tier(Some(PremiumTier::Tier3)), 100);
     }
 }
