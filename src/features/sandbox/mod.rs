@@ -139,8 +139,9 @@ charts, PDFs, Office files, video/audio/image editing (`ffmpeg`, ImageMagick, Pi
 and persistent server scripts. Runs in an ephemeral `/work` dir (put output files in `/work/out/`; staged Discord \
 attachments appear in `/work/inputs/`); persistent server files live at `/workspace` (4 GiB quota). \
 Preinstalled: `numpy`, `pandas`, `duckdb`, `scipy`, `matplotlib`, `seaborn`, `pillow`, `openpyxl`, `pypdf`, \
-`python-docx`, `beautifulsoup4`, `lxml`, `httpx`, `requests`, `sympy`, `cairosvg`, `typst`, `yt-dlp`, `ffmpeg`, \
-ImageMagick, `sox`, `graphviz`, `pandoc`, `sqlite3`, `jq`, `rg`, `node`, and Playwright Chromium via \
+`pymupdf` (`fitz`), `pdfplumber`, `python-docx`, `python-pptx`, `qrcode`, `beautifulsoup4`, `lxml`, `httpx`, \
+`requests`, `sympy`, `cairosvg`, `typst`, `yt-dlp`, `ffmpeg`, ImageMagick, `sox`, `graphviz`, `pandoc`, \
+`sqlite3`, `jq`, `rg`, `node`, and Playwright Chromium via \
 `import vivy_browse; vivy_browse.fetch_text(url, screenshot='/work/out/shot.png')` (or `vivy_browse.open_page(url)`). \
 Offline by default; pass `network: true` only when fetching public web data/APIs/pages (SSRF-filtered proxy). \
 Pass `send_files` to attach `/work/out/...` files to Discord, and `inspect_images` to view generated PNG/JPG/WebP images yourself before answering.",
@@ -211,7 +212,11 @@ Pass `send_files` to attach `/work/out/...` files to Discord, and `inspect_image
 Pages run in a strict opaque-origin sandbox (`connect-src 'none'`, no external CDNs, noindex) and expire after 30 days unless pinned. \
 Also supports listing, deleting, pinning, or unpinning this server's published pages. \
 Locally vendored libraries available under `/vendor/` (NO external CDNs allowed): \
-`/vendor/chart.umd.min.js` (Chart.js 4), `/vendor/three.min.js` (Three.js), \
+`/vendor/chart.umd.min.js` (Chart.js 4), `/vendor/d3.min.js` (D3.js 7), `/vendor/three.min.js` (Three.js), \
+`/vendor/mermaid.min.js` (Mermaid), `/vendor/Sortable.min.js` (SortableJS drag-and-drop), \
+`/vendor/tabulator.min.js` & `/vendor/tabulator_midnight.min.css` (Tabulator interactive tables), \
+`/vendor/highlight.min.js` & `/vendor/highlight-dark.min.css` (Highlight.js), `/vendor/matter.min.js` (Matter.js 2D physics), \
+`/vendor/panzoom.min.js` (Panzoom), `/vendor/confetti.browser.min.js` (canvas-confetti), \
 `/vendor/marked.min.js` (Marked), `/vendor/katex.min.css` & `/vendor/katex.min.js` (KaTeX), \
 `/vendor/pico.min.css` (Pico CSS).",
                 parameters: json!({
