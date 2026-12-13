@@ -250,8 +250,6 @@ impl Gemini {
             Input::Full(turns) => (turns, None),
             Input::After { continuation, new } => (new, Some(continuation)),
         };
-        let names = self.call_names.lock().unwrap().by_id.clone();
-        let input = input_steps(turns, uploads, &self.config, &names);
 
         let mut job = job_settings(&self.config.jobs, request.job, Some(CHEAP_MODEL));
         // Chime-ins only read and react, so the cheap model, unless config.toml names one.
@@ -259,6 +257,15 @@ impl Gemini {
         if request.job == "chime" && job.model.is_none() {
             job.model = Some(CHEAP_MODEL.to_string());
         }
+        let model = job.model.as_deref().unwrap_or(&self.config.model);
+        let names = self.call_names.lock().unwrap().by_id.clone();
+        let input = input_steps(
+            turns,
+            uploads,
+            &self.config,
+            &names,
+            supports_system_input(model),
+        );
         let mut tools = Vec::new();
         if job.web.unwrap_or(true) {
             tools.push(json!({"type": "google_search"}));
@@ -291,7 +298,6 @@ impl Gemini {
         } else {
             "none"
         };
-        let model = job.model.as_deref().unwrap_or(&self.config.model);
         let level = job.effort.as_deref().unwrap_or(&self.config.thinking_level);
         let mut body = json!({
             "model": model,
@@ -424,6 +430,14 @@ fn should_use_starter(request: &ChatRequest, new_conversation: bool) -> bool {
 /// `reflection`, `diary`, `routines`) keep caching on.
 fn should_disable_cache_writes(request: &ChatRequest, tools: &[Value], has_previous: bool) -> bool {
     request.job != "chat" && tools.is_empty() && !has_previous
+}
+
+/// Whether `model` accepts mid-conversation `system_input` steps. Other Gemini models
+/// reject them with HTTP 400, so their `Part::System` parts fall back to plain text.
+fn supports_system_input(model: &str) -> bool {
+    model.starts_with("gemini-4-carbon")
+        || model.starts_with("gemini-4-neon")
+        || model.starts_with("gemini-4-hydrogen")
 }
 
 /// The thinking level `model` takes for `wanted`. Only Neon and Hydrogen think at "xhigh";
@@ -599,21 +613,31 @@ fn image(image: &ModelImage) -> Value {
 /// Turns become the interaction's input steps: what people said as `user_input`, earlier
 /// answers as `model_output` (their text: Gemini keeps its own, and other providers' are
 /// only text), and tool results as `function_result`s. `uploads` is what
-/// [`Gemini::upload_files`] returned for the same turns, and `names` the name of each tool
-/// call.
+/// [`Gemini::upload_files`] returned for the same turns, `names` the name of each tool
+/// call, and `allow_system_input` whether the target model accepts `system_input` steps.
 fn input_steps(
     turns: &[Turn],
     uploads: &[Option<String>],
     config: &GeminiConfig,
     names: &HashMap<String, String>,
+    allow_system_input: bool,
 ) -> Vec<Value> {
     let has_tool_results = turns.iter().any(|turn| {
         turn.parts
             .iter()
             .any(|part| matches!(part, Part::ToolResult { .. }))
     });
+    let use_system_input = allow_system_input && !has_tool_results;
     let mut uploads = uploads.iter();
     let mut steps = Vec::new();
+    // Gemini's `system_input` must sit at the start of a user turn (index 0 or directly
+    // after `model_output`), directly before `user_input`, at most once per turn, and
+    // never in the same request as `function_result`. When several `Role::User` turns
+    // appear without an intervening `model_output` (e.g. replying to someone else's
+    // message, or skipping an empty/native-only assistant turn), buffer the run so a
+    // single merged `system_input` lands directly before its first `user_input`.
+    let mut run_system: Vec<String> = Vec::new();
+    let mut run_users: Vec<Value> = Vec::new();
     for turn in turns {
         let mut system = Vec::new();
         let mut content = Vec::new();
@@ -731,30 +755,56 @@ fn input_steps(
                 Part::Native { .. } => {}
             }
         }
-        // Gemini's `system_input` must sit directly before a `user_input` step, at most
-        // once per turn, and never in the same request as `function_result`. If any of
-        // those don't hold, fall back to plain text inside the turn so the API never
-        // rejects the request with HTTP 400.
-        if !system.is_empty() {
-            let joined = system.join("\n\n");
-            if turn.role == Role::User && !content.is_empty() && !has_tool_results {
-                steps.push(json!({
-                    "type": "system_input",
-                    "content": [{"type": "text", "text": joined}],
-                }));
-            } else {
-                content.insert(0, json!({"type": "text", "text": joined}));
+        if turn.role == Role::User && use_system_input {
+            run_system.extend(system.into_iter().map(str::to_string));
+            if !content.is_empty() {
+                run_users.push(json!({"type": "user_input", "content": content}));
+            }
+        } else {
+            if !system.is_empty() {
+                content.insert(0, json!({"type": "text", "text": system.join("\n\n")}));
+            }
+            if !content.is_empty() {
+                if turn.role == Role::Assistant {
+                    flush_user_run(&mut steps, &mut run_system, &mut run_users);
+                }
+                let kind = match turn.role {
+                    Role::User => "user_input",
+                    Role::Assistant => "model_output",
+                };
+                steps.push(json!({"type": kind, "content": content}));
             }
         }
-        if !content.is_empty() {
-            let kind = match turn.role {
-                Role::User => "user_input",
-                Role::Assistant => "model_output",
-            };
-            steps.push(json!({"type": kind, "content": content}));
-        }
     }
+    flush_user_run(&mut steps, &mut run_system, &mut run_users);
     steps
+}
+
+/// Emits one buffered run of consecutive user turns, placing at most one merged
+/// `system_input` directly before the first `user_input`. If the run holds only system
+/// text and no user content, falls back to plain text inside `user_input` because Gemini
+/// forbids a standalone `system_input`.
+fn flush_user_run(
+    steps: &mut Vec<Value>,
+    run_system: &mut Vec<String>,
+    run_users: &mut Vec<Value>,
+) {
+    if !run_system.is_empty() {
+        let joined = run_system.join("\n\n");
+        if run_users.is_empty() {
+            run_users.push(json!({
+                "type": "user_input",
+                "content": [{"type": "text", "text": joined}],
+            }));
+        } else {
+            steps.push(json!({
+                "type": "system_input",
+                "content": [{"type": "text", "text": joined}],
+            }));
+        }
+        run_system.clear();
+    }
+    steps.append(run_users);
 }
 
 /// Rebuilds the steps of a streamed interaction and turns its events into [`ChatEvent`]s.
@@ -1497,7 +1547,7 @@ mod tests {
             ],
         }];
         let uploads = [Some("first".to_string()), Some("second".to_string())];
-        let steps = input_steps(&turns, &uploads, &config, &HashMap::new());
+        let steps = input_steps(&turns, &uploads, &config, &HashMap::new(), true);
         assert_eq!(steps[0]["result"][1]["uri"], "second");
         assert_eq!(steps[1]["content"][0]["uri"], "first");
     }
@@ -1629,7 +1679,13 @@ mod tests {
             ],
         }];
         let uploads = [Some("https://files/big-audio".to_string()), None];
-        let steps = input_steps(&turns, &uploads, &GeminiConfig::default(), &HashMap::new());
+        let steps = input_steps(
+            &turns,
+            &uploads,
+            &GeminiConfig::default(),
+            &HashMap::new(),
+            true,
+        );
         assert_eq!(
             steps,
             vec![json!({
@@ -1929,7 +1985,13 @@ mod tests {
             Some("https://files/report".to_string()),
             None,
         ];
-        let steps = input_steps(&turns, &uploads, &GeminiConfig::default(), &HashMap::new());
+        let steps = input_steps(
+            &turns,
+            &uploads,
+            &GeminiConfig::default(),
+            &HashMap::new(),
+            true,
+        );
         assert_eq!(
             Value::Array(steps),
             json!([
@@ -2192,7 +2254,7 @@ mod tests {
                 Part::System("Reply with a voice message.".into()),
             ],
         }];
-        let steps = input_steps(&turns, &[], &config, &names);
+        let steps = input_steps(&turns, &[], &config, &names, true);
         assert_eq!(
             steps,
             vec![
@@ -2224,7 +2286,7 @@ mod tests {
             role: Role::User,
             parts: vec![Part::System("Only system text".into())],
         }];
-        let lone_steps = input_steps(&lone, &[], &config, &names);
+        let lone_steps = input_steps(&lone, &[], &config, &names, true);
         assert_eq!(
             lone_steps,
             vec![json!({
@@ -2252,7 +2314,7 @@ mod tests {
                 ],
             },
         ];
-        let tool_steps = input_steps(&with_tool, &[], &config, &names);
+        let tool_steps = input_steps(&with_tool, &[], &config, &names, true);
         assert!(tool_steps.iter().all(|s| s["type"] != "system_input"));
         assert_eq!(tool_steps[0]["type"], "function_result");
         assert_eq!(
@@ -2264,6 +2326,166 @@ mod tests {
                     {"type": "text", "text": "Next question"},
                 ]
             })
+        );
+    }
+
+    #[test]
+    fn consecutive_user_turns_hoist_system_input_before_first_user_input() {
+        let config = GeminiConfig::default();
+        let names = HashMap::new();
+
+        // Replying to a non-bot message produces two consecutive user turns where the
+        // second carries `<context>`. Gemini rejects `[user_input, system_input, user_input]`,
+        // so `system_input` must be hoisted before the first `user_input` of the run.
+        let reply_to_user = vec![
+            Turn {
+                role: Role::User,
+                parts: vec![Part::Text(
+                    "https://docs.google.com/spreadsheets/d/abc".into(),
+                )],
+            },
+            Turn {
+                role: Role::User,
+                parts: vec![
+                    Part::System("<context>\n<vivy_mood>chill</vivy_mood>\n</context>".into()),
+                    Part::Text("Rate the movie".into()),
+                ],
+            },
+        ];
+        assert_eq!(
+            input_steps(&reply_to_user, &[], &config, &names, true),
+            vec![
+                json!({
+                    "type": "system_input",
+                    "content": [{"type": "text", "text": "<context>\n<vivy_mood>chill</vivy_mood>\n</context>"}]
+                }),
+                json!({
+                    "type": "user_input",
+                    "content": [{"type": "text", "text": "https://docs.google.com/spreadsheets/d/abc"}]
+                }),
+                json!({
+                    "type": "user_input",
+                    "content": [{"type": "text", "text": "Rate the movie"}]
+                }),
+            ]
+        );
+
+        // Two consecutive user turns that both carry system parts (even with an empty
+        // assistant turn in between) merge into a single `system_input` before the run.
+        let merged = vec![
+            Turn {
+                role: Role::User,
+                parts: vec![Part::System("ctx 1".into()), Part::Text("first".into())],
+            },
+            Turn {
+                role: Role::Assistant,
+                parts: vec![Part::Text("   ".into())],
+            },
+            Turn {
+                role: Role::User,
+                parts: vec![Part::System("ctx 2".into()), Part::Text("second".into())],
+            },
+        ];
+        assert_eq!(
+            input_steps(&merged, &[], &config, &names, true),
+            vec![
+                json!({
+                    "type": "system_input",
+                    "content": [{"type": "text", "text": "ctx 1\n\nctx 2"}]
+                }),
+                json!({
+                    "type": "user_input",
+                    "content": [{"type": "text", "text": "first"}]
+                }),
+                json!({
+                    "type": "user_input",
+                    "content": [{"type": "text", "text": "second"}]
+                }),
+            ]
+        );
+
+        // Across a real `model_output`, each user turn keeps its own `system_input`.
+        let multi_turn = vec![
+            Turn {
+                role: Role::User,
+                parts: vec![Part::System("ctx 1".into()), Part::Text("q1".into())],
+            },
+            Turn {
+                role: Role::Assistant,
+                parts: vec![Part::Text("a1".into())],
+            },
+            Turn {
+                role: Role::User,
+                parts: vec![Part::System("ctx 2".into()), Part::Text("q2".into())],
+            },
+        ];
+        assert_eq!(
+            input_steps(&multi_turn, &[], &config, &names, true),
+            vec![
+                json!({
+                    "type": "system_input",
+                    "content": [{"type": "text", "text": "ctx 1"}]
+                }),
+                json!({
+                    "type": "user_input",
+                    "content": [{"type": "text", "text": "q1"}]
+                }),
+                json!({
+                    "type": "model_output",
+                    "content": [{"type": "text", "text": "a1"}]
+                }),
+                json!({
+                    "type": "system_input",
+                    "content": [{"type": "text", "text": "ctx 2"}]
+                }),
+                json!({
+                    "type": "user_input",
+                    "content": [{"type": "text", "text": "q2"}]
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsupported_model_falls_back_from_system_input() {
+        assert!(supports_system_input("gemini-4-neon"));
+        assert!(supports_system_input("gemini-4-hydrogen"));
+        assert!(supports_system_input("gemini-4-carbon"));
+        assert!(!supports_system_input("gemini-3.5-flash-lite"));
+
+        let gemini = Gemini::new(
+            reqwest::Client::new(),
+            "key".into(),
+            GeminiConfig {
+                model: "gemini-3.5-flash-lite".into(),
+                ..GeminiConfig::default()
+            },
+            None,
+        );
+        let request = ChatRequest {
+            system: "Be helpful.".into(),
+            input: Input::Full(vec![Turn {
+                role: Role::User,
+                parts: vec![
+                    Part::System("<context>mood</context>".into()),
+                    Part::Text("hi".into()),
+                ],
+            }]),
+            tools: Vec::new(),
+            cache_key: "k".into(),
+            job: "chat",
+            answer_now: false,
+        };
+        let body = gemini.request_body(&request, &[], false);
+        assert_eq!(
+            body["input"],
+            json!([{
+                "type": "user_input",
+                "content": [
+                    {"type": "text", "text": "<context>mood</context>"},
+                    {"type": "text", "text": "hi"},
+                ]
+            }])
         );
     }
 }
