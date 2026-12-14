@@ -1347,7 +1347,7 @@ fn render_pages_list(
         }
         let open_btn = ButtonBuilder::new(ButtonStyle::Link)
             .url(url)
-            .label("Open Page ↗");
+            .label("Open Page");
         let pin_btn = if meta.pinned {
             button(
                 format!("sandbox:pages:unpin:0:{}", meta.id),
@@ -1524,7 +1524,7 @@ fn render_page_detail(
     } else {
         let open_btn = ButtonBuilder::new(ButtonStyle::Link)
             .url(url)
-            .label("Open Page ↗");
+            .label("Open Page");
         let pin_btn = if meta.pinned {
             button(
                 format!("sandbox:pages:unpin:{return_page}:{}", meta.id),

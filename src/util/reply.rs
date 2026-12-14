@@ -12,7 +12,7 @@ use super::discord::{
     ChannelId, Draft, Http, Message, MessageId, buttons, error_code, link_button, ping_replied,
 };
 
-/// Base URL prefix matched when attaching `Open Page ↗` link buttons to finished answers.
+/// Base URL prefix matched when attaching `Open Page` link buttons to finished answers.
 const PAGES_URL_PREFIX: &str = "https://pages.kirei.moe/p/";
 /// Discord fits at most 5 buttons in one action row.
 const MAX_PAGE_LINK_BUTTONS: usize = 5;
@@ -139,7 +139,7 @@ impl LiveReply {
         edit.edit(http, self.channel, *id).await
     }
 
-    /// Sets optional message components (such as `Open Page ↗` link buttons) on the last
+    /// Sets optional message components (such as `Open Page` link buttons) on the last
     /// message of the reply. Pass an empty `Vec` to clear existing components.
     pub async fn set_components(
         &mut self,
@@ -188,7 +188,7 @@ pub fn extract_page_urls(text: &str) -> Vec<String> {
     urls
 }
 
-/// Builds an action row of `Open Page ↗` link buttons for any `https://pages.kirei.moe/p/<id>/`
+/// Builds an action row of `Open Page` link buttons for any `https://pages.kirei.moe/p/<id>/`
 /// URLs present in a finished answer, or an empty `Vec` when none are found.
 pub fn page_link_buttons(text: &str) -> Vec<Component> {
     let urls = extract_page_urls(text);
@@ -198,9 +198,9 @@ pub fn page_link_buttons(text: &str) -> Vec<Component> {
     let single = urls.len() == 1;
     let row = urls.into_iter().enumerate().map(|(i, url)| {
         let label = if single {
-            "Open Page ↗".to_string()
+            "Open Page".to_string()
         } else {
-            format!("Open Page {} ↗", i + 1)
+            format!("Open Page {}", i + 1)
         };
         link_button(url, label)
     });
@@ -259,7 +259,7 @@ mod tests {
         let Component::Button(btn) = &row.components[0] else {
             panic!("expected button");
         };
-        assert_eq!(btn.label.as_deref(), Some("Open Page ↗"));
+        assert_eq!(btn.label.as_deref(), Some("Open Page"));
         assert_eq!(
             btn.url.as_deref(),
             Some("https://pages.kirei.moe/p/sales-a1b2c3d4/")
@@ -296,7 +296,7 @@ mod tests {
         let Component::Button(second) = &row.components[1] else {
             panic!("expected button");
         };
-        assert_eq!(first.label.as_deref(), Some("Open Page 1 ↗"));
-        assert_eq!(second.label.as_deref(), Some("Open Page 2 ↗"));
+        assert_eq!(first.label.as_deref(), Some("Open Page 1"));
+        assert_eq!(second.label.as_deref(), Some("Open Page 2"));
     }
 }
