@@ -527,6 +527,8 @@ mod tests {
     #[test]
     fn no_tools_that_act_for_someone() {
         for name in [
+            "reminders",
+            "routines",
             "create_reminder",
             "edit_reminder",
             "cancel_reminder",
@@ -577,6 +579,8 @@ mod tests {
         let all = vec![
             def("memory"),
             def("set_mood"),
+            def("reminders"),
+            def("routines"),
             def("create_reminder"),
             def("get_message"),
             def("read_recent_messages"),

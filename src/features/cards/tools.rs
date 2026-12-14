@@ -35,47 +35,41 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: CREATE_TOOL,
-            description: "Posts a live, interactive Components V2 card directly into this channel: \
-\"poll\" (2-8 options, progress bars, optional multi-select/anonymous), \
-\"rsvp\" (Going/Maybe/Can't make it, optional Going capacity), \
-\"checklist\" (1-10 claimable items), \
-\"counter\" (1-6 live +/- scoreboards/tallies with creator/admin Reset), \
-\"reveal\" (1 hidden spoiler/answer with Reveal/Hide toggle, OR 2-12 browsable pages with Prev/Next), \
-or \"teams\" (2-8 joinable teams/roles with optional per-group capacity and multi-role mode). \
-For quick native Discord polls with an automatic expiry timer, prefer `create_poll`; use `create_interactive_card(kind=\"poll\")` when you want anonymous voting, manual close/reopen, or a live visual card. \
-The card posts immediately; keep your chat reply short and don't repeat its contents.",
+            description: "Post a live interactive Components V2 card directly into this channel (`poll`, `rsvp`, `checklist`, `counter`, `reveal`, or `teams`). \
+Prefer `create_poll` for quick timed native polls; use `kind: \"poll\"` here for anonymous voting, manual close/reopen, or a live visual card. \
+Posts immediately—keep your reply short and don't repeat the card's contents.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
                         "enum": ["poll", "rsvp", "checklist", "counter", "reveal", "teams"],
-                        "description": "Card type: \"poll\", \"rsvp\", \"checklist\", \"counter\", \"reveal\", or \"teams\"."
+                        "description": "`poll` (progress bars), `rsvp` (Going/Maybe/Can't), `checklist` (claimable items), `counter` (+/- tally + Reset), `reveal` (1 spoiler toggle or 2–12 pages), `teams` (joinable roles)."
                     },
                     "title": {
                         "type": "string",
-                        "description": "Card title, question, or headline (at most 200 characters)."
+                        "description": "Title/question (<=200 chars)."
                     },
                     "description": {
                         "type": "string",
-                        "description": "Optional extra details, event time, riddle prompt, or instructions (at most 1000 characters)."
+                        "description": "Optional details/instructions (<=1000 chars)."
                     },
                     "options": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "2-8 choices for \"poll\", 1-10 items for \"checklist\", 1-6 labels for \"counter\", 1 spoiler or 2-12 pages (up to 1800 chars each) for \"reveal\", 2-8 group names for \"teams\". Ignored for \"rsvp\"."
+                        "description": "Items: 2–8 for poll/teams, 1–10 for checklist, 1–6 for counter, 1 spoiler or 2–12 pages (<=1800 chars each) for reveal; ignored for rsvp."
                     },
                     "multi_select": {
                         "type": "boolean",
-                        "description": "For \"poll\" or \"teams\": allow picking multiple options/roles. Default false."
+                        "description": "Allow multiple choices (`poll`/`teams`, default false)."
                     },
                     "anonymous": {
                         "type": "boolean",
-                        "description": "For \"poll\": hide voter names on the card. Default false."
+                        "description": "Hide voter names (`poll`, default false)."
                     },
                     "capacity": {
                         "type": "integer",
-                        "description": "For \"rsvp\" (Going cap) or \"teams\" (per-team/role cap): optional positive integer limit."
+                        "description": "Positive cap for `rsvp` (Going) or `teams` (per team)."
                     }
                 },
                 "required": ["kind", "title"],

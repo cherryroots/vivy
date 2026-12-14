@@ -58,6 +58,10 @@ web_search_max_uses = 5
 skills = ["xlsx", "docx", "pptx", "pdf"]
 # When Claude declines a request, retry it on another Claude model.
 fallbacks = true
+# Hold most tool descriptions back until Claude searches for them on demand
+# (`tool_search_tool_bm25` + `defer_loading: true`). Turns on automatically when a request
+# has at least 8 custom tools; `memory` always stays loaded eagerly.
+defer_tools = true
 # Claude's monthly cost in USD, for the status message and the warnings in the log channel
 # at 80% and 100% (estimated from list prices). 0 turns the warnings off.
 monthly_budget = 100.0

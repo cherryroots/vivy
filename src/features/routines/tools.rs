@@ -1,5 +1,5 @@
-//! Chat tools for routines: `schedule_routine`, `edit_routine`, `list_routines`,
-//! `cancel_routine`, `pause_routine`, `resume_routine`.
+//! Chat tool for routines: unified `routines` tool (`schedule`, `edit`, `list`,
+//! `pause`, `resume`, `cancel`), with legacy tool names kept as internal aliases.
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -18,6 +18,9 @@ use crate::util::shorten;
 /// Maximum prompt length for a scheduled routine (matches Discord's 4,000-char modal TextInput cap).
 pub(super) const MAX_PROMPT_CHARS: usize = 4000;
 
+/// Prompt length above which multi-routine `list` output truncates and hints to pass `id`.
+const LIST_PROMPT_PREVIEW_CHARS: usize = 300;
+
 /// Maximum total (active + paused) routines one user may store: `max_active_per_user * 2`,
 /// with a floor of `10` so paused routines cannot be created without bound.
 pub fn max_total_per_user(max_active_per_user: usize) -> usize {
@@ -25,110 +28,45 @@ pub fn max_total_per_user(max_active_per_user: usize) -> usize {
 }
 
 pub fn defs() -> Vec<ToolDef> {
-    vec![
-        ToolDef {
-            name: "schedule_routine",
-            description: "Schedules a proactive background task where Vivy wakes up later (once or on a repeating schedule), researches, runs sandbox scripts (`sandbox_run` / `sandbox_workspace`), refreshes published pages (`publish_page`), and posts an update in this channel. Use this when someone asks you to periodically watch, check, monitor, refresh a dashboard, or report on something (unlike a plain reminder).",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "when": {
-                        "type": "string",
-                        "description": "When to run, in English: \"in 2h\", \"tomorrow at 9am\", \"every 30 minutes\", \"every 2 hours\", \"every day at 9:00\", \"every weekday at 8:30\", \"every monday at 10:00\", \"weekly\", \"monthly\", \"every month on the 1st at 9:00\". Times without a zone use the asker's timezone."
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "What Vivy should check, research, or do when the routine fires."
-                    },
-                    "only_if_triggered": {
-                        "type": "boolean",
-                        "description": "When true, Vivy stays silent unless something noteworthy or new is found since the last run. Defaults to true when `watch_url` is set, otherwise false."
-                    },
-                    "watch_url": {
-                        "type": "string",
-                        "description": "Optional public http(s) URL (RSS/Atom feed, GitHub releases Atom/API, Steam news, changelog, or webpage) to pre-check cheaply in Rust via ETag/content hash before waking the AI. When unchanged, costs $0 and stays silent. Prefer setting this for release, patch-note, feed, or page watchers!"
-                    },
-                    "max_runs": {
-                        "type": "integer",
-                        "description": "Optional positive integer: stop automatically after this many runs."
-                    }
+    vec![ToolDef {
+        name: "routines",
+        description: "Schedules or manages proactive background tasks where Vivy wakes up later (once or repeating), researches, runs sandbox scripts, refreshes published pages, or delegates to Antigravity, and posts updates in this channel. Use for periodic watching/monitoring/refreshing (not plain reminders). Actions: `schedule` (needs `when`, `prompt`), `edit` (in place; needs `id` + ≥1 field; creator or bot owner only), `list` (active & paused routines; optional `id` shows one routine's full prompt), `pause` (`id`), `resume` (`id`), `cancel` (`id`).",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["schedule", "edit", "list", "pause", "resume", "cancel"],
+                    "description": "Operation to perform."
                 },
-                "required": ["when", "prompt"],
-            }),
-        },
-        ToolDef {
-            name: "edit_routine",
-            description: "Updates an existing scheduled routine in place by ID without changing its ID. Pass only the fields you want to change; omitted fields stay as they are. Only the creator (or the bot owner in a server) can edit a routine.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {
-                        "type": "integer",
-                        "description": "Routine ID from list_routines."
-                    },
-                    "when": {
-                        "type": "string",
-                        "description": "New schedule in English (same format as schedule_routine). Reschedules the next run."
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "New instructions for what Vivy should check, research, or do when the routine fires."
-                    },
-                    "only_if_triggered": {
-                        "type": "boolean",
-                        "description": "Toggle quiet watcher mode (stay silent unless something noteworthy or new is found)."
-                    },
-                    "watch_url": {
-                        "type": "string",
-                        "description": "New public http(s) URL for the zero-cost change watcher, or empty string \"\" to remove the watcher."
-                    },
-                    "max_runs": {
-                        "type": "integer",
-                        "description": "New positive total run limit, or 0 to remove the run limit."
-                    }
+                "id": {
+                    "type": "integer",
+                    "description": "Routine ID from `action: \"list\"` (required for edit/pause/resume/cancel; optional on list to inspect one routine's full prompt)."
                 },
-                "required": ["id"],
-            }),
-        },
-        ToolDef {
-            name: "list_routines",
-            description: "Lists active and paused scheduled routines for the asker in this server or DM (or all routines in this server for bot admins), with IDs, schedules, and next run times.",
-            parameters: json!({"type": "object", "properties": {}}),
-        },
-        ToolDef {
-            name: "cancel_routine",
-            description: "Cancels and deletes a scheduled routine by ID. Only the creator or a bot admin can cancel it.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer", "description": "Routine ID from list_routines."}
+                "when": {
+                    "type": "string",
+                    "description": "Schedule in English: \"in 2h\", \"tomorrow at 9am\", \"every 30 minutes\", \"every 2 hours\", \"every day at 9:00\", \"every weekday at 8:30\", \"every monday at 10:00\", \"weekly\", \"monthly\", \"every month on the 1st at 9:00\". Zone-less times use the asker's timezone."
                 },
-                "required": ["id"],
-            }),
-        },
-        ToolDef {
-            name: "pause_routine",
-            description: "Pauses an active scheduled routine or watcher by ID without deleting it, so it can be resumed later. Only the creator or a bot admin can pause it.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer", "description": "Routine ID from list_routines."}
+                "prompt": {
+                    "type": "string",
+                    "description": "What Vivy should check, research, or do when the routine fires (max 4000 chars)."
                 },
-                "required": ["id"],
-            }),
-        },
-        ToolDef {
-            name: "resume_routine",
-            description: "Resumes a paused scheduled routine or watcher by ID. Only the creator or a bot admin can resume it.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer", "description": "Routine ID from list_routines."}
+                "only_if_triggered": {
+                    "type": "boolean",
+                    "description": "Quiet watcher mode: stay silent unless something noteworthy or new is found. Defaults to true when `watch_url` is set, else false."
                 },
-                "required": ["id"],
-            }),
-        },
-    ]
+                "watch_url": {
+                    "type": "string",
+                    "description": "Public http(s) URL (RSS/Atom, GitHub releases, changelog, webpage) pre-checked via ETag/content hash before waking the AI ($0 when unchanged). Pass \"\" on edit to clear."
+                },
+                "max_runs": {
+                    "type": "integer",
+                    "description": "Stop automatically after this many runs (positive integer; pass 0 on edit to clear)."
+                }
+            },
+            "required": ["action"],
+        }),
+    }]
 }
 
 /// Parsed and validated schedule ready to save.
@@ -191,8 +129,27 @@ pub async fn run(
     let user = asker.user.get();
     let cfg = settings(ctx);
 
-    match name {
-        "schedule_routine" => {
+    let action = match name {
+        "routines" => args["action"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                user_error(
+                    "`action` is required (one of: schedule, edit, list, pause, resume, cancel).",
+                )
+            })?,
+        "schedule_routine" => "schedule",
+        "edit_routine" => "edit",
+        "list_routines" => "list",
+        "cancel_routine" => "cancel",
+        "pause_routine" => "pause",
+        "resume_routine" => "resume",
+        _ => return Err(user_error(format!("routines has no tool named {name}"))),
+    };
+
+    match action {
+        "schedule" => {
             let when = args["when"].as_str().unwrap_or_default();
             let prompt = args["prompt"]
                 .as_str()
@@ -295,7 +252,7 @@ pub async fn run(
             }
             Ok((true, text))
         }
-        "edit_routine" => {
+        "edit" => {
             let id = id_arg(args)?;
             let task = load_managed_task(ctx, asker, id, "edit", ManageAction::Edit).await?;
 
@@ -453,10 +410,15 @@ pub async fn run(
             }
             Ok((true, text))
         }
-        "list_routines" => {
+        "list" => {
             let is_admin = ctx.is_admin(asker.user);
             let guild = asker.guild.map(|g| g.get());
             let show_all_in_guild = is_admin && guild.is_some();
+            let filter_id = if has_arg(args, "id") {
+                Some(id_arg(args)?)
+            } else {
+                None
+            };
             let list = ctx
                 .db
                 .call(move |conn| {
@@ -469,43 +431,26 @@ pub async fn run(
                     }
                 })
                 .await?;
+            if let Some(target_id) = filter_id {
+                let Some(task) = list.iter().find(|t| t.id == target_id) else {
+                    return Err(user_error(format!("There is no routine #{target_id}.")));
+                };
+                return Ok((
+                    false,
+                    format_routine_line(task, home, show_all_in_guild, false),
+                ));
+            }
             if list.is_empty() {
                 return Ok((false, "No scheduled routines.".to_string()));
             }
+            let truncate = list.len() > 1;
             let lines: Vec<String> = list
                 .iter()
-                .map(|t| {
-                    let status = if t.paused { "paused" } else { "active" };
-                    let repeat = match &t.repeat_rule {
-                        Some(r) => format!("repeats {}", schedule::repeat_for_display(r, home)),
-                        None => "one-off".to_string(),
-                    };
-                    let mode = match (&t.watch_url, t.only_if_triggered) {
-                        (Some(url), true) => format!(", watches {url}, quiet watcher"),
-                        (Some(url), false) => format!(", watches {url}"),
-                        (None, true) => ", quiet watcher".to_string(),
-                        (None, false) => String::new(),
-                    };
-                    let runs = match t.max_runs {
-                        Some(max) => format!(", {}/{max} runs", t.run_count),
-                        None => format!(", {} runs", t.run_count),
-                    };
-                    let owner = if show_all_in_guild {
-                        format!(", owner <@{}>", t.user_id)
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "ID #{} [{status}, {repeat}{mode}{runs}{owner}, next {}]: {}",
-                        t.id,
-                        local(t.next_run_at, home),
-                        t.prompt,
-                    )
-                })
+                .map(|t| format_routine_line(t, home, show_all_in_guild, truncate))
                 .collect();
             Ok((false, lines.join("\n")))
         }
-        "cancel_routine" => {
+        "cancel" => {
             let id = id_arg(args)?;
             let _task = load_managed_task(ctx, asker, id, "cancel", ManageAction::Control).await?;
             ctx.db
@@ -513,7 +458,7 @@ pub async fn run(
                 .await?;
             Ok((true, format!("Routine #{id} cancelled.")))
         }
-        "pause_routine" => {
+        "pause" => {
             let id = id_arg(args)?;
             let task = load_managed_task(ctx, asker, id, "pause", ManageAction::Control).await?;
             if task.paused {
@@ -527,7 +472,7 @@ pub async fn run(
                 ),
             ))
         }
-        "resume_routine" => {
+        "resume" => {
             let id = id_arg(args)?;
             let task = load_managed_task(ctx, asker, id, "resume", ManageAction::Trigger).await?;
             if !task.paused {
@@ -557,8 +502,52 @@ pub async fn run(
                 ),
             ))
         }
-        _ => Err(user_error(format!("routines has no tool named {name}"))),
+        other => Err(user_error(format!(
+            "Unknown routines action {other:?} (use schedule, edit, list, pause, resume, or cancel)."
+        ))),
     }
+}
+
+fn format_routine_line(
+    t: &store::RoutineTask,
+    home: Tz,
+    show_all_in_guild: bool,
+    truncate: bool,
+) -> String {
+    let status = if t.paused { "paused" } else { "active" };
+    let repeat = match &t.repeat_rule {
+        Some(r) => format!("repeats {}", schedule::repeat_for_display(r, home)),
+        None => "one-off".to_string(),
+    };
+    let mode = match (&t.watch_url, t.only_if_triggered) {
+        (Some(url), true) => format!(", watches {url}, quiet watcher"),
+        (Some(url), false) => format!(", watches {url}"),
+        (None, true) => ", quiet watcher".to_string(),
+        (None, false) => String::new(),
+    };
+    let runs = match t.max_runs {
+        Some(max) => format!(", {}/{max} runs", t.run_count),
+        None => format!(", {} runs", t.run_count),
+    };
+    let owner = if show_all_in_guild {
+        format!(", owner <@{}>", t.user_id)
+    } else {
+        String::new()
+    };
+    let prompt_display = if truncate && t.prompt.chars().count() > LIST_PROMPT_PREVIEW_CHARS {
+        format!(
+            "{} [use routines action:\"list\", id:{} for full prompt]",
+            shorten(&t.prompt, LIST_PROMPT_PREVIEW_CHARS),
+            t.id,
+        )
+    } else {
+        t.prompt.clone()
+    };
+    format!(
+        "ID #{} [{status}, {repeat}{mode}{runs}{owner}, next {}]: {prompt_display}",
+        t.id,
+        local(t.next_run_at, home),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -724,7 +713,7 @@ pub fn id_arg(args: &Value) -> Result<i64> {
     let id = &args["id"];
     id.as_i64()
         .or_else(|| id.as_str().and_then(|s| s.trim().parse().ok()))
-        .ok_or_else(|| user_error("`id` must be a number from list_routines."))
+        .ok_or_else(|| user_error("`id` must be a number from `routines` (`action: \"list\"`)."))
 }
 
 fn local(timestamp: i64, zone: Tz) -> String {
@@ -745,26 +734,14 @@ mod tests {
     fn tool_schemas_are_valid_json_objects() {
         let tools = defs();
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
-        assert_eq!(
-            names,
-            [
-                "schedule_routine",
-                "edit_routine",
-                "list_routines",
-                "cancel_routine",
-                "pause_routine",
-                "resume_routine",
-            ]
-        );
-        for tool in &tools {
-            assert!(!tool.description.is_empty());
-            assert_eq!(tool.parameters["type"], "object");
-            assert!(tool.parameters["properties"].is_object());
-        }
-        // Check schedule_routine required and optional properties.
-        let sched = &tools[0];
-        let props = sched.parameters["properties"].as_object().unwrap();
+        assert_eq!(names, ["routines"]);
+        let tool = &tools[0];
+        assert!(!tool.description.is_empty());
+        assert_eq!(tool.parameters["type"], "object");
+        let props = tool.parameters["properties"].as_object().unwrap();
         for key in [
+            "action",
+            "id",
             "when",
             "prompt",
             "only_if_triggered",
@@ -773,27 +750,47 @@ mod tests {
         ] {
             assert!(props.contains_key(key), "missing property {key}");
         }
-        assert_eq!(sched.parameters["required"], json!(["when", "prompt"]));
+        assert_eq!(
+            props["action"]["enum"],
+            json!(["schedule", "edit", "list", "pause", "resume", "cancel"])
+        );
+        assert_eq!(tool.parameters["required"], json!(["action"]));
+    }
 
-        // Check edit_routine requires id and exposes all editable fields.
-        let edit = &tools[1];
-        let edit_props = edit.parameters["properties"].as_object().unwrap();
-        for key in [
-            "id",
-            "when",
-            "prompt",
-            "only_if_triggered",
-            "watch_url",
-            "max_runs",
-        ] {
-            assert!(edit_props.contains_key(key), "missing edit property {key}");
-        }
-        assert_eq!(edit.parameters["required"], json!(["id"]));
+    #[test]
+    fn format_routine_line_truncates_only_when_requested() {
+        let long_prompt = "a".repeat(LIST_PROMPT_PREVIEW_CHARS + 50);
+        let task = store::RoutineTask {
+            id: 7,
+            guild_id: Some(1),
+            channel_id: 2,
+            user_id: 3,
+            prompt: long_prompt.clone(),
+            only_if_triggered: false,
+            schedule_text: "daily".into(),
+            repeat_rule: Some("every day at 9:00 UTC".into()),
+            tz: "UTC".into(),
+            next_run_at: 1_771_837_200,
+            last_run_at: None,
+            last_summary: None,
+            run_count: 0,
+            max_runs: None,
+            paused: false,
+            created_at: 1_771_800_000,
+            consecutive_failures: 0,
+            watch_url: None,
+            watch_etag: None,
+            watch_last_modified: None,
+            watch_hash: None,
+            watch_snippet: None,
+        };
+        let short = format_routine_line(&task, Tz::UTC, false, true);
+        assert!(short.contains("id:7 for full prompt"));
+        assert!(!short.contains(&long_prompt));
 
-        // Check cancel/pause/resume require id.
-        assert_eq!(tools[3].parameters["required"], json!(["id"]));
-        assert_eq!(tools[4].parameters["required"], json!(["id"]));
-        assert_eq!(tools[5].parameters["required"], json!(["id"]));
+        let full = format_routine_line(&task, Tz::UTC, false, false);
+        assert!(full.contains(&long_prompt));
+        assert!(!full.contains("for full prompt"));
     }
 
     #[test]

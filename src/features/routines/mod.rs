@@ -4,7 +4,7 @@
 //!
 //! Pieces:
 //! - `store.rs`: SQLite migrations and queries (`routines_tasks`, `routines_runs`)
-//! - `tools.rs`: chat tools (`schedule_routine`, `edit_routine`, `list_routines`, `cancel_routine`, `pause_routine`, `resume_routine`)
+//! - `tools.rs`: unified `routines` chat tool (`schedule`, `edit`, `list`, `pause`, `resume`, `cancel`)
 //! - `commands.rs`: `/routines` slash command
 //! - `ui.rs`: plain notification messages, `/routines` V2 manager, modals, buttons and custom IDs
 //! - `scheduler.rs`: background loop, safe read-only tool runner, `NO_NOTIFY`, auto-pause
@@ -130,13 +130,22 @@ impl Feature for Routines {
         tools::defs()
     }
 
-    fn tool_status(&self, tool: &str, _args: &serde_json::Value) -> Option<&'static str> {
-        match tool {
-            "schedule_routine" => Some("🗓️ Scheduling a routine…"),
-            "edit_routine" => Some("🗓️ Updating a routine…"),
-            "cancel_routine" => Some("🗓️ Cancelling a routine…"),
-            "pause_routine" => Some("⏸️ Pausing a routine…"),
-            "resume_routine" => Some("▶️ Resuming a routine…"),
+    fn tool_status(&self, tool: &str, args: &serde_json::Value) -> Option<&'static str> {
+        let action = match tool {
+            "routines" => args["action"].as_str().unwrap_or("list"),
+            "schedule_routine" => "schedule",
+            "edit_routine" => "edit",
+            "cancel_routine" => "cancel",
+            "pause_routine" => "pause",
+            "resume_routine" => "resume",
+            _ => "list",
+        };
+        match action {
+            "schedule" => Some("🗓️ Scheduling a routine…"),
+            "edit" => Some("🗓️ Updating a routine…"),
+            "cancel" => Some("🗓️ Cancelling a routine…"),
+            "pause" => Some("⏸️ Pausing a routine…"),
+            "resume" => Some("▶️ Resuming a routine…"),
             _ => Some("🗓️ Checking routines…"),
         }
     }

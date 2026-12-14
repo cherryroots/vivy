@@ -273,11 +273,27 @@ fn container_uploads(files: &[&String]) -> Vec<Value> {
     blocks
 }
 
+/// A request with at least this many of the bot's tools defers them (`defer_tools`):
+/// most stay out of the prompt until Claude searches for them with `tool_search_tool_bm25`.
+pub const DEFER_FROM: usize = 8;
+
+/// Tools sent in full even when deferred loading is on (used often enough that
+/// skipping the search round is worth the tokens).
+const ALWAYS_LOADED: &[&str] = &["memory"];
+
 /// Claude's built-in tools, then the bot's, always in the same order (they're part of the
 /// cached prefix). The bot's `memory` tool is sent as a normal tool, not as Claude's own
 /// memory tool: that one comes with Anthropic's instruction to log task progress in memory.
-/// `max_searches` caps web searches per request (0 means no cap).
-pub fn tools(defs: &[ToolDef], web: bool, max_searches: u32, code_execution: bool) -> Vec<Value> {
+/// `max_searches` caps web searches per request (0 means no cap). When `defer_tools` is on
+/// and there are at least [`DEFER_FROM`] custom tools, adds Anthropic's BM25 tool search
+/// tool and marks every tool outside [`ALWAYS_LOADED`] with `defer_loading: true`.
+pub fn tools(
+    defs: &[ToolDef],
+    web: bool,
+    max_searches: u32,
+    code_execution: bool,
+    defer_tools: bool,
+) -> Vec<Value> {
     let mut tools = Vec::new();
     if web {
         // Results her code already filtered stay out of the answer, so they aren't kept in
@@ -302,14 +318,25 @@ pub fn tools(defs: &[ToolDef], web: bool, max_searches: u32, code_execution: boo
     if code_execution {
         tools.push(json!({"type": "code_execution_20260521", "name": "code_execution"}));
     }
-    for def in defs {
+    let defer = defer_tools && defs.len() >= DEFER_FROM;
+    if defer {
         tools.push(json!({
+            "type": "tool_search_tool_bm25_20251119",
+            "name": "tool_search_tool_bm25",
+        }));
+    }
+    for def in defs {
+        let mut tool = json!({
             "name": def.name,
             "description": def.description,
             "input_schema": def.parameters,
             // Arguments stream as they're written; [`super::collect`] checks they're JSON.
             "eager_input_streaming": true,
-        }));
+        });
+        if defer && !ALWAYS_LOADED.contains(&def.name) {
+            tool["defer_loading"] = json!(true);
+        }
+        tools.push(tool);
     }
     tools
 }
@@ -634,7 +661,7 @@ mod tests {
     #[test]
     fn built_in_tools_come_first() {
         let defs = [def("get_current_time"), def("memory")];
-        let tools = tools(&defs, true, 5, true);
+        let tools = tools(&defs, true, 5, true, true);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -647,14 +674,19 @@ mod tests {
             ]
         );
         assert_eq!(tools[4]["eager_input_streaming"], true);
+        assert_eq!(tools[3].get("defer_loading"), None);
+        assert_eq!(tools[4].get("defer_loading"), None);
         assert_eq!(tools[0]["type"], "web_search_20260318");
         assert_eq!(tools[0]["max_uses"], 5);
         assert_eq!(tools[1]["response_inclusion"], "excluded");
         assert_eq!(tools[1].get("max_uses"), None);
-        assert_eq!(super::tools(&defs, true, 0, true)[0].get("max_uses"), None);
-        assert_eq!(super::tools(&defs, true, 5, false).len(), 4);
+        assert_eq!(
+            super::tools(&defs, true, 0, true, true)[0].get("max_uses"),
+            None
+        );
+        assert_eq!(super::tools(&defs, true, 5, false, true).len(), 4);
         // A job without the web or code gets only the bot's tools.
-        assert_eq!(super::tools(&defs, false, 5, false).len(), 2);
+        assert_eq!(super::tools(&defs, false, 5, false, true).len(), 2);
 
         let blocks = system("Be nice.", "5m");
         assert_eq!(blocks.len(), 1);
@@ -663,6 +695,55 @@ mod tests {
         assert_eq!(
             blocks[0]["cache_control"],
             json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    #[test]
+    fn large_tool_sets_use_bm25_search_and_defer_loading() {
+        let defs = [
+            def("memory"),
+            def("reminders"),
+            def("routines"),
+            def("sandbox_run"),
+            def("publish_page"),
+            def("draw_picture"),
+            def("simulate_physics"),
+            def("get_current_time"),
+        ];
+        assert!(defs.len() >= DEFER_FROM);
+
+        // With defer_tools = true, tool_search_tool_bm25 is added and everything except
+        // `memory` is deferred.
+        let deferred = tools(&defs, true, 5, true, true);
+        assert_eq!(deferred[3]["type"], "tool_search_tool_bm25_20251119");
+        assert_eq!(deferred[3]["name"], "tool_search_tool_bm25");
+        let memory = deferred.iter().find(|t| t["name"] == "memory").unwrap();
+        assert_eq!(memory.get("defer_loading"), None);
+        for name in [
+            "reminders",
+            "routines",
+            "sandbox_run",
+            "publish_page",
+            "draw_picture",
+            "simulate_physics",
+            "get_current_time",
+        ] {
+            let entry = deferred.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(
+                entry["defer_loading"], true,
+                "{name} should have defer_loading: true"
+            );
+        }
+
+        // With defer_tools = false, no search tool and no defer_loading flags.
+        let eager = tools(&defs, true, 5, true, false);
+        assert!(
+            eager.iter().all(|t| t["name"] != "tool_search_tool_bm25"),
+            "search tool must be absent when defer_tools is false"
+        );
+        assert!(
+            eager.iter().all(|t| t.get("defer_loading").is_none()),
+            "no tool should be deferred when defer_tools is false"
         );
     }
 

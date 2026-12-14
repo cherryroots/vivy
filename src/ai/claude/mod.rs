@@ -97,6 +97,10 @@ pub struct ClaudeConfig {
     pub web_search_max_uses: u32,
     /// When the model declines, let the API retry on another Claude model.
     pub fallbacks: bool,
+    /// Hold most tool descriptions back until Claude searches for them on demand
+    /// (`tool_search_tool_bm25_20251119` + `defer_loading: true`). Only turns on when a
+    /// request has at least 8 custom tools; `memory` always stays loaded eagerly.
+    pub defer_tools: bool,
     /// USD a month; the log channel gets a warning at 80% and 100%. 0 turns that off.
     pub monthly_budget: f64,
     /// With `ANTHROPIC_ADMIN_KEY` in `.env`, read Anthropic's bill hourly and use it in
@@ -137,6 +141,7 @@ impl Default for ClaudeConfig {
             code_execution: true,
             web_search_max_uses: 5,
             fallbacks: true,
+            defer_tools: true,
             monthly_budget: 100.0,
             billed_spend: true,
             show_cache_hits: true,
@@ -361,7 +366,13 @@ impl Claude {
             "stream": true,
             "system": messages::system(&request.system, run.cache_ttl),
             "messages": conversation,
-            "tools": messages::tools(&request.tools, run.web, config.web_search_max_uses, run.code),
+            "tools": messages::tools(
+                &request.tools,
+                run.web,
+                config.web_search_max_uses,
+                run.code,
+                config.defer_tools,
+            ),
             // Thinking can't be turned off; effort sets how much. When an earlier turn
             // changed, the thinking after it is left out instead of failing the request.
             "thinking": {
@@ -509,7 +520,8 @@ impl Claude {
                 &request.tools,
                 run.web,
                 self.config.web_search_max_uses,
-                run.code
+                run.code,
+                self.config.defer_tools,
             )),
         );
         let conversation = messages::to_messages(turns, &run.model, &setup, &uploaded, run.code);

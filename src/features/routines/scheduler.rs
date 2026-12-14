@@ -121,7 +121,6 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "describe_server_emoji",
     "get_wheel_status",
     "get_game_leaderboard",
-    "list_routines",
     "recall_memory",
     "sandbox_run",
     "sandbox_workspace",
@@ -1140,8 +1139,11 @@ mod tests {
         let forbidden = [
             "ai_blocklist",
             "manage_blocklist",
+            "routines",
+            "reminders",
             "schedule_routine",
             "edit_routine",
+            "list_routines",
             "cancel_routine",
             "pause_routine",
             "resume_routine",
@@ -1198,6 +1200,8 @@ mod tests {
         };
         let all_defs = || {
             vec![
+                def("routines"),
+                def("reminders"),
                 def("schedule_routine"),
                 def("list_reminders"),
                 def("ai_blocklist"),

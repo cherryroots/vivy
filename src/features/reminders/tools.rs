@@ -12,50 +12,33 @@ use crate::core::{Asker, BotCtx, Result, settings, user_error};
 use crate::util::schedule as parse;
 
 pub fn defs() -> Vec<ToolDef> {
-    vec![
-        ToolDef {
-            name: "create_reminder",
-            description: "Reminds the asker of something later, in this channel, once or on a repeating schedule. Use it when someone asks to be reminded of something.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "when": {
-                        "type": "string",
-                        "description": "When, in English, in one of these forms: \"in 2h30m\", \"in an hour and a half\", \"at 16:30 CET\", \"tomorrow at 9am\", \"tomorrow evening\", \"tonight\", \"this friday\", \"next week\", \"on the 15th\", \"march 3\", \"on 2026-12-24 at noon\". For a recurring reminder: \"every day at 9:00\", \"every weekday at 8:30\", \"every monday\", \"every other week\", \"every 2 hours\". Rules: clock times need minutes or am/pm (\"7:00\" or \"7pm\", never \"7\"); one weekday per repeat (\"every monday and wednesday\" is two reminders); only one time per reminder. Turn the asker's words into one of these forms. Times without a zone use the asker's timezone."
-                    },
-                    "message": {"type": "string", "description": "What to remind them of."}
+    vec![ToolDef {
+        name: "reminders",
+        description: "Creates or manages the asker's pending reminders in this server (or DM), once or repeating. Actions: `create` (needs `when`, `message`), `list` (pending reminders soonest first with IDs), `edit` (in place; needs `id` + `when` and/or `message`; keeps ID, channel, pictures, and omitted fields; a new `when` replaces the whole schedule—one-off clears repeat), `cancel` (needs `id`; stops repeating ones).",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "list", "edit", "cancel"],
+                    "description": "Operation to perform."
                 },
-                "required": ["when", "message"],
-            }),
-        },
-        ToolDef {
-            name: "list_reminders",
-            description: "The asker's pending reminders in this server (or DM), soonest first, with their IDs and how recurring ones repeat.",
-            parameters: json!({"type": "object", "properties": {}}),
-        },
-        ToolDef {
-            name: "edit_reminder",
-            description: "Changes one of the asker's pending reminders: its time, its text, or both. It keeps its ID, channel and pictures, and whatever you leave out. A new `when` replaces the whole schedule: a repeat form sets a new repeat, a one-off form turns a recurring reminder into a single one at that time. Use it instead of cancelling and creating again.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer", "description": "From list_reminders."},
-                    "when": {"type": "string", "description": "The new time, in the same forms as create_reminder's `when`. Leave it out to keep the time and repeat."},
-                    "message": {"type": "string", "description": "The new text. Leave it out to keep the text."}
+                "id": {
+                    "type": "integer",
+                    "description": "Reminder ID from `action: \"list\"` (required for edit/cancel)."
                 },
-                "required": ["id"],
-            }),
-        },
-        ToolDef {
-            name: "cancel_reminder",
-            description: "Deletes one of the asker's pending reminders. For a recurring one, this stops it.",
-            parameters: json!({
-                "type": "object",
-                "properties": {"id": {"type": "integer", "description": "From list_reminders."}},
-                "required": ["id"],
-            }),
-        },
-    ]
+                "when": {
+                    "type": "string",
+                    "description": "When in English: \"in 2h30m\", \"in an hour and a half\", \"at 16:30 CET\", \"tomorrow at 9am\", \"tomorrow evening\", \"tonight\", \"this friday\", \"next week\", \"on the 15th\", \"march 3\", \"on 2026-12-24 at noon\"; repeating: \"every day at 9:00\", \"every weekday at 8:30\", \"every monday\", \"every other week\", \"every 2 hours\". Rules: clock times need minutes or am/pm (\"7:00\"/\"7pm\", never \"7\"); one weekday per repeat; one time per reminder. Zone-less times use the asker's timezone."
+                },
+                "message": {
+                    "type": "string",
+                    "description": "What to remind them of (required for create; optional on edit)."
+                }
+            },
+            "required": ["action"],
+        }),
+    }]
 }
 
 /// Runs a tool. Returns whether a reminder was added or removed (the scheduler must wake),
@@ -65,8 +48,22 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
     let home = zone.unwrap_or(Tz::UTC);
     let user = asker.user.get();
     let guild = asker.guild.map(|g| g.get());
-    match name {
-        "create_reminder" => {
+    let action = match name {
+        "reminders" => args["action"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                user_error("`action` is required (one of: create, list, edit, cancel).")
+            })?,
+        "create_reminder" => "create",
+        "list_reminders" => "list",
+        "edit_reminder" => "edit",
+        "cancel_reminder" => "cancel",
+        _ => return Err(user_error(format!("reminders has no tool named {name}"))),
+    };
+    match action {
+        "create" => {
             let when = args["when"].as_str().unwrap_or_default();
             let message = validate_message(args["message"].as_str().unwrap_or_default())?;
             let Reschedule { fire_at, repeat } = reschedule(when, home)?;
@@ -95,7 +92,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
             }
             Ok((true, text))
         }
-        "list_reminders" => {
+        "list" => {
             let list = ctx
                 .db
                 .call(move |conn| Ok(store::list_pending_in_scope(conn, user, guild)?))
@@ -120,7 +117,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 .collect();
             Ok((false, lines.join("\n")))
         }
-        "edit_reminder" => {
+        "edit" => {
             let id = id_arg(args)?;
             let message = match args["message"].as_str() {
                 Some(raw) => Some(validate_message(raw)?),
@@ -181,7 +178,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
             }
             Ok((true, text))
         }
-        "cancel_reminder" => {
+        "cancel" => {
             let id = id_arg(args)?;
             let deleted = ctx
                 .db
@@ -195,7 +192,9 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 )))
             }
         }
-        _ => Err(user_error(format!("reminders has no tool named {name}"))),
+        other => Err(user_error(format!(
+            "Unknown reminders action {other:?} (use create, list, edit, or cancel)."
+        ))),
     }
 }
 
@@ -232,7 +231,7 @@ fn id_arg(args: &Value) -> Result<i64> {
     let id = &args["id"];
     id.as_i64()
         .or_else(|| id.as_str().and_then(|s| s.trim().parse().ok()))
-        .ok_or_else(|| user_error("`id` must be a number from list_reminders."))
+        .ok_or_else(|| user_error("`id` must be a number from `reminders` (`action: \"list\"`)."))
 }
 
 /// "2026-10-10 09:00 Europe/Oslo"
@@ -248,6 +247,25 @@ fn local(timestamp: i64, zone: Tz) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_schema_exposes_unified_reminders_tool() {
+        let tools = defs();
+        assert_eq!(tools.len(), 1);
+        let tool = &tools[0];
+        assert_eq!(tool.name, "reminders");
+        assert!(!tool.description.is_empty());
+        assert_eq!(tool.parameters["type"], "object");
+        let props = tool.parameters["properties"].as_object().unwrap();
+        for key in ["action", "id", "when", "message"] {
+            assert!(props.contains_key(key), "missing property {key}");
+        }
+        assert_eq!(
+            props["action"]["enum"],
+            json!(["create", "list", "edit", "cancel"])
+        );
+        assert_eq!(tool.parameters["required"], json!(["action"]));
+    }
 
     #[test]
     fn ids_as_numbers_or_text() {

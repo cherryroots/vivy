@@ -4,9 +4,9 @@ Routines let people ask Vivy to proactively wake up on a schedule (once or recur
 
 ## Using it
 
-- **Chat**: ask Vivy naturally to watch, monitor, or periodically report on something (e.g. "check every morning at 9:00 if a new Rust release dropped, and only ping me if there's something new"). Vivy calls `schedule_routine`, `edit_routine`, `list_routines`, `pause_routine`, `resume_routine`, and `cancel_routine`.
+- **Chat**: ask Vivy naturally to watch, monitor, or periodically report on something (e.g. "check every morning at 9:00 if a new Rust release dropped, and only ping me if there's something new"). Vivy calls the unified `routines` tool (`action`: `schedule`, `edit`, `list`, `pause`, `resume`, `cancel`; legacy per-action names remain accepted as internal aliases).
 - **Quiet watcher mode (`only_if_triggered`)**: when enabled, Vivy checks silently and stays quiet when nothing noteworthy or new happened (responding with `NO_NOTIFY`). The check is still recorded in `routines_runs` with `notified = 0`, and her previous notified summary stays intact for the next check.
-- **Zero-cost change watchers (`watch_url`)**: pass an HTTP/HTTPS URL (RSS/Atom feed, GitHub Releases Atom/API, Steam news, changelog, or webpage) on `schedule_routine`. Before waking the AI or spending daily run budget, `watch.rs` polls the URL in Rust with conditional GET (`If-None-Match` / `If-Modified-Since`) and a normalized 128-bit FNV-1a content hash (extracting stable RSS/Atom item IDs/titles or stripping HTML scripts/styles/comments). Unchanged polls cost **\$0**, advance `next_run_at` cleanly, and never consume `max_runs_per_day`. When content actually changes, Vivy receives `<watch_update>` with the previous and current snapshots and summarizes what's new.
+- **Zero-cost change watchers (`watch_url`)**: pass an HTTP/HTTPS URL (RSS/Atom feed, GitHub Releases Atom/API, Steam news, changelog, or webpage) on `routines` (`action: "schedule"` / `"edit"`). Before waking the AI or spending daily run budget, `watch.rs` polls the URL in Rust with conditional GET (`If-None-Match` / `If-Modified-Since`) and a normalized 128-bit FNV-1a content hash (extracting stable RSS/Atom item IDs/titles or stripping HTML scripts/styles/comments). Unchanged polls cost **\$0**, advance `next_run_at` cleanly, and never consume `max_runs_per_day`. When content actually changes, Vivy receives `<watch_update>` with the previous and current snapshots and summarizes what's new.
 - **`/routines`**: an ephemeral list of your scheduled routines in the current server or DM (or all server routines if you are in `admins` in `config.toml`), with interactive **Pause / Resume**, **Run**, and **Cancel** buttons for up to 5 routines.
 - **One-click stop on notifications**: every recurring routine notification includes compact **⏸ Pause** and **🗑 Cancel** buttons so you can silence a noisy watcher immediately. Only the routine's creator or a bot admin may manage it.
 
@@ -29,7 +29,7 @@ All in `src/features/routines/`, sharing the natural-language time parser in `sr
 | File | What it holds |
 |---|---|
 | `store.rs` | SQLite migrations and queries for `routines_tasks` and `routines_runs`, plus creator/admin auth (`can_manage`). |
-| `tools.rs` | Chat tools (`schedule_routine`, `edit_routine`, `list_routines`, `pause_routine`, `resume_routine`, `cancel_routine`) and schedule / `min_interval_minutes` validation. |
+| `tools.rs` | Unified `routines` chat tool (`schedule`, `edit`, `list`, `pause`, `resume`, `cancel`) and schedule / `min_interval_minutes` validation. |
 | `commands.rs` | The `/routines` slash command. |
 | `ui.rs` | Plain Discord notification formatting, `/routines` list rendering, interactive buttons, and custom IDs (`Action`). |
 | `scheduler.rs` | Background scheduler loop, zero-cost `watch_url` pre-check, daily budget and feature gate checks, safe read-only tool runner, `NO_NOTIFY` detection, and auto-pause after 5 consecutive failures. |
@@ -38,7 +38,7 @@ All in `src/features/routines/`, sharing the natural-language time parser in `sr
 
 ## Safety & guardrails
 
-- **Fail-closed read-only tool allowlist**: routine runs only expose tools explicitly listed in `scheduler::ALLOWED_TOOLS` (web search/fetch, time, read-only channel/message/server/emoji/wheel/reminder/routine queries, and `recall_memory`). Mutating or expensive tools (`ai_blocklist`, scheduling, reminders, media, voice, cards, physics, reactions, polls, mood, memory writes, and any future tools) are never exposed. Tool arguments are also filtered to declared schema properties.
+- **Fail-closed read-only tool allowlist**: routine runs only expose tools explicitly listed in `scheduler::ALLOWED_TOOLS` (web search/fetch, time, read-only channel/message/server/emoji/wheel/leaderboard queries, `recall_memory`, sandbox/page tools, and owner-only `antigravity_task`). Mutating or scheduling tools (`ai_blocklist`, `routines`, `reminders`, media, voice, cards, physics, reactions, polls, mood, memory writes, and any future tools) are never exposed. Tool arguments are also filtered to declared schema properties.
 - **Per-task concurrency & pre-send re-check**: a shared in-flight guard (`Mutex<HashSet<i64>>`) prevents overlapping scheduled and manual runs of the same routine, daily budget slots are reserved atomically in SQLite (`TransactionBehavior::Immediate`) before the AI turn runs, `(exists, paused)` is re-checked right before posting to Discord, and `max_runs` deletion happens atomically inside `store::record_success`.
 - **Minimum interval & per-user caps**: recurring schedules faster than `min_interval_minutes` are rejected at creation time; active routines are capped at `max_active_per_user` and total (active + paused) routines at `max(max_active_per_user * 2, 10)`.
 - **Daily budget**: once a server or DM scope hits `max_runs_per_day`, further due runs are deferred until the next UTC day.
