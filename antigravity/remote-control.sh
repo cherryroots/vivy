@@ -68,7 +68,7 @@ ensure_user_bus() {
 }
 
 run_agy() {
-  sudo -u "$AGY_USER" \
+  sudo -Hu "$AGY_USER" env \
     HOME="$AGY_HOME" \
     PATH="$AGY_PATH" \
     XDG_RUNTIME_DIR="$RUNTIME_DIR" \
@@ -76,9 +76,13 @@ run_agy() {
     "$AGY_BIN" "$@"
 }
 
+is_logged_in() {
+  su - "$AGY_USER" -c "'${AGY_BIN}' login --status >/dev/null 2>&1"
+}
+
 case "$ACTION" in
   start)
-    if ! run_agy login --status >/dev/null 2>&1; then
+    if ! is_logged_in; then
       echo "Error: '${AGY_USER}' is not signed into Antigravity yet." >&2
       echo "Run: sudo su - ${AGY_USER} -c '~/.local/bin/agy login --no-browser'" >&2
       exit 1
@@ -103,7 +107,7 @@ case "$ACTION" in
     run_agy remote-control stop
     ;;
   session)
-    if ! run_agy login --status >/dev/null 2>&1; then
+    if ! is_logged_in; then
       echo "Error: '${AGY_USER}' is not signed into Antigravity yet." >&2
       echo "Run: sudo su - ${AGY_USER} -c '~/.local/bin/agy login --no-browser'" >&2
       exit 1
