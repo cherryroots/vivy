@@ -73,8 +73,6 @@ static IN_FLIGHT: OnceLock<InFlight> = OnceLock::new();
 
 /// Minimum gap between live progress edits on the `/routines` interaction message.
 const PROGRESS_EDIT_INTERVAL: Duration = Duration::from_millis(1500);
-/// Maximum prompt length for a routine edited via modal.
-const MAX_PROMPT_CHARS: usize = 2000;
 
 pub(super) fn shared_in_flight() -> InFlight {
     IN_FLIGHT.get_or_init(InFlight::default).clone()
@@ -489,9 +487,10 @@ impl Routines {
         if prompt_raw.is_empty() {
             return Err(user_error("Prompt cannot be empty."));
         }
-        if prompt_raw.chars().count() > MAX_PROMPT_CHARS {
+        if prompt_raw.chars().count() > tools::MAX_PROMPT_CHARS {
             return Err(user_error(format!(
-                "Prompt is too long (max {MAX_PROMPT_CHARS} characters)."
+                "Prompt is too long (max {} characters).",
+                tools::MAX_PROMPT_CHARS
             )));
         }
         if when_raw.is_empty() {

@@ -151,7 +151,7 @@ pub fn editable_when(task: &RoutineTask, zone: Tz) -> String {
 /// Discord modal for editing an existing routine's schedule, prompt, watch URL, and run cap.
 pub fn edit_modal(task: &RoutineTask, page: usize, zone: Tz) -> Modal {
     let when_value = shorten(&editable_when(task, zone), 200);
-    let prompt_value = shorten(&task.prompt, 2000);
+    let prompt_value = shorten(&task.prompt, super::tools::MAX_PROMPT_CHARS);
 
     let mut watch_box = TextBox::short("watch_url")
         .placeholder("Optional https:// URL (leave blank to remove)")
@@ -187,7 +187,7 @@ pub fn edit_modal(task: &RoutineTask, page: usize, zone: Tz) -> Modal {
         id: None,
         custom_id: "prompt".to_string(),
         label: None,
-        max_length: Some(2000),
+        max_length: Some(super::tools::MAX_PROMPT_CHARS as u16),
         min_length: Some(1),
         placeholder: Some("What should Vivy check, research, or do?".to_string()),
         required: Some(true),
@@ -421,13 +421,9 @@ pub fn detail_draft(
         text.push_str(&format!("**Watch URL:** <{url}>\n"));
     }
 
-    text.push_str("\n**Prompt**\n");
-    text.push_str(&shorten(&task.prompt, 2000));
-    text.push('\n');
-
-    text.push_str("\n**Recent runs**\n");
+    let mut tail = String::from("\n\n**Recent runs**\n");
     if runs.is_empty() {
-        text.push_str("-# No runs recorded yet.");
+        tail.push_str("-# No runs recorded yet.");
     } else {
         for run in runs.iter().take(3) {
             let line = if let Some(err) = run.error.as_deref() {
@@ -447,17 +443,23 @@ pub fn detail_draft(
                     .unwrap_or_else(|| "Silent (NO_NOTIFY)".to_string());
                 format!("🤫 <t:{}:R> — {summary}", run.ran_at)
             };
-            text.push_str(&line);
-            text.push('\n');
+            tail.push_str(&line);
+            tail.push('\n');
         }
     }
 
     if tz_unset {
-        if !text.ends_with('\n') {
-            text.push('\n');
+        if !tail.ends_with('\n') {
+            tail.push('\n');
         }
-        text.push_str(UTC_HINT);
+        tail.push_str(UTC_HINT);
     }
+
+    text.push_str("\n**Prompt**\n");
+    let used = text.chars().count() + tail.chars().count();
+    let prompt_budget = MAX_V2_TEXT.saturating_sub(used).max(200);
+    text.push_str(&shorten(&task.prompt, prompt_budget));
+    text.push_str(&tail);
 
     let id = task.id;
     let mut children = vec![v2_text(shorten(&text, MAX_V2_TEXT)), v2_separator()];
