@@ -55,15 +55,44 @@ AGY_UID="$(id -u "$AGY_USER")"
 RUNTIME_DIR="/run/user/${AGY_UID}"
 DBUS_ADDR="unix:path=${RUNTIME_DIR}/bus"
 
+disable_headless_keyring() {
+  # Prevent systemd/D-Bus from spawning a locked gnome-keyring-daemon for the
+  # passwordless headless `vivy-agy` user, which otherwise intercepts `agy` token loads.
+  mkdir -p "${AGY_HOME}/.config/systemd/user" "${AGY_HOME}/.local/share/dbus-1/services"
+  ln -sf /dev/null "${AGY_HOME}/.config/systemd/user/gnome-keyring-daemon.service"
+  ln -sf /dev/null "${AGY_HOME}/.config/systemd/user/gnome-keyring-daemon.socket"
+  cat >"${AGY_HOME}/.local/share/dbus-1/services/org.freedesktop.secrets.service" <<'EOF'
+[D-BUS Service]
+Name=org.freedesktop.secrets
+Exec=/bin/false
+EOF
+  chown -R "${AGY_USER}:${AGY_USER}" "${AGY_HOME}/.config/systemd" "${AGY_HOME}/.local/share/dbus-1"
+}
+
 ensure_user_bus() {
+  disable_headless_keyring
   loginctl enable-linger "$AGY_USER"
   systemctl start "user@${AGY_UID}.service" >/dev/null 2>&1 || true
   for _ in $(seq 1 20); do
     if [[ -S "${RUNTIME_DIR}/bus" ]]; then
-      return 0
+      break
     fi
     sleep 0.25
   done
+  if [[ -S "${RUNTIME_DIR}/bus" ]]; then
+    sudo -Hu "$AGY_USER" env \
+      HOME="$AGY_HOME" \
+      XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+      DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    sudo -Hu "$AGY_USER" env \
+      HOME="$AGY_HOME" \
+      XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+      DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
+      systemctl --user stop gnome-keyring-daemon.service gnome-keyring-daemon.socket >/dev/null 2>&1 || true
+    pkill -u "$AGY_USER" gnome-keyring-d 2>/dev/null || true
+    return 0
+  fi
   echo "Warning: ${RUNTIME_DIR}/bus did not appear; continuing anyway." >&2
 }
 

@@ -58,6 +58,19 @@ mkdir -p /var/lib/vivy-agy/workspace /var/lib/vivy-agy/jobs /run/vivy-agy /etc/v
 chown -R vivy-agy:vivy-agy /var/lib/vivy-agy /run/vivy-agy
 chmod 0750 /var/lib/vivy-agy /var/lib/vivy-agy/workspace /var/lib/vivy-agy/jobs /run/vivy-agy
 
+# Disable gnome-keyring / Secret Service for the passwordless headless `vivy-agy` user
+# so D-Bus never spawns a locked keyring collection that breaks `agy` token storage.
+mkdir -p /home/vivy-agy/.config/systemd/user /home/vivy-agy/.local/share/dbus-1/services
+ln -sf /dev/null /home/vivy-agy/.config/systemd/user/gnome-keyring-daemon.service
+ln -sf /dev/null /home/vivy-agy/.config/systemd/user/gnome-keyring-daemon.socket
+cat >/home/vivy-agy/.local/share/dbus-1/services/org.freedesktop.secrets.service <<'EOF'
+[D-BUS Service]
+Name=org.freedesktop.secrets
+Exec=/bin/false
+EOF
+chown -R vivy-agy:vivy-agy /home/vivy-agy/.config /home/vivy-agy/.local
+pkill -u vivy-agy gnome-keyring-d 2>/dev/null || true
+
 echo "==> 3/7 Installing AppArmor userns profile for agy --sandbox..."
 cat >/etc/apparmor.d/vivy-agy <<'EOF'
 abi <abi/4.0>,
