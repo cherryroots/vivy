@@ -5,8 +5,9 @@
 # Run as root inside the Ubuntu VM (after cloning the repo and signing into Tailscale):
 #   sudo bash antigravity/setup-vm.sh
 #
-# Optional flag:
-#   --with-devtools   Also install `chrome-devtools-plugin` alongside `modern-web-guidance` and `context7`
+# Optional flags:
+#   --with-devtools      Also install `chrome-devtools-plugin` alongside `modern-web-guidance` and `context7`
+#   --owner-id <id>      Your Discord user ID for the printed config.toml snippet (otherwise prompted)
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then
@@ -15,10 +16,21 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 WITH_DEVTOOLS=0
-for arg in "$@"; do
-  case "$arg" in
-    --with-devtools) WITH_DEVTOOLS=1 ;;
-    *) echo "Unknown argument: $arg" >&2; exit 1 ;;
+OWNER_ID=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --with-devtools)
+      WITH_DEVTOOLS=1
+      shift
+      ;;
+    --owner-id)
+      OWNER_ID="${2:?--owner-id requires a Discord user ID}"
+      shift 2
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 1
+      ;;
   esac
 done
 
@@ -166,6 +178,10 @@ systemctl restart vivy-agyd.service
 
 echo "==> 7/7 Done!"
 echo
+if [[ -z "$OWNER_ID" && -t 0 ]]; then
+  read -r -p "Discord owner user ID for config.toml (optional, Enter to skip): " OWNER_ID || true
+  OWNER_ID="$(echo "$OWNER_ID" | tr -d '[:space:]')"
+fi
 if [[ $SIGNED_IN -ne 1 ]]; then
   echo "1) Sign into your personal Antigravity account inside this VM, then re-run setup-vm.sh to install plugins:"
   echo "   sudo su - vivy-agy -c '~/.local/bin/agy login --no-browser'"
@@ -178,6 +194,9 @@ echo
 echo "Add to /opt/vivy/config.toml on the VPS:"
 echo "  [features.antigravity]"
 echo "  enabled = true"
-echo "  owner_id = 102087943627243520"
+if [[ -n "$OWNER_ID" ]]; then
+  echo "  owner_id = ${OWNER_ID}"
+else
+  echo "  # owner_id = <your_discord_user_id>"
+fi
 echo "  url = \"http://${BIND_ADDR}\""
-echo "  guilds = [122962330165313536, 663210762684203008]"

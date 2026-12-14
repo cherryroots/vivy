@@ -595,14 +595,14 @@ mod tests {
 
         let custom: Settings = toml::from_str(
             r#"
-            owner_id = 102087943627243520
+            owner_id = 123456789012345678
             timeout_secs = 420
             effort = "high"
             model = "gemini-4-neon"
             "#,
         )
         .unwrap();
-        assert_eq!(custom.owner_id, Some(102087943627243520));
+        assert_eq!(custom.owner_id, Some(123456789012345678));
         assert_eq!(custom.timeout_secs, 420);
         assert_eq!(custom.effort.as_deref(), Some("high"));
         assert_eq!(custom.model.as_deref(), Some("gemini-4-neon"));
