@@ -314,6 +314,66 @@ Locally vendored libraries available under `/vendor/` (NO external CDNs allowed)
         }
     }
 
+    fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
+        match tool {
+            TOOL_RUN => {
+                let lang = match args.get("language").and_then(Value::as_str).map(str::trim) {
+                    Some(raw)
+                        if raw.eq_ignore_ascii_case("bash") || raw.eq_ignore_ascii_case("sh") =>
+                    {
+                        "Bash"
+                    }
+                    Some(raw)
+                        if raw.eq_ignore_ascii_case("node")
+                            || raw.eq_ignore_ascii_case("js")
+                            || raw.eq_ignore_ascii_case("javascript") =>
+                    {
+                        "Node.js"
+                    }
+                    _ => "Python",
+                };
+                let net = args.get("network").and_then(Value::as_bool) == Some(true);
+                Some(if net {
+                    format!("🧪 Running {lang} in sandbox (network)…")
+                } else {
+                    format!("🧪 Running {lang} in sandbox…")
+                })
+            }
+            TOOL_PUBLISH_PAGE => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("publish");
+                let text = |key: &str| {
+                    args.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                Some(match action {
+                    "update" => match text("title").or_else(|| text("id")) {
+                        Some(label) => {
+                            format!("🌐 Updating page “{}”…", crate::util::shorten(label, 45))
+                        }
+                        None => "🌐 Updating interactive page…".to_string(),
+                    },
+                    "list" => "🌐 Listing published pages…".to_string(),
+                    "pin" => "📌 Pinning published page…".to_string(),
+                    "unpin" => "📌 Unpinning published page…".to_string(),
+                    "delete" => "🗑️ Deleting published page…".to_string(),
+                    _ => match text("title") {
+                        Some(title) => {
+                            format!("🌐 Publishing “{}”…", crate::util::shorten(title, 45))
+                        }
+                        None => "🌐 Publishing interactive page…".to_string(),
+                    },
+                })
+            }
+            _ => self.tool_status(tool, args).map(str::to_string),
+        }
+    }
+
     async fn run_tool_with_pictures(
         &self,
         ctx: &BotCtx,
@@ -1759,5 +1819,55 @@ mod tests {
         assert!(json_p0.contains("sandbox:pages:select:0"));
         assert!(json_p0.contains("Page 1 of 3"));
         assert!(json_p0.contains("📌 pinned (no expiry)"));
+    }
+
+    #[test]
+    fn dynamic_tool_status_formats_sandbox_run_and_publish_page_actions() {
+        assert_eq!(
+            Sandbox.dynamic_tool_status(TOOL_RUN, &json!({})),
+            Some("🧪 Running Python in sandbox…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(TOOL_RUN, &json!({"language": "bash", "network": true})),
+            Some("🧪 Running Bash in sandbox (network)…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(TOOL_RUN, &json!({"language": "node", "network": false})),
+            Some("🧪 Running Node.js in sandbox…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(TOOL_WORKSPACE, &json!({})),
+            Some("📁 Checking sandbox workspace…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(
+                TOOL_PUBLISH_PAGE,
+                &json!({"action": "publish", "title": "Server Dashboard"})
+            ),
+            Some("🌐 Publishing “Server Dashboard”…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(
+                TOOL_PUBLISH_PAGE,
+                &json!({"action": "update", "id": "dash-1234"})
+            ),
+            Some("🌐 Updating page “dash-1234”…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(TOOL_PUBLISH_PAGE, &json!({"action": "list"})),
+            Some("🌐 Listing published pages…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(TOOL_PUBLISH_PAGE, &json!({"action": "pin"})),
+            Some("📌 Pinning published page…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(TOOL_PUBLISH_PAGE, &json!({"action": "unpin"})),
+            Some("📌 Unpinning published page…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(TOOL_PUBLISH_PAGE, &json!({"action": "delete"})),
+            Some("🗑️ Deleting published page…".to_string())
+        );
     }
 }

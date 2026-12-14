@@ -69,11 +69,7 @@ pub fn quality(setting: &str, fallback: &'static str) -> &'static str {
 /// Whether pictures can be drawn in `channel`: drawing is on there, and its tool is
 /// offered (it needs an OpenAI key).
 pub fn can_draw(ctx: &BotCtx, guild: GuildId, channel: ChannelId) -> bool {
-    ctx.allows("drawing", Some(guild), channel)
-        && ctx
-            .features
-            .iter()
-            .any(|f| f.tools().iter().any(|t| t.name == TOOL))
+    ctx.tool_owner(TOOL, Some(guild), channel).is_some()
 }
 
 /// Draws `prompt` (with the looks in) in `style` ([`MAP`], [`CAGE`], [`SCENE`] or
@@ -87,10 +83,7 @@ pub async fn draw(
     style: &str,
 ) -> Result<ModelImage, &'static str> {
     let drawing = ctx
-        .features
-        .iter()
-        .find(|f| f.tools().iter().any(|t| t.name == TOOL))
-        .filter(|_| can_draw(ctx, easel.guild, easel.channel))
+        .tool_owner(TOOL, Some(easel.guild), easel.channel)
         .ok_or("drawing is off here now")?;
     let asker = Asker {
         user: easel.host,

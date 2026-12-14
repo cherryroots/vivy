@@ -256,6 +256,15 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         summary: "Repost detection leaderboard, recent catches, and checks",
         tip: Some("Right-click any message → **Apps → Check Snail** to check if it's a repost."),
     },
+    CategoryMeta {
+        key: "sandbox",
+        emoji: "🌐",
+        title: "Pages & Sandbox",
+        summary: "Browse, pin, or delete published interactive pages",
+        tip: Some(
+            "Ask `@Vivy` in chat to run Python/Node/Bash or publish an interactive page, then manage pages with `/pages`.",
+        ),
+    },
 ];
 
 fn message_app_description(name: &str) -> &'static str {
@@ -502,6 +511,11 @@ const CHAT_TOOL_CANDIDATES: &[(&str, &str, &str)] = &[
         "wheel",
         "Movie Wheel",
         "Check current movie wheel standings, pot, bets, and player balances",
+    ),
+    (
+        "games",
+        "Game Leaderboards",
+        "Check server leaderboards or personal records for Hunger Games, Connect 4, and Jenga",
     ),
     (
         "memory",
@@ -855,6 +869,16 @@ mod tests {
                 .iter()
                 .any(|e| e.is_app && e.syntax.contains("Explain this"))
         );
+
+        let sandbox = cats
+            .iter()
+            .find(|c| c.key == "sandbox")
+            .expect("sandbox category");
+        assert!(
+            sandbox.entries.iter().any(|e| e.syntax == "/pages"),
+            "expected /pages in sandbox help: {:?}",
+            sandbox.entries
+        );
     }
 
     #[test]
@@ -894,14 +918,16 @@ mod tests {
 
     #[test]
     fn chat_tool_filtering_respects_registered_tools_and_owner_gate() {
-        let registered: HashSet<&'static str> = ["cards", "wheel", "antigravity", "reminders"]
-            .into_iter()
-            .collect();
+        let registered: HashSet<&'static str> =
+            ["cards", "wheel", "games", "antigravity", "reminders"]
+                .into_iter()
+                .collect();
 
-        // Non-owner sees enabled registered tools (including wheel) but not antigravity or unconfigured drawing.
+        // Non-owner sees enabled registered tools (including wheel & games) but not antigravity or unconfigured drawing.
         let regular = filter_chat_tool_entries(&registered, false, |_| true);
         let regular_features: Vec<&str> = regular.iter().filter_map(|e| e.tool_feature).collect();
         assert!(regular_features.contains(&"wheel"));
+        assert!(regular_features.contains(&"games"));
         assert!(regular_features.contains(&"cards"));
         assert!(!regular_features.contains(&"drawing"));
         assert!(!regular_features.contains(&"antigravity"));

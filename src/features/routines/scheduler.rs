@@ -120,6 +120,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "list_server_emoji",
     "describe_server_emoji",
     "get_wheel_status",
+    "get_game_leaderboard",
     "list_routines",
     "recall_memory",
     "sandbox_run",
@@ -915,8 +916,7 @@ impl ToolRunner for RoutineToolRunner {
         };
         let step = self.tool_calls.fetch_add(1, Ordering::Relaxed) + 1;
         let label = feature
-            .tool_status(&call.name, &args)
-            .map(str::to_string)
+            .dynamic_tool_status(&call.name, &args)
             .unwrap_or_else(|| ui::plain_tool_status(&call.name));
         emit_progress(self.progress.as_ref(), label, step);
         match feature
@@ -1204,6 +1204,7 @@ mod tests {
                 def("tinyfish_search"),
                 def("draw_picture"),
                 def("get_current_time"),
+                def("get_game_leaderboard"),
                 def("recall_memory"),
                 def("edit_media"),
                 def("create_interactive_card"),
@@ -1217,7 +1218,12 @@ mod tests {
             .collect();
         assert_eq!(
             user_names,
-            ["tinyfish_search", "get_current_time", "recall_memory"]
+            [
+                "tinyfish_search",
+                "get_current_time",
+                "get_game_leaderboard",
+                "recall_memory"
+            ]
         );
         let owner_names: Vec<&str> = filter_safe_tools(all_defs(), true)
             .iter()
@@ -1228,6 +1234,7 @@ mod tests {
             [
                 "tinyfish_search",
                 "get_current_time",
+                "get_game_leaderboard",
                 "recall_memory",
                 "antigravity_task"
             ]

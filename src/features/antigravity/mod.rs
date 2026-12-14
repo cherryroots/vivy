@@ -194,6 +194,39 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
         }
     }
 
+    fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
+        if tool != TOOL_TASK {
+            return None;
+        }
+        let trimmed = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(id) = trimmed("update_page_id") {
+            let label = trimmed("publish_page_title").unwrap_or(id);
+            return Some(format!(
+                "🚀 Antigravity updating “{}”…",
+                crate::util::shorten(label, 45)
+            ));
+        }
+        if let Some(title) = trimmed("publish_page_title") {
+            return Some(format!(
+                "🚀 Antigravity building “{}”…",
+                crate::util::shorten(title, 45)
+            ));
+        }
+        if let Some(task) = trimmed("task") {
+            let one_line = task.split_whitespace().collect::<Vec<_>>().join(" ");
+            return Some(format!(
+                "🚀 Antigravity: “{}”…",
+                crate::util::shorten(&one_line, 45)
+            ));
+        }
+        self.tool_status(tool, args).map(str::to_string)
+    }
+
     async fn run_tool_with_pictures(
         &self,
         ctx: &BotCtx,
@@ -539,5 +572,35 @@ mod tests {
         assert_eq!(custom.effort.as_deref(), Some("high"));
         assert_eq!(custom.model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(custom.pages_dir.as_deref(), Some("/var/www/legacy"));
+    }
+
+    #[test]
+    fn dynamic_tool_status_formats_page_builds_updates_and_task_previews() {
+        assert_eq!(
+            Antigravity.dynamic_tool_status(
+                TOOL_TASK,
+                &json!({"task": "rebuild", "update_page_id": "movies-1234"})
+            ),
+            Some("🚀 Antigravity updating “movies-1234”…".to_string())
+        );
+        assert_eq!(
+            Antigravity.dynamic_tool_status(
+                TOOL_TASK,
+                &json!({"task": "build dashboard", "publish_page_title": "Movie Ratings"})
+            ),
+            Some("🚀 Antigravity building “Movie Ratings”…".to_string())
+        );
+        assert_eq!(
+            Antigravity.dynamic_tool_status(
+                TOOL_TASK,
+                &json!({"task": "Analyze\n  the   spreadsheet   totals"})
+            ),
+            Some("🚀 Antigravity: “Analyze the spreadsheet totals”…".to_string())
+        );
+        assert_eq!(
+            Antigravity.dynamic_tool_status(TOOL_TASK, &json!({})),
+            Some("🚀 Delegating to Antigravity worker…".to_string())
+        );
+        assert_eq!(Antigravity.dynamic_tool_status("other", &json!({})), None);
     }
 }
