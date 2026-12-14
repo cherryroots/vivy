@@ -14,6 +14,7 @@ use std::time::Duration;
 use chrono::Utc;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::application::interaction::InteractionDataResolved;
@@ -80,8 +81,10 @@ struct Running {
     lobby: Mutex<Lobby>,
     /// Wakes the game's task: Start or Cancel in the Reaping.
     wake: Notify,
-    /// Wakes the inter-round timer when the host/admin clicks `Next Round` or `End Game`.
+    /// Wakes the inter-round timer when the host/admin clicks `Next Round`.
     advance: Notify,
+    /// Cancelled when the host/admin stops an active game early so in-flight writes and votes abort.
+    ended: CancellationToken,
     /// Set to `Some(user_id)` when the host/admin stops an active game early.
     ended_by: Mutex<Option<u64>>,
     /// The vote for the coming Octagon's prize, while it's open. An async mutex serializes
@@ -130,6 +133,12 @@ enum LobbyReply {
 impl Running {
     fn ended_by(&self) -> Option<u64> {
         *self.ended_by.lock().unwrap()
+    }
+
+    fn request_end(&self, user_id: u64) {
+        *self.ended_by.lock().unwrap() = Some(user_id);
+        self.ended.cancel();
+        self.advance.notify_one();
     }
 
     /// Builds the Reaping message from a locked `Lobby`.
@@ -330,6 +339,7 @@ pub async fn hunger_games(ctx: &CommandCtx) -> Result<()> {
         }),
         wake: Notify::new(),
         advance: Notify::new(),
+        ended: CancellationToken::new(),
         ended_by: Mutex::new(None),
         vote: AsyncMutex::new(None),
     });
@@ -754,7 +764,7 @@ async fn play(
                     writing.abort();
                     return;
                 }
-                () = running.advance.notified(), if running.ended_by().is_some() => {
+                () = running.ended.cancelled() => {
                     writing.abort();
                     let stopper = running.ended_by().unwrap_or(running.host.get());
                     let _ = text(format!("🛑 <@{stopper}> ended the Hunger Games early."))
@@ -888,11 +898,27 @@ async fn play(
             let voting = auto * 2 / 3;
             match prize_vote(bot, channel, running, game.rounds.len(), voting).await {
                 Some(prize) => game.prize = Some(prize),
-                None => return,
+                None => {
+                    if let Some(stopper) = running.ended_by() {
+                        clear_controls(last_controls_msg.take()).await;
+                        let _ = text(format!("🛑 <@{stopper}> ended the Hunger Games early."))
+                            .send(&bot.http, channel)
+                            .await;
+                    }
+                    return;
+                }
             }
             pending = TaskGuard::new(write(&game, next));
             tokio::select! {
                 () = bot.shutdown.cancelled() => return,
+                () = running.ended.cancelled() => {
+                    clear_controls(last_controls_msg.take()).await;
+                    let stopper = running.ended_by().unwrap_or(running.host.get());
+                    let _ = text(format!("🛑 <@{stopper}> ended the Hunger Games early."))
+                        .send(&bot.http, channel)
+                        .await;
+                    return;
+                }
                 () = running.advance.notified() => {}
                 () = tokio::time::sleep(auto - voting) => {}
             }
@@ -911,6 +937,14 @@ async fn play(
         }
         tokio::select! {
             () = bot.shutdown.cancelled() => return,
+            () = running.ended.cancelled() => {
+                clear_controls(last_controls_msg.take()).await;
+                let stopper = running.ended_by().unwrap_or(running.host.get());
+                let _ = text(format!("🛑 <@{stopper}> ended the Hunger Games early."))
+                    .send(&bot.http, channel)
+                    .await;
+                return;
+            }
             () = running.advance.notified() => {}
             () = tokio::time::sleep(auto) => {}
         }
@@ -953,6 +987,16 @@ async fn prize_vote(
     tokio::select! {
         () = bot.shutdown.cancelled() => {
             *running.vote.lock().await = None;
+            return None;
+        }
+        () = running.ended.cancelled() => {
+            *running.vote.lock().await = None;
+            if let Ok(message) = posted {
+                let _ = Draft::new()
+                    .components(Vec::new())
+                    .edit(&bot.http, channel, message.id)
+                    .await;
+            }
             return None;
         }
         () = tokio::time::sleep(open) => {}
@@ -1304,9 +1348,10 @@ pub async fn on_component(
             .await;
         }
         if action == ui::Action::EndGame {
-            *running.ended_by.lock().unwrap() = Some(user.get());
+            running.request_end(user.get());
+        } else {
+            running.advance.notify_one();
         }
-        running.advance.notify_one();
         // Strip buttons from the round message immediately so it can't be clicked twice.
         interaction
             .create_response(
@@ -1453,6 +1498,7 @@ mod tests {
             }),
             wake: Notify::new(),
             advance: Notify::new(),
+            ended: CancellationToken::new(),
             ended_by: Mutex::new(None),
             vote: AsyncMutex::new(None),
         }
@@ -1578,5 +1624,23 @@ mod tests {
         assert!(words_dropped.load(Ordering::SeqCst));
         assert!(looks_dropped.load(Ordering::SeqCst));
         assert!(draw_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn end_game_cancels_in_flight_select() {
+        let running = Arc::new(test_running(vec![(1, "Moss".into()), (2, "Ash".into())]));
+        let trigger = running.clone();
+        let stopper_task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            trigger.request_end(42);
+        });
+
+        let aborted = tokio::select! {
+            () = running.ended.cancelled() => true,
+            () = std::future::pending::<()>() => false,
+        };
+        stopper_task.await.unwrap();
+        assert!(aborted);
+        assert_eq!(running.ended_by(), Some(42));
     }
 }
