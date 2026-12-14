@@ -633,6 +633,11 @@ pub async fn create_response(
 async fn edit_original(bot: &BotCtx, token: &str, draft: &Draft) -> Result<Message> {
     let interaction = bot.http.interaction(bot.application_id);
     let mut request = interaction.update_response(token);
+    if let Some(flags) = draft.flags {
+        // Only flags like "components v2" can be set by an edit; ephemeral is fixed.
+        // Set flags before components so Twilight validates Components V2 payloads cleanly.
+        request = request.flags(flags - MessageFlags::EPHEMERAL);
+    }
     if let Some(content) = &draft.content {
         request = request.content(Some(content));
     }
@@ -650,10 +655,6 @@ async fn edit_original(bot: &BotCtx, token: &str, draft: &Draft) -> Result<Messa
     }
     if let Some(mentions) = &draft.allowed_mentions {
         request = request.allowed_mentions(Some(mentions));
-    }
-    if let Some(flags) = draft.flags {
-        // Only flags like "components v2" can be set by an edit; ephemeral is fixed.
-        request = request.flags(flags - MessageFlags::EPHEMERAL);
     }
     Ok(request.await?.model().await?)
 }
@@ -688,12 +689,17 @@ fn build_update_followup<'a>(
     request
 }
 
-async fn followup(
-    interaction: &twilight_http::client::InteractionClient<'_>,
-    token: &str,
-    draft: &Draft,
-) -> Result<Message> {
+/// Builds a create-followup request. Sets flags BEFORE components so Twilight's client-side
+/// validation sees `IS_COMPONENTS_V2` when checking V2 component trees.
+fn build_followup<'a>(
+    interaction: &'a twilight_http::client::InteractionClient<'a>,
+    token: &'a str,
+    draft: &'a Draft,
+) -> twilight_http::request::application::interaction::CreateFollowup<'a> {
     let mut request = interaction.create_followup(token);
+    if let Some(flags) = draft.flags {
+        request = request.flags(flags);
+    }
     if let Some(content) = &draft.content {
         request = request.content(content);
     }
@@ -709,10 +715,18 @@ async fn followup(
     if let Some(mentions) = &draft.allowed_mentions {
         request = request.allowed_mentions(Some(mentions));
     }
-    if let Some(flags) = draft.flags {
-        request = request.flags(flags);
-    }
-    Ok(request.await?.model().await?)
+    request
+}
+
+async fn followup(
+    interaction: &twilight_http::client::InteractionClient<'_>,
+    token: &str,
+    draft: &Draft,
+) -> Result<Message> {
+    Ok(build_followup(interaction, token, draft)
+        .await?
+        .model()
+        .await?)
 }
 
 /// Answers an autocomplete request with suggestions (at most 25).
@@ -854,5 +868,25 @@ mod tests {
             body.contains("\"allowed_mentions\""),
             "missing allowed_mentions: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn followup_sets_flags_before_components_for_v2() {
+        use twilight_http::request::TryIntoRequest as _;
+        use twilight_model::id::Id;
+
+        let client = crate::util::discord::Http::new("token".into());
+        let interaction = client.interaction(Id::new(1));
+        let draft = Draft::new()
+            .v2()
+            .components(vec![crate::util::discord::v2_text("hello v2")])
+            .ephemeral();
+
+        let req = build_followup(&interaction, "tok", &draft)
+            .try_into_request()
+            .expect("Components V2 followup should pass Twilight validation");
+        let body = String::from_utf8_lossy(req.body().unwrap_or_default());
+        assert!(body.contains("hello v2"), "missing v2 text: {body}");
+        assert!(body.contains("\"flags\""), "missing flags: {body}");
     }
 }

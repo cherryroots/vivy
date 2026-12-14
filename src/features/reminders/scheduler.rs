@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::util::discord::{ChannelId, UserId, error_code, error_status};
+use crate::util::discord::{ChannelId, GuildId, UserId, error_code, error_status};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -76,13 +76,26 @@ async fn send_due(ctx: &BotCtx) -> Result<()> {
 async fn deliver(ctx: &BotCtx, mut reminder: Reminder) -> Result<()> {
     let now = Utc::now().timestamp();
     let id = reminder.id;
+    let guild = reminder.guild_id.map(GuildId::new);
+    let channel = ChannelId::new(reminder.channel_id);
+    if !ctx.allows_async("reminders", guild, channel).await {
+        let fire_at = reminder.fire_at;
+        let deferred = now + 3600;
+        ctx.db
+            .call(move |conn| Ok(store::defer_pending(conn, id, fire_at, deferred)?))
+            .await?;
+        info!(
+            reminder = id,
+            "reminders disabled in this channel/guild; deferring"
+        );
+        return Ok(());
+    }
     // Loaded now rather than with the list of due reminders, so only one reminder's
     // pictures are in memory at a time.
     reminder.images = ctx
         .db
         .call(move |conn| Ok(store::images(conn, id)?))
         .await?;
-    let channel = ChannelId::new(reminder.channel_id);
     // The owner's timezone, so a repeat reads without the zone's name for them.
     let zone = settings::timezone(&ctx.db, UserId::new(reminder.user_id))
         .await?
@@ -109,21 +122,12 @@ async fn deliver(ctx: &BotCtx, mut reminder: Reminder) -> Result<()> {
     // A recurring reminder queues its next time on delivery or after transient retries run
     // out, so one bad day doesn't end the series — unless the channel is permanently gone or
     // the reminder was cancelled/edited while HTTP was in flight.
-    let next = next_time(&reminder, now);
     match sent {
         Ok(_) => {
             let fired = reminder.clone();
             let updated = ctx
                 .db
-                .call(move |conn| {
-                    let tx = conn.transaction()?;
-                    let updated = store::mark_sent(&tx, id, fired.fire_at, now)?;
-                    if updated && let Some(next) = next {
-                        store::repeat(&tx, &fired, next)?;
-                    }
-                    tx.commit()?;
-                    Ok(updated)
-                })
+                .call(move |conn| finish_occurrence(conn, fired, now, false))
                 .await?;
             if updated {
                 info!(reminder = id, "reminder delivered");
@@ -168,16 +172,7 @@ async fn deliver(ctx: &BotCtx, mut reminder: Reminder) -> Result<()> {
                 let fired = reminder.clone();
                 ctx.db
                     .call(move |conn| {
-                        let tx = conn.transaction()?;
-                        // Guard against cancel/edit races and move images to the next
-                        // occurrence before deleting the old row (ON DELETE CASCADE).
-                        if store::mark_sent(&tx, id, fired.fire_at, now)? {
-                            if let Some(next) = next {
-                                store::repeat(&tx, &fired, next)?;
-                            }
-                            store::delete(&tx, id)?;
-                        }
-                        tx.commit()?;
+                        finish_occurrence(conn, fired, now, true)?;
                         Ok(())
                     })
                     .await?;
@@ -196,6 +191,34 @@ async fn deliver(ctx: &BotCtx, mut reminder: Reminder) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Marks a reminder occurrence sent and, if recurring, schedules its next occurrence using
+/// the live `message`/`repeat` from SQLite so in-flight text edits are never reverted.
+/// When `delete_after` is true (after exhausting retries), removes the failed occurrence
+/// after copying its images to the next occurrence.
+fn finish_occurrence(
+    conn: &mut rusqlite::Connection,
+    mut fired: Reminder,
+    now: i64,
+    delete_after: bool,
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let updated = store::mark_sent(&tx, fired.id, fired.fire_at, now)?;
+    if updated {
+        if let Some((message, repeat)) = store::live_message_and_repeat(&tx, fired.id)? {
+            fired.message = message;
+            fired.repeat = repeat;
+        }
+        if let Some(next) = next_time(&fired, now) {
+            store::repeat(&tx, &fired, next)?;
+        }
+        if delete_after {
+            store::delete(&tx, fired.id)?;
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
 }
 
 /// When a recurring reminder comes up next: anchored to `reminder.fire_at` for interval
@@ -363,5 +386,38 @@ mod tests {
         assert!(is_permanent_code(50013)); // Missing Permissions
         assert!(!is_permanent_code(40005)); // Request Entity Too Large
         assert!(!is_permanent_code(50007)); // Cannot send messages to this user
+    }
+
+    #[test]
+    fn finish_occurrence_preserves_in_flight_text_edit() {
+        let mut conn = crate::core::db::test_connection("reminders", store::MIGRATIONS);
+        let fire_at = 1_771_837_200; // Monday 2026-02-23 09:00 UTC.
+        let id = store::add(
+            &mut conn,
+            &store::NewReminder {
+                user_id: 1,
+                channel_id: 2,
+                guild_id: Some(3),
+                message: "old text".into(),
+                fire_at,
+                created_at: 0,
+                source_message_id: None,
+                missing_images: 0,
+                images: Vec::new(),
+                repeat: Some("every monday at 9:00 UTC".into()),
+            },
+        )
+        .unwrap();
+        let stale_snapshot = store::get(&conn, id).unwrap().unwrap();
+        // Text-only edit lands while delivery is in flight (fire_at unchanged).
+        assert!(
+            store::edit_pending_in_scope(&conn, id, 1, Some(3), Some("edited text"), None).unwrap()
+        );
+        assert!(finish_occurrence(&mut conn, stale_snapshot, fire_at, false).unwrap());
+
+        let pending = store::list_pending(&conn, 1).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message, "edited text");
+        assert_eq!(pending[0].fire_at, fire_at + 7 * 24 * 60 * 60);
     }
 }

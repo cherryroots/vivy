@@ -65,7 +65,9 @@ pub async fn open(messages: &[&Message], args: &Value) -> (Vec<ToolFile>, String
                         name: attachment.filename.clone(),
                         mime: attachment
                             .content_type
-                            .clone()
+                            .as_deref()
+                            .map(base_mime)
+                            .filter(|m| !m.is_empty())
                             .unwrap_or_else(|| "application/octet-stream".to_string()),
                         data,
                     },
@@ -87,9 +89,20 @@ pub async fn open(messages: &[&Message], args: &Value) -> (Vec<ToolFile>, String
     (files, format!("\n[{}.]", notes.join("; ")))
 }
 
+/// Strips MIME parameters like `; codecs=opus` or `; charset=utf-8` so checks and
+/// provider uploads see the bare lowercase media type.
+fn base_mime(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
 /// Whether a file named `name` of type `mime` is one the model opens.
 fn opens(name: &str, mime: &str) -> bool {
-    document_mime(name, mime).is_some() || mime.starts_with("video/") || mime.starts_with("audio/")
+    let mime = base_mime(mime);
+    document_mime(name, &mime).is_some() || mime.starts_with("video/") || mime.starts_with("audio/")
 }
 
 /// The part of the files the call asks for.
@@ -113,10 +126,11 @@ fn pages(text: &str) -> Option<(u32, u32)> {
     (first > 0 && last >= first).then_some((first, last))
 }
 
-/// "90", "1:30" or "1:02:03" in seconds.
+/// "90", "1:30" or "1:02:03" in seconds. Uses checked math so huge inputs return `None`.
 fn seconds(text: &str) -> Option<u64> {
-    text.split(':').try_fold(0, |total, piece| {
-        Some(total * 60 + piece.trim().parse::<u64>().ok()?)
+    text.split(':').try_fold(0u64, |total, piece| {
+        let part = piece.trim().parse::<u64>().ok()?;
+        total.checked_mul(60)?.checked_add(part)
     })
 }
 
@@ -143,9 +157,20 @@ mod tests {
     #[test]
     fn opens_documents_video_and_audio() {
         assert!(opens("a.pdf", "application/pdf"));
+        assert!(opens("a.pdf", "application/pdf; charset=binary"));
         assert!(opens("plan.xlsx", "application/octet-stream"));
-        assert!(opens("clip.mp4", "video/mp4"));
+        assert!(opens("clip.mp4", "video/mp4; codecs=avc1"));
         assert!(opens("talk.mp3", "audio/mpeg"));
+        assert!(opens("voice.ogg", "AUDIO/OGG; codecs=opus"));
         assert!(!opens("notes.zip", "application/zip"));
+        assert_eq!(base_mime("Audio/Ogg; codecs=opus"), "audio/ogg");
+        assert_eq!(base_mime("  ; charset=utf-8"), "");
+    }
+
+    #[test]
+    fn seconds_rejects_overflow() {
+        assert_eq!(seconds("18446744073709551615:00"), None);
+        assert_eq!(seconds("1:0:0:0:0:0:0:0:0:0:0:0"), None);
+        assert_eq!(seconds("0:59"), Some(59));
     }
 }

@@ -110,7 +110,7 @@ pub async fn frame_grids(data: &[u8], layout: Layout) -> anyhow::Result<Vec<Vec<
     let input = dir.path().join("input");
     tokio::fs::write(&input, data).await?;
 
-    let duration = probe_duration(&input).await.unwrap_or(0.0);
+    let duration = probe_duration(&input).await?.unwrap_or(0.0);
     let (fps, columns, rows) = plan(duration, layout);
     let cell = layout.cell;
     // `eof_action=pass`: by default `fps` rounds the last frame away when the clip ends
@@ -124,11 +124,25 @@ pub async fn frame_grids(data: &[u8], layout: Layout) -> anyhow::Result<Vec<Vec<
     let output = dir.path().join("grid_%03d.png");
     let mut command = Command::new("ffmpeg");
     command
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+        ])
         .args(SAFE_INPUT)
         .arg("-i")
         .arg(&input)
-        .args(["-vf", &filter, "-frames:v", &layout.max_grids.to_string()])
+        .args([
+            "-threads",
+            "2",
+            "-vf",
+            &filter,
+            "-frames:v",
+            &layout.max_grids.to_string(),
+        ])
         .arg(&output)
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -171,11 +185,18 @@ pub async fn to_png(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     );
     let mut command = Command::new("ffmpeg");
     command
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+        ])
         .args(SAFE_IMAGE_INPUT)
         .arg("-i")
         .arg(&input)
-        .args(["-vf", &scale, "-frames:v", "1"])
+        .args(["-threads", "2", "-vf", &scale, "-frames:v", "1"])
         .arg(&output)
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -195,7 +216,17 @@ pub async fn to_png(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// The length of a GIF or video in seconds, from ffprobe.
-async fn probe_duration(path: &std::path::Path) -> anyhow::Result<f64> {
+/// Returns `Ok(None)` when ffprobe finishes without a parseable duration (for example GIFs
+/// or invalid headers that ffmpeg will report on), and `Err` when ffprobe times out so we
+/// don't spend another full timeout inside ffmpeg.
+async fn probe_duration(path: &std::path::Path) -> anyhow::Result<Option<f64>> {
+    probe_duration_with_timeout(path, TIMEOUT).await
+}
+
+async fn probe_duration_with_timeout(
+    path: &std::path::Path,
+    timeout: Duration,
+) -> anyhow::Result<Option<f64>> {
     let mut command = Command::new("ffprobe");
     command
         .args(["-v", "error"])
@@ -205,18 +236,19 @@ async fn probe_duration(path: &std::path::Path) -> anyhow::Result<f64> {
         .arg(path)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(TIMEOUT, command.output())
-        .await
-        .context("ffprobe took too long")??;
+    let output = match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => return Ok(None),
+        Err(_) => bail!("ffprobe took too long"),
+    };
     let text = String::from_utf8_lossy(&output.stdout);
-    let duration: f64 = text
-        .trim()
-        .parse()
-        .with_context(|| format!("ffprobe printed {text:?}"))?;
+    let Ok(duration) = text.trim().parse::<f64>() else {
+        return Ok(None);
+    };
     if !duration.is_finite() || duration <= 0.0 {
-        bail!("ffprobe printed invalid duration {duration}");
+        return Ok(None);
     }
-    Ok(duration)
+    Ok(Some(duration))
 }
 
 #[cfg(test)]
@@ -399,5 +431,17 @@ mod tests {
         let playlist = b"#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1:1/x.ts\n#EXT-X-ENDLIST\n";
         let err = frame_grids(playlist, VIDEO).await.unwrap_err().to_string();
         assert!(err.starts_with("ffmpeg failed:"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn ffprobe_timeout_is_propagated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dummy");
+        tokio::fs::write(&path, b"not a video").await.unwrap();
+        let err = probe_duration_with_timeout(&path, Duration::ZERO)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ffprobe took too long"), "unexpected: {err}");
     }
 }

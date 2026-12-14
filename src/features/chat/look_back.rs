@@ -68,6 +68,10 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     list(ctx, asker, text("channel"), before, count, zone).await
 }
 
+/// Uniform error for missing or unreadable answers so `look_back_at_answers` doesn't act as
+/// an existence oracle across servers, DMs, or `deny_channels`.
+const NO_SAVED_ANSWER: &str = "I have no saved answer there.";
+
 /// The answer `which` points at, if the asker may see it.
 async fn find_answer(ctx: &BotCtx, asker: &Asker, which: &str) -> Result<Turn> {
     let which = which.trim_start_matches('#');
@@ -112,12 +116,10 @@ async fn find_answer(ctx: &BotCtx, asker: &Asker, which: &str) -> Result<Turn> {
             })
             .await?
             .filter(is_answer)
-            .ok_or_else(|| user_error("I have no saved answer there."))?
+            .ok_or_else(|| user_error(NO_SAVED_ANSWER))?
     };
     if !may_see(ctx, asker, found.channel_id).await? {
-        return Err(user_error(
-            "That answer is in another server, someone else's DM, or a channel chat is turned off in.",
-        ));
+        return Err(user_error(NO_SAVED_ANSWER));
     }
     Ok(found)
 }

@@ -63,6 +63,21 @@ thread_local! {
     static PLAIN: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Restores `PLAIN` even if `build()` panics.
+struct PlainGuard(bool);
+
+impl PlainGuard {
+    fn enter() -> Self {
+        Self(PLAIN.replace(true))
+    }
+}
+
+impl Drop for PlainGuard {
+    fn drop(&mut self) {
+        PLAIN.set(self.0);
+    }
+}
+
 /// Builds a picture with `build` and renders it as a PNG. Call it off the async threads:
 /// drawing takes some CPU, and picking fonts reads font files. resvg can panic on text it
 /// can't lay out; the picture is then built again with every font choice left to resvg.
@@ -71,9 +86,10 @@ pub fn to_png(build: impl Fn() -> String) -> anyhow::Result<Vec<u8>> {
     if let Ok(result) = std::panic::catch_unwind(|| png(&svg)) {
         return result;
     }
-    PLAIN.set(true);
-    let svg = build();
-    PLAIN.set(false);
+    let svg = {
+        let _plain = PlainGuard::enter();
+        build()
+    };
     // If it panics again, return an error so the caller can show something else.
     std::panic::catch_unwind(|| png(&svg))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("resvg panicked drawing the picture")))
@@ -183,6 +199,33 @@ pub fn is_emoji(c: char) -> bool {
     matches!(c, '\u{2600}'..='\u{27BF}' | '\u{2B00}'..='\u{2BFF}' | '\u{1F000}'..='\u{1FAFF}')
 }
 
+/// Cap on cached character-to-font lookups so arbitrary Unicode spam can't grow `KNOWN`
+/// without bound.
+const MAX_KNOWN_CHARS: usize = 4096;
+
+/// Characters that never need a fallback font scan: ASCII (covered by Inter), control
+/// characters, and Unicode Private Use Area codepoints (BMP and planes 15–16).
+fn skip_fallback_scan(c: char) -> bool {
+    c.is_ascii()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}'
+        )
+}
+
+fn cache_font_lookup(
+    known: &mut HashMap<char, Option<Font>>,
+    c: char,
+    font: Option<Font>,
+    limit: usize,
+) {
+    if known.len() >= limit && !known.contains_key(&c) {
+        known.clear();
+    }
+    known.insert(c, font);
+}
+
 /// The font to draw `c` with when Inter doesn't have it: an emoji font for emoji, otherwise
 /// preferably a sans-serif one, in the weight closest to the semibold names. `None` when
 /// Inter has it, or no font does. Remembered per character, since looking through the
@@ -192,10 +235,10 @@ pub fn is_emoji(c: char) -> bool {
 /// and resvg would pick the bold face for bold text.
 fn fallback_font(c: char) -> Option<Font> {
     static KNOWN: LazyLock<Mutex<HashMap<char, Option<Font>>>> = LazyLock::new(Default::default);
-    if c.is_ascii() {
+    if skip_fallback_scan(c) {
         return None;
     }
-    if let Some(font) = KNOWN.lock().expect("font cache poisoned").get(&c) {
+    if let Some(font) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&c) {
         return font.clone();
     }
 
@@ -232,10 +275,8 @@ fn fallback_font(c: char) -> Option<Font> {
         }
         found
     };
-    KNOWN
-        .lock()
-        .expect("font cache poisoned")
-        .insert(c, font.clone());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    cache_font_lookup(&mut known, c, font.clone(), MAX_KNOWN_CHARS);
     font
 }
 
@@ -462,5 +503,30 @@ mod tests {
         // Inter has these.
         assert_eq!(fallback_font('é'), None);
         assert_eq!(fallback_font('−'), None);
+    }
+
+    #[test]
+    fn plain_guard_restores_on_panic_and_skips_control_pua() {
+        assert!(!PLAIN.get());
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = PlainGuard::enter();
+            assert!(PLAIN.get());
+            panic!("boom");
+        });
+        assert!(panicked.is_err());
+        assert!(!PLAIN.get(), "PLAIN must be reset after panic");
+
+        assert!(skip_fallback_scan('\u{0085}')); // C1 control
+        assert!(skip_fallback_scan('\u{E000}')); // BMP PUA
+        assert!(skip_fallback_scan('\u{F0000}')); // Plane 15 PUA
+        assert!(!skip_fallback_scan('😀'));
+
+        let mut map = HashMap::new();
+        cache_font_lookup(&mut map, 'α', None, 2);
+        cache_font_lookup(&mut map, 'β', None, 2);
+        assert_eq!(map.len(), 2);
+        cache_font_lookup(&mut map, 'γ', None, 2);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&'γ'));
     }
 }

@@ -1,6 +1,7 @@
 //! `BotCtx`: the shared services every feature handler receives.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
@@ -20,7 +21,7 @@ use super::{BotEvent, Feature, Timers};
 use crate::ai::Ai;
 use crate::util::discord::{
     ApplicationId, Channel, ChannelId, GuildId, Http, Permissions, Role, RoleId, UserId,
-    get_member, member_display_name, member_name,
+    get_channel, get_member, member_display_name, member_name,
 };
 
 /// Cheap to clone: every field is a handle to something shared.
@@ -95,6 +96,99 @@ impl BotCtx {
     /// The channel a thread is in, or `None` when `channel` isn't a thread the cache knows.
     pub fn thread_parent(&self, guild: Option<GuildId>, channel: ChannelId) -> Option<ChannelId> {
         resolve_thread_parent(&self.cache, guild, channel, None)
+    }
+
+    /// Whether deciding channel gates for `channel` needs a REST `get_channel` lookup because
+    /// the channel is not in the gateway cache or memoized parent table, and a relevant feature
+    /// configures `channels` or `deny_channels`.
+    pub fn needs_thread_parent_lookup(
+        &self,
+        guild: Option<GuildId>,
+        channel: ChannelId,
+        feature: Option<&str>,
+    ) -> bool {
+        if guild.is_none()
+            || self.cache.channel(channel).is_some()
+            || cached_thread_parent(channel).is_some()
+        {
+            return false;
+        }
+        match feature {
+            Some(name) => gate_filters_channels(self.gate(name)),
+            None => self.features.iter().any(|f| {
+                let gate = self.gate(f.name());
+                gate.enabled && gate_filters_channels(gate)
+            }),
+        }
+    }
+
+    /// Resolves a thread's parent channel, falling back to a memoized REST `get_channel` call
+    /// when `guild.is_some()` and `channel` isn't in the gateway cache (for example archived or
+    /// evicted threads).
+    pub async fn resolve_thread_parent_async(
+        &self,
+        guild: Option<GuildId>,
+        channel: ChannelId,
+        known_parent: Option<ChannelId>,
+    ) -> Option<ChannelId> {
+        guild?;
+        if known_parent.is_some() {
+            return known_parent;
+        }
+        if let Some(cached) = self.cache.channel(channel) {
+            return cached
+                .kind
+                .is_thread()
+                .then_some(cached.parent_id)
+                .flatten();
+        }
+        if let Some(parent) = cached_thread_parent(channel) {
+            return parent;
+        }
+        match get_channel(&self.http, channel).await {
+            Ok(ch) => {
+                let parent = ch.kind.is_thread().then_some(ch.parent_id).flatten();
+                remember_thread_parent(channel, parent);
+                parent
+            }
+            Err(err) => {
+                warn!(
+                    %channel,
+                    "couldn't fetch uncached channel to check thread parent gate: {err:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// Async version of [`BotCtx::allows`] that fetches an uncached/archived thread's parent
+    /// via REST (memoized) when `feature` configures `channels` or `deny_channels`.
+    pub async fn allows_async(
+        &self,
+        feature: &str,
+        guild: Option<GuildId>,
+        channel: ChannelId,
+    ) -> bool {
+        self.allows_with_parent_async(feature, guild, channel, None)
+            .await
+    }
+
+    /// Async version of [`BotCtx::allows_with_parent`] with memoized REST fallback for
+    /// uncached/archived threads.
+    pub async fn allows_with_parent_async(
+        &self,
+        feature: &str,
+        guild: Option<GuildId>,
+        channel: ChannelId,
+        parent: Option<ChannelId>,
+    ) -> bool {
+        let parent =
+            if parent.is_none() && self.needs_thread_parent_lookup(guild, channel, Some(feature)) {
+                self.resolve_thread_parent_async(guild, channel, None).await
+            } else {
+                resolve_thread_parent(&self.cache, guild, channel, parent)
+            };
+        self.gate(feature).allows(guild, channel, parent)
     }
 
     /// A channel's or thread's name, from the cache. `None` when the cache doesn't know it.
@@ -243,8 +337,48 @@ fn upload_limit_for_tier(tier: Option<PremiumTier>) -> usize {
     }
 }
 
+/// Upper bound on memoized REST thread-parent entries so long-running bots stay bounded.
+const MAX_THREAD_PARENT_CACHE: usize = 4096;
+
+/// Memoized `channel_id -> parent_id` (`None` for non-threads) populated by REST fallback
+/// when an archived/evicted thread isn't in Twilight's gateway cache.
+static THREAD_PARENT_CACHE: LazyLock<Mutex<HashMap<ChannelId, Option<ChannelId>>>> =
+    LazyLock::new(Default::default);
+
+fn cached_thread_parent(channel: ChannelId) -> Option<Option<ChannelId>> {
+    THREAD_PARENT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&channel)
+        .copied()
+}
+
+fn remember_thread_parent(channel: ChannelId, parent: Option<ChannelId>) {
+    let mut cache = THREAD_PARENT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    remember_in_map(&mut cache, channel, parent, MAX_THREAD_PARENT_CACHE);
+}
+
+fn remember_in_map(
+    map: &mut HashMap<ChannelId, Option<ChannelId>>,
+    channel: ChannelId,
+    parent: Option<ChannelId>,
+    limit: usize,
+) {
+    if map.len() >= limit && !map.contains_key(&channel) {
+        map.clear();
+    }
+    map.insert(channel, parent);
+}
+
+fn gate_filters_channels(gate: &Gate) -> bool {
+    !gate.channels.is_empty() || !gate.deny_channels.is_empty()
+}
+
 /// Resolves a thread's parent channel: prefers a known parent (from an interaction payload),
-/// otherwise looks up the thread in the gateway cache.
+/// otherwise looks up the thread in the gateway cache, and finally checks the memoized REST
+/// thread-parent cache.
 fn resolve_thread_parent(
     cache: &InMemoryCache,
     guild: Option<GuildId>,
@@ -255,11 +389,10 @@ fn resolve_thread_parent(
     if known_parent.is_some() {
         return known_parent;
     }
-    let channel = cache.channel(channel)?;
-    if !channel.kind.is_thread() {
-        return None;
+    if let Some(ch) = cache.channel(channel) {
+        return ch.kind.is_thread().then_some(ch.parent_id).flatten();
     }
-    channel.parent_id
+    cached_thread_parent(channel).flatten()
 }
 
 #[cfg(test)]
@@ -300,5 +433,37 @@ mod tests {
         assert_eq!(upload_limit_for_tier(Some(PremiumTier::Tier1)), 20);
         assert_eq!(upload_limit_for_tier(Some(PremiumTier::Tier2)), 50);
         assert_eq!(upload_limit_for_tier(Some(PremiumTier::Tier3)), 100);
+    }
+
+    #[test]
+    fn memoized_thread_parent_blocks_denied_parent_and_respects_cap() {
+        let cache = InMemoryCache::new();
+        let config = Config::parse(
+            r#"
+            [features.chat]
+            deny_channels = [100]
+            "#,
+        )
+        .unwrap();
+        let guild = Some(GuildId::new(1));
+        let archived_thread = ChannelId::new(9_000_000_001);
+        let denied_parent = ChannelId::new(100);
+
+        assert!(gate_filters_channels(config.gate("chat")));
+        assert!(!gate_filters_channels(config.gate("reminders")));
+
+        remember_thread_parent(archived_thread, Some(denied_parent));
+        let resolved = resolve_thread_parent(&cache, guild, archived_thread, None);
+        assert_eq!(resolved, Some(denied_parent));
+        assert!(!config.gate("chat").allows(guild, archived_thread, resolved));
+
+        // Cache cap clears before exceeding limit.
+        let mut map = HashMap::new();
+        remember_in_map(&mut map, ChannelId::new(1), Some(ChannelId::new(10)), 2);
+        remember_in_map(&mut map, ChannelId::new(2), None, 2);
+        assert_eq!(map.len(), 2);
+        remember_in_map(&mut map, ChannelId::new(3), Some(ChannelId::new(30)), 2);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&ChannelId::new(3)), Some(&Some(ChannelId::new(30))));
     }
 }

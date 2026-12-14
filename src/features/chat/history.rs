@@ -29,6 +29,27 @@ const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
 const MEDIA_TURNS: usize = 4;
 /// At most this many YouTube videos go in one request (Gemini's limit).
 const MAX_YOUTUBE_VIDEOS: usize = 10;
+const SECS_PER_DAY: i64 = 86_400;
+
+/// Maximum age of a `continuation_id` we will still pass in `Input::After`, kept comfortably
+/// below each provider's server-side retention (55 days Gemini / 30 days OpenAI) so replying
+/// to older messages falls back cleanly to `Input::Full` instead of 404ing.
+fn continuation_max_age_secs(provider: &str) -> i64 {
+    match provider {
+        "gemini" => 50 * SECS_PER_DAY,
+        "openai" => 25 * SECS_PER_DAY,
+        _ => 25 * SECS_PER_DAY,
+    }
+}
+
+fn is_continuable(turn: &Turn, provider: &str, model: &str, now: i64) -> bool {
+    turn.role == Role::Assistant
+        && turn.provider.as_deref() == Some(provider)
+        && turn.model.as_deref() == Some(model)
+        && turn.continuation_id.is_some()
+        && turn.created_at > 0
+        && now.saturating_sub(turn.created_at) <= continuation_max_age_secs(provider)
+}
 
 /// The name the model sees for a message's author: server nickname (from the message or
 /// the cache, since REST-fetched and `referenced_message` payloads omit `member`), display
@@ -233,12 +254,10 @@ pub async fn build_input(
     chain: &[Turn],
     voice_available: bool,
 ) -> Input {
-    let continuable = chain.iter().rposition(|turn| {
-        turn.role == Role::Assistant
-            && turn.provider.as_deref() == Some(provider.name())
-            && turn.model.as_deref() == Some(provider.model())
-            && turn.continuation_id.is_some()
-    });
+    let now = chrono::Utc::now().timestamp();
+    let continuable = chain
+        .iter()
+        .rposition(|turn| is_continuable(turn, provider.name(), provider.model(), now));
     // A provider that is sent everything every time gets every turn's media, so earlier
     // turns don't change from one request to the next.
     let media_turns = if provider.sends_full_history() {
@@ -904,5 +923,30 @@ mod tests {
             Part::Text(text) => assert!(text.contains("can't hear audio")),
             other => panic!("expected fallback text note, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn continuable_respects_provider_retention_windows() {
+        let now = 1_800_000_000;
+        let make = |provider: &str, age_days: i64| {
+            let mut t = turn(1, Role::Assistant, "hi");
+            t.provider = Some(provider.into());
+            t.model = Some("m".into());
+            t.continuation_id = Some("cid".into());
+            t.created_at = now - age_days * SECS_PER_DAY;
+            t
+        };
+
+        assert!(is_continuable(&make("gemini", 49), "gemini", "m", now));
+        assert!(is_continuable(&make("gemini", 50), "gemini", "m", now));
+        assert!(!is_continuable(&make("gemini", 51), "gemini", "m", now));
+
+        assert!(is_continuable(&make("openai", 25), "openai", "m", now));
+        assert!(!is_continuable(&make("openai", 26), "openai", "m", now));
+
+        // Legacy/unset created_at falls back to full history.
+        let mut zero = make("gemini", 0);
+        zero.created_at = 0;
+        assert!(!is_continuable(&zero, "gemini", "m", now));
     }
 }

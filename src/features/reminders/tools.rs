@@ -6,6 +6,7 @@ use chrono_tz::Tz;
 use serde_json::{Value, json};
 
 use super::store::{self, NewReminder, Reschedule};
+use super::ui::MAX_REMINDER_MESSAGE_CHARS;
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, settings, user_error};
 use crate::util::schedule as parse;
@@ -29,7 +30,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_reminders",
-            description: "The asker's pending reminders, soonest first, with their IDs and how recurring ones repeat.",
+            description: "The asker's pending reminders in this server (or DM), soonest first, with their IDs and how recurring ones repeat.",
             parameters: json!({"type": "object", "properties": {}}),
         },
         ToolDef {
@@ -63,22 +64,16 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
     let zone = settings::timezone(&ctx.db, asker.user).await?;
     let home = zone.unwrap_or(Tz::UTC);
     let user = asker.user.get();
+    let guild = asker.guild.map(|g| g.get());
     match name {
         "create_reminder" => {
             let when = args["when"].as_str().unwrap_or_default();
-            let message = args["message"]
-                .as_str()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if message.is_empty() {
-                return Err(user_error("`message` is empty."));
-            }
+            let message = validate_message(args["message"].as_str().unwrap_or_default())?;
             let Reschedule { fire_at, repeat } = reschedule(when, home)?;
             let new = NewReminder {
                 user_id: user,
                 channel_id: asker.channel.get(),
-                guild_id: asker.guild.map(|g| g.get()),
+                guild_id: guild,
                 message,
                 fire_at,
                 created_at: Utc::now().timestamp(),
@@ -103,7 +98,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         "list_reminders" => {
             let list = ctx
                 .db
-                .call(move |conn| Ok(store::list_pending(conn, user)?))
+                .call(move |conn| Ok(store::list_pending_in_scope(conn, user, guild)?))
                 .await?;
             if list.is_empty() {
                 return Ok((false, "No pending reminders.".to_string()));
@@ -127,9 +122,9 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         }
         "edit_reminder" => {
             let id = id_arg(args)?;
-            let message = match args["message"].as_str().map(str::trim) {
-                Some("") => return Err(user_error("`message` is empty.")),
-                other => other.map(str::to_string),
+            let message = match args["message"].as_str() {
+                Some(raw) => Some(validate_message(raw)?),
+                None => None,
             };
             let when = match args["when"].as_str() {
                 Some(when) => Some(reschedule(when, home)?),
@@ -139,19 +134,20 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 return Err(user_error("Give a new `when`, a new `message`, or both."));
             }
             let (new_message, new_when) = (message.clone(), when.clone());
-            // The reminder as it was, to answer with what changed. `list_pending` only has
-            // the asker's pending reminders, so a wrong or foreign ID isn't found.
+            // The reminder as it was, to answer with what changed. Scoped to this server
+            // (or DM) so a reminder from another server or DM can't be probed or altered.
             let before = ctx
                 .db
                 .call(move |conn| {
-                    let before = store::list_pending(conn, user)?
+                    let before = store::list_pending_in_scope(conn, user, guild)?
                         .into_iter()
                         .find(|r| r.id == id);
                     if before.is_some() {
-                        store::edit_pending(
+                        store::edit_pending_in_scope(
                             conn,
                             id,
                             user,
+                            guild,
                             new_message.as_deref(),
                             new_when.as_ref(),
                         )?;
@@ -189,7 +185,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
             let id = id_arg(args)?;
             let deleted = ctx
                 .db
-                .call(move |conn| Ok(store::delete_pending(conn, id, user)?))
+                .call(move |conn| Ok(store::delete_pending_in_scope(conn, id, user, guild)?))
                 .await?;
             if deleted {
                 Ok((true, format!("Reminder {id} deleted.")))
@@ -201,6 +197,20 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         }
         _ => Err(user_error(format!("reminders has no tool named {name}"))),
     }
+}
+
+/// Trims and validates reminder text length.
+fn validate_message(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(user_error("`message` is empty."));
+    }
+    if trimmed.chars().count() > MAX_REMINDER_MESSAGE_CHARS {
+        return Err(user_error(format!(
+            "Reminder text is too long (max {MAX_REMINDER_MESSAGE_CHARS} characters)."
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Reads a `when` like "tomorrow at 9am" or "every monday" into when it's next due and how
@@ -257,5 +267,13 @@ mod tests {
         // A time that has passed, or no time at all.
         assert!(reschedule("on 2020-01-01 at noon", Tz::UTC).is_err());
         assert!(reschedule("whenever", Tz::UTC).is_err());
+    }
+
+    #[test]
+    fn validate_message_enforces_non_empty_and_max_length() {
+        assert!(validate_message("   ").is_err());
+        assert_eq!(validate_message("  stretch  ").unwrap(), "stretch");
+        assert!(validate_message(&"a".repeat(MAX_REMINDER_MESSAGE_CHARS)).is_ok());
+        assert!(validate_message(&"a".repeat(MAX_REMINDER_MESSAGE_CHARS + 1)).is_err());
     }
 }

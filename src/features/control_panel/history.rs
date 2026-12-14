@@ -33,18 +33,25 @@ pub fn stat_key(feature: &str, stat: &str) -> String {
 /// Samples per name, oldest first: `(unix seconds, value)`.
 pub type History = HashMap<String, Vec<(i64, f64)>>;
 
-/// Saves one sample per name at `at`, and deletes old ones.
-pub fn record(conn: &Connection, at: i64, values: &[(String, f64)]) -> rusqlite::Result<()> {
-    let mut insert = conn.prepare_cached(
-        "INSERT OR REPLACE INTO control_panel_samples (name, at, value) VALUES (?1, ?2, ?3)",
-    )?;
-    for (name, value) in values {
-        insert.execute(params![name, at, value])?;
+/// Saves one sample per name at `at` inside one transaction (skipping non-finite numbers),
+/// and deletes old ones.
+pub fn record(conn: &mut Connection, at: i64, values: &[(String, f64)]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT OR REPLACE INTO control_panel_samples (name, at, value) VALUES (?1, ?2, ?3)",
+        )?;
+        for (name, value) in values {
+            if value.is_finite() {
+                insert.execute(params![name, at, value])?;
+            }
+        }
     }
-    conn.execute(
+    tx.execute(
         "DELETE FROM control_panel_samples WHERE at < ?1",
         [at - KEEP_DAYS * 86_400],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -58,12 +65,18 @@ pub fn load_for_graphs(conn: &Connection, now: i64, month_start: i64) -> rusqlit
          WHERE name LIKE ?1 AND at >= ?2 ORDER BY name, at",
     )?;
     let rows = statement.query_map(params![format!("{SPEND_PREFIX}%"), month_start], |row| {
-        Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, f64>(2)?,
+        ))
     })?;
     let mut spend = History::new();
     for row in rows {
         let (name, at, value) = row?;
-        spend.entry(name).or_default().push((at, value));
+        if value.is_finite() {
+            spend.entry(name).or_default().push((at, value));
+        }
     }
     // The month's samples include the week's, so they replace them.
     history.extend(spend);
@@ -76,12 +89,18 @@ pub fn load(conn: &Connection, since: i64) -> rusqlite::Result<History> {
         "SELECT name, at, value FROM control_panel_samples WHERE at >= ?1 ORDER BY name, at",
     )?;
     let rows = statement.query_map([since], |row| {
-        Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, f64>(2)?,
+        ))
     })?;
     let mut history = History::new();
     for row in rows {
         let (name, at, value) = row?;
-        history.entry(name).or_default().push((at, value));
+        if value.is_finite() {
+            history.entry(name).or_default().push((at, value));
+        }
     }
     Ok(history)
 }
@@ -94,16 +113,28 @@ mod tests {
 
     #[test]
     fn saves_loads_and_forgets() {
-        let conn = test_connection("control_panel", MIGRATIONS);
+        let mut conn = test_connection("control_panel", MIGRATIONS);
         let day = 86_400;
-        record(&conn, 0, &[("a".into(), 1.0), ("b".into(), 5.0)]).unwrap();
-        record(&conn, 10 * day, &[("a".into(), 2.0)]).unwrap();
+        record(
+            &mut conn,
+            0,
+            &[
+                ("a".into(), 1.0),
+                ("b".into(), 5.0),
+                ("bad_nan".into(), f64::NAN),
+                ("bad_inf".into(), f64::INFINITY),
+            ],
+        )
+        .unwrap();
+        record(&mut conn, 10 * day, &[("a".into(), 2.0)]).unwrap();
         let history = load(&conn, 0).unwrap();
         assert_eq!(history["a"], vec![(0, 1.0), (10 * day, 2.0)]);
         assert_eq!(history["b"], vec![(0, 5.0)]);
+        assert!(!history.contains_key("bad_nan"));
+        assert!(!history.contains_key("bad_inf"));
         assert_eq!(load(&conn, 1).unwrap()["a"], vec![(10 * day, 2.0)]);
         // A sample more than 32 days later deletes the first ones.
-        record(&conn, 40 * day, &[("a".into(), 3.0)]).unwrap();
+        record(&mut conn, 40 * day, &[("a".into(), 3.0)]).unwrap();
         let history = load(&conn, 0).unwrap();
         assert_eq!(history["a"], vec![(10 * day, 2.0), (40 * day, 3.0)]);
         assert!(!history.contains_key("b"));
@@ -111,7 +142,7 @@ mod tests {
 
     #[test]
     fn loads_a_week_of_everything_and_the_month_of_spend() {
-        let conn = test_connection("control_panel", MIGRATIONS);
+        let mut conn = test_connection("control_panel", MIGRATIONS);
         let day = 86_400;
         let now = 30 * day;
         let (claude, openai) = (spend_key("claude"), spend_key("openai"));
@@ -121,7 +152,7 @@ mod tests {
                 (claude.clone(), 2.0),
                 (openai.clone(), 3.0),
             ];
-            record(&conn, at, &values).unwrap();
+            record(&mut conn, at, &values).unwrap();
         }
         // The month started on day 15: spend from then, the rest only from day 23.
         let history = load_for_graphs(&conn, now, 15 * day).unwrap();
