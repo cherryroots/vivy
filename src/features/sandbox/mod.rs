@@ -8,24 +8,29 @@
 //! - `publish_page`: publish self-contained interactive HTML/CSS/JS pages (with locally
 //!   vendored libraries under `/vendor/`) to Caddy on `pages.kirei.moe`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
+use twilight_interactions::command::{CommandModel, CreateCommand};
+use twilight_model::channel::message::component::ButtonStyle;
+use twilight_util::builder::message::ButtonBuilder;
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
+use crate::core::interaction::{Command, CommandCtx, ComponentInteraction, Respond as _, Response};
 use crate::core::{Asker, BotCtx, Feature, Result, Stat, user_error};
-use crate::util::discord::{MessageId, get_message};
-use crate::util::media::{self, ModelImage};
-use crate::util::pages::{
-    self, DEFAULT_MAX_PAGE_BYTES, DEFAULT_PAGE_TTL_DAYS, DEFAULT_PAGES_BASE_URL, DEFAULT_PAGES_DIR,
-    PageCaller, PageFile, PageStore,
+use crate::util::discord::{
+    Draft, GuildId, UserId, button, buttons, emoji, menu, menu_option, menu_row, no_pings,
+    v2_container, v2_separator, v2_text,
 };
+use crate::util::media::{
+    ModelImage, StageAttachmentLimits, image_mime_for, stage_discord_attachments,
+};
+use crate::util::pages::{self, PageCaller, PageFile, PageMeta, PageStore};
 use crate::util::sandbox::{
     DEFAULT_TIMEOUT_SECS, InputSource, Language, MAX_TIMEOUT_SECS, RunRequest, SandboxClient,
     WorkspaceAction, WorkspaceRequest, sanitize_rel_path,
@@ -34,6 +39,8 @@ use crate::util::sandbox::{
 const TOOL_RUN: &str = "sandbox_run";
 const TOOL_WORKSPACE: &str = "sandbox_workspace";
 const TOOL_PUBLISH_PAGE: &str = "publish_page";
+const PAGES_ACCENT: u32 = 0x2bc4b4;
+const PAGES_PER_VIEW: usize = 6;
 
 /// Maximum Discord attachments pulled into `/work/inputs/` in one `sandbox_run`.
 const MAX_STAGED_ATTACHMENTS: usize = 8;
@@ -60,14 +67,15 @@ pub struct Settings {
     pub timeout_secs: u64,
     /// Maximum size of a single Discord attachment downloaded into `/work/inputs/`.
     pub max_input_bytes: usize,
-    /// Root directory served by Caddy for `publish_page` (default `/var/www/vivy-pages`).
-    pub pages_dir: String,
-    /// Public base URL of published pages (default `https://pages.kirei.moe`).
-    pub pages_base_url: String,
-    /// Unpinned published page lifetime in days (default `30`).
-    pub page_ttl_days: u64,
-    /// Maximum total bytes for one published page (default `10 MiB`).
-    pub max_page_bytes: usize,
+    /// Legacy fallback fields tolerated without unknown-key warnings; prefer top-level `[pages]`.
+    #[allow(dead_code)]
+    pub pages_dir: Option<String>,
+    #[allow(dead_code)]
+    pub pages_base_url: Option<String>,
+    #[allow(dead_code)]
+    pub page_ttl_days: Option<u64>,
+    #[allow(dead_code)]
+    pub max_page_bytes: Option<usize>,
 }
 
 impl Default for Settings {
@@ -76,10 +84,10 @@ impl Default for Settings {
             socket: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
-            pages_dir: DEFAULT_PAGES_DIR.to_string(),
-            pages_base_url: DEFAULT_PAGES_BASE_URL.to_string(),
-            page_ttl_days: DEFAULT_PAGE_TTL_DAYS,
-            max_page_bytes: DEFAULT_MAX_PAGE_BYTES,
+            pages_dir: None,
+            pages_base_url: None,
+            page_ttl_days: None,
+            max_page_bytes: None,
         }
     }
 }
@@ -88,16 +96,14 @@ impl Settings {
     fn client(&self) -> SandboxClient {
         SandboxClient::from_config(self.socket.as_deref())
     }
-
-    fn page_store(&self) -> PageStore {
-        PageStore::new(
-            &self.pages_dir,
-            &self.pages_base_url,
-            self.page_ttl_days,
-            self.max_page_bytes,
-        )
-    }
 }
+
+#[derive(CommandModel, CreateCommand)]
+#[command(
+    name = "pages",
+    desc = "Browse, pin, or delete published interactive pages"
+)]
+struct PagesCommand;
 
 pub struct Sandbox;
 
@@ -108,10 +114,23 @@ impl Feature for Sandbox {
     }
 
     async fn start(&self, ctx: &BotCtx) -> Result<()> {
-        let settings: Settings = ctx.config.feature("sandbox")?;
-        let store = settings.page_store();
-        pages::spawn_cleanup(&ctx.tasks, ctx.shutdown.clone(), store);
+        let _settings: Settings = ctx.config.feature("sandbox")?;
         Ok(())
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        vec![Command::slash::<PagesCommand>(|ctx| {
+            Box::pin(cmd_pages(ctx))
+        })]
+    }
+
+    async fn on_component(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        action: &str,
+    ) -> Result<()> {
+        handle_pages_component(ctx, i, action).await
     }
 
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<Stat>> {
@@ -144,7 +163,8 @@ Preinstalled: `numpy`, `pandas`, `duckdb`, `scipy`, `matplotlib`, `seaborn`, `pi
 `sqlite3`, `jq`, `rg`, `node`, and Playwright Chromium via \
 `import vivy_browse; vivy_browse.fetch_text(url, screenshot='/work/out/shot.png')` (or `vivy_browse.open_page(url)`). \
 Offline by default; pass `network: true` only when fetching public web data/APIs/pages (SSRF-filtered proxy). \
-Pass `send_files` to attach `/work/out/...` files to Discord, and `inspect_images` to view generated PNG/JPG/WebP images yourself before answering.",
+Pass `send_files` to attach `/work/out/...` files to Discord, `inspect_images` to view generated PNG/JPG/WebP/GIF images yourself before answering, \
+and `publish_page_title` or `update_page_id` to publish/update `/work/out/page/` (must contain `index.html`, may include binary PNG/WebP/SVG/CSS/JS assets) directly to `pages.kirei.moe` in one call without re-emitting HTML.",
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -183,6 +203,18 @@ Pass `send_files` to attach `/work/out/...` files to Discord, and `inspect_image
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "Relative paths under `/work/out/` (up to 4 PNG/JPG/WebP/GIF images) returned visually to you so you can inspect charts or screenshots."
+                        },
+                        "publish_page_title": {
+                            "type": "string",
+                            "description": "If set (and `update_page_id` is not set), publish the `/work/out/page/` bundle (must include `index.html`) as a new page on `pages.kirei.moe` with this title."
+                        },
+                        "update_page_id": {
+                            "type": "string",
+                            "description": "If set, atomically overwrite that existing `pages.kirei.moe` page in-place at its same URL with `/work/out/page/`."
+                        },
+                        "pin_page": {
+                            "type": "boolean",
+                            "description": "Optional: pin a newly published or updated `/work/out/page/` bundle so it does not auto-expire after 30 days."
                         }
                     },
                     "required": ["code"]
@@ -210,6 +242,7 @@ Pass `send_files` to attach `/work/out/...` files to Discord, and `inspect_image
                 name: TOOL_PUBLISH_PAGE,
                 description: "Publish or update an interactive static web page/app (HTML/CSS/JS/SVG/JSON) at a live URL so server members can click and use it. \
 Pages run in a strict opaque-origin sandbox (`connect-src 'none'`, no external CDNs, noindex) and expire after 30 days unless pinned. \
+Important: inline JSON in `<script>`, do not `fetch()` sibling files (the opaque origin blocks relative `fetch()`). \
 Use `action: 'update'` with an existing `id` to overwrite a page in-place at its same permanent URL (great for scheduled dashboard refreshes). \
 Also supports listing, deleting, pinning, or unpinning this server's published pages. \
 Locally vendored libraries available under `/vendor/` (NO external CDNs allowed): \
@@ -292,7 +325,7 @@ Locally vendored libraries available under `/vendor/` (NO external CDNs allowed)
         match name {
             TOOL_RUN => run_sandbox(ctx, &settings, asker, args).await,
             TOOL_WORKSPACE => Ok(run_workspace(&settings, asker, args).await?.into()),
-            TOOL_PUBLISH_PAGE => Ok(run_publish_page(ctx, &settings, asker, args).await?.into()),
+            TOOL_PUBLISH_PAGE => Ok(run_publish_page(ctx, asker, args).await?.into()),
             _ => anyhow::bail!("sandbox has no tool named {name}"),
         }
     }
@@ -342,6 +375,20 @@ async fn run_sandbox(
         MAX_INSPECT_IMAGES,
         "inspect_images",
     )?;
+    let publish_page_title = args
+        .get("publish_page_title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let update_page_id = args
+        .get("update_page_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pin_page = args.get("pin_page").and_then(Value::as_bool);
+    let expect_page = publish_page_title.is_some() || update_page_id.is_some();
 
     let mut fetch_outputs = Vec::new();
     let mut fetch_seen = HashSet::new();
@@ -367,11 +414,38 @@ async fn run_sandbox(
         })
         .unwrap_or_default();
 
-    let (staged_inputs, staged_names) = if include_attachments || !explicit_ids.is_empty() {
-        stage_discord_attachments(ctx, settings, asker, include_attachments, &explicit_ids).await?
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (staged_inputs, staged_names, stage_warnings) =
+        if include_attachments || !explicit_ids.is_empty() {
+            let per_file_cap = settings
+                .max_input_bytes
+                .clamp(1024 * 1024, MAX_TOTAL_DOWNLOAD_BYTES);
+            let staged = stage_discord_attachments(
+                &ctx.http,
+                asker.channel,
+                asker.message,
+                include_attachments,
+                &explicit_ids,
+                StageAttachmentLimits {
+                    max_files: MAX_STAGED_ATTACHMENTS,
+                    max_file_bytes: per_file_cap,
+                    max_total_bytes: MAX_TOTAL_DOWNLOAD_BYTES,
+                },
+            )
+            .await
+            .map_err(|err| user_error(err.to_string()))?;
+            let names: Vec<String> = staged.files.iter().map(|f| f.name.clone()).collect();
+            let sources: Vec<InputSource> = staged
+                .files
+                .into_iter()
+                .map(|f| InputSource::Bytes {
+                    name: f.name,
+                    data: f.data,
+                })
+                .collect();
+            (sources, names, staged.warnings)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
     let client = settings.client();
     let req = RunRequest {
@@ -384,6 +458,7 @@ async fn run_sandbox(
         timeout_secs,
         inputs: Vec::new(),
         fetch_outputs,
+        expect_page,
     };
 
     let res = client.run(req, staged_inputs).await.map_err(|err| {
@@ -391,38 +466,11 @@ async fn run_sandbox(
         user_error(format!("Sandbox execution failed: {err:#}"))
     })?;
 
-    let mut files_by_path: std::collections::HashMap<String, Vec<u8>> =
+    let mut files_by_path: HashMap<String, Vec<u8>> =
         res.files.into_iter().map(|f| (f.path, f.data)).collect();
 
     let max_attach = ctx.upload_limit(asker.guild);
-    let mut reply_files = Vec::new();
-    for path in &send_files {
-        let Some(data) = files_by_path.get(path) else {
-            continue;
-        };
-        if data.is_empty() {
-            return Err(user_error(format!(
-                "Output file '/work/out/{path}' was empty."
-            )));
-        }
-        if data.len() > max_attach {
-            return Err(user_error(format!(
-                "Output file '/work/out/{path}' is {:.1} MiB, exceeding this server's {} MiB Discord cap. Compress or split it first.",
-                data.len() as f64 / (1024.0 * 1024.0),
-                max_attach / (1024 * 1024),
-            )));
-        }
-        let file_name = Path::new(path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("output.bin")
-            .to_string();
-        reply_files.push(ReplyFile {
-            note: format!("[Sandbox output: {file_name}]"),
-            name: file_name,
-            data: data.clone(),
-        });
-    }
+    let (reply_files, skipped_files) = collect_send_files(&send_files, &files_by_path, max_attach);
 
     let mut reply_images = Vec::new();
     let mut skipped_inspect = Vec::new();
@@ -433,14 +481,93 @@ async fn run_sandbox(
         if data.len() > MAX_INSPECT_IMAGE_BYTES {
             skipped_inspect.push(format!(
                 "{path} ({} > {} inspect cap)",
-                fmt_bytes(data.len() as u64),
-                fmt_bytes(MAX_INSPECT_IMAGE_BYTES as u64),
+                pages::format_bytes(data.len() as u64),
+                pages::format_bytes(MAX_INSPECT_IMAGE_BYTES as u64),
             ));
             continue;
         }
         if let Some(mime) = image_mime_for(path) {
             reply_images.push(ModelImage { mime, data });
         }
+    }
+
+    // Optionally publish/update `/work/out/page/` straight from disk without re-emitting HTML.
+    let mut page_notice: Option<String> = None;
+    if expect_page && !res.page_files.is_empty() {
+        let store = PageStore::from_config(&ctx.config);
+        let caller = page_caller_for(ctx, asker);
+        let page_files: Vec<PageFile> = res
+            .page_files
+            .into_iter()
+            .map(|f| PageFile {
+                path: f.path,
+                bytes: f.data,
+            })
+            .collect();
+
+        if let Some(page_id) = update_page_id {
+            let title_opt = publish_page_title.clone();
+            let st = store.clone();
+            let updated = tokio::task::spawn_blocking(move || {
+                st.update(
+                    &page_id,
+                    &caller,
+                    title_opt.as_deref(),
+                    pin_page,
+                    page_files,
+                )
+            })
+            .await
+            .context("update page task panicked")?;
+            match updated {
+                Ok(pm) => {
+                    let url = store.url_for(&pm.id);
+                    info!(
+                        channel = %asker.channel,
+                        user = %asker.user,
+                        page_id = %pm.id,
+                        bytes = pm.bytes,
+                        "updated published page directly from sandbox_run"
+                    );
+                    page_notice =
+                        Some(pages::format_publish_summary("Updated in-place", &pm, &url));
+                }
+                Err(err) => {
+                    warn!("failed updating page from sandbox_run: {err:#}");
+                    page_notice = Some(format!("Page update failed: {err:#}"));
+                }
+            }
+        } else if let Some(title) = publish_page_title {
+            let pinned = pin_page.unwrap_or(false);
+            let st = store.clone();
+            let published = tokio::task::spawn_blocking(move || {
+                st.publish(&title, None, &caller, pinned, page_files)
+            })
+            .await
+            .context("publish page task panicked")?;
+            match published {
+                Ok(pm) => {
+                    let url = store.url_for(&pm.id);
+                    info!(
+                        channel = %asker.channel,
+                        user = %asker.user,
+                        page_id = %pm.id,
+                        bytes = pm.bytes,
+                        "published page directly from sandbox_run"
+                    );
+                    page_notice = Some(pages::format_publish_summary("Published", &pm, &url));
+                }
+                Err(err) => {
+                    warn!("failed publishing page from sandbox_run: {err:#}");
+                    page_notice = Some(format!("Page publish failed: {err:#}"));
+                }
+            }
+        }
+    } else if expect_page {
+        page_notice = Some(
+            "Note: no files were written to `/work/out/page/`, so no page was published."
+                .to_string(),
+        );
     }
 
     let meta = res.meta;
@@ -461,6 +588,15 @@ async fn run_sandbox(
             "Staged into /work/inputs/: {}",
             staged_names.join(", ")
         ));
+    }
+    if !stage_warnings.is_empty() {
+        lines.push(format!(
+            "Attachment warnings:\n- {}",
+            stage_warnings.join("\n- ")
+        ));
+    }
+    if let Some(notice) = &page_notice {
+        lines.push(notice.clone());
     }
     if !meta.stdout.is_empty() {
         let trunc = if meta.stdout_truncated {
@@ -488,13 +624,16 @@ async fn run_sandbox(
         let listed: Vec<String> = meta
             .output_files
             .iter()
-            .map(|f| format!("{} ({})", f.path, fmt_bytes(f.size)))
+            .map(|f| format!("{} ({})", f.path, pages::format_bytes(f.size)))
             .collect();
         lines.push(format!("Files in /work/out/: {}", listed.join(", ")));
     }
     if !reply_files.is_empty() {
         let names: Vec<&str> = reply_files.iter().map(|f| f.name.as_str()).collect();
         lines.push(format!("Attached to Discord reply: {}", names.join(", ")));
+    }
+    if !skipped_files.is_empty() {
+        lines.push(format!("Skipped send_files: {}", skipped_files.join(", ")));
     }
     if !reply_images.is_empty() {
         lines.push(format!(
@@ -511,7 +650,7 @@ async fn run_sandbox(
     if network {
         lines.push(format!(
             "Network audit: {} transferred across {} host(s){}.",
-            fmt_bytes(meta.network_bytes),
+            pages::format_bytes(meta.network_bytes),
             meta.network_hosts.len(),
             if meta.blocked_requests > 0 {
                 format!(" ({} blocked)", meta.blocked_requests)
@@ -529,7 +668,9 @@ async fn run_sandbox(
         exit = meta.exit_code,
         ms = meta.duration_ms,
         attached = reply_files.len(),
+        skipped = skipped_files.len(),
         inspected = reply_images.len(),
+        page = page_notice.is_some(),
         "sandbox_run completed"
     );
 
@@ -541,113 +682,41 @@ async fn run_sandbox(
     })
 }
 
-async fn stage_discord_attachments(
-    ctx: &BotCtx,
-    settings: &Settings,
-    asker: &Asker,
-    include_current: bool,
-    explicit_ids: &[String],
-) -> Result<(Vec<InputSource>, Vec<String>)> {
-    let mut target_ids: Vec<MessageId> = Vec::new();
-    let mut seen_ids = HashSet::new();
-
-    if include_current && seen_ids.insert(asker.message) {
-        target_ids.push(asker.message);
-    }
-    for raw in explicit_ids {
-        let parsed: u64 = raw
-            .trim()
-            .parse()
-            .map_err(|_| user_error(format!("invalid message ID '{raw}'")))?;
-        let mid = MessageId::new(parsed);
-        if seen_ids.insert(mid) {
-            target_ids.push(mid);
+fn collect_send_files(
+    send_files: &[String],
+    files_by_path: &HashMap<String, Vec<u8>>,
+    max_attach: usize,
+) -> (Vec<ReplyFile>, Vec<String>) {
+    let mut reply_files = Vec::new();
+    let mut skipped_files = Vec::new();
+    for path in send_files {
+        let Some(data) = files_by_path.get(path) else {
+            continue;
+        };
+        if data.is_empty() {
+            skipped_files.push(format!("{path} (empty file)"));
+            continue;
         }
-    }
-
-    let mut urls: Vec<(String, String)> = Vec::new();
-    let mut seen_urls = HashSet::new();
-    let mut push_msg_attachments = |msg: &crate::util::discord::Message| {
-        for att in &msg.attachments {
-            if urls.len() >= MAX_STAGED_ATTACHMENTS {
-                break;
-            }
-            if seen_urls.insert(att.url.clone()) {
-                urls.push((att.filename.clone(), att.url.clone()));
-            }
+        if data.len() > max_attach {
+            skipped_files.push(format!(
+                "{path} ({} > {} Discord upload limit)",
+                pages::format_bytes(data.len() as u64),
+                pages::format_bytes(max_attach as u64),
+            ));
+            continue;
         }
-    };
-
-    for mid in target_ids {
-        let msg = get_message(&ctx.http, asker.channel, mid)
-            .await
-            .with_context(|| format!("fetching message {mid}"))?;
-        push_msg_attachments(&msg);
-        if include_current
-            && mid == asker.message
-            && let Some(ref_msg) = msg.referenced_message.as_deref()
-        {
-            push_msg_attachments(ref_msg);
-        }
-    }
-
-    let per_file_cap = settings
-        .max_input_bytes
-        .clamp(1024 * 1024, MAX_TOTAL_DOWNLOAD_BYTES);
-    let mut total = 0usize;
-    let mut sources = Vec::with_capacity(urls.len());
-    let mut names = Vec::with_capacity(urls.len());
-    let mut used_names = HashSet::new();
-
-    for (idx, (raw_name, url)) in urls.into_iter().enumerate() {
-        let remaining = MAX_TOTAL_DOWNLOAD_BYTES.saturating_sub(total);
-        if remaining == 0 {
-            break;
-        }
-        let cap = per_file_cap.min(remaining);
-        let bytes = media::download(&url, cap).await.map_err(|err| {
-            user_error(format!(
-                "Could not download attachment '{raw_name}': {err:#}"
-            ))
-        })?;
-        total = total.saturating_add(bytes.len());
-        let safe_name = unique_input_name(&raw_name, idx, &mut used_names);
-        names.push(safe_name.clone());
-        sources.push(InputSource::Bytes {
-            name: safe_name,
-            data: bytes,
+        let file_name = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output.bin")
+            .to_string();
+        reply_files.push(ReplyFile {
+            note: format!("[Sandbox output: {file_name}]"),
+            name: file_name,
+            data: data.clone(),
         });
     }
-
-    Ok((sources, names))
-}
-
-fn unique_input_name(raw: &str, idx: usize, used: &mut HashSet<String>) -> String {
-    let base: String = Path::new(raw)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("attachment.bin")
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(80)
-        .collect();
-    let candidate = if base.is_empty() || base.starts_with('.') {
-        format!("input_{idx}.bin")
-    } else {
-        base
-    };
-    if used.insert(candidate.clone()) {
-        return candidate;
-    }
-    let numbered = format!("{idx}_{candidate}");
-    used.insert(numbered.clone());
-    numbered
+    (reply_files, skipped_files)
 }
 
 async fn run_workspace(settings: &Settings, asker: &Asker, args: &Value) -> Result<String> {
@@ -697,8 +766,8 @@ async fn run_workspace(settings: &Settings, asker: &Asker, args: &Value) -> Resu
 
     let usage_line = format!(
         "Workspace usage: {} / {}",
-        fmt_bytes(resp.used_bytes),
-        fmt_bytes(resp.quota_bytes)
+        pages::format_bytes(resp.used_bytes),
+        pages::format_bytes(resp.quota_bytes)
     );
 
     if resp.deleted {
@@ -719,7 +788,7 @@ async fn run_workspace(settings: &Settings, asker: &Asker, args: &Value) -> Resu
         if e.is_dir {
             out.push(format!("- {}", e.path));
         } else {
-            out.push(format!("- {} ({})", e.path, fmt_bytes(e.size)));
+            out.push(format!("- {} ({})", e.path, pages::format_bytes(e.size)));
         }
     }
     if resp.truncated {
@@ -728,29 +797,28 @@ async fn run_workspace(settings: &Settings, asker: &Asker, args: &Value) -> Resu
     Ok(out.join("\n"))
 }
 
-fn page_caller_for(ctx: &BotCtx, asker: &Asker) -> PageCaller {
+fn page_caller_for_ids(ctx: &BotCtx, guild: Option<GuildId>, user: UserId) -> PageCaller {
     PageCaller::new(
-        asker.guild.map(|g| g.get()),
-        asker.user.get(),
-        ctx.is_admin(asker.user),
-        ctx.is_owner(asker.user),
+        guild.map(|g| g.get()),
+        user.get(),
+        ctx.is_admin(user),
+        ctx.is_owner(user),
         ctx.app_owners.iter().map(|id| id.get()).collect(),
     )
 }
 
-async fn run_publish_page(
-    ctx: &BotCtx,
-    settings: &Settings,
-    asker: &Asker,
-    args: &Value,
-) -> Result<String> {
+fn page_caller_for(ctx: &BotCtx, asker: &Asker) -> PageCaller {
+    page_caller_for_ids(ctx, asker.guild, asker.user)
+}
+
+async fn run_publish_page(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("publish")
         .trim()
         .to_ascii_lowercase();
-    let store = settings.page_store();
+    let store = PageStore::from_config(&ctx.config);
     let caller = page_caller_for(ctx, asker);
 
     match action.as_str() {
@@ -808,10 +876,6 @@ async fn run_publish_page(
             .map_err(|err| user_error(format!("Could not publish page: {err:#}")))?;
 
             let url = store.url_for(&meta.id);
-            let expiry = match meta.expires_at {
-                Some(ts) => format!("expires {}", fmt_date(ts)),
-                None => "pinned (no expiry)".to_string(),
-            };
             info!(
                 channel = %asker.channel,
                 user = %asker.user,
@@ -820,12 +884,7 @@ async fn run_publish_page(
                 pinned = meta.pinned,
                 "published interactive page"
             );
-            Ok(format!(
-                "Published \"{}\" ({}, {expiry})\nID: `{}`\nURL: {url}",
-                meta.title,
-                fmt_bytes(meta.bytes as u64),
-                meta.id
-            ))
+            Ok(pages::format_publish_summary("Published", &meta, &url))
         }
         "update" => {
             let id = args
@@ -881,10 +940,6 @@ async fn run_publish_page(
             .map_err(|err| user_error(format!("Could not update page: {err:#}")))?;
 
             let url = store.url_for(&meta.id);
-            let expiry = match meta.expires_at {
-                Some(ts) => format!("expires {}", fmt_date(ts)),
-                None => "pinned (no expiry)".to_string(),
-            };
             info!(
                 channel = %asker.channel,
                 user = %asker.user,
@@ -893,11 +948,10 @@ async fn run_publish_page(
                 pinned = meta.pinned,
                 "updated published page in-place"
             );
-            Ok(format!(
-                "Updated \"{}\" in-place ({}, {expiry})\nID: `{}`\nURL: {url}",
-                meta.title,
-                fmt_bytes(meta.bytes as u64),
-                meta.id
+            Ok(pages::format_publish_summary(
+                "Updated in-place",
+                &meta,
+                &url,
             ))
         }
         "list" => {
@@ -915,18 +969,12 @@ async fn run_publish_page(
             }
             let mut lines = Vec::with_capacity(list.len());
             for m in list {
-                let status = if m.pinned {
-                    "pinned".to_string()
-                } else if let Some(exp) = m.expires_at {
-                    format!("expires {}", fmt_date(exp))
-                } else {
-                    "active".to_string()
-                };
+                let status = pages::format_expiry_discord(&m);
                 lines.push(format!(
                     "- `{}` — \"{}\" ({}, {status}) → {}",
                     m.id,
                     m.title,
-                    fmt_bytes(m.bytes as u64),
+                    pages::format_bytes(m.bytes as u64),
                     store.url_for(&m.id)
                 ));
             }
@@ -967,10 +1015,10 @@ async fn run_publish_page(
                 )
             } else {
                 format!(
-                    "Unpinned `{}` (\"{}\") — expires {}.",
+                    "Unpinned `{}` (\"{}\") — {}.",
                     meta.id,
                     meta.title,
-                    meta.expires_at.map(fmt_date).unwrap_or_default()
+                    pages::format_expiry_discord(&meta)
                 )
             })
         }
@@ -978,6 +1026,503 @@ async fn run_publish_page(
             "unsupported publish_page action '{other}' (use publish, update, list, delete, pin, or unpin)"
         ))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral Components V2 `/pages` manager
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+enum PagesAction {
+    List {
+        page: usize,
+    },
+    Select {
+        page: usize,
+    },
+    View {
+        page: usize,
+        id: String,
+    },
+    Pin {
+        page: usize,
+        id: String,
+        pinned: bool,
+    },
+    DeleteAsk {
+        page: usize,
+        id: String,
+    },
+    DeleteConfirm {
+        page: usize,
+        id: String,
+    },
+}
+
+fn parse_pages_action(action: &str) -> Option<PagesAction> {
+    let rest = action.strip_prefix("pages:")?;
+    let mut parts = rest.splitn(3, ':');
+    let op = parts.next()?;
+    match op {
+        "list" => Some(PagesAction::List {
+            page: parts.next()?.parse().ok()?,
+        }),
+        "select" => Some(PagesAction::Select {
+            page: parts.next()?.parse().ok()?,
+        }),
+        "view" => Some(PagesAction::View {
+            page: parts.next()?.parse().ok()?,
+            id: parts.next()?.to_string(),
+        }),
+        "pin" => Some(PagesAction::Pin {
+            page: parts.next()?.parse().ok()?,
+            id: parts.next()?.to_string(),
+            pinned: true,
+        }),
+        "unpin" => Some(PagesAction::Pin {
+            page: parts.next()?.parse().ok()?,
+            id: parts.next()?.to_string(),
+            pinned: false,
+        }),
+        "del" => Some(PagesAction::DeleteAsk {
+            page: parts.next()?.parse().ok()?,
+            id: parts.next()?.to_string(),
+        }),
+        "delok" => Some(PagesAction::DeleteConfirm {
+            page: parts.next()?.parse().ok()?,
+            id: parts.next()?.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+async fn cmd_pages(ctx: CommandCtx) -> Result<()> {
+    let ctx = ctx.ephemeral();
+    let store = PageStore::from_config(&ctx.bot.config);
+    let caller = page_caller_for_ids(&ctx.bot, ctx.guild_id(), ctx.author_id());
+    let st = store.clone();
+    let caller_c = caller.clone();
+    let list = tokio::task::spawn_blocking(move || st.list(&caller_c))
+        .await
+        .context("list pages task panicked")?
+        .map_err(|err| user_error(format!("Could not list pages: {err:#}")))?;
+
+    let draft = render_pages_list(&store, &caller, &list, 0, None);
+    ctx.send(draft).await?;
+    Ok(())
+}
+
+async fn handle_pages_component(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    action: &str,
+) -> Result<()> {
+    let Some(parsed) = parse_pages_action(action) else {
+        return Err(user_error("That `/pages` button is no longer valid."));
+    };
+    let store = PageStore::from_config(&ctx.config);
+    let caller = page_caller_for_ids(ctx, i.guild_id, i.user.id);
+
+    let draft = match parsed {
+        PagesAction::List { page } => {
+            let list = load_pages(&store, &caller).await?;
+            render_pages_list(&store, &caller, &list, page, None)
+        }
+        PagesAction::Select { page } => {
+            let selected_id = i
+                .values
+                .first()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| user_error("Select a page first."))?;
+            let list = load_pages(&store, &caller).await?;
+            match list.iter().find(|m| m.id == selected_id) {
+                Some(meta) => render_page_detail(&store, &caller, meta, page, false, None),
+                None => render_pages_list(
+                    &store,
+                    &caller,
+                    &list,
+                    page,
+                    Some("That page no longer exists."),
+                ),
+            }
+        }
+        PagesAction::View { page, id } => {
+            let list = load_pages(&store, &caller).await?;
+            match list.iter().find(|m| m.id == id) {
+                Some(meta) => render_page_detail(&store, &caller, meta, page, false, None),
+                None => render_pages_list(
+                    &store,
+                    &caller,
+                    &list,
+                    page,
+                    Some("That page no longer exists."),
+                ),
+            }
+        }
+        PagesAction::Pin { page, id, pinned } => {
+            let st = store.clone();
+            let caller_c = caller.clone();
+            let id_c = id.clone();
+            let res = tokio::task::spawn_blocking(move || st.set_pinned(&id_c, &caller_c, pinned))
+                .await
+                .context("pin page task panicked")?;
+            let list = load_pages(&store, &caller).await?;
+            match res {
+                Ok(meta) => {
+                    let note = if pinned {
+                        "📌 Pinned — this page will not auto-expire."
+                    } else {
+                        "📍 Unpinned — auto-expiry restored."
+                    };
+                    if list.len() == 1 {
+                        render_pages_list(&store, &caller, &list, 0, Some(note))
+                    } else {
+                        render_page_detail(&store, &caller, &meta, page, false, Some(note))
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("⚠️ {err:#}");
+                    if let Some(meta) = list.iter().find(|m| m.id == id) {
+                        render_page_detail(&store, &caller, meta, page, false, Some(&msg))
+                    } else {
+                        render_pages_list(&store, &caller, &list, page, Some(&msg))
+                    }
+                }
+            }
+        }
+        PagesAction::DeleteAsk { page, id } => {
+            let list = load_pages(&store, &caller).await?;
+            match list.iter().find(|m| m.id == id) {
+                Some(meta) if PageStore::can_mutate(meta, &caller) => {
+                    render_page_detail(&store, &caller, meta, page, true, None)
+                }
+                Some(meta) => render_page_detail(
+                    &store,
+                    &caller,
+                    meta,
+                    page,
+                    false,
+                    Some("⚠️ Only the page author or an authorized admin can delete this page."),
+                ),
+                None => render_pages_list(
+                    &store,
+                    &caller,
+                    &list,
+                    page,
+                    Some("That page was already deleted."),
+                ),
+            }
+        }
+        PagesAction::DeleteConfirm { page, id } => {
+            let st = store.clone();
+            let caller_c = caller.clone();
+            let id_c = id.clone();
+            let res = tokio::task::spawn_blocking(move || st.delete(&id_c, &caller_c))
+                .await
+                .context("delete page task panicked")?;
+            let list = load_pages(&store, &caller).await?;
+            match res {
+                Ok(meta) => {
+                    let note = format!("🗑 Deleted **{}** (`{}`).", meta.title, meta.id);
+                    render_pages_list(&store, &caller, &list, page, Some(&note))
+                }
+                Err(err) => {
+                    let msg = format!("⚠️ {err:#}");
+                    render_pages_list(&store, &caller, &list, page, Some(&msg))
+                }
+            }
+        }
+    };
+
+    i.create_response(ctx, Response::UpdateMessage(draft))
+        .await?;
+    Ok(())
+}
+
+async fn load_pages(store: &PageStore, caller: &PageCaller) -> Result<Vec<PageMeta>> {
+    let st = store.clone();
+    let c = caller.clone();
+    tokio::task::spawn_blocking(move || st.list(&c))
+        .await
+        .context("list pages task panicked")?
+        .map_err(|err| user_error(format!("Could not list pages: {err:#}")))
+}
+
+fn render_pages_list(
+    store: &PageStore,
+    caller: &PageCaller,
+    list: &[PageMeta],
+    requested_page: usize,
+    notice: Option<&str>,
+) -> Draft {
+    let scope_title = if caller.guild_id.is_some() {
+        "Published Server Pages"
+    } else {
+        "Your Published DM Pages"
+    };
+
+    if list.is_empty() {
+        let mut body = format!("### 🌐 {scope_title}\nNo published pages yet.");
+        if let Some(n) = notice {
+            body.push_str(&format!("\n\n{n}"));
+        }
+        body.push_str(
+            "\n\n-# Ask Vivy to build an interactive dashboard, chart, or web tool to publish one here.",
+        );
+        let children = vec![
+            v2_text(body),
+            v2_separator(),
+            buttons([
+                button("sandbox:pages:list:0", "Refresh", ButtonStyle::Secondary)
+                    .emoji(emoji("🔄")),
+            ]),
+        ];
+        return Draft::new()
+            .v2()
+            .ephemeral()
+            .allowed_mentions(no_pings())
+            .components(vec![v2_container(Some(PAGES_ACCENT), children)]);
+    }
+
+    if list.len() == 1 {
+        let meta = &list[0];
+        let url = store.url_for(&meta.id);
+        let can_edit = PageStore::can_mutate(meta, caller);
+        let status = pages::format_expiry_discord(meta);
+        let mut body = format!(
+            "### 🌐 {scope_title} (1)\n**[{}]({url})**\n`{}` · {} · {} file(s) · {status}\n-# Created <t:{}:R> by <@{}>",
+            meta.title,
+            meta.id,
+            pages::format_bytes(meta.bytes as u64),
+            meta.files.len(),
+            meta.created_at,
+            meta.author_id,
+        );
+        if let Some(n) = notice {
+            body.push_str(&format!("\n\n{n}"));
+        }
+        let open_btn = ButtonBuilder::new(ButtonStyle::Link)
+            .url(url)
+            .label("Open Page ↗");
+        let pin_btn = if meta.pinned {
+            button(
+                format!("sandbox:pages:unpin:0:{}", meta.id),
+                "Unpin",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("📍"))
+            .disabled(!can_edit)
+        } else {
+            button(
+                format!("sandbox:pages:pin:0:{}", meta.id),
+                "Pin",
+                ButtonStyle::Primary,
+            )
+            .emoji(emoji("📌"))
+            .disabled(!can_edit)
+        };
+        let del_btn = button(
+            format!("sandbox:pages:del:0:{}", meta.id),
+            "Delete",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🗑"))
+        .disabled(!can_edit);
+        let refresh_btn =
+            button("sandbox:pages:list:0", "Refresh", ButtonStyle::Secondary).emoji(emoji("🔄"));
+
+        let children = vec![
+            v2_text(body),
+            v2_separator(),
+            buttons([open_btn, pin_btn, del_btn, refresh_btn]),
+        ];
+        return Draft::new()
+            .v2()
+            .ephemeral()
+            .allowed_mentions(no_pings())
+            .components(vec![v2_container(Some(PAGES_ACCENT), children)]);
+    }
+
+    let total_pages = list.len().div_ceil(PAGES_PER_VIEW).max(1);
+    let page = requested_page.min(total_pages - 1);
+    let start = page * PAGES_PER_VIEW;
+    let slice = &list[start..(start + PAGES_PER_VIEW).min(list.len())];
+
+    let mut lines = vec![format!("### 🌐 {scope_title} ({})", list.len())];
+    if let Some(n) = notice {
+        lines.push(n.to_string());
+    }
+    for m in slice {
+        let url = store.url_for(&m.id);
+        let status = pages::format_expiry_discord(m);
+        lines.push(format!(
+            "- **[{}]({url})** · {} · {status} · by <@{}>\n  -# ID: `{}`",
+            m.title,
+            pages::format_bytes(m.bytes as u64),
+            m.author_id,
+            m.id,
+        ));
+    }
+    if total_pages > 1 {
+        lines.push(format!("-# Page {} of {total_pages}", page + 1));
+    }
+
+    let options: Vec<_> = slice
+        .iter()
+        .map(|m| {
+            let label = crate::util::shorten(&m.title, 80);
+            let status = if m.pinned || m.expires_at.is_none() {
+                "Pinned".to_string()
+            } else {
+                format!("Expires {}", pages::format_date(m.expires_at.unwrap_or(0)))
+            };
+            let desc = crate::util::shorten(
+                &format!("{} · {status}", pages::format_bytes(m.bytes as u64)),
+                100,
+            );
+            menu_option(label, &m.id)
+                .emoji(emoji(if m.pinned { "📌" } else { "🌐" }))
+                .description(desc)
+        })
+        .collect();
+    let select = menu(format!("sandbox:pages:select:{page}"), options)
+        .placeholder("Select a page to Pin/Unpin or Delete…");
+
+    let mut children = vec![v2_text(lines.join("\n")), v2_separator(), menu_row(select)];
+
+    let mut nav = Vec::new();
+    if total_pages > 1 {
+        nav.push(
+            button(
+                format!("sandbox:pages:list:{}", page.saturating_sub(1)),
+                "Prev",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("◀"))
+            .disabled(page == 0),
+        );
+        nav.push(
+            button(
+                format!("sandbox:pages:list:{}", (page + 1).min(total_pages - 1)),
+                "Next",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("▶"))
+            .disabled(page + 1 >= total_pages),
+        );
+    }
+    nav.push(
+        button(
+            format!("sandbox:pages:list:{page}"),
+            "Refresh",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🔄")),
+    );
+    children.push(buttons(nav));
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .allowed_mentions(no_pings())
+        .components(vec![v2_container(Some(PAGES_ACCENT), children)])
+}
+
+fn render_page_detail(
+    store: &PageStore,
+    caller: &PageCaller,
+    meta: &PageMeta,
+    return_page: usize,
+    confirm_delete: bool,
+    notice: Option<&str>,
+) -> Draft {
+    let url = store.url_for(&meta.id);
+    let can_edit = PageStore::can_mutate(meta, caller);
+    let status = pages::format_expiry_discord(meta);
+
+    let mut body = format!(
+        "### 🌐 {}\n**Link:** [Open on pages.kirei.moe]({url})\n**ID:** `{}`\n**Status:** {status}\n**Size:** {} across {} file(s)\n**Author:** <@{}> · created <t:{}:R>",
+        meta.title,
+        meta.id,
+        pages::format_bytes(meta.bytes as u64),
+        meta.files.len(),
+        meta.author_id,
+        meta.created_at,
+    );
+    if !can_edit {
+        body.push_str(
+            "\n\n-# Read-only: only the author or an authorized admin can pin or delete this page.",
+        );
+    }
+    if confirm_delete {
+        body.push_str(
+            "\n\n⚠️ **Delete this page permanently?** Its URL will stop working immediately.",
+        );
+    }
+    if let Some(n) = notice {
+        body.push_str(&format!("\n\n{n}"));
+    }
+
+    let action_row = if confirm_delete {
+        buttons([
+            button(
+                format!("sandbox:pages:delok:{return_page}:{}", meta.id),
+                "Confirm Delete",
+                ButtonStyle::Danger,
+            )
+            .emoji(emoji("⚠️")),
+            button(
+                format!("sandbox:pages:view:{return_page}:{}", meta.id),
+                "Cancel",
+                ButtonStyle::Secondary,
+            ),
+        ])
+    } else {
+        let open_btn = ButtonBuilder::new(ButtonStyle::Link)
+            .url(url)
+            .label("Open Page ↗");
+        let pin_btn = if meta.pinned {
+            button(
+                format!("sandbox:pages:unpin:{return_page}:{}", meta.id),
+                "Unpin",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("📍"))
+            .disabled(!can_edit)
+        } else {
+            button(
+                format!("sandbox:pages:pin:{return_page}:{}", meta.id),
+                "Pin",
+                ButtonStyle::Primary,
+            )
+            .emoji(emoji("📌"))
+            .disabled(!can_edit)
+        };
+        let del_btn = button(
+            format!("sandbox:pages:del:{return_page}:{}", meta.id),
+            "Delete",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🗑"))
+        .disabled(!can_edit);
+        let back_btn = button(
+            format!("sandbox:pages:list:{return_page}"),
+            "Back",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("←"));
+        buttons([open_btn, pin_btn, del_btn, back_btn])
+    };
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .allowed_mentions(no_pings())
+        .components(vec![v2_container(
+            Some(PAGES_ACCENT),
+            vec![v2_text(body), v2_separator(), action_row],
+        )])
 }
 
 fn parse_rel_list(val: Option<&Value>, max: usize, field: &str) -> Result<Vec<String>> {
@@ -1004,20 +1549,6 @@ fn parse_rel_list(val: Option<&Value>, max: usize, field: &str) -> Result<Vec<St
     Ok(out)
 }
 
-fn image_mime_for(path: &str) -> Option<&'static str> {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)?;
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    }
-}
-
 fn trim_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -1025,28 +1556,6 @@ fn trim_chars(text: &str, max: usize) -> String {
     let mut s: String = text.chars().take(max).collect();
     s.push_str("\n… [truncated]");
     s
-}
-
-fn fmt_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn fmt_date(ts: i64) -> String {
-    DateTime::<Utc>::from_timestamp(ts, 0)
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| ts.to_string())
 }
 
 #[cfg(test)]
@@ -1065,16 +1574,143 @@ mod tests {
     }
 
     #[test]
-    fn unique_input_name_sanitizes_and_deduplicates() {
-        let mut used = HashSet::new();
+    fn collect_send_files_skips_empty_and_oversized_without_aborting_valid_outputs() {
+        let mut by_path = HashMap::new();
+        by_path.insert("ok.png".to_string(), vec![1, 2, 3, 4]);
+        by_path.insert("empty.txt".to_string(), Vec::new());
+        by_path.insert("huge.mp4".to_string(), vec![0u8; 2048]);
+
+        let send = vec![
+            "ok.png".to_string(),
+            "empty.txt".to_string(),
+            "huge.mp4".to_string(),
+        ];
+        let (attached, skipped) = collect_send_files(&send, &by_path, 1024);
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].name, "ok.png");
+        assert_eq!(skipped.len(), 2);
+        assert!(skipped[0].contains("empty.txt"));
+        assert!(skipped[1].contains("huge.mp4"));
+    }
+
+    #[test]
+    fn tool_definitions_expose_direct_page_publishing_and_csp_warning() {
+        let tools = Sandbox.tools();
+        let run = tools.iter().find(|t| t.name == TOOL_RUN).unwrap();
+        let props = run.parameters["properties"].as_object().unwrap();
+        assert!(props.contains_key("publish_page_title"));
+        assert!(props.contains_key("update_page_id"));
+        assert!(props.contains_key("pin_page"));
+
+        let pub_tool = tools.iter().find(|t| t.name == TOOL_PUBLISH_PAGE).unwrap();
+        assert!(pub_tool.description.contains("inline JSON in `<script>`"));
+        assert!(pub_tool.description.contains("fetch()"));
+    }
+
+    #[test]
+    fn pages_action_parser_handles_all_routes() {
         assert_eq!(
-            unique_input_name("my video (1).mp4", 0, &mut used),
-            "my_video__1_.mp4"
+            parse_pages_action("pages:list:2"),
+            Some(PagesAction::List { page: 2 })
         );
         assert_eq!(
-            unique_input_name("my video (1).mp4", 1, &mut used),
-            "1_my_video__1_.mp4"
+            parse_pages_action("pages:select:0"),
+            Some(PagesAction::Select { page: 0 })
         );
-        assert_eq!(unique_input_name(".hidden", 2, &mut used), "input_2.bin");
+        assert_eq!(
+            parse_pages_action("pages:pin:1:dash-0123456789abcdef"),
+            Some(PagesAction::Pin {
+                page: 1,
+                id: "dash-0123456789abcdef".into(),
+                pinned: true,
+            })
+        );
+        assert_eq!(
+            parse_pages_action("pages:unpin:0:dash-0123456789abcdef"),
+            Some(PagesAction::Pin {
+                page: 0,
+                id: "dash-0123456789abcdef".into(),
+                pinned: false,
+            })
+        );
+        assert_eq!(
+            parse_pages_action("pages:del:0:dash-0123456789abcdef"),
+            Some(PagesAction::DeleteAsk {
+                page: 0,
+                id: "dash-0123456789abcdef".into(),
+            })
+        );
+        assert_eq!(
+            parse_pages_action("pages:delok:0:dash-0123456789abcdef"),
+            Some(PagesAction::DeleteConfirm {
+                page: 0,
+                id: "dash-0123456789abcdef".into(),
+            })
+        );
+        assert_eq!(parse_pages_action("other:list:0"), None);
+    }
+
+    #[test]
+    fn pages_v2_cards_render_empty_single_paginated_and_detail_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::new(dir.path(), "https://pages.kirei.moe", 30, 1024 * 1024);
+        let author = PageCaller::new(Some(1), 10, false, false, vec![1]);
+        let other = PageCaller::new(Some(1), 20, false, false, vec![1]);
+
+        let empty_draft = render_pages_list(&store, &author, &[], 0, None);
+        assert!(empty_draft.components.is_some());
+
+        let m1 = PageMeta {
+            id: "alpha-0123456789abcdef".into(),
+            title: "Alpha Dashboard".into(),
+            guild_id: Some(1),
+            author_id: 10,
+            author_is_owner: false,
+            created_at: 1_700_000_000,
+            expires_at: Some(1_767_225_600),
+            pinned: false,
+            bytes: 4096,
+            files: vec!["index.html".into()],
+        };
+        let single_author = render_pages_list(&store, &author, std::slice::from_ref(&m1), 0, None);
+        let json_author = serde_json::to_string(&single_author).unwrap();
+        assert!(json_author.contains("https://pages.kirei.moe/p/alpha-0123456789abcdef/"));
+        assert!(json_author.contains("<t:1767225600:R>"));
+        assert!(json_author.contains("sandbox:pages:pin:0:alpha-0123456789abcdef"));
+
+        // Non-author gets read-only detail view with disabled mutation buttons.
+        let detail_other = render_page_detail(&store, &other, &m1, 0, false, None);
+        let json_other = serde_json::to_string(&detail_other).unwrap();
+        assert!(json_other.contains("Read-only"));
+
+        // Confirm delete shows confirm button.
+        let confirm = render_page_detail(&store, &author, &m1, 0, true, None);
+        let json_confirm = serde_json::to_string(&confirm).unwrap();
+        assert!(json_confirm.contains("sandbox:pages:delok:0:alpha-0123456789abcdef"));
+
+        // Multi-page list paginates cleanly with select menu and nav controls.
+        let many: Vec<PageMeta> = (0..8)
+            .map(|i| PageMeta {
+                id: format!("page-{i}-0123456789abcdef"),
+                title: format!("Page {i}"),
+                guild_id: Some(1),
+                author_id: 10,
+                author_is_owner: false,
+                created_at: 1_700_000_000 + i,
+                expires_at: if i % 2 == 0 {
+                    None
+                } else {
+                    Some(1_767_225_600)
+                },
+                pinned: i % 2 == 0,
+                bytes: 2048,
+                files: vec!["index.html".into()],
+            })
+            .collect();
+        let page0 = render_pages_list(&store, &author, &many, 0, None);
+        let json_p0 = serde_json::to_string(&page0).unwrap();
+        assert!(json_p0.contains("sandbox:pages:select:0"));
+        assert!(json_p0.contains("Page 1 of 2"));
+        assert!(json_p0.contains("📌 pinned (no expiry)"));
     }
 }

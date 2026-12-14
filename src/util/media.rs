@@ -7,6 +7,8 @@
 //! and videos as grids of frames (see [`frames`](super::frames)).
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -15,7 +17,7 @@ use base64::Engine as _;
 use reqwest::Url;
 use twilight_model::channel::message::MessageFlags;
 
-use super::discord::{Http, Message, get_message};
+use super::discord::{ChannelId, Http, Message, MessageId, error_code, error_status, get_message};
 use tracing::warn;
 
 use super::frames;
@@ -665,6 +667,228 @@ async fn first_frame_png(data: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     .await?
 }
 
+/// Returns the image MIME type for a file path when it is a model-inspectable image format
+/// (PNG, JPEG, WebP, or GIF).
+pub fn image_mime_for(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// A downloaded Discord attachment ready to be streamed into a sandbox or worker job.
+#[derive(Debug, Clone)]
+pub struct StagedAttachment {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+/// Result of staging Discord attachments: downloaded files plus structured warning notes for
+/// skipped/unavailable messages or failed downloads (rather than silently dropping them or
+/// aborting the whole run on synthetic routine message IDs).
+#[derive(Debug, Clone, Default)]
+pub struct StagedAttachments {
+    pub files: Vec<StagedAttachment>,
+    pub warnings: Vec<String>,
+}
+
+/// Byte and file-count caps enforced while staging Discord attachments.
+#[derive(Debug, Clone, Copy)]
+pub struct StageAttachmentLimits {
+    pub max_files: usize,
+    pub max_file_bytes: usize,
+    pub max_total_bytes: usize,
+}
+
+/// Downloads attachments from the triggering message (plus its replied-to message when
+/// `include_current` is true) and any explicit `explicit_ids` in `channel`.
+///
+/// Missing/synthetic messages (e.g. Discord 404 / error code `10008` during scheduled routine
+/// runs) and individual download failures are recorded in [`StagedAttachments::warnings`] instead
+/// of aborting the whole tool call. Invalid explicit message IDs still return an error.
+pub async fn stage_discord_attachments(
+    http: &Http,
+    channel: ChannelId,
+    current_message: MessageId,
+    include_current: bool,
+    explicit_ids: &[String],
+    limits: StageAttachmentLimits,
+) -> anyhow::Result<StagedAttachments> {
+    stage_discord_attachments_with(
+        current_message,
+        include_current,
+        explicit_ids,
+        limits,
+        |mid| async move { get_message(http, channel, mid).await },
+        |url, cap| async move { download(&url, cap).await },
+    )
+    .await
+}
+
+async fn stage_discord_attachments_with<FM, FMRet, FD, FDRet>(
+    current_message: MessageId,
+    include_current: bool,
+    explicit_ids: &[String],
+    limits: StageAttachmentLimits,
+    mut fetch_msg: FM,
+    mut fetch_bytes: FD,
+) -> anyhow::Result<StagedAttachments>
+where
+    FM: FnMut(MessageId) -> FMRet,
+    FMRet: Future<Output = anyhow::Result<Message>>,
+    FD: FnMut(String, usize) -> FDRet,
+    FDRet: Future<Output = anyhow::Result<Vec<u8>>>,
+{
+    let mut target_ids: Vec<(MessageId, bool)> = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if include_current && seen_ids.insert(current_message) {
+        target_ids.push((current_message, true));
+    }
+    for raw in explicit_ids {
+        let trimmed = raw.trim();
+        let parsed: u64 = trimmed
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid message ID '{raw}'"))?;
+        let mid = MessageId::new_checked(parsed)
+            .ok_or_else(|| anyhow::anyhow!("invalid message ID '{raw}'"))?;
+        if seen_ids.insert(mid) {
+            target_ids.push((mid, false));
+        }
+    }
+
+    let mut urls: Vec<(String, String)> = Vec::new();
+    let mut seen_urls = HashSet::new();
+    let mut warnings = Vec::new();
+    let mut capped_count = 0usize;
+
+    let mut collect_msg = |msg: &Message| {
+        for att in &msg.attachments {
+            if !seen_urls.insert(att.url.clone()) {
+                continue;
+            }
+            if urls.len() >= limits.max_files {
+                capped_count += 1;
+                continue;
+            }
+            urls.push((att.filename.clone(), att.url.clone()));
+        }
+    };
+
+    for (mid, is_current) in target_ids {
+        match fetch_msg(mid).await {
+            Ok(msg) => {
+                collect_msg(&msg);
+                if is_current && let Some(ref_msg) = msg.referenced_message.as_deref() {
+                    collect_msg(ref_msg);
+                }
+            }
+            Err(err) => {
+                let is_not_found =
+                    error_code(&err) == Some(10008) || error_status(&err) == Some(404);
+                if is_current && is_not_found {
+                    warnings.push(format!(
+                        "No triggering Discord message found for ID {mid} (e.g. scheduled routine or deleted message); skipped `include_attachments`."
+                    ));
+                } else if is_not_found {
+                    warnings.push(format!(
+                        "Could not fetch message {mid} for attachments: message not found (404)."
+                    ));
+                } else {
+                    warn!(message_id = %mid, "failed fetching message for attachment staging: {err:#}");
+                    warnings.push(format!(
+                        "Could not fetch message {mid} for attachments: {err:#}"
+                    ));
+                }
+            }
+        }
+    }
+
+    if capped_count > 0 {
+        warnings.push(format!(
+            "Skipped {capped_count} additional attachment(s) beyond the {} file staging limit.",
+            limits.max_files
+        ));
+    }
+
+    let per_file_cap = limits.max_file_bytes.min(limits.max_total_bytes);
+    let mut total = 0usize;
+    let mut files = Vec::with_capacity(urls.len());
+    let mut used_names = HashSet::new();
+
+    for (idx, (raw_name, url)) in urls.into_iter().enumerate() {
+        let remaining = limits.max_total_bytes.saturating_sub(total);
+        if remaining == 0 {
+            warnings.push(format!(
+                "Skipped attachment '{raw_name}': total staging budget ({} bytes) reached.",
+                limits.max_total_bytes
+            ));
+            continue;
+        }
+        let cap = per_file_cap.min(remaining);
+        match fetch_bytes(url, cap).await {
+            Ok(data) => {
+                total = total.saturating_add(data.len());
+                let name = unique_staged_name(&raw_name, idx, &mut used_names);
+                files.push(StagedAttachment { name, data });
+            }
+            Err(err) => {
+                warn!(filename = %raw_name, "failed downloading staged attachment: {err:#}");
+                warnings.push(format!(
+                    "Could not download attachment '{raw_name}': {err:#}"
+                ));
+            }
+        }
+    }
+
+    Ok(StagedAttachments { files, warnings })
+}
+
+/// Sanitizes an attachment filename into a safe, unique relative filename for `/work/inputs/`
+/// or `<job>/inputs/`.
+pub fn unique_staged_name(raw: &str, idx: usize, used: &mut HashSet<String>) -> String {
+    let base: String = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let candidate = if base.is_empty() || base.starts_with('.') {
+        format!("input_{idx}.bin")
+    } else {
+        base
+    };
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    let numbered = format!("{idx}_{candidate}");
+    if used.insert(numbered.clone()) {
+        return numbered;
+    }
+    for n in 2..=99 {
+        let alt = format!("{idx}_{n}_{candidate}");
+        if used.insert(alt.clone()) {
+            return alt;
+        }
+    }
+    format!("{idx}_{}_{candidate}", fastrand::u32(..))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,5 +1353,124 @@ mod tests {
         assert!(!is_voice_message(&msg));
         assert!(find_voice_message(&msg).is_none());
         assert_eq!(find_files(&msg).len(), 1);
+    }
+
+    #[test]
+    fn image_mime_for_supports_png_jpg_webp_and_gif() {
+        assert_eq!(image_mime_for("chart.png"), Some("image/png"));
+        assert_eq!(image_mime_for("sub/PHOTO.JPG"), Some("image/jpeg"));
+        assert_eq!(image_mime_for("pic.jpeg"), Some("image/jpeg"));
+        assert_eq!(image_mime_for("shot.webp"), Some("image/webp"));
+        assert_eq!(image_mime_for("anim.GIF"), Some("image/gif"));
+        assert_eq!(image_mime_for("report.pdf"), None);
+        assert_eq!(image_mime_for("noext"), None);
+    }
+
+    #[test]
+    fn unique_staged_name_sanitizes_and_deduplicates() {
+        let mut used = HashSet::new();
+        assert_eq!(
+            unique_staged_name("../../evil/my video (1).mp4", 0, &mut used),
+            "my_video__1_.mp4"
+        );
+        assert_eq!(
+            unique_staged_name("my video (1).mp4", 1, &mut used),
+            "1_my_video__1_.mp4"
+        );
+        assert_eq!(unique_staged_name(".hidden", 2, &mut used), "input_2.bin");
+    }
+
+    #[tokio::test]
+    async fn stage_attachments_handles_missing_routine_message_and_partial_failures() {
+        let limits = StageAttachmentLimits {
+            max_files: 4,
+            max_file_bytes: 1024,
+            max_total_bytes: 2048,
+        };
+
+        // Missing triggering message (e.g. synthetic routine ID) warns instead of failing.
+        let staged = stage_discord_attachments_with(
+            MessageId::new(999),
+            true,
+            &[],
+            limits,
+            |_mid| async { Err(anyhow::anyhow!("unknown message")) },
+            |_url, _cap| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(staged.files.is_empty());
+        assert_eq!(staged.warnings.len(), 1);
+        assert!(staged.warnings[0].contains("999"));
+
+        // Invalid explicit message IDs still return an error.
+        let bad = stage_discord_attachments_with(
+            MessageId::new(1),
+            false,
+            &["not-a-number".to_string()],
+            limits,
+            |_mid| async { unreachable!() },
+            |_url, _cap| async { unreachable!() },
+        )
+        .await;
+        assert!(bad.is_err());
+
+        // Zero ID is rejected safely without panicking.
+        let zero = stage_discord_attachments_with(
+            MessageId::new(1),
+            false,
+            &["0".to_string()],
+            limits,
+            |_mid| async { unreachable!() },
+            |_url, _cap| async { unreachable!() },
+        )
+        .await;
+        assert!(zero.is_err());
+
+        // One failed download emits a structured warning while keeping valid downloads.
+        let msg = crate::util::discord::test_message(json!({
+            "id": "10",
+            "content": "here",
+            "attachments": [
+                {
+                    "id": "1",
+                    "filename": "good.csv",
+                    "size": 5,
+                    "url": "https://cdn.discordapp.com/attachments/1/1/good.csv",
+                    "proxy_url": "https://cdn.discordapp.com/attachments/1/1/good.csv"
+                },
+                {
+                    "id": "2",
+                    "filename": "broken.png",
+                    "size": 5,
+                    "url": "https://cdn.discordapp.com/attachments/1/2/broken.png",
+                    "proxy_url": "https://cdn.discordapp.com/attachments/1/2/broken.png"
+                }
+            ]
+        }));
+        let res = stage_discord_attachments_with(
+            MessageId::new(10),
+            true,
+            &[],
+            limits,
+            move |_mid| {
+                let m = msg.clone();
+                async move { Ok(m) }
+            },
+            |url, _cap| async move {
+                if url.contains("broken.png") {
+                    anyhow::bail!("HTTP 403")
+                } else {
+                    Ok(b"a,b\n1".to_vec())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.files.len(), 1);
+        assert_eq!(res.files[0].name, "good.csv");
+        assert_eq!(res.files[0].data, b"a,b\n1");
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].contains("broken.png"));
     }
 }

@@ -39,11 +39,11 @@ use tracing::{info, warn};
 
 use proto::{
     DEFAULT_SOCKET_PATH, DEFAULT_WORKSPACE_QUOTA_BYTES, DaemonRequest, DaemonResponse, HealthInfo,
-    Language, MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES, MAX_STREAM_CAPTURE_BYTES,
-    MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES, MAX_TOTAL_OUTPUT_BYTES, OutputFileMeta, RunRequest,
-    RunResponse, WorkspaceAction, WorkspaceEntry, WorkspaceRequest, WorkspaceResponse,
-    is_public_ip, read_frame, sanitize_rel_path, validate_proxy_host, validate_workspace_id,
-    write_frame,
+    Language, MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES, MAX_PAGE_BYTES, MAX_PAGE_FILES,
+    MAX_STREAM_CAPTURE_BYTES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES, MAX_TOTAL_OUTPUT_BYTES,
+    OutputFileMeta, RunRequest, RunResponse, WorkspaceAction, WorkspaceEntry, WorkspaceRequest,
+    WorkspaceResponse, is_public_ip, read_frame, sanitize_rel_path, validate_proxy_host,
+    validate_workspace_id, write_frame,
 };
 
 const CONTAINER_UID_GID: &str = "65532:65532";
@@ -760,9 +760,13 @@ async fn handle_run(
     let _run_cleanup = TempDirGuard(run_dir.clone());
     let inputs_dir = run_dir.join("inputs");
     let out_dir = run_dir.join("out");
+    let page_dir = out_dir.join("page");
     ensure_dir_world_rw(&run_dir).await?;
     ensure_dir_world_rw(&inputs_dir).await?;
     ensure_dir_world_rw(&out_dir).await?;
+    if req.expect_page {
+        ensure_dir_world_rw(&page_dir).await?;
+    }
 
     for (rel, size) in clean_inputs {
         let dest = inputs_dir.join(&rel);
@@ -1023,6 +1027,14 @@ async fn handle_run(
         ));
     }
 
+    // When `expect_page` was requested, safely collect all regular non-symlink files from
+    // `/work/out/page/` (opened via `openat` + `O_NOFOLLOW | O_NONBLOCK`).
+    let page_files = if req.expect_page {
+        collect_page_files_no_symlinks(&page_dir, MAX_PAGE_FILES, MAX_PAGE_BYTES)?
+    } else {
+        Vec::new()
+    };
+
     let (network_hosts, blocked_requests, network_bytes) = proxy_session
         .as_ref()
         .map(|(_, job, _)| job.summary())
@@ -1038,6 +1050,7 @@ async fn handle_run(
         duration_ms,
         outputs = output_files.len(),
         fetched = fetched_files.len(),
+        page_files = page_files.len(),
         net_hosts = network_hosts.len(),
         net_blocked = blocked_requests,
         net_bytes = network_bytes,
@@ -1054,13 +1067,14 @@ async fn handle_run(
         stderr_truncated,
         output_files,
         fetched_files: fetched_files.iter().map(|(m, _)| m.clone()).collect(),
+        page_files: page_files.iter().map(|(m, _)| m.clone()).collect(),
         network_hosts,
         blocked_requests,
         network_bytes,
     };
 
     write_frame(stream, &DaemonResponse::Run(resp)).await?;
-    for (meta, std_file) in fetched_files {
+    for (meta, std_file) in fetched_files.into_iter().chain(page_files) {
         let file = tokio::fs::File::from_std(std_file);
         let mut limited = file.take(meta.size);
         let copied = tokio::io::copy(&mut limited, stream).await?;
@@ -1332,6 +1346,51 @@ fn list_regular_files_no_symlinks(root: &Path) -> Result<Vec<OutputFileMeta>> {
     walk_regular(root, root, &mut out)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+/// Safely collects regular non-symlink files inside `/work/out/page/`, opening each file via
+/// `openat` + `O_NOFOLLOW | O_NONBLOCK` and enforcing `max_files` and `max_bytes`.
+fn collect_page_files_no_symlinks(
+    page_dir: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<Vec<(OutputFileMeta, std::fs::File)>> {
+    let Ok(root_meta) = std::fs::symlink_metadata(page_dir) else {
+        return Ok(Vec::new());
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let listed = list_regular_files_no_symlinks(page_dir)?;
+    if listed.len() > max_files {
+        bail!(
+            "too many files in /work/out/page/ ({}, max {max_files})",
+            listed.len()
+        );
+    }
+    let mut collected = Vec::with_capacity(listed.len());
+    let mut total: u64 = 0;
+    for entry in listed {
+        let rel = sanitize_rel_path(&entry.path)?;
+        let (file, size) = open_file_no_follow_at(page_dir, &rel).with_context(|| {
+            format!(
+                "page file '/work/out/page/{}' not accessible",
+                rel.display()
+            )
+        })?;
+        total = total.saturating_add(size);
+        if total > max_bytes {
+            bail!("files in /work/out/page/ exceed size limit ({total} bytes > {max_bytes} bytes)");
+        }
+        collected.push((
+            OutputFileMeta {
+                path: rel.to_string_lossy().into_owned(),
+                size,
+            },
+            file,
+        ));
+    }
+    Ok(collected)
 }
 
 fn walk_regular(root: &Path, dir: &Path, out: &mut Vec<OutputFileMeta>) -> Result<()> {
@@ -2009,5 +2068,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res, HeaderReadOutcome::TooLarge);
+    }
+
+    #[test]
+    fn collect_page_files_no_symlinks_collects_nested_assets_and_enforces_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("page");
+        std::fs::create_dir_all(page.join("assets")).unwrap();
+        std::fs::write(page.join("index.html"), b"<h1>Hi</h1>").unwrap();
+        std::fs::write(page.join("assets/chart.png"), b"\x89PNG").unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, b"nope").unwrap();
+        std::os::unix::fs::symlink(&outside, page.join("leak.txt")).unwrap();
+
+        let files = collect_page_files_no_symlinks(&page, 10, 1024).unwrap();
+        let names: Vec<&str> = files.iter().map(|(m, _)| m.path.as_str()).collect();
+        assert_eq!(names, vec!["assets/chart.png", "index.html"]);
+
+        // File count cap enforced.
+        assert!(collect_page_files_no_symlinks(&page, 1, 1024).is_err());
+        // Total byte cap enforced.
+        assert!(collect_page_files_no_symlinks(&page, 10, 5).is_err());
+
+        // Symlinked `page` root directory returns empty without following.
+        let link_page = dir.path().join("page_link");
+        std::os::unix::fs::symlink(&page, &link_page).unwrap();
+        assert!(
+            collect_page_files_no_symlinks(&link_page, 10, 1024)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

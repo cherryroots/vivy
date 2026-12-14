@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 pub use super::sandbox_proto::{
     DEFAULT_SOCKET_PATH, DEFAULT_TIMEOUT_SECS, DaemonRequest, DaemonResponse, HealthInfo, Language,
-    MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES,
-    MAX_TOTAL_OUTPUT_BYTES, RunRequest, RunResponse, StagedInput, WorkspaceAction,
-    WorkspaceRequest, WorkspaceResponse, sanitize_page_slug, sanitize_rel_path,
-    validate_workspace_id,
+    MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES, MAX_PAGE_BYTES, MAX_PAGE_FILES, MAX_TIMEOUT_SECS,
+    MAX_TOTAL_INPUT_BYTES, MAX_TOTAL_OUTPUT_BYTES, OutputFileMeta, RunRequest, RunResponse,
+    StagedInput, WorkspaceAction, WorkspaceRequest, WorkspaceResponse, sanitize_page_slug,
+    sanitize_rel_path, validate_workspace_id,
 };
 
 #[cfg(unix)]
@@ -33,11 +33,13 @@ pub struct FetchedFile {
     pub data: Vec<u8>,
 }
 
-/// Full result of a sandbox execution, including any requested output file payloads.
+/// Full result of a sandbox execution, including any requested output file payloads and
+/// static page bundle files collected from `/work/out/page/`.
 #[derive(Debug, Clone)]
 pub struct RunResult {
     pub meta: RunResponse,
     pub files: Vec<FetchedFile>,
+    pub page_files: Vec<FetchedFile>,
 }
 
 /// Thin async client for `vivy-sandboxd`.
@@ -208,38 +210,9 @@ impl SandboxClient {
 
         // Give the daemon timeout + 30s grace for container teardown & output streaming.
         let read_timeout = Duration::from_secs(req.timeout_secs.saturating_add(30));
-        let response = tokio::time::timeout(read_timeout, async {
-            let resp = read_frame::<_, DaemonResponse>(&mut stream).await?;
-            match resp {
-                DaemonResponse::Run(meta) => {
-                    let mut total_out: u64 = 0;
-                    let mut files = Vec::with_capacity(meta.fetched_files.len());
-                    for f in &meta.fetched_files {
-                        if f.size > MAX_OUTPUT_FILE_BYTES {
-                            bail!("sandbox output '{}' exceeded size limit", f.path);
-                        }
-                        total_out = total_out.saturating_add(f.size);
-                        if total_out > MAX_TOTAL_OUTPUT_BYTES {
-                            bail!("sandbox outputs exceeded total size limit");
-                        }
-                        let mut data = vec![0u8; f.size as usize];
-                        stream
-                            .read_exact(&mut data)
-                            .await
-                            .with_context(|| format!("reading sandbox output '{}'", f.path))?;
-                        files.push(FetchedFile {
-                            path: f.path.clone(),
-                            data,
-                        });
-                    }
-                    Ok(RunResult { meta, files })
-                }
-                DaemonResponse::Error { message } => bail!("{message}"),
-                other => bail!("unexpected sandbox daemon response: {other:?}"),
-            }
-        })
-        .await
-        .context("timed out waiting for vivy-sandboxd response")??;
+        let response = tokio::time::timeout(read_timeout, decode_run_response(&mut stream))
+            .await
+            .context("timed out waiting for vivy-sandboxd response")??;
 
         Ok(response)
     }
@@ -247,5 +220,180 @@ impl SandboxClient {
     #[cfg(not(unix))]
     pub async fn run(&self, _req: RunRequest, _inputs: Vec<InputSource>) -> Result<RunResult> {
         bail!("vivy-sandboxd is only supported on Unix hosts")
+    }
+}
+
+async fn decode_run_response<R: AsyncRead + Unpin>(stream: &mut R) -> Result<RunResult> {
+    let resp = read_frame::<_, DaemonResponse>(stream).await?;
+    match resp {
+        DaemonResponse::Run(meta) => {
+            let files = read_fetched_batch(
+                stream,
+                &meta.fetched_files,
+                usize::MAX,
+                MAX_OUTPUT_FILE_BYTES,
+                MAX_TOTAL_OUTPUT_BYTES,
+                "sandbox output",
+            )
+            .await?;
+            let page_files = read_fetched_batch(
+                stream,
+                &meta.page_files,
+                MAX_PAGE_FILES,
+                MAX_PAGE_BYTES,
+                MAX_PAGE_BYTES,
+                "sandbox page file",
+            )
+            .await?;
+            Ok(RunResult {
+                meta,
+                files,
+                page_files,
+            })
+        }
+        DaemonResponse::Error { message } => bail!("{message}"),
+        other => bail!("unexpected sandbox daemon response: {other:?}"),
+    }
+}
+
+async fn read_fetched_batch<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    metas: &[OutputFileMeta],
+    max_files: usize,
+    max_single: u64,
+    max_total: u64,
+    label: &str,
+) -> Result<Vec<FetchedFile>> {
+    if metas.len() > max_files {
+        bail!(
+            "{label} count ({}) exceeds limit ({max_files})",
+            metas.len()
+        );
+    }
+    let mut total: u64 = 0;
+    let mut files = Vec::with_capacity(metas.len());
+    for f in metas {
+        let clean = sanitize_rel_path(&f.path)
+            .with_context(|| format!("invalid {label} path {:?}", f.path))?;
+        if f.size > max_single {
+            bail!("{label} '{}' exceeded size limit", f.path);
+        }
+        total = total.saturating_add(f.size);
+        if total > max_total {
+            bail!("{label}s exceeded total size limit");
+        }
+        let mut data = vec![0u8; f.size as usize];
+        stream
+            .read_exact(&mut data)
+            .await
+            .with_context(|| format!("reading {label} '{}'", f.path))?;
+        files.push(FetchedFile {
+            path: clean.to_string_lossy().into_owned(),
+            data,
+        });
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn decode_run_response_streams_fetched_and_page_files() {
+        let mut wire = Vec::new();
+        let meta = RunResponse {
+            exit_code: 0,
+            timed_out: false,
+            duration_ms: 42,
+            stdout: "ok".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            output_files: vec![
+                OutputFileMeta {
+                    path: "chart.png".into(),
+                    size: 3,
+                },
+                OutputFileMeta {
+                    path: "page/index.html".into(),
+                    size: 9,
+                },
+            ],
+            fetched_files: vec![OutputFileMeta {
+                path: "chart.png".into(),
+                size: 3,
+            }],
+            page_files: vec![
+                OutputFileMeta {
+                    path: "index.html".into(),
+                    size: 9,
+                },
+                OutputFileMeta {
+                    path: "img/plot.png".into(),
+                    size: 4,
+                },
+            ],
+            network_hosts: Vec::new(),
+            blocked_requests: 0,
+            network_bytes: 0,
+        };
+        write_frame(&mut wire, &DaemonResponse::Run(meta))
+            .await
+            .unwrap();
+        wire.extend_from_slice(b"PNG");
+        wire.extend_from_slice(b"<h1>h</h1>"[..9].as_ref());
+        wire.extend_from_slice(b"PLOT");
+
+        let mut cursor = Cursor::new(wire);
+        let decoded = decode_run_response(&mut cursor).await.unwrap();
+        assert_eq!(decoded.files.len(), 1);
+        assert_eq!(decoded.files[0].path, "chart.png");
+        assert_eq!(decoded.files[0].data, b"PNG");
+        assert_eq!(decoded.page_files.len(), 2);
+        assert_eq!(decoded.page_files[0].path, "index.html");
+        assert_eq!(decoded.page_files[1].path, "img/plot.png");
+        assert_eq!(decoded.page_files[1].data, b"PLOT");
+    }
+
+    #[tokio::test]
+    async fn read_fetched_batch_enforces_page_limits_and_path_sanitization() {
+        let metas: Vec<OutputFileMeta> = (0..=MAX_PAGE_FILES)
+            .map(|i| OutputFileMeta {
+                path: format!("f{i}.txt"),
+                size: 1,
+            })
+            .collect();
+        let data = vec![b'a'; metas.len()];
+        let mut cursor = Cursor::new(data);
+        let err = read_fetched_batch(
+            &mut cursor,
+            &metas,
+            MAX_PAGE_FILES,
+            MAX_PAGE_BYTES,
+            MAX_PAGE_BYTES,
+            "sandbox page file",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("count"), "{err}");
+
+        let bad = vec![OutputFileMeta {
+            path: "../escape.html".into(),
+            size: 2,
+        }];
+        let mut cursor = Cursor::new(b"hi".to_vec());
+        let err = read_fetched_batch(
+            &mut cursor,
+            &bad,
+            MAX_PAGE_FILES,
+            MAX_PAGE_BYTES,
+            MAX_PAGE_BYTES,
+            "sandbox page file",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid sandbox page file path"));
     }
 }

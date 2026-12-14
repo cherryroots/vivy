@@ -30,6 +30,8 @@ pub struct Config {
     pub logging: LoggingConfig,
     /// Model settings, per provider.
     pub ai: crate::ai::AiConfig,
+    /// Shared static interactive page publishing settings (`pages.kirei.moe`).
+    pub pages: PagesConfig,
     /// The raw `[features.<name>]` tables, read by [`Config::feature`].
     features: HashMap<String, toml::Table>,
     /// The gating keys of every feature section, parsed once at load.
@@ -53,6 +55,7 @@ impl Default for Config {
             database: "vivy.db".to_string(),
             logging: LoggingConfig::default(),
             ai: crate::ai::AiConfig::default(),
+            pages: PagesConfig::default(),
             features: HashMap::new(),
             gates: HashMap::new(),
             warnings: Vec::new(),
@@ -81,6 +84,49 @@ impl Default for LoggingConfig {
             log_level: "warn".to_string(),
         }
     }
+}
+
+/// Shared static interactive page publishing settings (`[pages]` in `config.toml`).
+///
+/// Used by `sandbox` (`publish_page`, `sandbox_run`, `/pages`) and `antigravity`
+/// (`antigravity_task`). Any field omitted here falls back to legacy `[features.sandbox]`
+/// (then `[features.antigravity]`) keys before built-in defaults.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PagesConfig {
+    /// Directory served by Caddy for published interactive pages.
+    pub pages_dir: Option<String>,
+    /// Public base URL for published interactive pages.
+    pub pages_base_url: Option<String>,
+    /// Unpinned published page lifetime in days.
+    pub page_ttl_days: Option<u64>,
+    /// Maximum total bytes per published page.
+    pub max_page_bytes: Option<usize>,
+}
+
+impl PagesConfig {
+    /// Whether any `[pages]` setting was explicitly configured.
+    pub fn is_set(&self) -> bool {
+        self.pages_dir
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .pages_base_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.page_ttl_days.is_some()
+            || self.max_page_bytes.is_some()
+    }
+}
+
+/// Effective static page settings after applying `[pages]` → legacy `[features.sandbox]` →
+/// legacy `[features.antigravity]` → built-in defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPagesConfig {
+    pub pages_dir: String,
+    pub pages_base_url: String,
+    pub page_ttl_days: u64,
+    pub max_page_bytes: usize,
 }
 
 /// Where a feature may run. Every list is optional; an empty list means "no restriction".
@@ -265,6 +311,59 @@ Copy config.example.toml to start one.",
     /// The gate of a feature. Features without a config section are enabled everywhere.
     pub fn gate(&self, feature: &str) -> &Gate {
         self.gates.get(feature).unwrap_or(&DEFAULT_GATE)
+    }
+
+    /// Resolves effective interactive static page settings: top-level `[pages]` first, falling
+    /// back to legacy `[features.sandbox]`, then `[features.antigravity]`, then built-in defaults.
+    pub fn resolved_pages(&self) -> ResolvedPagesConfig {
+        let sandbox = self
+            .feature_part::<PagesConfig>("sandbox")
+            .unwrap_or_default();
+        let agy = self
+            .feature_part::<PagesConfig>("antigravity")
+            .unwrap_or_default();
+        let non_empty = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        ResolvedPagesConfig {
+            pages_dir: non_empty(&self.pages.pages_dir)
+                .or_else(|| non_empty(&sandbox.pages_dir))
+                .or_else(|| non_empty(&agy.pages_dir))
+                .unwrap_or_else(|| crate::util::pages::DEFAULT_PAGES_DIR.to_string()),
+            pages_base_url: non_empty(&self.pages.pages_base_url)
+                .or_else(|| non_empty(&sandbox.pages_base_url))
+                .or_else(|| non_empty(&agy.pages_base_url))
+                .unwrap_or_else(|| crate::util::pages::DEFAULT_PAGES_BASE_URL.to_string()),
+            page_ttl_days: self
+                .pages
+                .page_ttl_days
+                .or(sandbox.page_ttl_days)
+                .or(agy.page_ttl_days)
+                .unwrap_or(crate::util::pages::DEFAULT_PAGE_TTL_DAYS),
+            max_page_bytes: self
+                .pages
+                .max_page_bytes
+                .or(sandbox.max_page_bytes)
+                .or(agy.max_page_bytes)
+                .unwrap_or(crate::util::pages::DEFAULT_MAX_PAGE_BYTES),
+        }
+    }
+
+    /// Whether static page publishing is configured (via `[pages]`, legacy feature keys, or
+    /// an enabled `sandbox` / `antigravity` feature) so background page expiry cleanup should run.
+    pub fn has_pages(&self) -> bool {
+        self.pages.is_set()
+            || self.gate("sandbox").enabled
+            || self.gate("antigravity").enabled
+            || self
+                .feature_part::<PagesConfig>("sandbox")
+                .is_ok_and(|p| p.is_set())
+            || self
+                .feature_part::<PagesConfig>("antigravity")
+                .is_ok_and(|p| p.is_set())
     }
 
     /// Reads a feature's `[features.<name>]` section into its own settings struct.
@@ -587,5 +686,73 @@ mod tests {
     fn example_config_parses() {
         let config = Config::parse(include_str!("../../config.example.toml")).unwrap();
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
+    #[test]
+    fn pages_config_resolves_top_level_and_falls_back_to_legacy_feature_keys() {
+        // Legacy `[features.sandbox]` keys work transparently when `[pages]` is omitted.
+        let legacy = Config::parse(
+            r#"
+            [features.sandbox]
+            pages_dir = "/srv/legacy-pages"
+            pages_base_url = "https://legacy.example.com"
+            page_ttl_days = 14
+            max_page_bytes = 2097152
+            "#,
+        )
+        .unwrap();
+        let resolved = legacy.resolved_pages();
+        assert_eq!(resolved.pages_dir, "/srv/legacy-pages");
+        assert_eq!(resolved.pages_base_url, "https://legacy.example.com");
+        assert_eq!(resolved.page_ttl_days, 14);
+        assert_eq!(resolved.max_page_bytes, 2_097_152);
+        assert!(legacy.has_pages());
+
+        // Top-level `[pages]` overrides legacy keys, while omitted keys still fall back.
+        let mixed = Config::parse(
+            r#"
+            [pages]
+            pages_dir = "/srv/unified-pages"
+            page_ttl_days = 60
+
+            [features.sandbox]
+            enabled = false
+            pages_dir = "/srv/old-pages"
+            pages_base_url = "https://sandbox-fallback.example.com"
+
+            [features.antigravity]
+            enabled = false
+            max_page_bytes = 4194304
+            "#,
+        )
+        .unwrap();
+        let resolved = mixed.resolved_pages();
+        assert_eq!(resolved.pages_dir, "/srv/unified-pages");
+        assert_eq!(
+            resolved.pages_base_url,
+            "https://sandbox-fallback.example.com"
+        );
+        assert_eq!(resolved.page_ttl_days, 60);
+        assert_eq!(resolved.max_page_bytes, 4_194_304);
+        // Even with both features disabled, `[pages]` keeps cleanup active.
+        assert!(mixed.has_pages());
+
+        // When `[pages]` is unset and both page-using features are disabled, cleanup stays off.
+        let disabled = Config::parse(
+            r#"
+            [features.sandbox]
+            enabled = false
+            [features.antigravity]
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        assert!(!disabled.has_pages());
+        let defs = disabled.resolved_pages();
+        assert_eq!(defs.pages_dir, crate::util::pages::DEFAULT_PAGES_DIR);
+        assert_eq!(
+            defs.pages_base_url,
+            crate::util::pages::DEFAULT_PAGES_BASE_URL
+        );
     }
 }

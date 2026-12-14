@@ -12,7 +12,6 @@
 //! - `vivy-agyd` runs as a separate OS user (`vivy-agy`) that cannot read `/opt/vivy/.env` or
 //!   `/opt/vivy/vivy.db`.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Context as _;
@@ -25,14 +24,13 @@ use crate::ai::{ReplyFile, ToolDef, ToolReply};
 use crate::core::{Asker, BotCtx, Feature, Result, Stat, user_error};
 use crate::util::agy::{
     AgyClient, AgyRunRequest, DEFAULT_TIMEOUT_SECS, MAX_OUTPUT_FILES, MAX_TIMEOUT_SECS,
-    MIN_TIMEOUT_SECS, StagedInput, sanitize_rel_path, validate_conversation_id, validate_effort,
+    MIN_TIMEOUT_SECS, StagedInput, validate_conversation_id, validate_effort,
 };
-use crate::util::discord::{MessageId, UserId, get_message};
-use crate::util::media::{self, ModelImage};
-use crate::util::pages::{
-    DEFAULT_MAX_PAGE_BYTES, DEFAULT_PAGE_TTL_DAYS, DEFAULT_PAGES_BASE_URL, DEFAULT_PAGES_DIR,
-    PageCaller, PageFile, PageStore,
+use crate::util::discord::UserId;
+use crate::util::media::{
+    ModelImage, StageAttachmentLimits, image_mime_for, stage_discord_attachments,
 };
+use crate::util::pages::{self, PageCaller, PageFile, PageStore};
 
 const TOOL_TASK: &str = "antigravity_task";
 const MAX_STAGED_ATTACHMENTS: usize = 8;
@@ -58,14 +56,15 @@ pub struct Settings {
     pub model: Option<String>,
     /// Optional default reasoning effort (`low|medium|high|xhigh|max`).
     pub effort: Option<String>,
-    /// Root directory served by Caddy for auto-publishing `out/page/` bundles.
-    pub pages_dir: String,
-    /// Public base URL of published pages (default `https://pages.kirei.moe`).
-    pub pages_base_url: String,
-    /// Unpinned published page lifetime in days (default `30`).
-    pub page_ttl_days: u64,
-    /// Maximum total bytes for one published page (default `10 MiB`).
-    pub max_page_bytes: usize,
+    /// Legacy fallback fields tolerated without unknown-key warnings; prefer top-level `[pages]`.
+    #[allow(dead_code)]
+    pub pages_dir: Option<String>,
+    #[allow(dead_code)]
+    pub pages_base_url: Option<String>,
+    #[allow(dead_code)]
+    pub page_ttl_days: Option<u64>,
+    #[allow(dead_code)]
+    pub max_page_bytes: Option<usize>,
 }
 
 impl Default for Settings {
@@ -77,10 +76,10 @@ impl Default for Settings {
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             model: None,
             effort: None,
-            pages_dir: DEFAULT_PAGES_DIR.to_string(),
-            pages_base_url: DEFAULT_PAGES_BASE_URL.to_string(),
-            page_ttl_days: DEFAULT_PAGE_TTL_DAYS,
-            max_page_bytes: DEFAULT_MAX_PAGE_BYTES,
+            pages_dir: None,
+            pages_base_url: None,
+            page_ttl_days: None,
+            max_page_bytes: None,
         }
     }
 }
@@ -88,15 +87,6 @@ impl Default for Settings {
 impl Settings {
     fn client(&self) -> AgyClient {
         AgyClient::from_config(self.url.as_deref(), self.socket.as_deref())
-    }
-
-    fn page_store(&self) -> PageStore {
-        PageStore::new(
-            &self.pages_dir,
-            &self.pages_base_url,
-            self.page_ttl_days,
-            self.max_page_bytes,
-        )
     }
 }
 
@@ -296,10 +286,32 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
             })
             .unwrap_or_default();
 
-        let staged_inputs = if include_attachments || !message_ids.is_empty() {
-            stage_discord_attachments(ctx, asker, include_attachments, &message_ids).await?
+        let (staged_inputs, stage_warnings) = if include_attachments || !message_ids.is_empty() {
+            let staged = stage_discord_attachments(
+                &ctx.http,
+                asker.channel,
+                asker.message,
+                include_attachments,
+                &message_ids,
+                StageAttachmentLimits {
+                    max_files: MAX_STAGED_ATTACHMENTS,
+                    max_file_bytes: MAX_ATTACHMENT_BYTES,
+                    max_total_bytes: MAX_TOTAL_DOWNLOAD_BYTES,
+                },
+            )
+            .await
+            .map_err(|err| user_error(err.to_string()))?;
+            let inputs = staged
+                .files
+                .into_iter()
+                .map(|f| StagedInput {
+                    name: f.name,
+                    data: f.data,
+                })
+                .collect();
+            (inputs, staged.warnings)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let expect_page = publish_page_title.is_some() || update_page_id.is_some();
@@ -366,7 +378,7 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
         // silently publishing arbitrary HTML onto `pages.kirei.moe`.
         let mut page_notice: Option<String> = None;
         if expect_page && !result.page_files.is_empty() {
-            let store = settings.page_store();
+            let store = PageStore::from_config(&ctx.config);
             let caller = PageCaller::new(
                 asker.guild.map(|g| g.get()),
                 asker.user.get(),
@@ -400,10 +412,8 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
                             bytes = pm.bytes,
                             "updated published page from antigravity_task"
                         );
-                        page_notice = Some(format!(
-                            "Updated page `{}` ({} bytes, pinned={}): {url}",
-                            pm.id, pm.bytes, pm.pinned
-                        ));
+                        page_notice =
+                            Some(pages::format_publish_summary("Updated in-place", &pm, &url));
                     }
                     Err(err) => {
                         warn!("failed updating page from antigravity_task: {err:#}");
@@ -427,10 +437,7 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
                             bytes = pm.bytes,
                             "published page from antigravity_task"
                         );
-                        page_notice = Some(format!(
-                            "Published page `{}` ({} bytes, pinned={}): {url}",
-                            pm.id, pm.bytes, pm.pinned
-                        ));
+                        page_notice = Some(pages::format_publish_summary("Published", &pm, &url));
                     }
                     Err(err) => {
                         warn!("failed publishing page from antigravity_task: {err:#}");
@@ -471,6 +478,12 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
         if let Some(notice) = &page_notice {
             summary.push_str(&format!("\n{notice}"));
         }
+        if !stage_warnings.is_empty() {
+            summary.push_str(&format!(
+                "\nAttachment warnings:\n- {}",
+                stage_warnings.join("\n- ")
+            ));
+        }
         if !attached_names.is_empty() {
             summary.push_str(&format!(
                 "\nAttached to Discord reply: {}",
@@ -497,97 +510,6 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
     }
 }
 
-async fn stage_discord_attachments(
-    ctx: &BotCtx,
-    asker: &Asker,
-    include_self: bool,
-    extra_ids: &[String],
-) -> Result<Vec<StagedInput>> {
-    let mut ids_to_fetch: Vec<MessageId> = Vec::new();
-    let mut seen: HashSet<u64> = HashSet::new();
-    if include_self && seen.insert(asker.message.get()) {
-        ids_to_fetch.push(asker.message);
-    }
-    for raw in extra_ids {
-        let parsed: u64 = raw
-            .parse()
-            .map_err(|_| user_error(format!("Invalid Discord message ID: {raw:?}")))?;
-        if seen.insert(parsed) {
-            ids_to_fetch.push(MessageId::new(parsed));
-        }
-    }
-
-    let mut staged = Vec::new();
-    let mut used_names: HashSet<String> = HashSet::new();
-    let mut total_bytes: usize = 0;
-
-    for msg_id in ids_to_fetch {
-        let Ok(msg) = get_message(&ctx.http, asker.channel, msg_id).await else {
-            continue;
-        };
-        let mut to_scan = vec![msg.clone()];
-        if include_self
-            && msg.id == asker.message
-            && let Some(ref_msg) = msg.referenced_message
-        {
-            to_scan.push((*ref_msg).clone());
-        }
-        for m in to_scan {
-            for att in m.attachments {
-                if staged.len() >= MAX_STAGED_ATTACHMENTS {
-                    break;
-                }
-                let remaining = MAX_TOTAL_DOWNLOAD_BYTES.saturating_sub(total_bytes);
-                if remaining == 0 {
-                    break;
-                }
-                let cap = MAX_ATTACHMENT_BYTES.min(remaining);
-                let Ok(data) = media::download(&att.url, cap).await else {
-                    continue;
-                };
-                total_bytes = total_bytes.saturating_add(data.len());
-                let clean = sanitize_attachment_name(&att.filename, &mut used_names);
-                staged.push(StagedInput { name: clean, data });
-            }
-        }
-    }
-    Ok(staged)
-}
-
-fn sanitize_attachment_name(raw: &str, used: &mut HashSet<String>) -> String {
-    let base = Path::new(raw)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("attachment.bin");
-    let candidate = sanitize_rel_path(base)
-        .ok()
-        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "attachment.bin".to_string());
-    if used.insert(candidate.clone()) {
-        return candidate;
-    }
-    for n in 2..=99 {
-        let alt = format!("{n}_{candidate}");
-        if used.insert(alt.clone()) {
-            return alt;
-        }
-    }
-    format!("{}_{candidate}", fastrand::u32(..))
-}
-
-fn image_mime_for(path: &str) -> Option<&'static str> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".png") {
-        Some("image/png")
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        Some("image/jpeg")
-    } else if lower.ends_with(".webp") {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,7 +519,7 @@ mod tests {
         let def: Settings = toml::from_str("enabled = true").unwrap();
         assert_eq!(def.owner_id, None);
         assert_eq!(def.timeout_secs, DEFAULT_TIMEOUT_SECS);
-        assert_eq!(def.pages_base_url, DEFAULT_PAGES_BASE_URL);
+        assert_eq!(def.pages_base_url, None);
 
         let custom: Settings = toml::from_str(
             r#"
@@ -605,6 +527,10 @@ mod tests {
             timeout_secs = 420
             effort = "high"
             model = "gemini-4-neon"
+            pages_dir = "/var/www/legacy"
+            pages_base_url = "https://pages.kirei.moe"
+            page_ttl_days = 14
+            max_page_bytes = 1048576
             "#,
         )
         .unwrap();
@@ -612,18 +538,6 @@ mod tests {
         assert_eq!(custom.timeout_secs, 420);
         assert_eq!(custom.effort.as_deref(), Some("high"));
         assert_eq!(custom.model.as_deref(), Some("gemini-4-neon"));
-    }
-
-    #[test]
-    fn sanitize_attachment_name_deduplicates_and_strips_paths() {
-        let mut used = HashSet::new();
-        assert_eq!(
-            sanitize_attachment_name("../../evil/report.csv", &mut used),
-            "report.csv"
-        );
-        assert_eq!(
-            sanitize_attachment_name("report.csv", &mut used),
-            "2_report.csv"
-        );
+        assert_eq!(custom.pages_dir.as_deref(), Some("/var/www/legacy"));
     }
 }

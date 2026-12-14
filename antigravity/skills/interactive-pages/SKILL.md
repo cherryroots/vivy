@@ -25,11 +25,14 @@ Static pages written to `<job_dir>/out/page/index.html` are served by Caddy on `
   - `/vendor/marked.min.js` (Markdown)
   - `/vendor/katex.min.js` + `/vendor/katex.min.css` (math, with `/vendor/fonts/`)
   - `/vendor/pico.min.css` (clean minimal CSS base)
-  - Check `/var/www/vivy-pages/vendor` (read-only) if unsure of an exact filename.
 
 ## Design & Verification Checklist
 
-1. **Dark-mode polished UI:** Discord users open links from dark mode. Use a cohesive dark palette (`#0f1117` / `#181b24` cards, subtle borders, crisp contrast, responsive layout that works cleanly on both desktop and phone).
+1. **Dark-mode polished & mobile-friendly UI:** Discord users open links from dark mode on both desktop and phone:
+   - Always include `<meta name="viewport" content="width=device-width, initial-scale=1">` in `<head>`.
+   - Use a cohesive dark palette (`#0f1117` / `#181b24` cards, subtle borders, crisp contrast, responsive grid/flex layout).
+   - Keep interactive controls touch-friendly (`min-height: 40px` on buttons, inputs, selects, and tabs).
+   - Wrap wide tables, charts, and data grids in horizontal-scroll containers (`overflow-x: auto`) so phones never break horizontal layout.
 2. **Real interactivity:** Add search/filter controls, sortable tables, hover tooltips, or tab switches where useful — not just a static wall of numbers.
 3. **Self-check before finishing:**
    - Confirm `<job_dir>/out/page/index.html` exists and is non-empty.

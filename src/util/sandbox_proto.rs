@@ -26,6 +26,10 @@ pub const MAX_TOTAL_INPUT_BYTES: u64 = 500 * 1024 * 1024;
 pub const MAX_OUTPUT_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// Maximum total streamed output bytes returned from one run (150 MiB).
 pub const MAX_TOTAL_OUTPUT_BYTES: u64 = 150 * 1024 * 1024;
+/// Maximum total bytes across all files collected from `/work/out/page/` (10 MiB).
+pub const MAX_PAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum number of files collected from `/work/out/page/`.
+pub const MAX_PAGE_FILES: usize = 50;
 /// Default wall-clock timeout for a sandbox run (seconds).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// Hard maximum wall-clock timeout for a sandbox run (seconds).
@@ -110,6 +114,9 @@ pub struct RunRequest {
     /// When empty, `vivy-sandboxd` still lists files found in `/work/out/` without streaming bytes.
     #[serde(default)]
     pub fetch_outputs: Vec<String>,
+    /// Whether to collect `/work/out/page/` as a static page bundle and stream its files back.
+    #[serde(default)]
+    pub expect_page: bool,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -182,6 +189,10 @@ pub struct RunResponse {
     /// Subset of files whose raw bytes are streamed immediately after this response frame,
     /// in this exact order.
     pub fetched_files: Vec<OutputFileMeta>,
+    /// Static page bundle files collected from `/work/out/page/` when `expect_page` was true,
+    /// streamed immediately after `fetched_files` in this exact order.
+    #[serde(default)]
+    pub page_files: Vec<OutputFileMeta>,
     /// Proxy audit summary when `network: true`.
     #[serde(default)]
     pub network_hosts: Vec<String>,
@@ -612,5 +623,31 @@ mod tests {
         );
         assert_eq!(sanitize_page_slug("../../../etc"), "etc");
         assert_eq!(sanitize_page_slug("!!!"), "page");
+    }
+
+    #[test]
+    fn run_request_and_response_default_page_fields() {
+        let req_json = r#"{
+            "user_id": "1",
+            "workspace_id": "guild_2",
+            "language": "python",
+            "code": "print(1)"
+        }"#;
+        let req: RunRequest = serde_json::from_str(req_json).unwrap();
+        assert!(!req.expect_page);
+
+        let resp_json = r#"{
+            "exit_code": 0,
+            "timed_out": false,
+            "duration_ms": 12,
+            "stdout": "1\n",
+            "stderr": "",
+            "stdout_truncated": false,
+            "stderr_truncated": false,
+            "output_files": [],
+            "fetched_files": []
+        }"#;
+        let resp: RunResponse = serde_json::from_str(resp_json).unwrap();
+        assert!(resp.page_files.is_empty());
     }
 }

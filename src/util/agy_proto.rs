@@ -135,17 +135,17 @@ pub struct AgyRunResponse {
 }
 
 /// Validates a relative path inside `inputs/`, `out/`, or `out/page/`, blocking traversal,
-/// NUL bytes, drive prefixes, and absolute paths.
+/// NUL bytes, control characters (`< 0x20`), backslashes, drive prefixes, and absolute paths.
 pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches("./");
     if trimmed.is_empty() {
         bail!("file path cannot be empty");
     }
     if trimmed.len() > 240 {
         bail!("file path is too long");
     }
-    if trimmed.bytes().any(|b| b == 0 || b == b'\\') {
-        bail!("file path contains invalid characters");
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == b'\\') {
+        bail!("file path contains forbidden control characters or backslashes");
     }
     let mut clean = PathBuf::new();
     for comp in Path::new(trimmed).components() {
@@ -230,10 +230,23 @@ mod tests {
             sanitize_rel_path("charts/plot.png").unwrap(),
             PathBuf::from("charts/plot.png")
         );
-        assert!(sanitize_rel_path("../secret").is_err());
-        assert!(sanitize_rel_path("/etc/passwd").is_err());
-        assert!(sanitize_rel_path("a\\b").is_err());
-        assert!(sanitize_rel_path("").is_err());
+        assert_eq!(
+            sanitize_rel_path("./charts/plot.png").unwrap(),
+            PathBuf::from("charts/plot.png")
+        );
+        for bad in [
+            "../secret",
+            "/etc/passwd",
+            "a\\b",
+            "",
+            "bad\0name",
+            "bad\nname",
+            "bad\rname",
+            "bad\tname",
+            "bad\x1fname",
+        ] {
+            assert!(sanitize_rel_path(bad).is_err(), "expected {bad:?} rejected");
+        }
     }
 
     #[test]
