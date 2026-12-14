@@ -170,8 +170,9 @@ impl Gemini {
         request: &ChatRequest,
         uploads: &[Option<String>],
         code: bool,
+        allow_system_input: bool,
     ) -> anyhow::Result<(Value, reqwest::Response)> {
-        let mut body = self.request_body(request, uploads, code);
+        let mut body = self.request_body_with_options(request, uploads, code, allow_system_input);
         let new_conversation = body.get("previous_interaction_id").is_none();
         let starter = if should_use_starter(request, new_conversation) {
             self.starter(&body).await
@@ -245,7 +246,18 @@ impl Gemini {
     /// The JSON body of a request. `uploads` has the link of each video and PDF in the
     /// order they appear (see [`Gemini::upload_files`]). `code` is false to leave out code
     /// execution, which Gemini refuses next to videos and PDFs (see [`Gemini::stream`]).
+    #[cfg(test)]
     fn request_body(&self, request: &ChatRequest, uploads: &[Option<String>], code: bool) -> Value {
+        self.request_body_with_options(request, uploads, code, true)
+    }
+
+    fn request_body_with_options(
+        &self,
+        request: &ChatRequest,
+        uploads: &[Option<String>],
+        code: bool,
+        allow_system_input: bool,
+    ) -> Value {
         let (turns, previous) = match &request.input {
             Input::Full(turns) => (turns, None),
             Input::After { continuation, new } => (new, Some(continuation)),
@@ -264,7 +276,7 @@ impl Gemini {
             uploads,
             &self.config,
             &names,
-            supports_system_input(model),
+            allow_system_input && supports_system_input(model),
         );
         let mut tools = Vec::new();
         if job.web.unwrap_or(true) {
@@ -550,6 +562,18 @@ fn refuses_code(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ApiError>().is_some_and(|api| {
         api.status == reqwest::StatusCode::BAD_REQUEST
             && api.message.contains("not supported for code execution")
+    })
+}
+
+/// Whether Gemini refused top-level `tools` changes alongside `system_input` and
+/// `previous_interaction_id` (happens when replying to a conversation from before a bot
+/// update that added/changed tools, or when a follow-up drops `code_execution` for media).
+fn refuses_system_input_tool_change(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ApiError>().is_some_and(|api| {
+        api.status == reqwest::StatusCode::BAD_REQUEST
+            && api
+                .message
+                .contains("Cannot change top-level tools when using system_input")
     })
 }
 
@@ -1151,17 +1175,33 @@ impl ChatProvider for Gemini {
         request: ChatRequest,
     ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<ChatEvent>>> {
         let uploads = self.upload_files(&request).await;
-        let (body, mut response) = match self
-            .send(&request, &uploads, !has_video_or_document(&request))
-            .await
-        {
-            // An earlier turn's video or PDF is still in the conversation: ask again
-            // without code execution.
-            Err(err) if refuses_code(&err) => {
-                debug!("Gemini refused code execution next to a video or PDF; asking without it");
-                self.send(&request, &uploads, false).await?
+        let mut code = !has_video_or_document(&request);
+        let mut allow_system_input = true;
+        let (body, mut response) = loop {
+            match self
+                .send(&request, &uploads, code, allow_system_input)
+                .await
+            {
+                Ok(ok) => break ok,
+                // An earlier turn's video or PDF is still in the conversation: ask again
+                // without code execution.
+                Err(err) if code && refuses_code(&err) => {
+                    debug!(
+                        "Gemini refused code execution next to a video or PDF; asking without it"
+                    );
+                    code = false;
+                }
+                // Replying to a pre-update interaction (or dropping `code_execution` mid-chat):
+                // Gemini rejects top-level `tools` diffs alongside `system_input`, so retry
+                // this turn with `Part::System` folded into `user_input` as plain text.
+                Err(err) if allow_system_input && refuses_system_input_tool_change(&err) => {
+                    info!(
+                        "Gemini refused top-level tool change alongside system_input; retrying turn without system_input"
+                    );
+                    allow_system_input = false;
+                }
+                Err(err) => return Err(err),
             }
-            result => result?,
         };
 
         let (sender, receiver) = mpsc::channel(64);
@@ -2484,6 +2524,62 @@ mod tests {
                 "content": [
                     {"type": "text", "text": "<context>mood</context>"},
                     {"type": "text", "text": "hi"},
+                ]
+            }])
+        );
+    }
+
+    #[test]
+    fn detects_and_falls_back_on_system_input_tool_change_error() {
+        let err: anyhow::Error = ApiError {
+            provider: "gemini",
+            status: reqwest::StatusCode::BAD_REQUEST,
+            message: "Cannot change top-level tools when using system_input with previous_interaction_id. Keep top-level tools unchanged and use system_input added_tools or removed_tools instead.".into(),
+        }
+        .into();
+        assert!(refuses_system_input_tool_change(&err));
+
+        let other: anyhow::Error = ApiError {
+            provider: "gemini",
+            status: reqwest::StatusCode::BAD_REQUEST,
+            message: "some other bad request".into(),
+        }
+        .into();
+        assert!(!refuses_system_input_tool_change(&other));
+
+        // Disabling `allow_system_input` folds Part::System into user_input even on Gemini 4.
+        let gemini = Gemini::new(
+            reqwest::Client::new(),
+            "key".into(),
+            GeminiConfig::default(),
+            None,
+        );
+        let request = ChatRequest {
+            system: "Be helpful.".into(),
+            input: Input::After {
+                continuation: "prev-123".into(),
+                new: vec![Turn {
+                    role: Role::User,
+                    parts: vec![
+                        Part::System("<context>mood</context>".into()),
+                        Part::Text("follow up".into()),
+                    ],
+                }],
+            },
+            tools: Vec::new(),
+            cache_key: "k".into(),
+            job: "chat",
+            answer_now: false,
+        };
+        let body = gemini.request_body_with_options(&request, &[], false, false);
+        assert_eq!(body["previous_interaction_id"], "prev-123");
+        assert_eq!(
+            body["input"],
+            json!([{
+                "type": "user_input",
+                "content": [
+                    {"type": "text", "text": "<context>mood</context>"},
+                    {"type": "text", "text": "follow up"},
                 ]
             }])
         );
