@@ -77,6 +77,23 @@ pub struct NewTask {
     pub watch_snippet: Option<String>,
 }
 
+/// Editable fields of an existing routine, applied in place without changing its ID.
+#[derive(Debug, Clone)]
+pub struct EditTask {
+    pub prompt: String,
+    pub only_if_triggered: bool,
+    pub schedule_text: String,
+    pub repeat_rule: Option<String>,
+    pub tz: String,
+    pub next_run_at: i64,
+    pub max_runs: Option<u32>,
+    pub watch_url: Option<String>,
+    pub watch_etag: Option<String>,
+    pub watch_last_modified: Option<String>,
+    pub watch_hash: Option<String>,
+    pub watch_snippet: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutineTask {
     pub id: i64,
@@ -338,6 +355,44 @@ pub fn resume(conn: &Connection, id: i64, next_run_at: Option<i64>) -> rusqlite:
              next_run_at = coalesce(?2, next_run_at)
          WHERE id = ?1 AND paused = 1",
         params![id, next_run_at],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Updates an existing routine in place without changing its ID, run count, or pause state.
+/// Resets `consecutive_failures` so an edited routine starts fresh. Returns whether the row existed.
+pub fn update(conn: &Connection, id: i64, edit: &EditTask) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE routines_tasks
+         SET prompt = ?2,
+             only_if_triggered = ?3,
+             schedule_text = ?4,
+             repeat_rule = ?5,
+             tz = ?6,
+             next_run_at = ?7,
+             max_runs = ?8,
+             watch_url = ?9,
+             watch_etag = ?10,
+             watch_last_modified = ?11,
+             watch_hash = ?12,
+             watch_snippet = ?13,
+             consecutive_failures = 0
+         WHERE id = ?1",
+        params![
+            id,
+            edit.prompt,
+            i64::from(edit.only_if_triggered),
+            edit.schedule_text,
+            edit.repeat_rule,
+            edit.tz,
+            edit.next_run_at,
+            edit.max_runs,
+            edit.watch_url,
+            edit.watch_etag,
+            edit.watch_last_modified,
+            edit.watch_hash,
+            edit.watch_snippet,
+        ],
     )?;
     Ok(changed > 0)
 }
@@ -1011,5 +1066,71 @@ mod tests {
         assert_eq!(updated.watch_hash.as_deref(), Some("abc"));
         // Zero AI runs recorded -> daily budget untouched!
         assert_eq!(count_runs_since(&conn, &scope, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn update_modifies_routine_in_place_preserving_id_and_history() {
+        let mut conn = conn();
+        let id = add(&conn, &sample_task(1, Some(10), 2_000)).unwrap();
+        let scope = scope_key(Some(10), 1);
+
+        // Simulate one successful run and one failure so we verify what is preserved vs reset.
+        record_success(
+            &mut conn,
+            id,
+            None,
+            &scope,
+            2_000,
+            true,
+            Some("First summary"),
+            Some("First summary"),
+            Some(3_000),
+            None,
+        )
+        .unwrap();
+        record_failure(&mut conn, id, None, &scope, 3_000, "blip", 3_300, 5).unwrap();
+        assert_eq!(get(&conn, id).unwrap().unwrap().consecutive_failures, 1);
+
+        let edit = EditTask {
+            prompt: "Updated Antigravity routine prompt".into(),
+            only_if_triggered: false,
+            schedule_text: "every month on the 1st at 9:00".into(),
+            repeat_rule: Some("every month on the 1st at 9:00 Europe/Oslo".into()),
+            tz: "Europe/Oslo".into(),
+            next_run_at: 9_000,
+            max_runs: Some(12),
+            watch_url: Some("https://example.com/status".into()),
+            watch_etag: Some("\"v1\"".into()),
+            watch_last_modified: None,
+            watch_hash: Some("hash1".into()),
+            watch_snippet: Some("ok".into()),
+        };
+        assert!(update(&conn, id, &edit).unwrap());
+        assert!(!update(&conn, 999_999, &edit).unwrap());
+
+        let updated = get(&conn, id).unwrap().unwrap();
+        assert_eq!(updated.id, id);
+        assert_eq!(updated.prompt, "Updated Antigravity routine prompt");
+        assert!(!updated.only_if_triggered);
+        assert_eq!(updated.schedule_text, "every month on the 1st at 9:00");
+        assert_eq!(
+            updated.repeat_rule.as_deref(),
+            Some("every month on the 1st at 9:00 Europe/Oslo")
+        );
+        assert_eq!(updated.tz, "Europe/Oslo");
+        assert_eq!(updated.next_run_at, 9_000);
+        assert_eq!(updated.max_runs, Some(12));
+        assert_eq!(
+            updated.watch_url.as_deref(),
+            Some("https://example.com/status")
+        );
+        assert_eq!(updated.watch_etag.as_deref(), Some("\"v1\""));
+        assert_eq!(updated.watch_hash.as_deref(), Some("hash1"));
+        // Preserved metadata + reset failure streak.
+        assert_eq!(updated.run_count, 1);
+        assert_eq!(updated.last_summary.as_deref(), Some("First summary"));
+        assert_eq!(updated.created_at, 1_000);
+        assert!(!updated.paused);
+        assert_eq!(updated.consecutive_failures, 0);
     }
 }

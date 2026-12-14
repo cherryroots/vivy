@@ -4,7 +4,9 @@
 //! While the answer streams, the reply is edited once a second. Its last line is a small
 //! status (`-# 💭 Thinking…`, `-# 🔧 Reading recent messages…`) that disappears when the
 //! answer is done, or turns into `-# ⏹️ Stopped` or `-# ⚠️ Something went wrong: …`.
-//! Above it, while the model works through tools, goes its latest progress note
+//! Intermediate text written before tool calls is demoted to small `-# ` subtext above the
+//! final answer so multi-step narration stays out of the way.
+//! Above the status, while the model works through tools, goes its latest progress note
 //! (`-# 💬 Found the reminder, now moving it`), until it starts writing.
 //!
 //! Files go on the reply's last message when the answer ends: the ones the model made with
@@ -71,6 +73,9 @@ pub struct Outcome {
 /// The text of the reply so far and the status line under it.
 struct Screen {
     reply: LiveReply,
+    /// Intermediate text from earlier tool-calling rounds, rendered as muted `-# ` subtext.
+    preamble: Vec<String>,
+    /// Text of the current (or final) round, rendered at normal size.
     text: String,
     /// The model's latest progress note, shown above the status.
     note: Option<String>,
@@ -88,8 +93,27 @@ struct Screen {
 }
 
 impl Screen {
+    /// Moves any text written so far in the current round into the muted `-# ` preamble
+    /// because a tool call is about to run.
+    fn demote_to_preamble(&mut self) {
+        let trimmed = self.text.trim();
+        if !trimmed.is_empty() {
+            self.preamble.push(trimmed.to_string());
+        }
+        self.text.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.preamble.is_empty()
+    }
+
+    fn composed_text(&self) -> String {
+        compose_text(&self.preamble, &self.text)
+    }
+
     async fn show(&mut self, ctx: &BotCtx) -> anyhow::Result<()> {
-        let text = emoji::with_codes(&self.text, &self.emoji);
+        let composed = self.composed_text();
+        let text = emoji::with_codes(&composed, &self.emoji);
         let parts = render(&text, self.note.as_deref(), self.status.as_deref());
         if parts == self.shown {
             return Ok(());
@@ -112,6 +136,36 @@ fn add_note(notes: &mut Vec<String>, note: &str) {
     match notes.last_mut() {
         Some(last) if note.starts_with(last.as_str()) => *last = note.to_string(),
         _ => notes.push(note.to_string()),
+    }
+}
+
+/// Formats intermediate tool-round narration as compact Discord `-# ` subtext lines.
+fn format_preamble(entries: &[String]) -> String {
+    let mut lines = Vec::new();
+    for entry in entries {
+        for line in entry.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("-# ") {
+                lines.push(trimmed.to_string());
+            } else {
+                lines.push(format!("-# {trimmed}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Combines muted `-# ` preamble lines with the full-size current/final round text.
+fn compose_text(preamble: &[String], body: &str) -> String {
+    let prefix = format_preamble(preamble);
+    let body = body.trim_start_matches('\n');
+    match (prefix.is_empty(), body.trim().is_empty()) {
+        (true, _) => body.to_string(),
+        (false, true) => prefix,
+        (false, false) => format!("{prefix}\n\n{body}"),
     }
 }
 
@@ -233,6 +287,7 @@ fn plain_tool_status(name: &str) -> String {
 pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome {
     let mut screen = Screen {
         reply: job.reply,
+        preamble: Vec::new(),
         text: String::new(),
         note: None,
         unanswered: Vec::new(),
@@ -264,11 +319,20 @@ pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome
             if !screen.text.trim().is_empty() || job.asker.posted.ids().is_empty() {
                 screen.text = with_notes(&screen.text, &screen.unanswered);
             }
+            // If the final round wrote nothing after a tool call (e.g. the model stated its
+            // answer right before saving a memory or generating a file), promote the last
+            // preamble chunk back to full body size so the answer isn't stuck in tiny subtext.
+            if screen.text.trim().is_empty()
+                && job.asker.posted.ids().is_empty()
+                && let Some(last) = screen.preamble.pop()
+            {
+                screen.text = last;
+            }
             screen.note = None;
             screen.status = None;
             // A tool's message (like a voice message) can be the whole answer: then the
             // text message goes away.
-            if screen.text.trim().is_empty()
+            if screen.is_empty()
                 && made.is_empty()
                 && screen.tool_files.is_empty()
                 && job.asker.posted.ids().is_empty()
@@ -303,8 +367,14 @@ pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome
     };
     let mut message_ids = screen.reply.message_ids();
     message_ids.extend(job.asker.posted.ids());
-    // Saved as shown, so her earlier answers show her the codes, not `:name:`.
-    let text = emoji::with_codes(&screen.text, &screen.emoji);
+    // Saved for history as clean final text (without `-# ` preamble markup), so her
+    // earlier answers show her the codes, not `:name:`, and don't teach her to emit `-# `.
+    let raw_saved = if screen.text.trim().is_empty() {
+        screen.preamble.join("\n\n")
+    } else {
+        screen.text.clone()
+    };
+    let text = emoji::with_codes(&raw_saved, &screen.emoji);
     let mut notes = job.asker.posted.texts();
     notes.extend(screen.tool_files.iter().map(|file| file.note.clone()));
     Outcome {
@@ -381,9 +451,18 @@ async fn stream_answer(
                         screen.status = Some(activity_status(&Activity::Writing));
                     }
                     Some(Ok(ChatEvent::Activity(activity))) => {
-                        // Text after a search or code starts a new paragraph, like text
-                        // after the bot's tools.
-                        if activity != Activity::Writing {
+                        // Text written before a provider-side tool (search, reading, code)
+                        // is intermediate narration — demote it to muted `-# ` subtext.
+                        if matches!(
+                            activity,
+                            Activity::SearchingWeb
+                                | Activity::Searching(_)
+                                | Activity::Reading(_)
+                                | Activity::RunningCode
+                        ) {
+                            screen.demote_to_preamble();
+                            first_delta = true;
+                        } else if activity != Activity::Writing {
                             first_delta = true;
                         }
                         screen.status = Some(activity_status(&activity));
@@ -409,6 +488,10 @@ async fn stream_answer(
             // Asked to answer now and called tools anyway.
             break;
         }
+
+        // Any text written before calling tools is intermediate narration: demote it to
+        // muted `-# ` subtext before the tool status appears.
+        screen.demote_to_preamble();
 
         // Run the tools, then continue the answer with their results.
         let mut results = Vec::new();
@@ -564,7 +647,7 @@ async fn attach_files(
     }
     // A message can't be only files here: with no text and no status line, showing the
     // reply would delete its message.
-    if screen.text.trim().is_empty() && screen.status.is_none() {
+    if screen.is_empty() && screen.status.is_none() {
         screen.text = "Files attached.".to_string();
     }
     // Make sure the final text is on screen first: attaching edits the last message.
@@ -585,6 +668,9 @@ async fn attach_files(
         .iter()
         .map(|a| (a.filename.clone(), a.url.clone()))
         .collect();
+    for entry in &mut screen.preamble {
+        *entry = link_files(entry, &links);
+    }
     screen.text = link_files(&screen.text, &links);
     Ok(())
 }
@@ -864,6 +950,47 @@ mod tests {
         assert_eq!(
             filter_tool_args(&voice, &serde_json::json!("oops")),
             serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn preamble_formats_as_compact_subtext_above_final_answer() {
+        assert_eq!(format_preamble(&[]), "");
+        assert_eq!(compose_text(&[], "Final answer."), "Final answer.");
+
+        let steps = vec![
+            "Let me pull up routine #2 first.".to_string(),
+            "Found routine #2.\n\nUpdating it in place now.".to_string(),
+            "-# Already muted line.".to_string(),
+        ];
+        assert_eq!(
+            format_preamble(&steps),
+            "-# Let me pull up routine #2 first.\n\
+             -# Found routine #2.\n\
+             -# Updating it in place now.\n\
+             -# Already muted line."
+        );
+        assert_eq!(
+            compose_text(&steps, "\nDone — Routine #2 is updated."),
+            "-# Let me pull up routine #2 first.\n\
+             -# Found routine #2.\n\
+             -# Updating it in place now.\n\
+             -# Already muted line.\n\n\
+             Done — Routine #2 is updated."
+        );
+        // While a tool is running before the next round starts, only the preamble shows.
+        assert_eq!(
+            compose_text(&steps[..1], ""),
+            "-# Let me pull up routine #2 first."
+        );
+        // Works cleanly with render() and status line.
+        assert_eq!(
+            render(
+                &compose_text(&steps[..1], ""),
+                None,
+                Some("🗓️ Updating a routine…")
+            ),
+            ["-# Let me pull up routine #2 first.\n-# 🗓️ Updating a routine…"]
         );
     }
 }

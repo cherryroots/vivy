@@ -12,7 +12,7 @@ use super::store::{self, StoredPart, Turn};
 use super::{channels, tools};
 use crate::ai::{self, ChatProvider, Input, ModelFile, NativeRound, Part, Role};
 use crate::core::errors::{is_user_error, user_message};
-use crate::core::{Asker, BotCtx, settings};
+use crate::core::{Asker, BotCtx};
 use crate::util::media::{self, Media, MediaKind};
 use crate::util::text::{attachment_text, break_boundary_tags, embed_text, escape_attr};
 
@@ -63,19 +63,10 @@ fn user_tag(name: &str, id: UserId, owner: bool, text: &str) -> String {
     )
 }
 
-/// Whether `msg` is from her owner while owner mode is on (the button on the status
-/// message), so she follows it. Off when the setting can't be read.
-pub async fn is_owner_command(ctx: &BotCtx, msg: &Message) -> bool {
-    if !ctx.is_owner(msg.author.id) {
-        return false;
-    }
-    match settings::owner_mode(&ctx.db).await {
-        Ok(on) => on,
-        Err(err) => {
-            warn!("couldn't read owner mode: {err:#}");
-            false
-        }
-    }
+/// Whether `msg` is a live message from Vivy's owner (always tagged `owner="true"` so she
+/// knows who her owner is without needing an extra toggle or lookup tool).
+pub fn is_owner_command(ctx: &BotCtx, msg: &Message) -> bool {
+    ctx.is_owner(msg.author.id)
 }
 
 /// What chat stores for a message: its text (with attachments and embeds, tagged with the

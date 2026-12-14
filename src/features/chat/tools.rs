@@ -76,11 +76,6 @@ pub fn defs() -> Vec<ToolDef> {
                 },
             }),
         },
-        ToolDef {
-            name: "get_bot_owner",
-            description: "Who your owner is: whoever owns your Discord application (the bot), with their names and IDs, and whether the asker is one of them. Use it when someone asks who owns or made you, or says they're your owner.",
-            parameters: json!({"type": "object", "properties": {}}),
-        },
         recent::def(),
         get_message_def(false),
         search::def(),
@@ -138,7 +133,6 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         "get_channel_info" => channel_info(ctx, asker).await,
         "list_channels" => list_channels(ctx, asker).await,
         "get_user_info" => users_info(ctx, asker, args).await,
-        "get_bot_owner" => bot_owner(ctx, asker).await,
         "read_recent_messages" => recent::run(ctx, asker, args).await,
         // Chat runs it with its pictures (`run_tool_with_pictures`); this is its text alone.
         "get_message" => Ok(message_with_pictures(ctx, asker, args).await?.text),
@@ -434,25 +428,6 @@ async fn user_info(ctx: &BotCtx, asker: &Asker, user: Option<&str>) -> Result<St
 }
 
 /// One line per owner of the bot's Discord application, then whether the asker is one.
-async fn bot_owner(ctx: &BotCtx, asker: &Asker) -> Result<String> {
-    if ctx.app_owners.is_empty() {
-        return Ok("Nobody is set as your owner.".to_string());
-    }
-    let mut lines = Vec::new();
-    for &user in ctx.app_owners.iter() {
-        lines.push(match get_user(&ctx.http, user).await {
-            Ok(found) => format!("{} (@{}, ID {user})", display_name(&found), found.name),
-            Err(_) => format!("ID {user}"),
-        });
-    }
-    lines.push(if ctx.is_owner(asker.user) {
-        "The asker is your owner.".to_string()
-    } else {
-        "The asker isn't your owner.".to_string()
-    });
-    Ok(lines.join("\n"))
-}
-
 /// "Status: online" and one line per activity. Discord only sends presences for people
 /// who are online, so no presence means offline.
 fn presence_lines(presence: Option<(Status, &[Activity])>) -> Vec<String> {

@@ -52,6 +52,8 @@ pub enum Rule {
     Weekdays,
     /// "every monday"
     Weekly(Weekday),
+    /// "every month on the 1st": day 1..=31 of each month that has that day.
+    Monthly(u32),
     /// "every 2 hours", "every week": this long after the last one. Hours or longer.
     Interval(u32, Unit),
 }
@@ -280,6 +282,7 @@ pub fn repeat_interval_minutes(repeat: &Repeat) -> u64 {
     match repeat.rule {
         Rule::Daily | Rule::Weekdays => 24 * 60,
         Rule::Weekly(_) => 7 * 24 * 60,
+        Rule::Monthly(_) => 28 * 24 * 60,
         Rule::Interval(n, unit) => {
             let n = u64::from(n);
             match unit {
@@ -416,10 +419,31 @@ pub fn next_repeat(
         Rule::Daily => true,
         Rule::Weekdays => day.num_days_from_monday() < 5,
         Rule::Weekly(weekday) => day == weekday,
-        Rule::Interval(..) => false,
+        Rule::Monthly(_) | Rule::Interval(..) => false,
     };
     if let Rule::Interval(n, unit) = repeat.rule {
         return add(after, n, unit, zone).ok_or_else(too_far);
+    }
+    if let Rule::Monthly(day) = repeat.rule {
+        let time = repeat.time.unwrap_or(NINE_AM);
+        let first = after.with_timezone(&zone).date_naive();
+        let first_of_month = first.with_day(1).ok_or_else(too_far)?;
+        for months in 0..=12 {
+            let Some(date) = first_of_month
+                .checked_add_months(Months::new(months))
+                .and_then(|d| d.with_day(day))
+            else {
+                continue;
+            };
+            if date < first {
+                continue;
+            }
+            let t = to_utc(zone, date, time)?;
+            if t > after {
+                return Ok(t);
+            }
+        }
+        return Err(format!("No month has a day {day}."));
     }
     // A day rule: the first wanted day, from the day of `after`, whose time is still ahead.
     // Eight days always hold one.
@@ -482,6 +506,7 @@ pub fn describe_repeat(repeat: &Repeat, home: Tz) -> String {
         Rule::Daily => "day".to_string(),
         Rule::Weekdays => "weekday".to_string(),
         Rule::Weekly(day) => weekday_name(day).to_string(),
+        Rule::Monthly(day) => format!("month on the {}", format_ordinal(day)),
         Rule::Interval(n, unit) => {
             let name = match unit {
                 Unit::Year => "year",
@@ -513,6 +538,16 @@ pub fn parse_repeat(text: &str) -> Option<Repeat> {
         Ok(When::Every(repeat)) => Some(repeat),
         _ => None,
     }
+}
+
+fn format_ordinal(day: u32) -> String {
+    let suffix = match (day % 10, day % 100) {
+        (1, n) if n != 11 => "st",
+        (2, n) if n != 12 => "nd",
+        (3, n) if n != 13 => "rd",
+        _ => "th",
+    };
+    format!("{day}{suffix}")
 }
 
 fn weekday_name(day: Weekday) -> &'static str {
@@ -624,18 +659,18 @@ fn when_with_minutes(input: &mut &str) -> ModalResult<When> {
     .parse_next(input)
 }
 
-/// "daily", "daily at 9:00", "weekly", "monthly", "hourly": "every day/week/month/hour" in
-/// one word. Only "daily" takes a clock; the others count from now, like "every week".
+/// "daily", "daily at 9:00", "weekly", "monthly", "monthly on the 1st at 9:00", "hourly".
 fn shorthand_repeat(input: &mut &str) -> ModalResult<When> {
     let rule = alt((
         word("daily").value(Rule::Daily),
         word("weekly").value(Rule::Interval(1, Unit::Week)),
+        (word("monthly"), space1, monthly_day_clause).map(|(_, _, day)| Rule::Monthly(day)),
         word("monthly").value(Rule::Interval(1, Unit::Month)),
         word("hourly").value(Rule::Interval(1, Unit::Hour)),
     ))
     .parse_next(input)?;
     let time = day_clock.parse_next(input)?;
-    if time.is_some() && rule != Rule::Daily {
+    if time.is_some() && !matches!(rule, Rule::Daily | Rule::Monthly(_)) {
         return refuse(
             input,
             "a repeat with a day for that time, like every monday at 10:00",
@@ -643,6 +678,15 @@ fn shorthand_repeat(input: &mut &str) -> ModalResult<When> {
     }
     let zone = opt(preceded(space1, zone)).parse_next(input)?;
     Ok(When::Every(Repeat { rule, time, zone }))
+}
+
+/// "on the 1st", "on 15th", "the 1st"
+fn monthly_day_clause(input: &mut &str) -> ModalResult<u32> {
+    preceded(
+        (opt((word("on"), space1)), opt((word("the"), space1))),
+        ordinal_only,
+    )
+    .parse_next(input)
 }
 
 /// "tonight": today at 20:00.
@@ -712,12 +756,24 @@ fn every_inner(input: &mut &str, allow_minutes: bool) -> ModalResult<When> {
     Ok(When::Every(Repeat { rule, time, zone }))
 }
 
-/// "day", "weekday", "weekend" (Saturday), "monday"
+/// "day", "weekday", "weekend" (Saturday), "monday", "month on the 1st", "1st of the month"
 fn repeat_days(input: &mut &str) -> ModalResult<Rule> {
     alt((
         word("day").value(Rule::Daily),
         any_word(&["weekdays", "weekday"]).value(Rule::Weekdays),
         any_word(&["weekends", "weekend"]).value(Rule::Weekly(Weekday::Sat)),
+        (word("month"), space1, monthly_day_clause).map(|(_, _, day)| Rule::Monthly(day)),
+        (
+            ordinal_only,
+            opt((
+                space1,
+                word("of"),
+                space1,
+                opt((word("the"), space1)),
+                word("month"),
+            )),
+        )
+            .map(|(day, _)| Rule::Monthly(day)),
         weekday.map(Rule::Weekly),
     ))
     .parse_next(input)
@@ -1996,5 +2052,107 @@ mod tests {
         };
         assert_eq!(repeat_interval_minutes(&daily), 1440);
         assert!(check_min_interval(&daily, 1440).is_ok());
+    }
+
+    #[test]
+    fn monthly_day_of_month_repeats() {
+        for input in [
+            "every month on the 1st at 9:00",
+            "every month on 1st at 9:00",
+            "every month the 1st at 9:00",
+            "monthly on the 1st at 9:00",
+            "every 1st of the month at 9:00",
+            "every 1st at 9:00",
+        ] {
+            let When::Every(rep) = parse_when_with_minutes(input).unwrap() else {
+                panic!("expected repeat for {input:?}");
+            };
+            assert_eq!(rep.rule, Rule::Monthly(1), "for {input:?}");
+            assert_eq!(
+                rep.time,
+                Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap()),
+                "for {input:?}"
+            );
+            assert_eq!(
+                describe_repeat(&rep, Tz::Europe__Oslo),
+                "every month on the 1st at 9:00 Europe/Oslo"
+            );
+        }
+
+        // Plain "every month" and "monthly" still parse as 1-month intervals.
+        let When::Every(plain_month) = parse_when_with_minutes("every month").unwrap() else {
+            panic!("expected repeat");
+        };
+        assert_eq!(plain_month.rule, Rule::Interval(1, Unit::Month));
+        let When::Every(plain_monthly) = parse_when_with_minutes("monthly").unwrap() else {
+            panic!("expected repeat");
+        };
+        assert_eq!(plain_monthly.rule, Rule::Interval(1, Unit::Month));
+
+        // Round-trip through describe_repeat -> parse_repeat -> repeat_for_display.
+        let When::Every(fifteenth) =
+            parse_when_with_minutes("every month on the 15th at 14:30 CET").unwrap()
+        else {
+            panic!("expected repeat");
+        };
+        assert_eq!(fifteenth.rule, Rule::Monthly(15));
+        assert_eq!(fifteenth.zone, Some(Tz::Europe__Paris));
+        let saved = describe_repeat(&fifteenth, Tz::UTC);
+        assert_eq!(saved, "every month on the 15th at 14:30 Europe/Paris");
+        assert_eq!(parse_repeat(&saved), Some(fifteenth));
+        assert_eq!(
+            repeat_for_display(&saved, Tz::Europe__Paris),
+            "every month on the 15th at 14:30"
+        );
+        assert_eq!(
+            repeat_for_display(&saved, Tz::UTC),
+            "every month on the 15th at 14:30 in Europe/Paris"
+        );
+        assert!(check_min_interval(&fifteenth, 60).is_ok());
+
+        // Resolving and advancing across month boundaries.
+        let When::Every(first) = parse_when("every month on the 1st at 9:00").unwrap() else {
+            panic!("expected repeat");
+        };
+        // Before 9:00 on the 1st -> same day at 9:00.
+        assert_eq!(
+            next_repeat(&first, utc(2026, 3, 1, 8, 59), Tz::UTC).unwrap(),
+            utc(2026, 3, 1, 9, 0)
+        );
+        // At/after 9:00 on the 1st -> next month's 1st at 9:00.
+        assert_eq!(
+            next_repeat(&first, utc(2026, 3, 1, 9, 0), Tz::UTC).unwrap(),
+            utc(2026, 4, 1, 9, 0)
+        );
+        // Mid-month -> next month's 1st at 9:00.
+        assert_eq!(
+            next_repeat(&first, utc(2026, 12, 14, 19, 55), Tz::UTC).unwrap(),
+            utc(2027, 1, 1, 9, 0)
+        );
+
+        // 31st skips months that don't have 31 days (e.g. Feb -> Mar, Apr -> May).
+        let When::Every(thirty_first) = parse_when("every month on the 31st at 12:00").unwrap()
+        else {
+            panic!("expected repeat");
+        };
+        assert_eq!(
+            next_repeat(&thirty_first, utc(2026, 1, 31, 12, 0), Tz::UTC).unwrap(),
+            utc(2026, 3, 31, 12, 0)
+        );
+        assert_eq!(
+            next_repeat(&thirty_first, utc(2026, 3, 31, 12, 0), Tz::UTC).unwrap(),
+            utc(2026, 5, 31, 12, 0)
+        );
+
+        // Also works in reminder text ("every month on the 1st at 9:00 pay rent").
+        let rem = parse_reminder("every month on the 1st at 9:00 pay rent").unwrap();
+        assert_eq!(rem.message, "pay rent");
+        assert!(matches!(
+            rem.when,
+            When::Every(Repeat {
+                rule: Rule::Monthly(1),
+                ..
+            })
+        ));
     }
 }
