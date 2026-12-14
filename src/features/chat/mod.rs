@@ -46,7 +46,8 @@ use serde_json::Value;
 use twilight_model::channel::message::{EmojiReactionType, MessageFlags};
 
 use crate::util::discord::{
-    ChannelId, GatewayReaction, Message, MessageId, UserId, get_message, remove_reaction,
+    ChannelId, Draft, GatewayReaction, Message, MessageId, UserId, get_message, ping_replied,
+    remove_reaction,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -54,12 +55,16 @@ use tracing::{error, info, warn};
 use self::answer::{End, Job};
 use self::store::{NewTurn, StoredPart};
 use crate::ai::{ChatProvider, Input, Part, Role, ToolDef, ToolReply};
-use crate::core::{Asker, BotCtx, Command, Feature, Mention, Result, Stat, user_error};
+use crate::core::{
+    Asker, BotCtx, Command, ComponentInteraction, Feature, Mention, Result, Stat, user_error,
+};
 use crate::util::media;
 use crate::util::reply::LiveReply;
+use crate::util::shorten;
 
 const STOP: &str = "❌";
 const REGENERATE: &str = "🔁";
+const RETRYING_STATUS: &str = "-# 🔁 Retrying…";
 
 #[derive(Default)]
 pub struct Chat {
@@ -138,6 +143,29 @@ impl Feature for Chat {
             blocklist::TOOL => "🚫 Checking my blocklist…",
             _ => return None,
         })
+    }
+
+    fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
+        match tool {
+            "search_messages" => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match query {
+                    Some(q) => format!("🔍 Searching messages for “{}”…", shorten(q, 50)),
+                    None => "🔍 Searching messages…".to_string(),
+                })
+            }
+            blocklist::TOOL => Some(match args.get("action").and_then(Value::as_str) {
+                Some("add") => "🚫 Adding to my blocklist…".to_string(),
+                Some("remove") => "🚫 Removing from my blocklist…".to_string(),
+                Some("list") => "🚫 Checking my blocklist…".to_string(),
+                _ => "🚫 Updating my blocklist…".to_string(),
+            }),
+            _ => self.tool_status(tool, args).map(str::to_string),
+        }
     }
 
     async fn run_tool(
@@ -305,6 +333,15 @@ impl Feature for Chat {
             REGENERATE => self.regenerate(ctx, reaction, user).await,
             _ => Ok(()),
         }
+    }
+
+    async fn on_component(
+        &self,
+        ctx: &BotCtx,
+        interaction: &ComponentInteraction,
+        action: &str,
+    ) -> Result<()> {
+        apps::on_component(ctx, interaction, action).await
     }
 }
 
@@ -495,7 +532,11 @@ impl Chat {
         reaction: &GatewayReaction,
         user: UserId,
     ) -> Result<()> {
-        if self.is_running(reaction.message_id) || blocklist::blocks(ctx, user, "chat").await {
+        if self.is_running(reaction.message_id) {
+            return Ok(());
+        }
+        if blocklist::blocks(ctx, user, "chat").await {
+            let _ = remove_reaction(&ctx.http, reaction).await;
             return Ok(());
         }
         let Some(found) = find_answer(ctx, reaction.message_id, user).await? else {
@@ -541,6 +582,16 @@ impl Chat {
         if registered.cancel.is_cancelled() {
             info!("answer stopped with ❌");
             return Ok(());
+        }
+        // Show immediate retry feedback on the first message before `prepare` reloads history.
+        if let Some(&first_id) = text_messages.first() {
+            let _ = Draft::new()
+                .content(RETRYING_STATUS)
+                .allowed_mentions(ping_replied())
+                .remove_all_files()
+                .components(Vec::new())
+                .edit(&ctx.http, reaction.channel_id, first_id)
+                .await;
         }
         let reply = LiveReply::resume(reaction.channel_id, question_message, &text_messages);
         info!("writing an answer again for 🔁");
@@ -732,5 +783,34 @@ mod tests {
         assert!(chat.try_register(alice, Some(77), vec![m1, m2]).is_none());
         drop(deleting);
         assert!(!chat.is_running(m1));
+    }
+
+    #[test]
+    fn dynamic_tool_status_formats_search_and_blocklist_actions() {
+        let chat = Chat::default();
+        assert_eq!(
+            chat.dynamic_tool_status("search_messages", &serde_json::json!({"query": "pizza"})),
+            Some("🔍 Searching messages for “pizza”…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status("search_messages", &serde_json::json!({})),
+            Some("🔍 Searching messages…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status(blocklist::TOOL, &serde_json::json!({"action": "add"})),
+            Some("🚫 Adding to my blocklist…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status(blocklist::TOOL, &serde_json::json!({"action": "remove"})),
+            Some("🚫 Removing from my blocklist…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status(blocklist::TOOL, &serde_json::json!({"action": "list"})),
+            Some("🚫 Checking my blocklist…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status("get_current_time", &serde_json::json!({})),
+            Some("🕒 Checking the time…".to_string())
+        );
     }
 }

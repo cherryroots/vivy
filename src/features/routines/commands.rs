@@ -5,7 +5,6 @@ use twilight_interactions::command::{CommandModel, CreateCommand};
 
 use super::{store, ui};
 use crate::core::{Command, CommandCtx, Result, settings};
-use crate::util::discord::{Draft, no_pings};
 
 #[derive(CommandModel, CreateCommand)]
 #[command(
@@ -38,17 +37,11 @@ async fn list(ctx: CommandCtx) -> Result<()> {
             }
         })
         .await?;
-    let zone = settings::timezone(&ctx.bot.db, user)
-        .await?
-        .unwrap_or(Tz::UTC);
+    let user_zone = settings::timezone(&ctx.bot.db, user).await?;
+    let tz_unset = user_zone.is_none();
+    let zone = user_zone.unwrap_or(Tz::UTC);
     let running = super::scheduler::snapshot(&super::shared_in_flight());
-    let (text, rows) = ui::list_message(&tasks, None, zone, show_owners, &running);
-    ctx.send(
-        Draft::new()
-            .content(text)
-            .components(rows)
-            .allowed_mentions(no_pings()),
-    )
-    .await?;
+    let draft = ui::list_draft(&tasks, 0, None, zone, tz_unset, show_owners, &running);
+    ctx.send(draft).await?;
     Ok(())
 }

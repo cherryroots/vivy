@@ -4,7 +4,7 @@
 //! `src/util/mujoco.rs`, plus returns HTTP 503 while paused or bootstrapping so
 //! Vivy immediately falls back to local VPS rendering.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::Local;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -37,6 +38,31 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_RENDER_TIMEOUT_SECS: u64 = 5;
 const MAX_RENDER_TIMEOUT_SECS: u64 = 300;
 const MAX_COLD_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_RECENT_JOBS: usize = 6;
+
+/// Summary of one completed or failed render job for the tray's Recent Jobs submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRecord {
+    pub script: String,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub finished_at: String,
+}
+
+impl JobRecord {
+    /// Short human-readable label for a system-tray menu row.
+    #[allow(dead_code)]
+    pub fn format_label(&self) -> String {
+        let icon = if self.ok { "✓" } else { "✗" };
+        let short_script = self.script.strip_suffix(".py").unwrap_or(&self.script);
+        let duration = if self.elapsed_ms >= 1000 {
+            format!("{:.1}s", self.elapsed_ms as f64 / 1000.0)
+        } else {
+            format!("{}ms", self.elapsed_ms)
+        };
+        format!("{icon} {short_script} ({duration}) · {}", self.finished_at)
+    }
+}
 
 /// Fixed allowlist of top-level payload keys that may hold worker output file paths.
 const ALLOWED_OUTPUT_KEYS: [&str; 8] = [
@@ -82,6 +108,7 @@ pub struct WorkerState {
     pub active_renders: AtomicUsize,
     pub completed_renders: AtomicU64,
     pub failed_renders: AtomicU64,
+    recent_jobs: Mutex<VecDeque<JobRecord>>,
     semaphore: Semaphore,
     handler_slots: Arc<Semaphore>,
     server_stopped: (Mutex<bool>, Condvar),
@@ -98,10 +125,25 @@ impl WorkerState {
             active_renders: AtomicUsize::new(0),
             completed_renders: AtomicU64::new(0),
             failed_renders: AtomicU64::new(0),
+            recent_jobs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_JOBS)),
             semaphore: Semaphore::new(slots),
             handler_slots: Arc::new(Semaphore::new(MAX_HANDLER_THREADS)),
             server_stopped: (Mutex::new(false), Condvar::new()),
         })
+    }
+
+    pub fn record_job(&self, record: JobRecord) {
+        let mut guard = self.recent_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_front(record);
+        while guard.len() > MAX_RECENT_JOBS {
+            guard.pop_back();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn recent_jobs(&self) -> Vec<JobRecord> {
+        let guard = self.recent_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
     }
 
     pub fn set_phase(&self, phase: WorkerPhase) {
@@ -153,11 +195,23 @@ impl WorkerState {
     /// Short status string for the system tray menu and tooltip.
     #[allow(dead_code)]
     pub fn status_summary(&self) -> (StatusKind, String) {
-        if self.paused.load(Ordering::Relaxed) {
-            return (StatusKind::Paused, "Paused (VPS fallback active)".into());
-        }
         let active = self.active_renders.load(Ordering::Relaxed);
         let done = self.completed_renders.load(Ordering::Relaxed);
+        let failed = self.failed_renders.load(Ordering::Relaxed);
+        if self.paused.load(Ordering::Relaxed) {
+            if active > 0 {
+                return (
+                    StatusKind::Paused,
+                    format!("Paused (finishing {active} active…)"),
+                );
+            }
+            return (StatusKind::Paused, "Paused (VPS fallback active)".into());
+        }
+        let fail_suffix = if failed > 0 {
+            format!(" · {failed} failed")
+        } else {
+            String::new()
+        };
         match self.phase.read().ok().as_deref() {
             Some(WorkerPhase::Bootstrapping(msg)) => (StatusKind::Busy, msg.clone()),
             Some(WorkerPhase::Error(err)) => (StatusKind::Error, format!("Error: {err}")),
@@ -165,13 +219,16 @@ impl WorkerState {
                 if active > 0 {
                     (
                         StatusKind::Busy,
-                        format!("Rendering ({active} active · {done} done)"),
+                        format!("Rendering ({active} active · {done} done{fail_suffix})"),
                     )
                 } else {
                     let noun = if done == 1 { "render" } else { "renders" };
                     (
                         StatusKind::Ready,
-                        format!("Ready ({} · {}) · {done} {noun}", rt.renderer, rt.encoder),
+                        format!(
+                            "Ready ({} · {}) · {done} {noun}{fail_suffix}",
+                            rt.renderer, rt.encoder
+                        ),
                     )
                 }
             }
@@ -475,6 +532,7 @@ fn handle_health(state: &WorkerState, stream: &mut TcpStream) {
                 "hot_pool": rt.pool.is_some(),
                 "active": state.active_renders.load(Ordering::Relaxed),
                 "renders": state.completed_renders.load(Ordering::Relaxed),
+                "failed": state.failed_renders.load(Ordering::Relaxed),
             }),
         ),
         Some(WorkerPhase::Bootstrapping(msg)) => respond_json(
@@ -771,10 +829,17 @@ fn handle_run(
 
     state.active_renders.fetch_sub(1, Ordering::Relaxed);
     let elapsed_ms = started.elapsed().as_millis();
+    let finished_at = Local::now().format("%H:%M:%S").to_string();
 
     match outcome {
         Ok((result, files)) => {
             state.completed_renders.fetch_add(1, Ordering::Relaxed);
+            state.record_job(JobRecord {
+                script: script_name.clone(),
+                ok: true,
+                elapsed_ms: elapsed_ms.min(u128::from(u64::MAX)) as u64,
+                finished_at,
+            });
             log::info(&format!(
                 "Finished {script_name} in {elapsed_ms}ms ({} output file(s))",
                 files.len()
@@ -787,6 +852,12 @@ fn handle_run(
         }
         Err((status, err)) => {
             state.failed_renders.fetch_add(1, Ordering::Relaxed);
+            state.record_job(JobRecord {
+                script: script_name.clone(),
+                ok: false,
+                elapsed_ms: elapsed_ms.min(u128::from(u64::MAX)) as u64,
+                finished_at,
+            });
             log::warn(&format!("Failed {script_name} in {elapsed_ms}ms: {err}"));
             respond_json(
                 reader.get_mut(),
@@ -816,7 +887,7 @@ fn execute_script(
         .tempdir()
         .map_err(|e| (500, format!("create temp dir: {e}")))?;
 
-    // Stage base64 input files (e.g. fighter avatar PNGs).
+    // Stage base64 input files.
     let mut staged_inputs: HashMap<String, String> = HashMap::new();
     for (name, b64) in &run_req.input_files {
         let Some(safe_name) = Path::new(name)
@@ -896,10 +967,10 @@ fn resolve_staged_input(
     Ok(local_path.clone())
 }
 
-/// Validates and rewrites `@input:<name>` placeholders in `payload` (`fighters[].avatar_png`,
-/// `input_files[*]`, and `input_file`) to staged local paths, enforces the `ALLOWED_OUTPUT_KEYS`
-/// allowlist, rejects unlisted output keys in `payload`, and allocates temporary output paths
-/// (preserving safe file extensions).
+/// Validates and rewrites `@input:<name>` placeholders in `payload` (`input_files[*]` and
+/// `input_file`) to staged local paths, enforces the `ALLOWED_OUTPUT_KEYS` allowlist, rejects
+/// unlisted output keys in `payload`, and allocates temporary output paths (preserving safe
+/// file extensions).
 fn prepare_payload_paths(
     payload: &mut Value,
     staged_inputs: &HashMap<String, String>,
@@ -909,19 +980,6 @@ fn prepare_payload_paths(
     for key in output_keys {
         if !ALLOWED_OUTPUT_KEYS.contains(&key.as_str()) {
             return Err((400, format!("output key '{key}' is not allowed")));
-        }
-    }
-
-    if let Some(fighters) = payload.get_mut("fighters").and_then(Value::as_array_mut) {
-        for fighter in fighters {
-            if let Some(obj) = fighter.as_object_mut()
-                && let Some(av_val) = obj.get("avatar_png")
-                && !av_val.is_null()
-            {
-                let local_path =
-                    resolve_staged_input(av_val, staged_inputs, "fighters[].avatar_png")?;
-                obj.insert("avatar_png".into(), Value::String(local_path));
-            }
         }
     }
 
@@ -1417,15 +1475,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.0, 400);
 
-        // Raw host path in fighters[].avatar_png
-        let mut p3 = json!({
-            "fighters": [{"avatar_png": r"C:\Windows\win.ini"}],
-            "output_mp4": "out.mp4",
-        });
-        let err = prepare_payload_paths(&mut p3, &staged, &["output_mp4".into()], tmp.path())
-            .unwrap_err();
-        assert_eq!(err.0, 400);
-
         // Disallowed output key
         let mut p4 = json!({
             "op": "render_chart",
@@ -1453,5 +1502,57 @@ mod tests {
             prepare_payload_paths(&mut p6, &staged, &["output_file".into()], tmp.path()).unwrap();
         assert!(out.contains_key("output_file"));
         assert!(p6.get("preview_png").is_none());
+    }
+
+    #[test]
+    fn recent_jobs_are_bounded_and_status_summary_reports_failed_and_draining_pause() {
+        let state = test_state(TEST_TOKEN);
+        state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+            env: RuntimeEnv {
+                python_exe: PathBuf::from("python3"),
+                scripts_dir: PathBuf::from("."),
+                extra_path_dir: None,
+                mujoco_version: "4.1.0".into(),
+            },
+            pool: None,
+            renderer: "filament".into(),
+            encoder: "h264_amf".into(),
+        }));
+
+        state.completed_renders.store(3, Ordering::Relaxed);
+        state.failed_renders.store(2, Ordering::Relaxed);
+        let (kind, text) = state.status_summary();
+        assert_eq!(kind, StatusKind::Ready);
+        assert!(text.contains("3 renders · 2 failed"), "{text}");
+
+        state.active_renders.store(1, Ordering::Relaxed);
+        let (kind, text) = state.status_summary();
+        assert_eq!(kind, StatusKind::Busy);
+        assert!(text.contains("1 active · 3 done · 2 failed"), "{text}");
+
+        state.paused.store(true, Ordering::Relaxed);
+        let (kind, text) = state.status_summary();
+        assert_eq!(kind, StatusKind::Paused);
+        assert_eq!(text, "Paused (finishing 1 active…)");
+
+        state.active_renders.store(0, Ordering::Relaxed);
+        let (kind, text) = state.status_summary();
+        assert_eq!(kind, StatusKind::Paused);
+        assert_eq!(text, "Paused (VPS fallback active)");
+
+        for i in 0..8u64 {
+            state.record_job(JobRecord {
+                script: format!("job_{i}.py"),
+                ok: i % 2 == 0,
+                elapsed_ms: 500 + i * 250,
+                finished_at: format!("12:00:0{i}"),
+            });
+        }
+        let recent = state.recent_jobs();
+        assert_eq!(recent.len(), MAX_RECENT_JOBS);
+        assert_eq!(recent[0].script, "job_7.py");
+        assert_eq!(recent[5].script, "job_2.py");
+        assert!(recent[0].format_label().starts_with("✗ job_7 (2.2s)"));
+        assert!(recent[5].format_label().starts_with("✓ job_2 (1.0s)"));
     }
 }

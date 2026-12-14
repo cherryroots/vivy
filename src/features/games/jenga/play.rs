@@ -18,13 +18,13 @@ use super::stats;
 use super::ui::{
     self, Action, BlockState, GameState, GameStatus, MoveDirection, PullStyle, Slot,
     cancelled_card, collapse_card, finished_recovery_card, parse_action, pull_survived_card,
-    rendering_card, resigned_card, tower_card,
+    rendering_card, resign_confirm_card, resigned_card, tower_card, updating_tower_card,
 };
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
 };
-use crate::util::discord::{ChannelId, Draft};
-use crate::util::mujoco::{MAX_VIDEO_BYTES, Runner, run_script};
+use crate::util::discord::{ChannelId, Draft, MessageId};
+use crate::util::mujoco::{Runner, run_script};
 
 const JENGA_SCRIPT: &str = "scripts/mujoco_jenga.py";
 
@@ -204,6 +204,51 @@ pub async fn on_component(
     let user_id = interaction.user.id;
     let is_admin = bot.is_admin(user_id);
 
+    // 2-step resign cancel doesn't touch the active game state or lock.
+    if action == Action::CancelResign {
+        interaction
+            .create_response(
+                bot,
+                Response::UpdateMessage(
+                    Draft::new()
+                        .content("Resign cancelled — the tower stands!")
+                        .components(Vec::new()),
+                ),
+            )
+            .await?;
+        return Ok(());
+    }
+
+    // First click on Resign opens an ephemeral confirmation without locking the tower.
+    if action == Action::Resign {
+        let check = {
+            let state = active.state.lock().unwrap();
+            let is_player = state.is_player(user_id.get());
+            if state.is_finished() {
+                Err("This Jenga game has already ended.".to_string())
+            } else if !is_player && !is_admin {
+                Err("Only players in this game can resign.".to_string())
+            } else {
+                Ok(!is_player)
+            }
+        };
+        return match check {
+            Ok(is_admin_cancel) => {
+                interaction
+                    .create_response(
+                        bot,
+                        Response::Message(resign_confirm_card(
+                            game_id,
+                            interaction.message.id.get(),
+                            is_admin_cancel,
+                        )),
+                    )
+                    .await
+            }
+            Err(msg) => tell_ephemeral(bot, interaction, &msg).await,
+        };
+    }
+
     // Serialize all actions that mutate state or invoke MuJoCo.
     if active.busy.swap(true, Ordering::AcqRel) {
         return tell_ephemeral(bot, interaction, "Hold steady — the tower is still moving!").await;
@@ -219,8 +264,19 @@ pub async fn on_component(
         Action::Rotate => handle_rotate(bot, interaction, &active, user_id.get()).await,
         Action::Pull(slot) => handle_pull(bot, interaction, &active, user_id.get(), slot).await,
         Action::NextTurn => handle_next_turn(bot, interaction, &active, user_id.get()).await,
-        Action::Resign => handle_resign(bot, interaction, &active, user_id.get(), is_admin).await,
+        Action::ConfirmResign(board_msg_id) => {
+            handle_confirm_resign(
+                bot,
+                interaction,
+                &active,
+                user_id.get(),
+                is_admin,
+                MessageId::new(board_msg_id),
+            )
+            .await
+        }
         Action::NewTower => handle_new_tower(bot, interaction, &active, user_id.get()).await,
+        Action::Resign | Action::CancelResign => unreachable!(),
     }
 }
 
@@ -306,7 +362,7 @@ async fn handle_select_row(
         } else if !state.select_row(row) {
             Err("Top 2 rows (11–12) are locked!".to_string())
         } else {
-            let loading = rendering_card(&state, &format!("Highlighting Row {row}…"));
+            let loading = updating_tower_card(&state, &format!("Highlighting Row {row}…"));
             Ok((
                 prev_row,
                 state.blocks.clone(),
@@ -374,7 +430,8 @@ async fn handle_rotate(
         } else {
             state.rotate();
             let angle = state.angle_deg();
-            let loading = rendering_card(&state, &format!("Rotating view to {}°…", angle as i32));
+            let loading =
+                updating_tower_card(&state, &format!("Rotating view to {}°…", angle as i32));
             Ok((
                 prev_angle,
                 state.blocks.clone(),
@@ -479,6 +536,7 @@ async fn handle_pull(
         .create_response(bot, Response::UpdateMessage(loading_card))
         .await?;
     let runner = build_runner(&jenga_settings(bot));
+    let max_video_bytes = bot.upload_limit(interaction.guild_id);
     let pull = match render_pull(
         &runner,
         &blocks,
@@ -488,6 +546,7 @@ async fn handle_pull(
         row,
         pull_style,
         move_direction,
+        max_video_bytes,
     )
     .await
     {
@@ -580,12 +639,13 @@ async fn handle_next_turn(
     Ok(())
 }
 
-async fn handle_resign(
+async fn handle_confirm_resign(
     bot: &BotCtx,
     interaction: &ComponentInteraction,
     active: &ActiveGame,
     user_id: u64,
     is_admin: bool,
+    board_msg_id: MessageId,
 ) -> Result<()> {
     let resigned = {
         let mut state = active.state.lock().unwrap();
@@ -597,26 +657,53 @@ async fn handle_resign(
         } else if is_player {
             state.resign(user_id);
             let winner = state.opponent_of(user_id);
-            Ok((resigned_card(&state, user_id, winner), Some(state.clone())))
+            Ok((
+                resigned_card(&state, user_id, winner),
+                Some(state.clone()),
+                "🏳️ You resigned the Jenga game.",
+            ))
         } else {
             // Non-player admin cancels/voids the match without recording a win or loss.
             let loser = state.current_player();
             state.resign(loser);
-            Ok((cancelled_card(&state, user_id), None))
+            Ok((
+                cancelled_card(&state, user_id),
+                None,
+                "🛑 Jenga game cancelled.",
+            ))
         }
     };
-    let (card, finished_state) = match resigned {
+    let (card, finished_state, ack_text) = match resigned {
         Ok(data) => data,
-        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
+        Err(msg) => {
+            interaction
+                .create_response(
+                    bot,
+                    Response::UpdateMessage(Draft::new().content(msg).components(Vec::new())),
+                )
+                .await?;
+            return Ok(());
+        }
     };
+
+    interaction
+        .create_response(
+            bot,
+            Response::UpdateMessage(Draft::new().content(ack_text).components(Vec::new())),
+        )
+        .await?;
+
+    if let Err(err) = card
+        .edit(&bot.http, interaction.channel_id, board_msg_id)
+        .await
+    {
+        warn!("couldn't update Jenga board after confirmed resign: {err:#}");
+    }
 
     if let Some(finished) = finished_state {
         record_finished(bot, interaction, finished).await;
     }
 
-    interaction
-        .create_response(bot, Response::UpdateMessage(card))
-        .await?;
     Ok(())
 }
 
@@ -733,6 +820,7 @@ async fn render_pull(
     selected_row: u8,
     pull_style: PullStyle,
     move_direction: MoveDirection,
+    max_video_bytes: usize,
 ) -> anyhow::Result<RenderedPull> {
     let dir = tempfile::tempdir().context("creating temporary folder for Jenga pull")?;
     let mp4_path = dir.path().join("move.mp4");
@@ -762,10 +850,11 @@ async fn render_pull(
     if video_mp4.is_empty() {
         bail!("rendered Jenga MP4 is empty");
     }
-    if video_mp4.len() > MAX_VIDEO_BYTES {
+    if video_mp4.len() > max_video_bytes {
         bail!(
-            "rendered Jenga video ({:.1} MB) exceeds Discord's 10 MB upload limit",
-            video_mp4.len() as f64 / (1024.0 * 1024.0)
+            "rendered Jenga video ({:.1} MB) exceeds Discord's {:.0} MB upload limit",
+            video_mp4.len() as f64 / (1024.0 * 1024.0),
+            max_video_bytes as f64 / (1024.0 * 1024.0),
         );
     }
 

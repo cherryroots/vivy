@@ -27,7 +27,7 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use chrono::Utc;
+use chrono::{DateTime, Datelike as _, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -88,6 +88,30 @@ fn key() -> Option<String> {
     env_key(KEY_VAR)
 }
 
+/// Start of next month in UTC as a Unix timestamp, for Discord `<t:ts:R>` reset timers.
+fn next_month_start(now: DateTime<Utc>) -> i64 {
+    let (year, month) = if now.month() == 12 {
+        (now.year() + 1, 1)
+    } else {
+        (now.year(), now.month() + 1)
+    };
+    NaiveDate::from_ymd_opt(year, month, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc().timestamp())
+        .unwrap_or_else(|| now.timestamp())
+}
+
+/// Remaining voice character summary appended to successful tool outputs.
+fn remaining_voice_note(used_after: u64, limit: u64, reset_at: i64) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let remaining = limit.saturating_sub(used_after);
+    format!(
+        " Monthly voice budget: {remaining} of {limit} characters remaining (resets <t:{reset_at}:R>)."
+    )
+}
+
 /// Tracks characters currently in flight to ElevenLabs so concurrent calls cannot race past
 /// `monthly_characters` before the finished call is written to SQLite.
 #[derive(Default)]
@@ -114,15 +138,27 @@ impl Drop for Reservation {
 impl Reservations {
     /// Checks `used + in_flight + characters <= limit` (when `limit > 0`) and reserves
     /// `characters` until the returned guard is dropped.
-    fn try_reserve(&self, used: u64, characters: u64, limit: u64) -> Result<Reservation> {
+    fn try_reserve(
+        &self,
+        used: u64,
+        characters: u64,
+        limit: u64,
+        reset_at: i64,
+    ) -> Result<Reservation> {
         let mut in_flight = self
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let total = used.saturating_add(*in_flight);
         if limit > 0 && total.saturating_add(characters) > limit {
+            let remaining = limit.saturating_sub(total);
+            if remaining == 0 {
+                return Err(user_error(format!(
+                    "your voice is used up for this month ({total} of {limit} characters, 0 remaining; resets <t:{reset_at}:R>). Answer in text."
+                )));
+            }
             return Err(user_error(format!(
-                "your voice is used up for this month ({total} of {limit} characters). Answer in text."
+                "not enough voice budget for a {characters}-character script: {remaining} of {limit} characters remaining ({total} of {limit} used; resets <t:{reset_at}:R>). Shorten your script to at most {remaining} characters and retry, or answer in text."
             )));
         }
         *in_flight = in_flight.saturating_add(characters);
@@ -205,14 +241,19 @@ The voice message is your whole answer, so usually write no text with it.",
                 settings.max_characters
             )));
         }
-        let since = month_start(Utc::now());
+        let now = Utc::now();
+        let since = month_start(now);
+        let reset_at = next_month_start(now);
         let (_, used) = ctx
             .db
             .call(move |conn| Ok(store::used_since(conn, since)?))
             .await?;
-        let reservation =
-            self.reservations
-                .try_reserve(used, characters as u64, settings.monthly_characters)?;
+        let reservation = self.reservations.try_reserve(
+            used,
+            characters as u64,
+            settings.monthly_characters,
+            reset_at,
+        )?;
 
         let audio = speech::speak(&ctx.web, &key, &settings, &voice_id, &script).await?;
         // ElevenLabs bills when TTS succeeds, so record the characters right away (under a
@@ -268,8 +309,13 @@ The voice message is your whole answer, so usually write no text with it.",
         {
             warn!("couldn't update voice message record: {err:#}");
         }
+        let budget = remaining_voice_note(
+            used.saturating_add(characters as u64),
+            settings.monthly_characters,
+            reset_at,
+        );
         Ok(format!(
-            "Your voice message is sent ({:.1} seconds). It is your answer: write no text after it, unless something can only be shown in writing (a link, code).",
+            "Your voice message is sent ({:.1} seconds). It is your answer: write no text after it, unless something can only be shown in writing (a link, code).{budget}",
             clip.seconds
         ))
     }
@@ -310,18 +356,24 @@ mod tests {
     #[test]
     fn reservations_block_concurrent_overspend_and_release_on_drop() {
         let reservations = Reservations::default();
+        let reset = 1_796_083_200;
         // 20 already recorded in SQLite, monthly limit 100.
-        let first = reservations.try_reserve(20, 50, 100).unwrap();
-        // 20 + 50 in flight + 40 would exceed 100.
-        let err = reservations.try_reserve(20, 40, 100).err().unwrap();
-        assert!(err.to_string().contains("70 of 100"));
+        let first = reservations.try_reserve(20, 50, 100, reset).unwrap();
+        // 20 + 50 in flight + 40 would exceed 100; 30 characters remain.
+        let err = reservations.try_reserve(20, 40, 100, reset).err().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("70 of 100"), "{msg}");
+        assert!(msg.contains("30 of 100 characters remaining"), "{msg}");
+        assert!(msg.contains("<t:1796083200:R>"), "{msg}");
         // 20 + 50 + 30 fits exactly.
-        let second = reservations.try_reserve(20, 30, 100).unwrap();
-        assert!(reservations.try_reserve(20, 1, 100).is_err());
+        let second = reservations.try_reserve(20, 30, 100, reset).unwrap();
+        let exhausted = reservations.try_reserve(20, 1, 100, reset).err().unwrap();
+        assert!(exhausted.to_string().contains("0 remaining"));
+        assert!(exhausted.to_string().contains("<t:1796083200:R>"));
 
         // Dropping the first guard (e.g. TTS failed or cancelled) frees its 50 chars.
         drop(first);
-        let third = reservations.try_reserve(20, 50, 100).unwrap();
+        let third = reservations.try_reserve(20, 50, 100, reset).unwrap();
         drop(second);
         drop(third);
         assert_eq!(*reservations.in_flight.lock().unwrap(), 0);
@@ -330,9 +382,28 @@ mod tests {
     #[test]
     fn reservations_allow_unlimited_when_limit_is_zero() {
         let reservations = Reservations::default();
-        let guard = reservations.try_reserve(100_000, 50_000, 0).unwrap();
+        let guard = reservations.try_reserve(100_000, 50_000, 0, 0).unwrap();
         assert_eq!(*reservations.in_flight.lock().unwrap(), 50_000);
         drop(guard);
         assert_eq!(*reservations.in_flight.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn voice_remaining_note_and_next_month_rollover() {
+        let dec = DateTime::parse_from_rfc3339("2026-12-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let jan = DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(next_month_start(dec), jan);
+
+        let note = remaining_voice_note(12_000, 50_000, jan);
+        assert!(
+            note.contains("38000 of 50000 characters remaining"),
+            "{note}"
+        );
+        assert!(note.contains(&format!("<t:{jan}:R>")), "{note}");
+        assert_eq!(remaining_voice_note(12_000, 0, jan), "");
     }
 }

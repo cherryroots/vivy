@@ -22,8 +22,9 @@ use crate::util::{env_key, http};
 /// Maximum MJCF XML size in bytes (64 KB).
 pub const MAX_MJCF_BYTES: usize = 64 * 1024;
 
-/// Maximum rendered MP4 size in bytes (10 MB, Discord's standard upload cap).
-pub const MAX_VIDEO_BYTES: usize = 10 * 1024 * 1024;
+/// Default maximum rendered MP4 size in bytes when callers don't supply a guild-specific limit
+/// (20 MiB, Discord's standard unboosted upload cap).
+pub const DEFAULT_MAX_VIDEO_BYTES: usize = 20 * 1024 * 1024;
 
 /// Default script timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -474,8 +475,8 @@ fn safe_extension(path: &str) -> String {
     }
 }
 
-/// Extracts local input files (`input_files[*]`, `fighters[*].avatar_png`) and top-level
-/// output paths from a script payload so the job can be shipped over HTTP and unpacked cleanly.
+/// Extracts local input files (`input_files[*]`) and top-level output paths from a script
+/// payload so the job can be shipped over HTTP and unpacked cleanly.
 async fn pack_remote_payload(
     payload: &Value,
     max_body_bytes: usize,
@@ -522,29 +523,138 @@ async fn pack_remote_payload(
                 }
             }
         }
-        if let Some(fighters) = obj.get_mut("fighters").and_then(Value::as_array_mut) {
-            for (idx, fighter) in fighters.iter_mut().enumerate() {
-                if let Some(av_path) = fighter
-                    .get("avatar_png")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    && Path::new(&av_path).exists()
-                    && let Ok(bytes) = tokio::fs::read(&av_path).await
-                {
-                    let name = format!("avatar_{idx}.png");
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    encoded_bytes = encoded_bytes.saturating_add(b64.len());
-                    if encoded_bytes > max_body_bytes {
-                        bail!("remote input files exceed worker payload limit");
-                    }
-                    input_files.insert(name.clone(), b64);
-                    fighter["avatar_png"] = json!(format!("@input:{name}"));
-                }
-            }
-        }
     }
 
     Ok((cloned, input_files, output_paths))
+}
+
+/// Live status of the optional Tailscale remote GPU worker (`GET /health`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteHealth {
+    /// `VIVY_MUJOCO_REMOTE_URL` is not configured.
+    Unconfigured,
+    /// Worker responded HTTP 200 and is ready to accept renders.
+    Ready {
+        renderer: Option<String>,
+        encoder: Option<String>,
+        active: u64,
+        renders: u64,
+    },
+    /// Worker is intentionally paused (falling back to local VPS).
+    Paused,
+    /// Worker is bootstrapping or reported a setup error (HTTP 503).
+    Unavailable(String),
+    /// Worker is unreachable or timed out.
+    Offline,
+}
+
+impl RemoteHealth {
+    /// Concise one-line summary for the Control Panel status card.
+    pub fn display_stat(&self) -> String {
+        match self {
+            RemoteHealth::Unconfigured => "local VPS only".to_string(),
+            RemoteHealth::Ready {
+                renderer,
+                encoder,
+                active,
+                ..
+            } => {
+                let backend = match (renderer.as_deref(), encoder.as_deref()) {
+                    (Some(r), Some(e)) => format!("{r} · {e}"),
+                    (Some(r), None) => r.to_string(),
+                    (None, Some(e)) => e.to_string(),
+                    (None, None) => "gpu".to_string(),
+                };
+                if *active > 0 {
+                    format!("ready ({backend}, {active} active)")
+                } else {
+                    format!("ready ({backend})")
+                }
+            }
+            RemoteHealth::Paused => "paused (VPS fallback)".to_string(),
+            RemoteHealth::Unavailable(detail) => format!("{detail} (VPS fallback)"),
+            RemoteHealth::Offline => "offline (VPS fallback)".to_string(),
+        }
+    }
+}
+
+/// Probes the configured remote GPU worker (`VIVY_MUJOCO_REMOTE_URL/health`) with a short
+/// 2-second timeout using the pooled internal HTTP client.
+pub async fn remote_health() -> RemoteHealth {
+    let Some(base_url) = env_key("VIVY_MUJOCO_REMOTE_URL") else {
+        return RemoteHealth::Unconfigured;
+    };
+    probe_remote_health(&base_url).await
+}
+
+async fn probe_remote_health(base_url: &str) -> RemoteHealth {
+    let url = format!("{}/health", base_url.trim_end_matches('/'));
+    let resp = match http::internal_client()
+        .get(&url)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return RemoteHealth::Offline,
+    };
+
+    let status = resp.status();
+    let bytes = http::read_bounded(resp, 16 * 1024)
+        .await
+        .unwrap_or_default();
+    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+
+    if status.is_success() {
+        let renderer = parsed
+            .as_ref()
+            .and_then(|v| v.get("renderer"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let encoder = parsed
+            .as_ref()
+            .and_then(|v| v.get("encoder"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let active = parsed
+            .as_ref()
+            .and_then(|v| v.get("active"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let renders = parsed
+            .as_ref()
+            .and_then(|v| v.get("renders"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return RemoteHealth::Ready {
+            renderer,
+            encoder,
+            active,
+            renders,
+        };
+    }
+
+    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        let state = parsed
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if state == "paused" {
+            return RemoteHealth::Paused;
+        }
+        if state == "bootstrapping" {
+            return RemoteHealth::Unavailable("bootstrapping".to_string());
+        }
+        if !state.is_empty() {
+            return RemoteHealth::Unavailable(state.to_string());
+        }
+        return RemoteHealth::Unavailable("unavailable".to_string());
+    }
+
+    RemoteHealth::Offline
 }
 
 #[cfg(unix)]
@@ -734,6 +844,8 @@ pub struct RenderRequest<'a> {
     pub camera: Option<&'a str>,
     pub initial_velocities: &'a Value,
     pub controls: &'a Value,
+    /// Maximum rendered MP4 size in bytes (typically `ctx.upload_limit(guild)`).
+    pub max_video_bytes: usize,
 }
 
 /// Rendered simulation output: the H.264 MP4 bytes plus mid-action and final keyframe PNGs.
@@ -790,11 +902,16 @@ pub async fn render_mjcf(runner: &Runner, req: &RenderRequest<'_>) -> anyhow::Re
     if mp4.is_empty() {
         bail!("rendered MP4 is empty");
     }
-    if mp4.len() > MAX_VIDEO_BYTES {
+    let max_video_bytes = if req.max_video_bytes == 0 {
+        DEFAULT_MAX_VIDEO_BYTES
+    } else {
+        req.max_video_bytes
+    };
+    if mp4.len() > max_video_bytes {
         bail!(
             "rendered MP4 is too large for Discord ({:.1} MB; maximum is {:.0} MB). Try shorter duration or smaller dimensions.",
             mp4.len() as f64 / (1024.0 * 1024.0),
-            MAX_VIDEO_BYTES as f64 / (1024.0 * 1024.0),
+            max_video_bytes as f64 / (1024.0 * 1024.0),
         );
     }
 
@@ -1160,5 +1277,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(capped.len(), 128);
+    }
+
+    #[tokio::test]
+    async fn probe_remote_health_parses_ready_paused_bootstrapping_and_offline() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        async fn serve(status_line: &str, body: &str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status = status_line.to_string();
+            let payload = body.to_string();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let url_ready = serve(
+            "200 OK",
+            r#"{"ok":true,"status":"ready","renderer":"filament","encoder":"h264_amf","active":1,"renders":5}"#,
+        )
+        .await;
+        let ready = probe_remote_health(&url_ready).await;
+        assert_eq!(
+            ready,
+            RemoteHealth::Ready {
+                renderer: Some("filament".into()),
+                encoder: Some("h264_amf".into()),
+                active: 1,
+                renders: 5,
+            }
+        );
+        assert_eq!(
+            ready.display_stat(),
+            "ready (filament · h264_amf, 1 active)"
+        );
+
+        let url_paused = serve(
+            "503 Service Unavailable",
+            r#"{"ok":false,"status":"paused"}"#,
+        )
+        .await;
+        let paused = probe_remote_health(&url_paused).await;
+        assert_eq!(paused, RemoteHealth::Paused);
+        assert_eq!(paused.display_stat(), "paused (VPS fallback)");
+
+        let url_boot = serve(
+            "503 Service Unavailable",
+            r#"{"ok":false,"status":"bootstrapping","detail":"Downloading uv"}"#,
+        )
+        .await;
+        let boot = probe_remote_health(&url_boot).await;
+        assert_eq!(boot, RemoteHealth::Unavailable("bootstrapping".into()));
+        assert_eq!(boot.display_stat(), "bootstrapping (VPS fallback)");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let offline = probe_remote_health(&format!("http://127.0.0.1:{closed_port}")).await;
+        assert_eq!(offline, RemoteHealth::Offline);
+        assert_eq!(offline.display_stat(), "offline (VPS fallback)");
     }
 }

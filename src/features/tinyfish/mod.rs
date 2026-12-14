@@ -100,6 +100,48 @@ impl Feature for TinyFish {
         })
     }
 
+    fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
+        match tool {
+            search::TOOL => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match query {
+                    Some(q) => format!("🐟 Searching “{}”…", shorten(q, 50)),
+                    None => "🐟 Searching the web…".to_string(),
+                })
+            }
+            fetch::TOOL => {
+                let urls: Vec<&str> = args
+                    .get("urls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let host = urls
+                    .first()
+                    .and_then(|u| reqwest::Url::parse(u).ok())
+                    .and_then(|u| {
+                        u.host_str()
+                            .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
+                    });
+                Some(match (host, urls.len()) {
+                    (Some(host), n) if n > 1 => {
+                        format!("🐟 Reading {} (+{} more)…", shorten(&host, 40), n - 1)
+                    }
+                    (Some(host), _) => format!("🐟 Reading {}…", shorten(&host, 50)),
+                    (None, _) => "🐟 Reading the page…".to_string(),
+                })
+            }
+            _ => self.tool_status(tool, args).map(str::to_string),
+        }
+    }
+
     async fn run_tool(
         &self,
         ctx: &BotCtx,
@@ -145,5 +187,35 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("limit"), "{err:#}");
         let _ = server.await;
+    }
+
+    #[test]
+    fn dynamic_tool_status_includes_query_or_host() {
+        let tf = TinyFish;
+        assert_eq!(
+            tf.dynamic_tool_status(
+                search::TOOL,
+                &serde_json::json!({"query": "rust async select"})
+            ),
+            Some("🐟 Searching “rust async select”…".to_string())
+        );
+        assert_eq!(
+            tf.dynamic_tool_status(search::TOOL, &serde_json::json!({})),
+            Some("🐟 Searching the web…".to_string())
+        );
+        assert_eq!(
+            tf.dynamic_tool_status(
+                fetch::TOOL,
+                &serde_json::json!({"urls": ["https://www.reddit.com/r/rust/comments/1/"]})
+            ),
+            Some("🐟 Reading reddit.com…".to_string())
+        );
+        assert_eq!(
+            tf.dynamic_tool_status(
+                fetch::TOOL,
+                &serde_json::json!({"urls": ["https://docs.rs/tokio", "https://example.com"]})
+            ),
+            Some("🐟 Reading docs.rs (+1 more)…".to_string())
+        );
     }
 }

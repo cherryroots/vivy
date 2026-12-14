@@ -24,7 +24,7 @@ use super::emoji::NoTools;
 use super::tools::format_message;
 use crate::ai::{ChatRequest, Input, Part, Role, ToolDef, Turn, complete};
 use crate::core::{Asker, BotCtx, Result, user_error};
-use crate::util::discord::{Draft, Message, UserId, display_name, no_pings};
+use crate::util::discord::{Draft, Message, UserId, display_name, no_pings, start_typing};
 use crate::util::people::parse_user_id;
 use crate::util::split::{DISCORD_LIMIT, split_message};
 use crate::util::text::{break_boundary_tags, sanitize_label};
@@ -55,20 +55,40 @@ pub fn def() -> ToolDef {
     }
 }
 
-/// Whether `user` lost `feature`: on her list with that feature (or all of them), or on
-/// `ai_blocklist` in config.toml.
-pub async fn blocks(ctx: &BotCtx, user: UserId, feature: &'static str) -> bool {
+/// Why a user is blocked from an AI feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockReason {
+    /// Listed in `ai_blocklist` in `config.toml` by a bot admin.
+    Admin,
+    /// Placed on Vivy's own blocklist via `ai_blocklist`.
+    Vivy,
+}
+
+/// Returns why `user` lost `feature`, if they're blocked.
+pub async fn block_reason(
+    ctx: &BotCtx,
+    user: UserId,
+    feature: &'static str,
+) -> Option<BlockReason> {
     if ctx.config.ai_blocklist.contains(&user.get()) {
-        return true;
+        return Some(BlockReason::Admin);
     }
     let id = user.get();
     match ctx.db.call(move |conn| Ok(entry(conn, id)?)).await {
-        Ok(found) => found.is_some_and(|entry| entry.blocks(feature)),
+        Ok(found) => found
+            .is_some_and(|entry| entry.blocks(feature))
+            .then_some(BlockReason::Vivy),
         Err(err) => {
             warn!("couldn't read the AI blocklist: {err:#}");
-            false
+            None
         }
     }
+}
+
+/// Whether `user` lost `feature`: on her list with that feature (or all of them), or on
+/// `ai_blocklist` in config.toml.
+pub async fn blocks(ctx: &BotCtx, user: UserId, feature: &'static str) -> bool {
+    block_reason(ctx, user, feature).await.is_some()
 }
 
 /// Runs the tool.
@@ -169,6 +189,7 @@ pub async fn answer_curtly(ctx: &BotCtx, msg: &Message) -> Result<()> {
     let Some(provider) = ctx.ai.chat() else {
         return Ok(());
     };
+    let _typing = start_typing(&ctx.http, msg.channel_id);
     let id = msg.author.id.get();
     let reason = ctx
         .db

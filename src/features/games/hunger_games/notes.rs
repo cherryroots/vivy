@@ -32,14 +32,7 @@ fn memory_tool(
     channel: ChannelId,
     message: MessageId,
 ) -> Option<(Arc<dyn Feature>, Asker)> {
-    if !ctx.allows("memory", Some(guild), channel) {
-        return None;
-    }
-    let memory = ctx
-        .features
-        .iter()
-        .find(|f| f.tools().iter().any(|t| t.name == "memory"))?
-        .clone();
+    let memory = ctx.tool_owner("memory", Some(guild), channel)?;
     let herself = Asker {
         user: ctx.bot_id,
         guild: Some(guild),

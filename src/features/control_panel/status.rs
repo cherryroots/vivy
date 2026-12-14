@@ -9,12 +9,15 @@
 //! the graphs' samples are read back then; between those, the same samples are drawn.
 //! If the picture can't be drawn, the message shows the same information as an embed.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
+use tokio::sync::Notify;
 use tracing::{info, warn};
 use twilight_model::channel::message::Embed;
+use twilight_model::channel::message::component::{ButtonStyle, Component};
 use twilight_util::builder::embed::EmbedBuilder;
 
 use super::history::{self, History};
@@ -24,7 +27,9 @@ use super::render::{
 use crate::ai::{self, AdminKey, Spend, display_name};
 use crate::core::logging::error_stats;
 use crate::core::{BotCtx, GIT_COMMIT, Panel, Result, VERSION};
-use crate::util::discord::{ChannelId, Draft, MessageId, error_code, field, is_network_error};
+use crate::util::discord::{
+    ChannelId, Draft, MessageId, button, buttons, error_code, field, is_network_error, no_pings,
+};
 use crate::util::{shorten, svg};
 
 pub const MIGRATIONS: &[&str] = &[
@@ -58,9 +63,46 @@ struct Status {
     /// The file name and the PNG.
     picture: Option<(String, Vec<u8>)>,
     embed: Option<Embed>,
+    components: Vec<Component>,
 }
 
-pub async fn run(ctx: BotCtx, channel: ChannelId, interval_secs: u64) {
+/// Interactive admin-gated buttons on the online status message.
+pub(super) fn status_buttons(has_last_error: bool) -> Vec<Component> {
+    let mut row = vec![button(
+        "control_panel:refresh",
+        "🔄 Refresh",
+        ButtonStyle::Secondary,
+    )];
+    if has_last_error {
+        row.push(button(
+            "control_panel:last_error",
+            "🔍 Full last error",
+            ButtonStyle::Secondary,
+        ));
+    }
+    vec![buttons(row)]
+}
+
+/// Formats the ephemeral full last error response for the `[🔍 Full last error]` button.
+pub(super) fn format_full_last_error(last: Option<&(DateTime<Utc>, String)>) -> Draft {
+    let content = match last {
+        Some((at, text)) => {
+            let ts = at.timestamp();
+            let header = format!("**Last error** — <t:{ts}:F> (<t:{ts}:R>)\n```\n");
+            let footer = "\n```";
+            let room = 2000usize.saturating_sub(header.chars().count() + footer.chars().count());
+            let safe = text.replace("```", "`\u{200b}``");
+            format!("{header}{}{footer}", shorten(&safe, room))
+        }
+        None => "No errors have been recorded since startup.".to_string(),
+    };
+    Draft::new()
+        .content(content)
+        .allowed_mentions(no_pings())
+        .ephemeral()
+}
+
+pub async fn run(ctx: BotCtx, channel: ChannelId, interval_secs: u64, refresh: Arc<Notify>) {
     let mut message = match load_message_id(&ctx, channel).await {
         Ok(message) => message,
         Err(err) => {
@@ -90,6 +132,10 @@ pub async fn run(ctx: BotCtx, channel: ChannelId, interval_secs: u64) {
             biased;
             _ = ctx.shutdown.cancelled() => true,
             _ = tick.tick() => false,
+            _ = refresh.notified() => {
+                tick.reset();
+                false
+            }
         };
         let status = if stopping {
             offline(&ctx).await
@@ -156,11 +202,11 @@ async fn show(
     existing: Option<MessageId>,
     status: Status,
 ) -> Result<MessageId> {
-    // Replaces whatever the message had: the old picture, embed, or legacy buttons.
+    // Replaces whatever the message had: the old picture, embed, or previous buttons.
     let mut draft = Draft::new()
         .content(status.content)
         .embeds(status.embed.into_iter().collect())
-        .components(Vec::new())
+        .components(status.components)
         .remove_all_files();
     if let Some((name, png)) = status.picture {
         draft = draft.file(name, png);
@@ -181,6 +227,7 @@ async fn show(
 /// that up on its own, so a crashed bot is obvious even though it can't edit the message.
 async fn online(dashboard: Dashboard) -> Status {
     let content = format!("-# Updated <t:{}:R>", dashboard.now.timestamp());
+    let components = status_buttons(dashboard.errors.last.is_some());
     // Built first, so it's there however drawing fails (even a panic).
     let embed = online_embed(&dashboard);
     // Drawing takes some CPU and can read font files, so it runs on tokio's blocking threads.
@@ -191,6 +238,7 @@ async fn online(dashboard: Dashboard) -> Status {
             content,
             picture: Some(("status.png".to_string(), png)),
             embed: None,
+            components,
         },
         Ok(Err(err)) => {
             warn!("couldn't draw the status picture, showing the embed: {err:#}");
@@ -198,6 +246,7 @@ async fn online(dashboard: Dashboard) -> Status {
                 content,
                 picture: None,
                 embed: Some(embed),
+                components,
             }
         }
         Err(err) => {
@@ -206,6 +255,7 @@ async fn online(dashboard: Dashboard) -> Status {
                 content,
                 picture: None,
                 embed: Some(embed),
+                components,
             }
         }
     }
@@ -224,11 +274,13 @@ async fn offline(ctx: &BotCtx) -> Status {
             content,
             picture: Some(("status.png".to_string(), png)),
             embed: None,
+            components: Vec::new(),
         },
         _ => Status {
             content,
             picture: None,
             embed: Some(offline_embed(ctx)),
+            components: Vec::new(),
         },
     }
 }
@@ -772,6 +824,45 @@ mod tests {
         assert!(
             total <= MAX_EMBED_TOTAL_CHARS,
             "total chars {total} exceeded {MAX_EMBED_TOTAL_CHARS}"
+        );
+    }
+
+    #[test]
+    fn status_buttons_and_full_last_error_draft() {
+        let without_err = status_buttons(false);
+        let json0 = serde_json::to_value(&without_err).unwrap();
+        let labels0: Vec<&str> = json0[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels0, ["🔄 Refresh"]);
+
+        let with_err = status_buttons(true);
+        let json1 = serde_json::to_value(&with_err).unwrap();
+        let labels1: Vec<&str> = json1[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels1, ["🔄 Refresh", "🔍 Full last error"]);
+
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let err_draft = format_full_last_error(Some(&(now, "full error ```trace```".into())));
+        let text = err_draft.content.as_deref().unwrap();
+        assert!(text.contains("<t:1800000000:F>"));
+        assert!(text.contains("full error"));
+        assert!(text.chars().count() <= 2000);
+
+        let empty_draft = format_full_last_error(None);
+        assert!(
+            empty_draft
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("No errors")
         );
     }
 }

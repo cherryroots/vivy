@@ -4,7 +4,7 @@
 //! to drill into any category and inspect its slash commands, subcommands, options,
 //! right-click App commands, and chat shortcuts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use twilight_interactions::command::{CommandModel, CreateCommand};
@@ -14,20 +14,20 @@ use twilight_model::application::command::{
 use twilight_model::application::interaction::InteractionContextType;
 use twilight_model::channel::message::component::ButtonStyle;
 
+use crate::core::interaction::{Choice, Typed, choice};
 use crate::core::{
     BotCtx, Command, CommandCtx, ComponentInteraction, Feature, Respond as _, Response, Result,
 };
 use crate::util::count;
 use crate::util::discord::{
-    ChannelId, Draft, GuildId, button, buttons, emoji, menu, menu_option, menu_row, no_pings,
-    v2_container, v2_separator, v2_text,
+    ChannelId, Draft, GuildId, UserId, VIVY_TEAL, button, buttons, emoji, menu, menu_option,
+    menu_row, no_pings, v2_container, v2_separator, v2_text,
 };
 
-/// Vivy's teal accent down the side of the help card.
-const ACCENT: u32 = 0x2bc4b4;
 const OVERVIEW_KEY: &str = "overview";
 const CHAT_TOOLS_KEY: &str = "chat_tools";
 const MAX_TEXT_CHARS: usize = 3900;
+const MAX_QUICK_JUMP_BUTTONS: usize = 4;
 
 pub struct Help;
 
@@ -38,7 +38,10 @@ impl Feature for Help {
     }
 
     fn commands(&self) -> Vec<Command> {
-        vec![Command::slash::<HelpCommand>(|ctx| Box::pin(run(ctx)))]
+        vec![
+            Command::slash::<HelpCommand>(|ctx| Box::pin(run(ctx)))
+                .autocomplete(|ctx, typed| Box::pin(autocomplete(ctx, typed))),
+        ]
     }
 
     async fn on_component(
@@ -47,14 +50,18 @@ impl Feature for Help {
         interaction: &ComponentInteraction,
         action: &str,
     ) -> Result<()> {
-        let selected = match action {
-            "cat" => interaction
+        let selected = if action == "cat" {
+            interaction
                 .values
                 .first()
                 .map(|v| v.as_str())
-                .unwrap_or(OVERVIEW_KEY),
-            "home" => OVERVIEW_KEY,
-            _ => return Ok(()),
+                .unwrap_or(OVERVIEW_KEY)
+        } else if action == "home" {
+            OVERVIEW_KEY
+        } else if let Some(key) = action.strip_prefix("jump:") {
+            key
+        } else {
+            return Ok(());
         };
 
         let categories = build_categories(
@@ -62,6 +69,7 @@ impl Feature for Help {
             interaction.guild_id,
             interaction.channel_id,
             interaction.thread_parent_id,
+            interaction.user.id,
         );
         let card = render_card(&ctx.bot_name, &categories, selected);
         interaction
@@ -77,17 +85,69 @@ impl Feature for Help {
     name = "help",
     desc = "Browse Vivy's command categories and see all commands"
 )]
-pub struct HelpCommand;
+pub struct HelpCommand {
+    /// Jump straight to a category
+    #[command(autocomplete = true)]
+    category: Option<String>,
+}
 
-async fn run(ctx: CommandCtx) -> Result<()> {
-    let _ = ctx.parse::<HelpCommand>()?;
+async fn autocomplete(ctx: CommandCtx, typed: Typed) -> Result<Vec<Choice>> {
     let categories = build_categories(
         &ctx.bot,
         ctx.guild_id(),
         ctx.channel_id(),
         ctx.thread_parent_id(),
+        ctx.author_id(),
     );
-    let card = render_card(&ctx.bot.bot_name, &categories, OVERVIEW_KEY);
+    Ok(category_choices(&categories, &typed.value))
+}
+
+fn category_choices(categories: &[Category], query: &str) -> Vec<Choice> {
+    let needle = query.trim().to_lowercase();
+    categories
+        .iter()
+        .filter(|cat| {
+            needle.is_empty()
+                || cat.key.to_lowercase().contains(&needle)
+                || cat.title.to_lowercase().contains(&needle)
+                || cat.summary.to_lowercase().contains(&needle)
+        })
+        .take(25)
+        .map(|cat| {
+            let label = crate::util::shorten(&format!("{} {}", cat.emoji, cat.title), 100);
+            choice(label, cat.key.clone())
+        })
+        .collect()
+}
+
+fn resolve_category_selection<'a>(categories: &'a [Category], requested: Option<&str>) -> &'a str {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return OVERVIEW_KEY;
+    };
+    let lower = raw.to_lowercase();
+    if let Some(cat) = categories.iter().find(|c| c.key.eq_ignore_ascii_case(raw)) {
+        return &cat.key;
+    }
+    if let Some(cat) = categories
+        .iter()
+        .find(|c| c.title.to_lowercase().contains(&lower) || c.key.to_lowercase().contains(&lower))
+    {
+        return &cat.key;
+    }
+    OVERVIEW_KEY
+}
+
+async fn run(ctx: CommandCtx) -> Result<()> {
+    let HelpCommand { category } = ctx.parse()?;
+    let categories = build_categories(
+        &ctx.bot,
+        ctx.guild_id(),
+        ctx.channel_id(),
+        ctx.thread_parent_id(),
+        ctx.author_id(),
+    );
+    let selected = resolve_category_selection(&categories, category.as_deref());
+    let card = render_card(&ctx.bot.bot_name, &categories, selected);
     ctx.ephemeral().send(card).await?;
     Ok(())
 }
@@ -109,6 +169,10 @@ struct CommandEntry {
     syntax: String,
     description: String,
     is_app: bool,
+    is_admin: bool,
+    /// For chat-tool entries: the backing feature name (e.g. `"drawing"`), used to tailor
+    /// overview `@Vivy` example prompts to features that are actually enabled.
+    tool_feature: Option<&'static str>,
 }
 
 struct CategoryMeta {
@@ -192,19 +256,44 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         summary: "Repost detection leaderboard, recent catches, and checks",
         tip: Some("Right-click any message → **Apps → Check Snail** to check if it's a repost."),
     },
+    CategoryMeta {
+        key: "sandbox",
+        emoji: "🌐",
+        title: "Pages & Sandbox",
+        summary: "Browse, pin, or delete published interactive pages",
+        tip: Some(
+            "Ask `@Vivy` in chat to run Python/Node/Bash or publish an interactive page, then manage pages with `/pages`.",
+        ),
+    },
 ];
 
 fn message_app_description(name: &str) -> &'static str {
     match name {
         "Catch me up" => "Summarize everything posted in this channel since the chosen message",
         "Explain this" => "Explain a message, link, or image with context",
-        "Translate this" => "Translate a message into English",
+        "Translate this" => "Translate a message into your Discord language",
         "Check Snail" => "Check whether a message's link or image was already posted here",
         "Media Studio" => {
             "Quick-edit a message's video, audio, or image (Make GIF, Meme Caption, Trim/Speed, Mute, Rotate, Collage, or Transcribe)"
         }
         _ => "Right-click message App command",
     }
+}
+
+/// Whether `syntax` (a slash command or subcommand signature) requires bot admin status.
+fn is_admin_command(syntax: &str) -> bool {
+    let base = syntax.split(['<', '[']).next().unwrap_or(syntax).trim();
+    matches!(
+        base,
+        "/games resetleaderboard"
+            | "/memory delete"
+            | "/snails reset"
+            | "/snails backfill"
+            | "/wheel add"
+            | "/wheel movie"
+            | "/wheel bet"
+            | "/wheel reset"
+    )
 }
 
 fn allows_in_context(def: &CommandDefinition, in_guild: bool) -> bool {
@@ -224,6 +313,8 @@ fn entries_from_definition(def: &CommandDefinition) -> Vec<CommandEntry> {
             syntax: format!("Apps → {}", def.name),
             description: message_app_description(&def.name).to_string(),
             is_app: true,
+            is_admin: false,
+            tool_feature: None,
         }];
     }
 
@@ -236,10 +327,13 @@ fn entries_from_definition(def: &CommandDefinition) -> Vec<CommandEntry> {
     });
 
     if !has_subcommands {
+        let syntax = format_command_syntax(&format!("/{}", def.name), &def.options);
         out.push(CommandEntry {
-            syntax: format_command_syntax(&format!("/{}", def.name), &def.options),
+            is_admin: is_admin_command(&syntax),
+            syntax,
             description: def.description.clone(),
             is_app: false,
+            tool_feature: None,
         });
         return out;
     }
@@ -249,10 +343,13 @@ fn entries_from_definition(def: &CommandDefinition) -> Vec<CommandEntry> {
             CommandOptionType::SubCommand => {
                 let base = format!("/{} {}", def.name, opt.name);
                 let sub_opts = opt.options.as_deref().unwrap_or(&[]);
+                let syntax = format_command_syntax(&base, sub_opts);
                 out.push(CommandEntry {
-                    syntax: format_command_syntax(&base, sub_opts),
+                    is_admin: is_admin_command(&syntax),
+                    syntax,
                     description: opt.description.clone(),
                     is_app: false,
+                    tool_feature: None,
                 });
             }
             CommandOptionType::SubCommandGroup => {
@@ -260,10 +357,13 @@ fn entries_from_definition(def: &CommandDefinition) -> Vec<CommandEntry> {
                     for sub in children {
                         let base = format!("/{} {} {}", def.name, opt.name, sub.name);
                         let sub_opts = sub.options.as_deref().unwrap_or(&[]);
+                        let syntax = format_command_syntax(&base, sub_opts);
                         out.push(CommandEntry {
-                            syntax: format_command_syntax(&base, sub_opts),
+                            is_admin: is_admin_command(&syntax),
+                            syntax,
                             description: sub.description.clone(),
                             is_app: false,
+                            tool_feature: None,
                         });
                     }
                 }
@@ -298,6 +398,7 @@ fn build_categories(
     guild: Option<GuildId>,
     channel: ChannelId,
     thread_parent: Option<ChannelId>,
+    caller: UserId,
 ) -> Vec<Category> {
     let in_guild = guild.is_some();
     let mut by_feature: HashMap<&'static str, Vec<CommandEntry>> = HashMap::new();
@@ -317,6 +418,24 @@ fn build_categories(
     }
 
     let mut categories = Vec::new();
+
+    // Put "✨ Ask Vivy (Chat Tools)" first when chat is enabled here.
+    if bot.allows_with_parent("chat", guild, channel, thread_parent) {
+        let tool_entries = enabled_chat_tool_entries(bot, guild, channel, thread_parent, caller);
+        if !tool_entries.is_empty() {
+            categories.push(Category {
+                key: CHAT_TOOLS_KEY.to_string(),
+                emoji: "✨",
+                title: "Ask Vivy (Chat Tools)".to_string(),
+                summary: "Things you can ask @Vivy to do directly in chat",
+                entries: tool_entries,
+                tip: Some(
+                    "Just mention `@Vivy` in plain English — she picks the right tool automatically.",
+                ),
+            });
+        }
+    }
+
     for meta in KNOWN_CATEGORIES {
         if let Some(entries) = by_feature.remove(meta.key)
             && !entries.is_empty()
@@ -348,87 +467,111 @@ fn build_categories(
         }
     }
 
-    // Add a "Chat Tools (@Vivy)" category when chat is enabled here, reflecting enabled tool features.
-    if bot.allows_with_parent("chat", guild, channel, thread_parent) {
-        let tool_entries = enabled_chat_tool_entries(bot, guild, channel, thread_parent);
-        if !tool_entries.is_empty() {
-            categories.push(Category {
-                key: CHAT_TOOLS_KEY.to_string(),
-                emoji: "✨",
-                title: "Ask Vivy (Chat Tools)".to_string(),
-                summary: "Things you can ask @Vivy to do directly in chat",
-                entries: tool_entries,
-                tip: Some(
-                    "Just mention `@Vivy` in plain English — she picks the right tool automatically.",
-                ),
-            });
-        }
-    }
-
     categories
 }
+
+/// Metadata for features that contribute chat tools to `✨ Ask Vivy (Chat Tools)`.
+const CHAT_TOOL_CANDIDATES: &[(&str, &str, &str)] = &[
+    (
+        "cards",
+        "Interactive Cards",
+        "Polls, RSVPs, claimable checklists, live counters, reveal cards, and team lobbies",
+    ),
+    (
+        "sandbox",
+        "Code Sandbox & Live Pages",
+        "Run Python/Bash/Node in an isolated gVisor workspace for charts, media edits, PDFs, web scraping, and publish interactive web pages",
+    ),
+    (
+        "drawing",
+        "Draw & Edit Pictures",
+        "Generate new artwork or edit images posted in chat",
+    ),
+    (
+        "voice",
+        "Voice Messages",
+        "Send spoken Discord voice messages in Vivy's own voice",
+    ),
+    (
+        "physics",
+        "3D Physics & Dice",
+        "Simulate custom 3D MuJoCo physics scenes or roll 3D physics dice",
+    ),
+    (
+        "routines",
+        "Scheduled Routines",
+        "Create recurring checks, alerts, or periodic summaries in this channel",
+    ),
+    (
+        "reminders",
+        "Natural Reminders",
+        "Set one-off or repeating reminders with attached images",
+    ),
+    (
+        "wheel",
+        "Movie Wheel",
+        "Check current movie wheel standings, pot, bets, and player balances",
+    ),
+    (
+        "games",
+        "Game Leaderboards",
+        "Check server leaderboards or personal records for Hunger Games, Connect 4, and Jenga",
+    ),
+    (
+        "memory",
+        "Memory & Recall",
+        "Remember notes about the server and recall past facts semantically",
+    ),
+    (
+        "tinyfish",
+        "Web & Reddit Search",
+        "Search the web and read pages (including Reddit threads)",
+    ),
+    (
+        "antigravity",
+        "Antigravity Subagent (Owner)",
+        "Delegate multi-step research, coding, data analysis, and interactive page builds",
+    ),
+];
 
 fn enabled_chat_tool_entries(
     bot: &BotCtx,
     guild: Option<GuildId>,
     channel: ChannelId,
     thread_parent: Option<ChannelId>,
+    caller: UserId,
 ) -> Vec<CommandEntry> {
-    let candidates: &[(&str, &str, &str)] = &[
-        (
-            "cards",
-            "Interactive Cards",
-            "Polls, RSVPs, claimable checklists, live counters, reveal cards, and team lobbies",
-        ),
-        (
-            "sandbox",
-            "Code Sandbox & Live Pages",
-            "Run Python/Bash/Node in an isolated gVisor workspace for charts, media edits, PDFs, web scraping, and publish interactive web pages",
-        ),
-        (
-            "drawing",
-            "Draw & Edit Pictures",
-            "Generate new artwork or edit images posted in chat",
-        ),
-        (
-            "voice",
-            "Voice Messages",
-            "Send spoken Discord voice messages in Vivy's own voice",
-        ),
-        (
-            "physics",
-            "3D Physics & Dice",
-            "Simulate custom 3D MuJoCo physics scenes or roll 3D physics dice",
-        ),
-        (
-            "routines",
-            "Scheduled Routines",
-            "Create recurring checks, alerts, or periodic summaries in this channel",
-        ),
-        (
-            "reminders",
-            "Natural Reminders",
-            "Set one-off or repeating reminders with attached images",
-        ),
-        (
-            "memory",
-            "Memory & Recall",
-            "Remember notes about the server and recall past facts semantically",
-        ),
-        (
-            "tinyfish",
-            "Web & Reddit Search",
-            "Search the web and read pages (including Reddit threads)",
-        ),
-    ];
-
-    candidates
+    let features_with_tools: HashSet<&'static str> = bot
+        .features
         .iter()
-        .filter(|(feature, _, _)| bot.allows_with_parent(feature, guild, channel, thread_parent))
-        .map(|(_, title, desc)| CommandEntry {
+        .filter(|f| !f.tools().is_empty())
+        .map(|f| f.name())
+        .collect();
+    let is_owner = bot.is_owner(caller);
+    filter_chat_tool_entries(&features_with_tools, is_owner, |feature| {
+        bot.allows_with_parent(feature, guild, channel, thread_parent)
+    })
+}
+
+fn filter_chat_tool_entries(
+    features_with_tools: &HashSet<&'static str>,
+    is_owner: bool,
+    allows: impl Fn(&str) -> bool,
+) -> Vec<CommandEntry> {
+    CHAT_TOOL_CANDIDATES
+        .iter()
+        .filter(|(feature, _, _)| {
+            if *feature == "antigravity" && !is_owner {
+                return false;
+            }
+            features_with_tools.contains(feature) && allows(feature)
+        })
+        .map(|(feature, title, desc)| CommandEntry {
             syntax: (*title).to_string(),
             description: (*desc).to_string(),
             is_app: false,
+            is_admin: false,
+            tool_feature: Some(feature),
         })
         .collect()
 }
@@ -507,23 +650,95 @@ fn render_card(bot_name: &str, categories: &[Category], selected: &str) -> Draft
             ButtonStyle::Secondary,
         )
         .emoji(emoji("🏠"))]));
+    } else if !categories.is_empty() {
+        let jumps = categories.iter().take(MAX_QUICK_JUMP_BUTTONS).map(|cat| {
+            let short_title = if cat.key == CHAT_TOOLS_KEY {
+                "Ask Vivy".to_string()
+            } else {
+                crate::util::shorten(&cat.title, 24)
+            };
+            button(
+                format!("help:jump:{}", cat.key),
+                short_title,
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji(cat.emoji))
+        });
+        children.push(buttons(jumps));
     }
 
     Draft::new()
         .v2()
         .ephemeral()
-        .components(vec![v2_container(Some(ACCENT), children)])
+        .components(vec![v2_container(Some(VIVY_TEAL), children)])
         .allowed_mentions(no_pings())
+}
+
+/// Picks 3–4 concrete `@Vivy` example prompts matching features actually enabled here.
+fn overview_examples(bot_name: &str, categories: &[Category]) -> Vec<String> {
+    let enabled_tools: HashSet<&str> = categories
+        .iter()
+        .find(|c| c.key == CHAT_TOOLS_KEY)
+        .into_iter()
+        .flat_map(|c| c.entries.iter().filter_map(|e| e.tool_feature))
+        .collect();
+    let has_cat = |key: &str| categories.iter().any(|c| c.key == key);
+    let has_chat = has_cat(CHAT_TOOLS_KEY) || has_cat("chat");
+    if !has_chat {
+        return Vec::new();
+    }
+
+    let pool: &[(&str, &str)] = &[
+        ("cards", "make an anonymous poll for movie night"),
+        ("drawing", "draw a cozy rainy cafe in pixel art"),
+        ("reminders", "remind me in 30m to check the oven"),
+        ("sandbox", "chart this CSV and publish an interactive page"),
+        ("physics", "roll 2d20 with advantage"),
+        ("routines", "check this page every morning at 9"),
+        ("tinyfish", "search Reddit for cozy co-op games"),
+        ("voice", "say good night in a voice message"),
+        ("wheel", "who's leading the movie wheel?"),
+    ];
+
+    let mut examples = Vec::new();
+    for (feature, prompt) in pool {
+        if enabled_tools.contains(feature) || has_cat(feature) {
+            examples.push(format!("`@{bot_name} {prompt}`"));
+            if examples.len() == 4 {
+                break;
+            }
+        }
+    }
+    if examples.len() < 3 && has_cat("chat") {
+        let fallbacks = [
+            "what happened here earlier?",
+            "explain what this link is about",
+            "translate that last message",
+        ];
+        for prompt in fallbacks {
+            if examples.len() >= 3 {
+                break;
+            }
+            examples.push(format!("`@{bot_name} {prompt}`"));
+        }
+    }
+    examples
 }
 
 fn render_overview_text(bot_name: &str, categories: &[Category]) -> String {
     if categories.is_empty() {
         return format!("## 📖 {bot_name} Help\nNo commands are enabled in this channel.");
     }
-    let mut out = format!(
-        "## 📖 {bot_name} Help\n\
-         Pick a category from the menu below to see all of its commands.\n\n"
-    );
+    let mut out = format!("## 📖 {bot_name} Help\n");
+    let examples = overview_examples(bot_name, categories);
+    if !examples.is_empty() {
+        out.push_str(&format!("**Try asking @{bot_name}:**\n"));
+        for ex in examples {
+            out.push_str(&format!("• {ex}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("Pick a category below or jump straight in:\n\n");
     for cat in categories {
         let count_label = if cat.key == CHAT_TOOLS_KEY {
             count(cat.entries.len(), "tool")
@@ -545,18 +760,28 @@ fn render_category_text(cat: &Category) -> String {
     let slash_or_tools: Vec<&CommandEntry> = cat.entries.iter().filter(|e| !e.is_app).collect();
     let app_cmds: Vec<&CommandEntry> = cat.entries.iter().filter(|e| e.is_app).collect();
 
-    for entry in slash_or_tools {
+    for entry in &slash_or_tools {
+        let badge = if entry.is_admin { " *(Admin)*" } else { "" };
         if cat.key == CHAT_TOOLS_KEY {
-            out.push_str(&format!("• **{}** — {}\n", entry.syntax, entry.description));
+            out.push_str(&format!(
+                "• **{}**{badge} — {}\n",
+                entry.syntax, entry.description
+            ));
         } else if entry.description.is_empty() {
-            out.push_str(&format!("• `{}`\n", entry.syntax));
+            out.push_str(&format!("• `{}`{badge}\n", entry.syntax));
         } else {
-            out.push_str(&format!("• `{}` — {}\n", entry.syntax, entry.description));
+            out.push_str(&format!(
+                "• `{}`{badge} — {}\n",
+                entry.syntax, entry.description
+            ));
         }
     }
 
     if !app_cmds.is_empty() {
-        out.push_str("\n**Right-click a message → Apps:**\n");
+        if !slash_or_tools.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("**Right-click a message → Apps:**\n");
         for entry in app_cmds {
             let name = entry
                 .syntax
@@ -644,6 +869,16 @@ mod tests {
                 .iter()
                 .any(|e| e.is_app && e.syntax.contains("Explain this"))
         );
+
+        let sandbox = cats
+            .iter()
+            .find(|c| c.key == "sandbox")
+            .expect("sandbox category");
+        assert!(
+            sandbox.entries.iter().any(|e| e.syntax == "/pages"),
+            "expected /pages in sandbox help: {:?}",
+            sandbox.entries
+        );
     }
 
     #[test]
@@ -659,8 +894,12 @@ mod tests {
         let Component::Container(container) = &overview.components.as_ref().unwrap()[0] else {
             panic!("expected V2 Container");
         };
-        // Overview has text, separator, select menu (no Back button).
-        assert_eq!(container.components.len(), 3);
+        // Overview has text, separator, select menu, and quick-jump buttons.
+        assert_eq!(container.components.len(), 4);
+        let Component::TextDisplay(overview_td) = &container.components[0] else {
+            panic!("expected overview TextDisplay");
+        };
+        assert!(overview_td.content.contains("Try asking @Vivy:"));
 
         // Drilling into a category adds the "All Categories" back button and lists commands.
         let games_card = render_card("Vivy", &cats, "games");
@@ -672,6 +911,61 @@ mod tests {
             panic!("expected TextDisplay");
         };
         assert!(td.content.contains("/games connect4"));
+        assert!(td.content.contains("resetleaderboard <game>` *(Admin)*"));
+        assert!(!td.content.contains("/games connect4` *(Admin)*"));
         assert!(td.content.chars().count() <= MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn chat_tool_filtering_respects_registered_tools_and_owner_gate() {
+        let registered: HashSet<&'static str> =
+            ["cards", "wheel", "games", "antigravity", "reminders"]
+                .into_iter()
+                .collect();
+
+        // Non-owner sees enabled registered tools (including wheel & games) but not antigravity or unconfigured drawing.
+        let regular = filter_chat_tool_entries(&registered, false, |_| true);
+        let regular_features: Vec<&str> = regular.iter().filter_map(|e| e.tool_feature).collect();
+        assert!(regular_features.contains(&"wheel"));
+        assert!(regular_features.contains(&"games"));
+        assert!(regular_features.contains(&"cards"));
+        assert!(!regular_features.contains(&"drawing"));
+        assert!(!regular_features.contains(&"antigravity"));
+
+        // Owner sees antigravity when enabled and registered.
+        let owner = filter_chat_tool_entries(&registered, true, |_| true);
+        let owner_features: Vec<&str> = owner.iter().filter_map(|e| e.tool_feature).collect();
+        assert!(owner_features.contains(&"antigravity"));
+    }
+
+    #[test]
+    fn translate_copy_and_app_only_category_spacing_and_autocomplete() {
+        assert_eq!(
+            message_app_description("Translate this"),
+            "Translate a message into your Discord language"
+        );
+
+        let cats = sample_categories();
+        let media = cats
+            .iter()
+            .find(|c| c.key == "media_studio")
+            .expect("media_studio category");
+        let rendered = render_category_text(media);
+        assert!(
+            !rendered.contains("\n\n\n"),
+            "app-only category must not have triple newline:\n{rendered}"
+        );
+
+        let choices = category_choices(&cats, "game");
+        assert_eq!(choices.len(), 1);
+        assert_eq!(resolve_category_selection(&cats, Some("games")), "games");
+        assert_eq!(
+            resolve_category_selection(&cats, Some("Movie Wheel")),
+            "wheel"
+        );
+        assert_eq!(
+            resolve_category_selection(&cats, Some("nonexistent")),
+            OVERVIEW_KEY
+        );
     }
 }

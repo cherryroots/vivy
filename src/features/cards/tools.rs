@@ -42,6 +42,7 @@ pub fn defs() -> Vec<ToolDef> {
 \"counter\" (1-6 live +/- scoreboards/tallies with creator/admin Reset), \
 \"reveal\" (1 hidden spoiler/answer with Reveal/Hide toggle, OR 2-12 browsable pages with Prev/Next), \
 or \"teams\" (2-8 joinable teams/roles with optional per-group capacity and multi-role mode). \
+For quick native Discord polls with an automatic expiry timer, prefer `create_poll`; use `create_interactive_card(kind=\"poll\")` when you want anonymous voting, manual close/reopen, or a live visual card. \
 The card posts immediately; keep your chat reply short and don't repeat its contents.",
             parameters: json!({
                 "type": "object",

@@ -41,10 +41,15 @@ pub enum Action {
     Increment { card_id: i64, idx: usize },
     Decrement { card_id: i64, idx: usize },
     Reset { card_id: i64 },
+    ResetConfirm { card_id: i64 },
+    ResetCancel { card_id: i64 },
     PrevPage { card_id: i64 },
     NextPage { card_id: i64 },
     ToggleReveal { card_id: i64 },
     Close { card_id: i64 },
+    Reopen { card_id: i64 },
+    MyVote { card_id: i64 },
+    Voters { card_id: i64 },
 }
 
 impl Action {
@@ -54,10 +59,15 @@ impl Action {
             | Action::Increment { card_id, .. }
             | Action::Decrement { card_id, .. }
             | Action::Reset { card_id }
+            | Action::ResetConfirm { card_id }
+            | Action::ResetCancel { card_id }
             | Action::PrevPage { card_id }
             | Action::NextPage { card_id }
             | Action::ToggleReveal { card_id }
-            | Action::Close { card_id } => card_id,
+            | Action::Close { card_id }
+            | Action::Reopen { card_id }
+            | Action::MyVote { card_id }
+            | Action::Voters { card_id } => card_id,
         }
     }
 }
@@ -82,6 +92,16 @@ pub fn reset_button_id(card_id: i64) -> String {
     format!("cards:reset:{card_id}")
 }
 
+/// Full `custom_id` for confirming a counter reset: `cards:reset_yes:<card_id>`.
+pub fn reset_confirm_button_id(card_id: i64) -> String {
+    format!("cards:reset_yes:{card_id}")
+}
+
+/// Full `custom_id` for cancelling a counter reset: `cards:reset_no:<card_id>`.
+pub fn reset_cancel_button_id(card_id: i64) -> String {
+    format!("cards:reset_no:{card_id}")
+}
+
 /// Full `custom_id` for previous page on a reveal card: `cards:prev:<card_id>`.
 pub fn prev_button_id(card_id: i64) -> String {
     format!("cards:prev:{card_id}")
@@ -102,6 +122,21 @@ pub fn close_button_id(card_id: i64) -> String {
     format!("cards:close:{card_id}")
 }
 
+/// Full `custom_id` for the reopen button: `cards:reopen:<card_id>`.
+pub fn reopen_button_id(card_id: i64) -> String {
+    format!("cards:reopen:{card_id}")
+}
+
+/// Full `custom_id` for checking one's own vote on an anonymous poll: `cards:myvote:<card_id>`.
+pub fn my_vote_button_id(card_id: i64) -> String {
+    format!("cards:myvote:{card_id}")
+}
+
+/// Full `custom_id` for viewing the full voter/roster breakdown: `cards:voters:<card_id>`.
+pub fn voters_button_id(card_id: i64) -> String {
+    format!("cards:voters:{card_id}")
+}
+
 /// Parses the suffix after `cards:` into an [`Action`].
 pub fn parse_action(action: &str) -> Option<Action> {
     if let Some(rest) = action.strip_prefix("opt:") {
@@ -119,6 +154,12 @@ pub fn parse_action(action: &str) -> Option<Action> {
     if let Some(card_str) = action.strip_prefix("reset:") {
         return parse_positive_card_id(card_str).map(|card_id| Action::Reset { card_id });
     }
+    if let Some(card_str) = action.strip_prefix("reset_yes:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::ResetConfirm { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("reset_no:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::ResetCancel { card_id });
+    }
     if let Some(card_str) = action.strip_prefix("prev:") {
         return parse_positive_card_id(card_str).map(|card_id| Action::PrevPage { card_id });
     }
@@ -130,6 +171,15 @@ pub fn parse_action(action: &str) -> Option<Action> {
     }
     if let Some(card_str) = action.strip_prefix("close:") {
         return parse_positive_card_id(card_str).map(|card_id| Action::Close { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("reopen:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::Reopen { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("myvote:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::MyVote { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("voters:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::Voters { card_id });
     }
     None
 }
@@ -200,20 +250,33 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
 
     let total_votes = responses.len();
     let unique_voters: HashSet<u64> = responses.iter().map(|r| r.user_id).collect();
+    let voters_per_option: Vec<Vec<&str>> = (0..card.options.len())
+        .map(|idx| {
+            responses
+                .iter()
+                .filter(|r| r.option_idx == idx)
+                .map(|r| r.user_name.as_str())
+                .collect()
+        })
+        .collect();
+    let max_votes = voters_per_option.iter().map(Vec::len).max().unwrap_or(0);
+    let any_truncated =
+        !card.anonymous && voters_per_option.iter().any(|v| v.len() > MAX_NAMES_SHOWN);
 
     let option_rows: Vec<(String, Vec<&str>)> = card
         .options
         .iter()
         .enumerate()
-        .map(|(idx, option)| {
-            let voters: Vec<&str> = responses
-                .iter()
-                .filter(|r| r.option_idx == idx)
-                .map(|r| r.user_name.as_str())
-                .collect();
+        .zip(voters_per_option)
+        .map(|((idx, option), voters)| {
             let (bar, pct) = progress_bar(voters.len(), total_votes, BAR_WIDTH);
+            let winner = if card.closed && max_votes > 0 && voters.len() == max_votes {
+                "🏆 "
+            } else {
+                ""
+            };
             let line = format!(
-                "{}. **{}** — `{bar}` {pct}% ({})",
+                "{}. {winner}**{}** — `{bar}` {pct}% ({})",
                 idx + 1,
                 sanitize_inline(option),
                 voters.len()
@@ -226,14 +289,16 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
     let voter_word = plural(unique_voters.len(), "voter", "voters");
     let footer = if card.closed {
         format!(
-            "🔒 **Closed** · *Card #{} · Final tally: {total_votes} {vote_word} from {} {voter_word}*",
+            "-# 🔒 **Closed** · Card #{} · by <@{}> · Final tally: {total_votes} {vote_word} from {} {voter_word}",
             card.id,
+            card.creator_id,
             unique_voters.len()
         )
     } else {
         format!(
-            "*Card #{} · {total_votes} {vote_word} · {} {voter_word}*",
+            "-# Card #{} · by <@{}> · {total_votes} {vote_word} · {} {voter_word} · Click again to remove vote",
             card.id,
+            card.creator_id,
             unique_voters.len()
         )
     };
@@ -269,7 +334,23 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
         children.push(buttons(row_buttons));
     }
 
-    children.push(close_row(card));
+    let mut control_btns = Vec::new();
+    if card.anonymous {
+        control_btns.push(
+            button(
+                my_vote_button_id(card.id),
+                "My vote",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("👁️")),
+        );
+    } else if any_truncated {
+        control_btns.push(
+            button(voters_button_id(card.id), "Voters", ButtonStyle::Secondary).emoji(emoji("👥")),
+        );
+    }
+    control_btns.push(close_or_reopen_button(card));
+    children.push(buttons(control_btns));
     children
 }
 
@@ -319,18 +400,23 @@ fn build_rsvp_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
         None => format!("✅ **Going** ({})", going.len()),
     };
     let total = responses.len();
+    let any_truncated = [going.len(), maybe.len(), cant.len()]
+        .into_iter()
+        .any(|n| n > MAX_NAMES_SHOWN);
     let footer = if card.closed {
         format!(
-            "🔒 **Closed** · *Card #{} · Final: {} going, {} maybe, {} can't make it*",
+            "-# 🔒 **Closed** · Card #{} · by <@{}> · Final: {} going, {} maybe, {} can't make it",
             card.id,
+            card.creator_id,
             going.len(),
             maybe.len(),
             cant.len()
         )
     } else {
         format!(
-            "*Card #{} · {total} {}*",
+            "-# Card #{} · by <@{}> · {total} {}",
             card.id,
+            card.creator_id,
             plural(total, "response", "responses")
         )
     };
@@ -371,13 +457,21 @@ fn build_rsvp_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
         .disabled(card.closed),
     ]);
 
+    let mut control_btns = Vec::new();
+    if any_truncated {
+        control_btns.push(
+            button(voters_button_id(card.id), "Roster", ButtonStyle::Secondary).emoji(emoji("👥")),
+        );
+    }
+    control_btns.push(close_or_reopen_button(card));
+
     vec![
         v2_text(header),
         v2_separator(),
         v2_text(body),
         v2_separator(),
         rsvp_row,
-        close_row(card),
+        buttons(control_btns),
     ]
 }
 
@@ -422,12 +516,16 @@ fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Comp
 
     let footer = if card.closed {
         format!(
-            "🔒 **Closed** · *Card #{} · Final: {claimed_count}/{} claimed*",
+            "-# 🔒 **Closed** · Card #{} · by <@{}> · Final: {claimed_count}/{} claimed",
             card.id,
+            card.creator_id,
             card.options.len()
         )
     } else {
-        format!("*Card #{} · Click an item to claim or unclaim it*", card.id)
+        format!(
+            "-# Card #{} · by <@{}> · Click an item to claim or unclaim it",
+            card.id, card.creator_id
+        )
     };
     lines.push(String::new());
     lines.push(footer.clone());
@@ -505,9 +603,15 @@ fn build_counter_children(card: &Card) -> Vec<Component> {
         .map(|a| format!(" · Last updated by {}", escape_markdown(a)))
         .unwrap_or_default();
     let footer = if card.closed {
-        format!("🔒 **Closed** · *Card #{}{actor_note}*", card.id)
+        format!(
+            "-# 🔒 **Closed** · Card #{} · by <@{}>{actor_note}",
+            card.id, card.creator_id
+        )
     } else {
-        format!("*Card #{}{actor_note} · Click + / − to adjust*", card.id)
+        format!(
+            "-# Card #{} · by <@{}>{actor_note} · Click + / − to adjust",
+            card.id, card.creator_id
+        )
     };
     lines.push(String::new());
     lines.push(footer.clone());
@@ -562,19 +666,12 @@ fn build_counter_children(card: &Card) -> Vec<Component> {
         children.push(buttons(row_btns));
     }
 
-    // Footer row: Reset (creator/admin) + Close
-    let close_label = if card.closed { "Closed" } else { "Close" };
+    // Footer row: Reset (creator/admin) + Close/Reopen
     children.push(buttons([
         button(reset_button_id(card.id), "Reset", ButtonStyle::Secondary)
             .emoji(emoji("🔄"))
             .disabled(card.closed),
-        button(
-            close_button_id(card.id),
-            close_label,
-            ButtonStyle::Secondary,
-        )
-        .emoji(emoji("🔒"))
-        .disabled(card.closed),
+        close_or_reopen_button(card),
     ]));
     children
 }
@@ -629,20 +726,26 @@ fn build_reveal_children(card: &Card) -> Vec<Component> {
     };
 
     let footer = if card.closed {
-        format!("🔒 **Closed** · *Card #{}*", card.id)
+        format!(
+            "-# 🔒 **Closed** · Card #{} · by <@{}>",
+            card.id, card.creator_id
+        )
     } else if is_single_spoiler {
-        format!("*Card #{} · Click Reveal / Hide to toggle*", card.id)
+        format!(
+            "-# Card #{} · by <@{}> · Click Reveal / Hide to toggle",
+            card.id, card.creator_id
+        )
     } else {
         format!(
-            "*Card #{} · Use Prev / Next to browse ({}/{total_pages})*",
+            "-# Card #{} · by <@{}> · Use Prev / Next to browse ({}/{total_pages})",
             card.id,
+            card.creator_id,
             page + 1
         )
     };
     let mut body = format!("{content_text}\n\n{footer}");
     clamp_v2_texts(&mut header, &mut body, &footer);
 
-    let close_label = if card.closed { "Closed" } else { "Close" };
     let controls = if is_single_spoiler {
         let (rev_label, rev_emoji, rev_style) = if card.state.revealed {
             ("Hide", "🙈", ButtonStyle::Secondary)
@@ -661,13 +764,7 @@ fn build_reveal_children(card: &Card) -> Vec<Component> {
             button(reveal_button_id(card.id), rev_label, rev_style)
                 .emoji(emoji(rev_emoji))
                 .disabled(card.closed),
-            button(
-                close_button_id(card.id),
-                close_label,
-                ButtonStyle::Secondary,
-            )
-            .emoji(emoji("🔒"))
-            .disabled(card.closed),
+            close_or_reopen_button(card),
         ])
     } else {
         buttons([
@@ -685,13 +782,7 @@ fn build_reveal_children(card: &Card) -> Vec<Component> {
             )
             .emoji(emoji("▶️"))
             .disabled(card.closed),
-            button(
-                close_button_id(card.id),
-                close_label,
-                ButtonStyle::Secondary,
-            )
-            .emoji(emoji("🔒"))
-            .disabled(card.closed),
+            close_or_reopen_button(card),
         ])
     };
 
@@ -746,17 +837,21 @@ fn build_teams_children(card: &Card, responses: &[CardResponse]) -> Vec<Componen
         })
         .collect();
 
+    let any_truncated = option_rows.iter().any(|(_, m)| m.len() > MAX_NAMES_SHOWN);
+
     let footer = if card.closed {
         format!(
-            "🔒 **Closed** · *Card #{} · Final: {} {} signed up*",
+            "-# 🔒 **Closed** · Card #{} · by <@{}> · Final: {} {} signed up",
             card.id,
+            card.creator_id,
             unique_members.len(),
             plural(unique_members.len(), "member", "members")
         )
     } else {
         format!(
-            "*Card #{} · {} {} signed up · Click a group to join or leave*",
+            "-# Card #{} · by <@{}> · {} {} signed up · Click a group to join or leave",
             card.id,
+            card.creator_id,
             unique_members.len(),
             plural(unique_members.len(), "member", "members")
         )
@@ -792,17 +887,116 @@ fn build_teams_children(card: &Card, responses: &[CardResponse]) -> Vec<Componen
         children.push(buttons(row_buttons));
     }
 
-    children.push(close_row(card));
+    let mut control_btns = Vec::new();
+    if any_truncated {
+        control_btns.push(
+            button(voters_button_id(card.id), "Roster", ButtonStyle::Secondary).emoji(emoji("👥")),
+        );
+    }
+    control_btns.push(close_or_reopen_button(card));
+    children.push(buttons(control_btns));
     children
 }
 
+fn close_or_reopen_button(card: &Card) -> twilight_util::builder::message::ButtonBuilder {
+    if card.closed {
+        button(reopen_button_id(card.id), "Reopen", ButtonStyle::Secondary).emoji(emoji("🔓"))
+    } else {
+        button(close_button_id(card.id), "Close", ButtonStyle::Secondary).emoji(emoji("🔒"))
+    }
+}
+
 fn close_row(card: &Card) -> Component {
-    let label = if card.closed { "Closed" } else { "Close" };
-    buttons([
-        button(close_button_id(card.id), label, ButtonStyle::Secondary)
-            .emoji(emoji("🔒"))
-            .disabled(card.closed),
-    ])
+    buttons([close_or_reopen_button(card)])
+}
+
+/// Ephemeral reply showing a voter's own selection(s) on an anonymous poll.
+pub fn render_my_vote_ephemeral(view: &CardView, user_id: u64) -> Draft {
+    let mut picked: Vec<String> = view
+        .responses
+        .iter()
+        .filter(|r| r.user_id == user_id)
+        .filter_map(|r| {
+            view.card
+                .options
+                .get(r.option_idx)
+                .map(|opt| format!("{}. **{}**", r.option_idx + 1, sanitize_inline(opt)))
+        })
+        .collect();
+    picked.sort();
+    picked.dedup();
+
+    let text = if picked.is_empty() {
+        format!(
+            "You haven't voted on **{}** yet.",
+            sanitize_inline(&view.card.title)
+        )
+    } else {
+        format!(
+            "Your vote on **{}**:\n{}",
+            sanitize_inline(&view.card.title),
+            picked.join("\n")
+        )
+    };
+    Draft::new()
+        .content(truncate_chars(&text, 2000))
+        .allowed_mentions(no_pings())
+        .ephemeral()
+}
+
+/// Ephemeral full breakdown of voters (Poll) or roster (RSVP / Teams) for non-anonymous cards.
+pub fn render_voters_ephemeral(view: &CardView) -> Draft {
+    let heading = match view.card.kind {
+        CardKind::Poll => format!("👥 **Voters — {}**", sanitize_inline(&view.card.title)),
+        _ => format!("👥 **Roster — {}**", sanitize_inline(&view.card.title)),
+    };
+    let mut lines = vec![heading];
+    for (idx, opt) in view.card.options.iter().enumerate() {
+        let names: Vec<String> = view
+            .responses
+            .iter()
+            .filter(|r| r.option_idx == idx)
+            .map(|r| escape_markdown(&r.user_name))
+            .collect();
+        let list = if names.is_empty() {
+            "*None*".to_string()
+        } else {
+            names.join(", ")
+        };
+        lines.push(format!(
+            "\n**{}** ({})\n{list}",
+            sanitize_inline(opt),
+            names.len()
+        ));
+    }
+    Draft::new()
+        .content(truncate_chars(&lines.join("\n"), 2000))
+        .allowed_mentions(no_pings())
+        .ephemeral()
+}
+
+/// Ephemeral 2-step confirmation shown when the creator/admin clicks `🔄 Reset` on a counter.
+pub fn render_reset_confirm_ephemeral(card: &Card) -> Draft {
+    let text = format!(
+        "⚠️ **Reset all counters on \"{}\"?**\nThis will set every tally back to `0`.",
+        sanitize_inline(&card.title)
+    );
+    Draft::new()
+        .content(truncate_chars(&text, 2000))
+        .components(vec![buttons([
+            button(
+                reset_confirm_button_id(card.id),
+                "⚠️ Confirm Reset",
+                ButtonStyle::Danger,
+            ),
+            button(
+                reset_cancel_button_id(card.id),
+                "Cancel",
+                ButtonStyle::Secondary,
+            ),
+        ])])
+        .allowed_mentions(no_pings())
+        .ephemeral()
 }
 
 /// Builds a Unicode progress bar (`█` / `░`) and rounded integer percentage.
@@ -1273,20 +1467,28 @@ mod tests {
             .collect();
         assert_eq!(row_sizes, vec![4, 4, 1]);
 
-        // Anonymous mode omits voter names completely.
+        // Anonymous mode omits voter names completely and adds `My vote` button.
         let anon_draft = render_card(&sample_poll(long_opts.clone(), true, false));
-        let (_, anon_texts, _, _) = assert_v2_invariants(&anon_draft);
+        let (_, anon_texts, _, anon_disabled) = assert_v2_invariants(&anon_draft);
         let anon_joined = anon_texts.join("\n");
         assert!(!anon_joined.contains("Alice"));
         assert!(!anon_joined.contains("Bob"));
         assert!(anon_joined.contains("Anonymous"));
+        assert!(anon_joined.contains("by <@42>"));
+        assert!(anon_joined.contains("Click again to remove vote"));
+        assert_eq!(anon_disabled.len(), 10); // 8 options + My vote + Close
 
-        // Closed poll swaps accent to gray, disables all buttons, shows Closed banner.
+        // Closed poll swaps accent to gray, disables option buttons, flips Close -> Reopen (enabled),
+        // and highlights winning option(s) with 🏆.
         let closed_draft = render_card(&sample_poll(long_opts, false, true));
         let (_, closed_texts, closed_accent, closed_disabled) = assert_v2_invariants(&closed_draft);
         assert_eq!(closed_accent, Some(ACCENT_CLOSED));
-        assert!(closed_disabled.iter().all(|&d| d));
-        assert!(closed_texts.join("\n").contains("🔒 Closed"));
+        assert!(closed_disabled[..8].iter().all(|&d| d));
+        assert!(!closed_disabled[8], "Reopen button should be enabled");
+        let closed_joined = closed_texts.join("\n");
+        assert!(closed_joined.contains("🔒 Closed"));
+        assert!(closed_joined.contains("1. 🏆 **Option 1"));
+        assert!(!closed_joined.contains("2. 🏆"));
     }
 
     #[test]
@@ -1382,14 +1584,15 @@ mod tests {
         assert!(joined.contains("✅ **Item 1** — Cherry"));
         assert!(joined.contains("⬜ **Item 2** — *unclaimed*"));
 
-        // Closed state disables all 11 buttons and switches accent to gray.
+        // Closed state disables the 10 checklist buttons, keeps Reopen enabled, and switches accent to gray.
         let mut closed_view = view;
         closed_view.card.closed = true;
         closed_view.card.closed_at = Some(200);
         let closed_draft = render_card(&closed_view);
         let (_, closed_texts, closed_accent, closed_disabled) = assert_v2_invariants(&closed_draft);
         assert_eq!(closed_accent, Some(ACCENT_CLOSED));
-        assert!(closed_disabled.iter().all(|&d| d));
+        assert!(closed_disabled[..10].iter().all(|&d| d));
+        assert!(!closed_disabled[10], "Reopen button should be enabled");
         assert!(closed_texts.join("\n").contains("🔒 **Closed**"));
     }
 
@@ -1443,6 +1646,26 @@ mod tests {
         assert_eq!(
             parse_action("close:42"),
             Some(Action::Close { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("reopen:42"),
+            Some(Action::Reopen { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("myvote:42"),
+            Some(Action::MyVote { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("voters:42"),
+            Some(Action::Voters { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("reset_yes:42"),
+            Some(Action::ResetConfirm { card_id: 42 })
+        );
+        assert_eq!(
+            parse_action("reset_no:42"),
+            Some(Action::ResetCancel { card_id: 42 })
         );
         assert_eq!(parse_action("opt:0:1"), None);
         assert_eq!(parse_action("opt:-1:1"), None);
@@ -1695,5 +1918,50 @@ mod tests {
             joined.contains(r"\*\*evil\*\*\_name\_\`code\`\[link\](https://example.com)"),
             "expected escaped markdown in rendered card, got:\n{joined}"
         );
+    }
+
+    #[test]
+    fn truncated_poll_shows_voters_button_and_ephemeral_breakdowns() {
+        let mut view = sample_poll(vec!["Pizza".into(), "Ramen".into()], false, false);
+        view.responses = (0..15)
+            .map(|i| CardResponse {
+                option_idx: 0,
+                user_id: i + 1,
+                user_name: format!("Voter{i}"),
+                updated_at: 100 + i as i64,
+            })
+            .collect();
+        let draft = render_card(&view);
+        let (_, _, _, disabled) = assert_v2_invariants(&draft);
+        // 2 poll options + Voters + Close = 4 buttons
+        assert_eq!(disabled.len(), 4);
+        let json = serde_json::to_value(&draft).unwrap();
+        let rows = json["components"][0]["components"].as_array().unwrap();
+        let last_row = rows.last().unwrap()["components"].as_array().unwrap();
+        assert_eq!(last_row[0]["label"].as_str(), Some("Voters"));
+
+        let voters_draft = render_voters_ephemeral(&view);
+        assert!(voters_draft.content.as_deref().unwrap().contains("Voter14"));
+
+        let my_vote = render_my_vote_ephemeral(&view, 1);
+        assert!(my_vote.content.as_deref().unwrap().contains("1. **Pizza**"));
+        let no_vote = render_my_vote_ephemeral(&view, 999);
+        assert!(
+            no_vote
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("haven't voted")
+        );
+
+        let reset_confirm = render_reset_confirm_ephemeral(&view.card);
+        let rjson = serde_json::to_value(&reset_confirm).unwrap();
+        let rlabels: Vec<&str> = rjson["components"][0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(rlabels, ["⚠️ Confirm Reset", "Cancel"]);
     }
 }

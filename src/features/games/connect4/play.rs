@@ -13,11 +13,14 @@ use twilight_model::user::User;
 use super::game::{Difficulty, GameState, GameStatus};
 use super::render::render_board_png;
 use super::stats;
-use super::ui::{Action, board_card, cancelled_card, parse_action};
+use super::ui::{
+    Action, board_card, can_join_open_table, cancelled_card, next_difficulty, parse_action,
+    resign_confirm_card,
+};
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
 };
-use crate::util::discord::{ChannelId, Draft, no_pings};
+use crate::util::discord::{ChannelId, Draft, MessageId, member_name, no_pings};
 
 /// Finished Connect 4 games older than this are pruned from memory.
 const FINISHED_GAME_TTL: Duration = Duration::from_secs(3600);
@@ -232,6 +235,50 @@ pub async fn on_component(
     let user_id = interaction.user.id;
     let is_admin = bot.is_admin(user_id);
 
+    if action == Action::CancelResign {
+        interaction
+            .create_response(
+                bot,
+                Response::UpdateMessage(
+                    Draft::new()
+                        .content("Resign cancelled — keep playing!")
+                        .components(Vec::new()),
+                ),
+            )
+            .await?;
+        return Ok(());
+    }
+
+    if action == Action::Resign {
+        let check = {
+            let state = active.state.lock().unwrap();
+            if state.is_finished() {
+                Err("This game has already ended.".to_string())
+            } else if state.piece_of_user(user_id.get()).is_some() {
+                Ok(false)
+            } else if is_admin {
+                Ok(true)
+            } else {
+                Err("Only players in this game can resign.".to_string())
+            }
+        };
+        return match check {
+            Ok(is_admin_cancel) => {
+                interaction
+                    .create_response(
+                        bot,
+                        Response::Message(resign_confirm_card(
+                            game_id,
+                            interaction.message.id.get(),
+                            is_admin_cancel,
+                        )),
+                    )
+                    .await
+            }
+            Err(msg) => tell_ephemeral(bot, interaction, &msg).await,
+        };
+    }
+
     if active.busy.swap(true, Ordering::AcqRel) {
         return tell_ephemeral(bot, interaction, "Hang on — processing the last move!").await;
     }
@@ -239,9 +286,99 @@ pub async fn on_component(
 
     match action {
         Action::Drop(col) => handle_drop(bot, interaction, &active, user_id.get(), col).await,
-        Action::Resign => handle_resign(bot, interaction, &active, user_id.get(), is_admin).await,
+        Action::Join => handle_join(bot, interaction, &active, user_id.get()).await,
+        Action::ConfirmResign(board_msg_id) => {
+            handle_confirm_resign(
+                bot,
+                interaction,
+                &active,
+                user_id.get(),
+                is_admin,
+                MessageId::new(board_msg_id),
+            )
+            .await
+        }
         Action::Rematch => handle_rematch(bot, interaction, &active, user_id.get()).await,
+        Action::NextDifficulty => {
+            handle_next_difficulty(bot, interaction, &active, user_id.get()).await
+        }
+        Action::Resign | Action::CancelResign => unreachable!(),
     }
+}
+
+async fn handle_join(
+    bot: &BotCtx,
+    interaction: &ComponentInteraction,
+    active: &ActiveGame,
+    user_id: u64,
+) -> Result<()> {
+    let nick = interaction.member.as_ref().and_then(|m| m.nick.as_deref());
+    let joiner_name = member_name(nick, &interaction.user).to_string();
+
+    let next_state = {
+        let state = active.state.lock().unwrap();
+        if !can_join_open_table(&state) {
+            Err("This table is no longer open to join.".to_string())
+        } else if state.red_player == Some(user_id) {
+            Err(
+                "You're already 🔴 Red! Drop a disc to play Vivy, or let someone else join as 🟡."
+                    .to_string(),
+            )
+        } else {
+            let mut copy = state.clone();
+            copy.yellow_player = Some(user_id);
+            copy.yellow_name = joiner_name;
+            Ok(copy)
+        }
+    };
+    let updated = match next_state {
+        Ok(s) => s,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
+    };
+
+    interaction.defer(bot).await?;
+    let render_copy = updated.clone();
+    let png = tokio::task::spawn_blocking(move || render_board_png(&render_copy)).await??;
+    let card = board_card(&updated, png);
+    interaction.edit_response(bot, card).await?;
+
+    *active.state.lock().unwrap() = updated;
+    *active.updated_at.lock().unwrap() = Instant::now();
+    Ok(())
+}
+
+async fn handle_next_difficulty(
+    bot: &BotCtx,
+    interaction: &ComponentInteraction,
+    active: &ActiveGame,
+    user_id: u64,
+) -> Result<()> {
+    let next_state = {
+        let state = active.state.lock().unwrap();
+        if !state.is_finished() || !state.is_vs_ai() {
+            Err("Difficulty can only be changed between vs-Vivy games.".to_string())
+        } else if state.piece_of_user(user_id).is_none() && !bot.is_admin(interaction.user.id) {
+            Err("Only players from this match can change the rematch difficulty.".to_string())
+        } else {
+            let mut copy = state.clone();
+            copy.difficulty = next_difficulty(copy.difficulty);
+            Ok(copy)
+        }
+    };
+    let updated = match next_state {
+        Ok(s) => s,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
+    };
+
+    interaction.defer(bot).await?;
+    let render_copy = updated.clone();
+    let png = tokio::task::spawn_blocking(move || render_board_png(&render_copy)).await??;
+    let card = board_card(&updated, png);
+    interaction.edit_response(bot, card).await?;
+
+    *active.state.lock().unwrap() = updated;
+    *active.updated_at.lock().unwrap() = Instant::now();
+    Ok(())
 }
 
 async fn handle_drop(
@@ -305,12 +442,13 @@ async fn handle_drop(
     Ok(())
 }
 
-async fn handle_resign(
+async fn handle_confirm_resign(
     bot: &BotCtx,
     interaction: &ComponentInteraction,
     active: &ActiveGame,
     user_id: u64,
     is_admin: bool,
+    board_msg_id: MessageId,
 ) -> Result<()> {
     let next_state = {
         let state = active.state.lock().unwrap();
@@ -319,24 +457,37 @@ async fn handle_resign(
         } else if let Some(piece) = state.piece_of_user(user_id) {
             let mut copy = state.clone();
             copy.resign(piece);
-            Ok((copy, true))
+            Ok((copy, true, "🏳️ You resigned the Connect 4 match."))
         } else if is_admin {
             // Non-player admin cancels/voids the match without recording stats.
             let mut copy = state.clone();
             let loser = copy.turn;
             copy.resign(loser);
-            Ok((copy, false))
+            Ok((copy, false, "🛑 Connect 4 match cancelled."))
         } else {
             Err("Only players in this game can resign.".to_string())
         }
     };
 
-    let (updated, is_player_resign) = match next_state {
+    let (updated, is_player_resign, ack_text) = match next_state {
         Ok(s) => s,
-        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
+        Err(msg) => {
+            interaction
+                .create_response(
+                    bot,
+                    Response::UpdateMessage(Draft::new().content(msg).components(Vec::new())),
+                )
+                .await?;
+            return Ok(());
+        }
     };
 
-    interaction.defer(bot).await?;
+    interaction
+        .create_response(
+            bot,
+            Response::UpdateMessage(Draft::new().content(ack_text).components(Vec::new())),
+        )
+        .await?;
 
     let render_copy = updated.clone();
     let png = tokio::task::spawn_blocking(move || render_board_png(&render_copy)).await??;
@@ -347,7 +498,12 @@ async fn handle_resign(
     };
     let finished = is_player_resign.then(|| updated.clone());
 
-    interaction.edit_response(bot, card).await?;
+    if let Err(err) = card
+        .edit(&bot.http, interaction.channel_id, board_msg_id)
+        .await
+    {
+        warn!("couldn't update Connect 4 board after confirmed resign: {err:#}");
+    }
 
     *active.state.lock().unwrap() = updated;
     *active.updated_at.lock().unwrap() = Instant::now();

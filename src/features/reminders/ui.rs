@@ -1,16 +1,17 @@
-//! What reminders look like in Discord: message texts, buttons, the delete menu, and the
-//! button IDs.
+//! What reminders look like in Discord: message texts, buttons, paginated Components V2
+//! `/reminders` manager (list + detail view + edit modal), timezone quick-pick, and IDs.
 
-use twilight_model::channel::message::component::{ButtonStyle, Component};
-
-use crate::util::discord::{
-    Draft, Modal, TextBox, UserId, button, buttons, menu, menu_option, menu_row, ping_users,
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use twilight_model::channel::message::component::{
+    ButtonStyle, Component, Label, TextInput, TextInputStyle,
 };
 
-use chrono::DateTime;
-use chrono_tz::Tz;
-
 use super::store::{Reminder, Summary};
+use crate::util::discord::{
+    Draft, Modal, TextBox, UserId, button, buttons, emoji, menu, menu_option, menu_row, no_pings,
+    ping_users, v2_container, v2_separator, v2_text,
+};
 use crate::util::schedule as parse;
 use crate::util::{count, shorten};
 
@@ -22,22 +23,101 @@ const MAX_MESSAGE_CHARS: usize = 2000;
 /// Maximum length of a reminder's own text, leaving comfortable room for the ping,
 /// link, repeat, and confirmation/snooze footers inside Discord's 2,000-character limit.
 pub const MAX_REMINDER_MESSAGE_CHARS: usize = 1500;
+/// Number of pending reminders shown per page in `/reminders`.
+pub const PAGE_SIZE: usize = 10;
+/// Safe ceiling for a Components V2 TextDisplay block.
+const MAX_V2_TEXT: usize = 3850;
+/// Accent colors for Components V2 containers.
+const ACCENT_ACTIVE: u32 = 0x5865F2;
+const ACCENT_DANGER: u32 = 0xED4245;
+/// Muted hint shown in `/reminders` when the user has not set a timezone yet.
+pub const UTC_HINT: &str = "-# Showing UTC — run /timezone to set your local time.";
+
+/// 15 common timezones offered in `/timezone` quick-pick when unset.
+pub const COMMON_TIMEZONES: [Tz; 15] = [
+    Tz::UTC,
+    Tz::America__Los_Angeles,
+    Tz::America__Denver,
+    Tz::America__Chicago,
+    Tz::America__New_York,
+    Tz::America__Sao_Paulo,
+    Tz::Europe__London,
+    Tz::Europe__Paris,
+    Tz::Europe__Oslo,
+    Tz::Europe__Helsinki,
+    Tz::Asia__Dubai,
+    Tz::Asia__Kolkata,
+    Tz::Asia__Singapore,
+    Tz::Asia__Tokyo,
+    Tz::Australia__Sydney,
+];
 
 /// Every button, menu and modal this feature makes. The ID text is built and parsed only
 /// here.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// The `/reminders` delete menu. The reminder ID is the selected value.
+    /// Legacy `/reminders` select menu (kept for already-open menus).
     Delete,
     /// A snooze button on a delivered reminder: `minutes` from now. (Older messages also
     /// have one with 1440 minutes, a day; those buttons still work.)
-    Snooze { id: i64, minutes: i64 },
+    Snooze {
+        id: i64,
+        minutes: i64,
+    },
     /// "Pick a time…": opens the modal to type a time.
-    AskSnooze { id: i64 },
+    AskSnooze {
+        id: i64,
+    },
     /// The snooze modal.
-    SnoozeTo { id: i64 },
+    SnoozeTo {
+        id: i64,
+    },
     /// The Cancel button under the "I'll remind you" reply.
-    Cancel { id: i64 },
+    Cancel {
+        id: i64,
+    },
+    /// The `[Cancel snooze]` button shown after snoozing a delivered reminder.
+    CancelSnooze {
+        id: i64,
+    },
+    /// `🛑 Stop repeating` button on a delivered recurring reminder.
+    StopRepeat {
+        id: i64,
+        next: i64,
+    },
+    /// Quick-pick timezone select menu from `/timezone` when unset.
+    PickTimezone,
+    /// Paginated `/reminders` V2 manager actions.
+    Page {
+        page: usize,
+    },
+    Select {
+        page: usize,
+    },
+    Detail {
+        id: i64,
+        page: usize,
+    },
+    DetailEdit {
+        id: i64,
+        page: usize,
+    },
+    EditModal {
+        id: i64,
+        page: usize,
+    },
+    DetailDelay {
+        id: i64,
+        page: usize,
+    },
+    DetailDeleteAsk {
+        id: i64,
+        page: usize,
+    },
+    DetailDeleteConfirm {
+        id: i64,
+        page: usize,
+    },
 }
 
 impl Action {
@@ -48,6 +128,17 @@ impl Action {
             Action::AskSnooze { id } => format!("reminders:asksnooze:{id}"),
             Action::SnoozeTo { id } => format!("reminders:snoozeto:{id}"),
             Action::Cancel { id } => format!("reminders:cancel:{id}"),
+            Action::CancelSnooze { id } => format!("reminders:cancelsnooze:{id}"),
+            Action::StopRepeat { id, next } => format!("reminders:stoprepeat:{id}:{next}"),
+            Action::PickTimezone => "reminders:tz".to_string(),
+            Action::Page { page } => format!("reminders:page:{page}"),
+            Action::Select { page } => format!("reminders:select:{page}"),
+            Action::Detail { id, page } => format!("reminders:detail:{id}:{page}"),
+            Action::DetailEdit { id, page } => format!("reminders:dedit:{id}:{page}"),
+            Action::EditModal { id, page } => format!("reminders:edit:{id}:{page}"),
+            Action::DetailDelay { id, page } => format!("reminders:ddelay:{id}:{page}"),
+            Action::DetailDeleteAsk { id, page } => format!("reminders:ddel_ask:{id}:{page}"),
+            Action::DetailDeleteConfirm { id, page } => format!("reminders:ddel_yes:{id}:{page}"),
         }
     }
 
@@ -69,9 +160,69 @@ impl Action {
             ["cancel", id] => Some(Action::Cancel {
                 id: id.parse().ok()?,
             }),
+            ["cancelsnooze", id] => Some(Action::CancelSnooze {
+                id: id.parse().ok()?,
+            }),
+            ["stoprepeat", id, next] => Some(Action::StopRepeat {
+                id: id.parse().ok()?,
+                next: next.parse().ok()?,
+            }),
+            ["tz"] => Some(Action::PickTimezone),
+            ["page", page] => Some(Action::Page {
+                page: page.parse().ok()?,
+            }),
+            ["select", page] => Some(Action::Select {
+                page: page.parse().ok()?,
+            }),
+            ["detail", id, page] => Some(Action::Detail {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["dedit", id, page] => Some(Action::DetailEdit {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["edit", id, page] => Some(Action::EditModal {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["ddelay", id, page] => Some(Action::DetailDelay {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["ddel_ask", id, page] => Some(Action::DetailDeleteAsk {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["ddel_yes", id, page] => Some(Action::DetailDeleteConfirm {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
             _ => None,
         }
     }
+}
+
+/// Formats a timezone choice with its live local time, e.g. `"Europe/Oslo — 21:15 (CEST)"`.
+pub fn format_zone_label(name: &str, zone: Tz, now: DateTime<Utc>) -> String {
+    let local = now.with_timezone(&zone);
+    shorten(&format!("{name} — {}", local.format("%H:%M (%Z)")), 100)
+}
+
+/// Ephemeral `/timezone` quick-pick menu of 15 common zones with live clocks when unset.
+pub fn timezone_quick_pick(now: DateTime<Utc>) -> Draft {
+    let options = COMMON_TIMEZONES.iter().map(|&tz| {
+        let label = format_zone_label(tz.name(), tz, now);
+        menu_option(label, tz.name())
+    });
+    let select =
+        menu(Action::PickTimezone.custom_id(), options).placeholder("Pick a common timezone…");
+    Draft::new()
+        .content(
+            "You haven't set a timezone yet, so reminders and routines use **UTC**.\n\
+             Pick a common timezone below, or run `/timezone zone:` to search all timezones.",
+        )
+        .components(vec![menu_row(select)])
 }
 
 /// The reply after setting a reminder. `repeat` is how a recurring one repeats.
@@ -136,11 +287,45 @@ pub fn cancel_button(id: i64) -> Component {
     )])
 }
 
+/// The `[Cancel snooze]` button attached after snoozing a delivered reminder.
+pub fn cancel_snooze_button(id: i64) -> Component {
+    buttons(vec![button(
+        Action::CancelSnooze { id }.custom_id(),
+        "Cancel snooze",
+        ButtonStyle::Secondary,
+    )])
+}
+
+/// The snooze buttons row for a delivered reminder (plus optional `🛑 Stop repeating`).
+pub fn fired_buttons(id: i64, next_fire_at: Option<i64>) -> Component {
+    let snooze =
+        |action: Action, label: &str| button(action.custom_id(), label, ButtonStyle::Secondary);
+    let mut row: Vec<_> = SNOOZES
+        .iter()
+        .map(|&(label, minutes)| snooze(Action::Snooze { id, minutes }, label))
+        .collect();
+    row.push(snooze(Action::AskSnooze { id }, "Pick a time…"));
+    if let Some(next) = next_fire_at {
+        row.push(button(
+            Action::StopRepeat { id, next }.custom_id(),
+            "🛑 Stop repeating",
+            ButtonStyle::Danger,
+        ));
+    }
+    buttons(row)
+}
+
 /// The delivered reminder: pings only its owner, links to the message that set it, and
-/// carries its images and snooze buttons. With `with_images` false the images are left off
-/// (used when Discord refused the upload) and counted in the "missing" hint instead. `zone`
-/// is the owner's timezone, so a repeat reads "every day at 9:00" without the zone's name.
-pub fn fired_message(reminder: &Reminder, now: i64, with_images: bool, zone: Tz) -> Draft {
+/// carries its images and snooze buttons (plus `· next <t:next:R>` and `🛑 Stop repeating`
+/// for recurring reminders). With `with_images` false the images are left off (used when
+/// Discord refused the upload) and counted in the "missing" hint instead.
+pub fn fired_message(
+    reminder: &Reminder,
+    now: i64,
+    with_images: bool,
+    zone: Tz,
+    next_fire_at: Option<i64>,
+) -> Draft {
     let set = match reminder.source_message_id {
         Some(message) => {
             let guild = reminder
@@ -165,6 +350,9 @@ pub fn fired_message(reminder: &Reminder, now: i64, with_images: bool, zone: Tz)
             " · 🔁 {}",
             parse::repeat_for_display(repeat, zone)
         ));
+        if let Some(next) = next_fire_at {
+            footer.push_str(&format!(" · next <t:{next}:R>"));
+        }
     }
     let mut missing = reminder.missing_images as usize;
     if !with_images {
@@ -187,19 +375,10 @@ pub fn fired_message(reminder: &Reminder, now: i64, with_images: bool, zone: Tz)
         content = shorten(&content, MAX_MESSAGE_CHARS);
     }
 
-    let id = reminder.id;
-    let snooze =
-        |action: Action, label: &str| button(action.custom_id(), label, ButtonStyle::Secondary);
-    let mut row: Vec<_> = SNOOZES
-        .iter()
-        .map(|&(label, minutes)| snooze(Action::Snooze { id, minutes }, label))
-        .collect();
-    row.push(snooze(Action::AskSnooze { id }, "Pick a time…"));
-
     let mut message = Draft::new()
         .content(content)
         .allowed_mentions(ping_users([UserId::new(reminder.user_id)]))
-        .components(vec![buttons(row)]);
+        .components(vec![fired_buttons(reminder.id, next_fire_at)]);
     if !with_images {
         return message;
     }
@@ -218,6 +397,59 @@ pub fn snooze_modal(id: i64) -> Modal {
     Modal::new(Action::SnoozeTo { id }.custom_id(), "Snooze until…").input("When?", input)
 }
 
+/// Pre-filled `When` string for the Edit Reminder modal.
+pub fn editable_when(summary: &Summary, zone: Tz) -> String {
+    match &summary.repeat {
+        Some(repeat) => parse::repeat_for_display(repeat, zone),
+        None => DateTime::from_timestamp(summary.fire_at, 0)
+            .map(|t| t.with_timezone(&zone).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// 2-field modal (`When` + `Message`) for editing a pending reminder from `/reminders`.
+pub fn edit_modal(summary: &Summary, page: usize, zone: Tz) -> Modal {
+    let when_value = shorten(&editable_when(summary, zone), 100);
+    let message_value = shorten(&summary.message, MAX_REMINDER_MESSAGE_CHARS);
+
+    let mut modal = Modal::new(
+        Action::EditModal {
+            id: summary.id,
+            page,
+        }
+        .custom_id(),
+        "Edit Reminder",
+    )
+    .input(
+        "When (leave unchanged to keep current time)",
+        TextBox::short("when")
+            .placeholder("in 2h, tomorrow at 9am, every monday at 9:00")
+            .value(when_value)
+            .max_length(100)
+            .required(false),
+    );
+
+    #[allow(deprecated, reason = "the label goes on the Label around it instead")]
+    let message_input = TextInput {
+        id: None,
+        custom_id: "message".to_string(),
+        label: None,
+        max_length: Some(MAX_REMINDER_MESSAGE_CHARS as u16),
+        min_length: Some(1),
+        placeholder: Some("What should I remind you about?".to_string()),
+        required: Some(true),
+        style: TextInputStyle::Paragraph,
+        value: Some(message_value),
+    };
+    modal.components.push(Component::Label(Label {
+        id: None,
+        label: "Message".to_string(),
+        description: None,
+        component: Box::new(Component::TextInput(message_input)),
+    }));
+    modal
+}
+
 /// The delivered reminder's text after a snooze button was pressed.
 pub fn snoozed(original: &str, until: i64) -> String {
     with_line(original, &format!("😴 Snoozed until <t:{until}:f>"))
@@ -228,6 +460,16 @@ pub fn cancelled(original: &str) -> String {
     with_line(original, "❌ Cancelled")
 }
 
+/// The delivered reminder's text after `[Cancel snooze]` was pressed.
+pub fn snooze_cancelled(original: &str) -> String {
+    with_line(original, "❌ Snooze cancelled")
+}
+
+/// The delivered recurring reminder's text after `🛑 Stop repeating` was pressed.
+pub fn stopped_repeating(original: &str) -> String {
+    with_line(original, "🛑 Stopped repeating")
+}
+
 /// `original` with a small line under it. Discord allows 2000 characters, so the original is
 /// cut to leave room for the line.
 fn with_line(original: &str, line: &str) -> String {
@@ -236,26 +478,48 @@ fn with_line(original: &str, line: &str) -> String {
     format!("{}{line}", shorten(original, room))
 }
 
-/// The `/reminders` list, with a menu to delete one. Discord menus hold at most 25 options.
-/// `note` goes first, like "✅ Reminder deleted." after a delete. `zone` is the viewer's
-/// timezone, for the menu (its descriptions can't show Discord's `<t:>` times) and for how
-/// repeats read.
-pub fn list_message(
+/// Paginated Components V2 list view for `/reminders` (10 reminders per page + Select Menu).
+pub fn list_draft(
     reminders: &[Summary],
+    page: usize,
     note: Option<&str>,
     zone: Tz,
-) -> (String, Vec<Component>) {
-    let mut text = note.map(|note| format!("{note}\n")).unwrap_or_default();
+    tz_unset: bool,
+) -> Draft {
+    let mut text = note.map(|n| format!("{n}\n\n")).unwrap_or_default();
     if reminders.is_empty() {
-        text.push_str("You have no pending reminders.");
-        return (text, Vec::new());
+        text.push_str("### ⏰ Your reminders\nYou have no pending reminders.");
+        if tz_unset {
+            text.push('\n');
+            text.push_str(UTC_HINT);
+        }
+        return Draft::new()
+            .v2()
+            .ephemeral()
+            .components(vec![v2_container(
+                Some(ACCENT_ACTIVE),
+                vec![v2_text(shorten(&text, MAX_V2_TEXT))],
+            )])
+            .allowed_mentions(no_pings());
     }
 
     let total = reminders.len();
-    let max_options = total.min(25);
-    text.push_str("**Your reminders**\n");
-    let mut shown_count = 0;
-    for (n, reminder) in reminders[..max_options].iter().enumerate() {
+    let total_pages = total.div_ceil(PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * PAGE_SIZE;
+    let slice = &reminders[start..(start + PAGE_SIZE).min(total)];
+
+    if total_pages > 1 {
+        text.push_str(&format!(
+            "### ⏰ Your reminders — Page {}/{total_pages} ({total} total)\n",
+            page + 1
+        ));
+    } else {
+        text.push_str(&format!("### ⏰ Your reminders ({total})\n"));
+    }
+
+    for (idx, reminder) in slice.iter().enumerate() {
+        let num = start + idx + 1;
         let images = match reminder.image_count {
             0 => String::new(),
             1 => " (1 image)".to_string(),
@@ -265,63 +529,184 @@ pub fn list_message(
             Some(repeat) => format!(" 🔁 {}", parse::repeat_for_display(repeat, zone)),
             None => String::new(),
         };
-        // The day and time too, not only "in 3 days".
-        let line = format!(
-            "{}. <t:{}:R> (<t:{}:f>){repeat}: {}{images}\n",
-            n + 1,
+        text.push_str(&format!(
+            "{num}. <t:{}:R> (<t:{}:f>){repeat}: {}{images}\n",
             reminder.fire_at,
             reminder.fire_at,
-            shorten(&reminder.message, 60)
-        );
-        // Reserve room for the truncation footer if more reminders remain after this row.
-        let footer_len = if n + 1 < total {
-            format!("-# Showing the first {} of {total}.", n + 1)
-                .chars()
-                .count()
-        } else {
-            0
-        };
-        if shown_count > 0
-            && text.chars().count() + line.chars().count() + footer_len > MAX_MESSAGE_CHARS
-        {
-            break;
-        }
-        text.push_str(&line);
-        shown_count += 1;
-    }
-    let shown = &reminders[..shown_count];
-    if shown.len() < total {
-        text.push_str(&format!("-# Showing the first {} of {total}.", shown.len()));
+            shorten(&one_line(&reminder.message), 60)
+        ));
     }
 
-    let options = shown
-        .iter()
-        .enumerate()
-        .map(|(n, reminder)| {
-            let label = shorten(&format!("{}. {}", n + 1, reminder.message), 100);
-            // Two reminders with the same words are told apart by when they fire.
-            let when = DateTime::from_timestamp(reminder.fire_at, 0)
-                .map(|t| {
-                    t.with_timezone(&zone)
-                        .format("%a %Y-%m-%d %H:%M")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            let description = match &reminder.repeat {
-                Some(repeat) => format!("{when} · {}", parse::repeat_for_display(repeat, zone)),
-                None => when,
-            };
-            menu_option(label, reminder.id.to_string()).description(shorten(&description, 100))
-        })
-        .collect::<Vec<_>>();
-    let delete = menu(Action::Delete.custom_id(), options).placeholder("Delete a reminder…");
-    (text, vec![menu_row(delete)])
+    if tz_unset {
+        text.push_str(UTC_HINT);
+    }
+
+    let options = slice.iter().enumerate().map(|(idx, reminder)| {
+        let num = start + idx + 1;
+        let label = shorten(&format!("{num}. {}", one_line(&reminder.message)), 100);
+        let when = DateTime::from_timestamp(reminder.fire_at, 0)
+            .map(|t| {
+                t.with_timezone(&zone)
+                    .format("%a %Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let description = match &reminder.repeat {
+            Some(repeat) => format!("{when} · {}", parse::repeat_for_display(repeat, zone)),
+            None => when,
+        };
+        let opt =
+            menu_option(label, reminder.id.to_string()).description(shorten(&description, 100));
+        if reminder.repeat.is_some() {
+            opt.emoji(emoji("🔁"))
+        } else {
+            opt.emoji(emoji("⏰"))
+        }
+    });
+
+    let select = menu(Action::Select { page }.custom_id(), options)
+        .placeholder("Select a reminder to inspect or manage…");
+
+    let mut children = vec![
+        v2_text(shorten(&text, MAX_V2_TEXT)),
+        v2_separator(),
+        menu_row(select),
+    ];
+
+    if total_pages > 1 {
+        let prev = button(
+            Action::Page {
+                page: page.saturating_sub(1),
+            }
+            .custom_id(),
+            "◀ Prev",
+            ButtonStyle::Secondary,
+        )
+        .disabled(page == 0);
+        let indicator = button(
+            format!("reminders:noop:{page}"),
+            format!("Page {} / {total_pages}", page + 1),
+            ButtonStyle::Secondary,
+        )
+        .disabled(true);
+        let next = button(
+            Action::Page {
+                page: (page + 1).min(total_pages - 1),
+            }
+            .custom_id(),
+            "Next ▶",
+            ButtonStyle::Secondary,
+        )
+        .disabled(page + 1 >= total_pages);
+        children.push(buttons([prev, indicator, next]));
+    }
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(Some(ACCENT_ACTIVE), children)])
+        .allowed_mentions(no_pings())
+}
+
+/// Components V2 detail view for a single pending reminder: full text, `<t:fire_at:f>`,
+/// repeat rule, image count, and `[✏️ Edit] [⏰ +1h] [🗑 Delete] [← Back]` (or confirm delete).
+pub fn detail_draft(
+    summary: &Summary,
+    page: usize,
+    note: Option<&str>,
+    zone: Tz,
+    tz_unset: bool,
+    confirm_delete: bool,
+) -> Draft {
+    let accent = if confirm_delete {
+        ACCENT_DANGER
+    } else {
+        ACCENT_ACTIVE
+    };
+    let mut text = note.map(|n| format!("{n}\n\n")).unwrap_or_default();
+    text.push_str("### ⏰ Reminder details\n");
+    text.push_str(&format!(
+        "**When:** <t:{}:f> (<t:{}:R>)\n",
+        summary.fire_at, summary.fire_at
+    ));
+    let repeat_label = match &summary.repeat {
+        Some(repeat) => format!("🔁 {}", parse::repeat_for_display(repeat, zone)),
+        None => "One-off".to_string(),
+    };
+    text.push_str(&format!("**Repeat:** {repeat_label}\n"));
+    if summary.image_count > 0 {
+        text.push_str(&format!(
+            "**Attachments:** {}\n",
+            count(summary.image_count, "image")
+        ));
+    }
+    text.push_str("\n**Message**\n");
+    text.push_str(&shorten(&summary.message, MAX_REMINDER_MESSAGE_CHARS));
+    if tz_unset {
+        text.push('\n');
+        text.push_str(UTC_HINT);
+    }
+
+    let id = summary.id;
+    let mut children = vec![v2_text(shorten(&text, MAX_V2_TEXT)), v2_separator()];
+
+    if confirm_delete {
+        children.push(v2_text(
+            "⚠️ **Delete this reminder?** This cannot be undone.",
+        ));
+        children.push(buttons([
+            button(
+                Action::DetailDeleteConfirm { id, page }.custom_id(),
+                "⚠️ Confirm Delete",
+                ButtonStyle::Danger,
+            ),
+            button(
+                Action::Detail { id, page }.custom_id(),
+                "Keep",
+                ButtonStyle::Secondary,
+            ),
+        ]));
+    } else {
+        children.push(buttons([
+            button(
+                Action::DetailEdit { id, page }.custom_id(),
+                "✏️ Edit",
+                ButtonStyle::Primary,
+            ),
+            button(
+                Action::DetailDelay { id, page }.custom_id(),
+                "⏰ +1h",
+                ButtonStyle::Secondary,
+            ),
+            button(
+                Action::DetailDeleteAsk { id, page }.custom_id(),
+                "🗑 Delete",
+                ButtonStyle::Danger,
+            ),
+            button(
+                Action::Page { page }.custom_id(),
+                "← Back",
+                ButtonStyle::Secondary,
+            ),
+        ]));
+    }
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(Some(accent), children)])
+        .allowed_mentions(no_pings())
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::features::reminders::store::Image;
+    use chrono::TimeZone;
 
     fn reminder() -> Reminder {
         Reminder {
@@ -351,7 +736,7 @@ mod tests {
 
     #[test]
     fn fired_message_links_to_the_source() {
-        let text = content(&fired_message(&reminder(), 1000, true, Tz::UTC));
+        let text = content(&fired_message(&reminder(), 1000, true, Tz::UTC, None));
         assert_eq!(
             text,
             "<@2> ⏰ check the oven\n-# [Reminder set](<https://discord.com/channels/4/3/5>) <t:500:f>"
@@ -359,12 +744,14 @@ mod tests {
 
         let mut dm = reminder();
         dm.guild_id = None;
-        assert!(content(&fired_message(&dm, 1000, true, Tz::UTC)).contains("/channels/@me/3/5"));
+        assert!(
+            content(&fired_message(&dm, 1000, true, Tz::UTC, None)).contains("/channels/@me/3/5")
+        );
 
         let mut imported = reminder();
         imported.source_message_id = None;
         assert!(
-            content(&fired_message(&imported, 1000, true, Tz::UTC))
+            content(&fired_message(&imported, 1000, true, Tz::UTC, None))
                 .contains("-# Reminder set <t:500:f>")
         );
     }
@@ -372,14 +759,18 @@ mod tests {
     #[test]
     fn fired_message_counts_missing_images() {
         let mut r = reminder();
-        assert!(!content(&fired_message(&r, 1000, true, Tz::UTC)).contains("missing"));
-        assert!(content(&fired_message(&r, 1000, false, Tz::UTC)).ends_with(" · [image missing]"));
+        assert!(!content(&fired_message(&r, 1000, true, Tz::UTC, None)).contains("missing"));
+        assert!(
+            content(&fired_message(&r, 1000, false, Tz::UTC, None)).ends_with(" · [image missing]")
+        );
         r.missing_images = 2;
         assert!(
-            content(&fired_message(&r, 1000, true, Tz::UTC)).ends_with(" · [2 images missing]")
+            content(&fired_message(&r, 1000, true, Tz::UTC, None))
+                .ends_with(" · [2 images missing]")
         );
         assert!(
-            content(&fired_message(&r, 1000, false, Tz::UTC)).ends_with(" · [3 images missing]")
+            content(&fired_message(&r, 1000, false, Tz::UTC, None))
+                .ends_with(" · [3 images missing]")
         );
     }
 
@@ -393,39 +784,32 @@ mod tests {
     }
 
     #[test]
-    fn recurring_reminders_say_so() {
+    fn recurring_fired_message_includes_next_timestamp_and_stop_button() {
         let mut r = reminder();
         r.repeat = Some("every monday at 9:00 UTC".into());
+        let draft = fired_message(&r, 1000, true, Tz::UTC, Some(605_800));
+        let json = serde_json::to_value(&draft).unwrap();
+        let text = json["content"].as_str().unwrap();
         assert!(
-            content(&fired_message(&r, 1000, true, Tz::UTC))
-                .ends_with(" · 🔁 every monday at 9:00")
+            text.ends_with(" · 🔁 every monday at 9:00 · next <t:605800:R>"),
+            "{text}"
         );
-        let list = [Summary {
-            id: 1,
-            message: "trash".into(),
-            fire_at: 1000,
-            image_count: 0,
-            repeat: r.repeat.clone(),
-        }];
-        let (text, rows) = list_message(&list, Some("✅ Reminder deleted."), Tz::UTC);
+        let labels: Vec<&str> = json["components"][0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
         assert_eq!(
-            text,
-            "✅ Reminder deleted.\n**Your reminders**\n1. <t:1000:R> (<t:1000:f>) 🔁 every monday at 9:00: trash\n"
+            labels,
+            ["10 min", "1 hour", "Pick a time…", "🛑 Stop repeating"]
         );
-        assert_eq!(rows.len(), 1);
-        let json = serde_json::to_value(&rows).unwrap();
-        assert_eq!(
-            json[0]["components"][0]["options"][0]["description"],
-            "Thu 1970-01-01 00:16 · every monday at 9:00"
-        );
-        let (text, rows) = list_message(&[], Some("✅ Reminder deleted."), Tz::UTC);
-        assert_eq!(text, "✅ Reminder deleted.\nYou have no pending reminders.");
-        assert!(rows.is_empty());
     }
 
     #[test]
-    fn snooze_buttons() {
-        let json = serde_json::to_value(fired_message(&reminder(), 1000, true, Tz::UTC)).unwrap();
+    fn snooze_buttons_without_repeat() {
+        let json =
+            serde_json::to_value(fired_message(&reminder(), 1000, true, Tz::UTC, None)).unwrap();
         let labels: Vec<&str> = json["components"][0]["components"]
             .as_array()
             .unwrap()
@@ -433,6 +817,90 @@ mod tests {
             .map(|b| b["label"].as_str().unwrap())
             .collect();
         assert_eq!(labels, ["10 min", "1 hour", "Pick a time…"]);
+    }
+
+    #[test]
+    fn list_draft_paginates_v2_with_10_per_page_and_utc_hint() {
+        let reminders: Vec<Summary> = (1..=12)
+            .map(|id| Summary {
+                id,
+                message: format!("Reminder #{id}"),
+                fire_at: 1_800_000_000 + id * 60,
+                image_count: usize::from(id == 1),
+                repeat: (id == 2).then(|| "every monday at 9:00 UTC".into()),
+            })
+            .collect();
+        let draft = list_draft(&reminders, 0, Some("🗑 Reminder deleted."), Tz::UTC, true);
+        let json = serde_json::to_value(&draft).unwrap();
+        assert!(json.get("content").is_none());
+        let children = json["components"][0]["components"].as_array().unwrap();
+        let body = children[0]["content"].as_str().unwrap();
+        assert!(body.contains("Page 1/2 (12 total)"));
+        assert!(body.contains(UTC_HINT));
+
+        let opts = children[2]["components"][0]["options"].as_array().unwrap();
+        assert_eq!(opts.len(), 10);
+        assert_eq!(opts[0]["value"], "1");
+        assert_eq!(opts[9]["value"], "10");
+
+        let nav = children[3]["components"].as_array().unwrap();
+        assert_eq!(nav[0]["disabled"].as_bool(), Some(true));
+        assert_ne!(nav[2]["disabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn detail_draft_renders_buttons_and_confirm_delete() {
+        let summary = Summary {
+            id: 7,
+            message: "Buy groceries and water plants".into(),
+            fire_at: 1_800_000_000,
+            image_count: 2,
+            repeat: Some("every day at 9:00 UTC".into()),
+        };
+        let draft = detail_draft(&summary, 1, None, Tz::UTC, false, false);
+        let json = serde_json::to_value(&draft).unwrap();
+        let children = json["components"][0]["components"].as_array().unwrap();
+        let body = children[0]["content"].as_str().unwrap();
+        assert!(body.contains("Buy groceries and water plants"));
+        assert!(body.contains("<t:1800000000:f>"));
+        assert!(body.contains("2 images"));
+        let labels: Vec<&str> = children[2]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["✏️ Edit", "⏰ +1h", "🗑 Delete", "← Back"]);
+
+        let confirm = detail_draft(&summary, 1, None, Tz::UTC, false, true);
+        let cjson = serde_json::to_value(&confirm).unwrap();
+        let cchildren = cjson["components"][0]["components"].as_array().unwrap();
+        let clabels: Vec<&str> = cchildren[3]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(clabels, ["⚠️ Confirm Delete", "Keep"]);
+    }
+
+    #[test]
+    fn timezone_formatting_and_quick_pick_have_15_zones() {
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 19, 15, 0).unwrap();
+        assert_eq!(
+            format_zone_label("Europe/Oslo", Tz::Europe__Oslo, now),
+            "Europe/Oslo — 21:15 (CEST)"
+        );
+        let draft = timezone_quick_pick(now);
+        let json = serde_json::to_value(&draft).unwrap();
+        let opts = json["components"][0]["components"][0]["options"]
+            .as_array()
+            .unwrap();
+        assert_eq!(opts.len(), 15);
+        assert!(
+            opts.iter()
+                .any(|o| o["label"].as_str() == Some("Europe/Oslo — 21:15 (CEST)"))
+        );
     }
 
     #[test]
@@ -446,6 +914,20 @@ mod tests {
             Action::AskSnooze { id: 12 },
             Action::SnoozeTo { id: 12 },
             Action::Cancel { id: 12 },
+            Action::CancelSnooze { id: 12 },
+            Action::StopRepeat {
+                id: 12,
+                next: 1_800_000_000,
+            },
+            Action::PickTimezone,
+            Action::Page { page: 2 },
+            Action::Select { page: 1 },
+            Action::Detail { id: 12, page: 1 },
+            Action::DetailEdit { id: 12, page: 1 },
+            Action::EditModal { id: 12, page: 1 },
+            Action::DetailDelay { id: 12, page: 1 },
+            Action::DetailDeleteAsk { id: 12, page: 1 },
+            Action::DetailDeleteConfirm { id: 12, page: 1 },
         ] {
             let id = action.custom_id();
             let rest = id.strip_prefix("reminders:").unwrap();
@@ -453,35 +935,6 @@ mod tests {
         }
         assert_eq!(Action::parse("snooze:x:10"), None);
         assert_eq!(Action::parse("explode"), None);
-    }
-
-    #[test]
-    fn list_message_stays_within_discord_limit_and_syncs_menu() {
-        let reminders: Vec<Summary> = (1..=25)
-            .map(|id| Summary {
-                id,
-                message: "a".repeat(80),
-                fire_at: 1_800_000_000 + id * 60,
-                image_count: 2,
-                repeat: Some("every wednesday at 10:00 America/Argentina/Buenos_Aires".into()),
-            })
-            .collect();
-        let (text, rows) = list_message(&reminders, Some("✅ Reminder deleted."), Tz::UTC);
-        assert!(
-            text.chars().count() <= MAX_MESSAGE_CHARS,
-            "got {} chars",
-            text.chars().count()
-        );
-        let json = serde_json::to_value(&rows).unwrap();
-        let options = json[0]["components"][0]["options"].as_array().unwrap();
-        let shown = options.len();
-        assert!(shown > 0 && shown < 25, "expected truncation, got {shown}");
-        assert!(
-            text.ends_with(&format!("-# Showing the first {shown} of 25.")),
-            "{text}"
-        );
-        assert_eq!(options[0]["value"], "1");
-        assert_eq!(options[shown - 1]["value"], shown.to_string());
     }
 
     #[test]
@@ -525,7 +978,13 @@ mod tests {
         r.message = "x".repeat(2500);
 
         // Delivered late (now > fire_at + 5 min) and with images dropped.
-        let text = content(&fired_message(&r, r.fire_at + 600, false, Tz::UTC));
+        let text = content(&fired_message(
+            &r,
+            r.fire_at + 600,
+            false,
+            Tz::UTC,
+            Some(1_800_605_800),
+        ));
         assert!(
             text.chars().count() <= MAX_MESSAGE_CHARS,
             "got {} chars",
@@ -533,6 +992,7 @@ mod tests {
         );
         assert!(text.contains(", due <t:1800001000:R>"), "{text}");
         assert!(text.contains(" · 🔁 "), "{text}");
+        assert!(text.contains(" · next <t:1800605800:R>"), "{text}");
         assert!(text.ends_with(" · [4 images missing]"), "{text}");
     }
 }

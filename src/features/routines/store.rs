@@ -154,7 +154,6 @@ impl RoutineTask {
 }
 
 /// One recorded execution of a routine, kept for daily budget accounting and diagnostics.
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutineRun {
     pub id: i64,
@@ -759,6 +758,30 @@ pub fn stats(conn: &Connection, day_start: i64) -> rusqlite::Result<Stats> {
     })
 }
 
+/// The most recent `limit` recorded executions of `task_id`, newest first.
+pub fn recent_runs(
+    conn: &Connection,
+    task_id: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<RoutineRun>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, scope, ran_at, notified, summary, error
+         FROM routines_runs WHERE task_id = ?1 ORDER BY ran_at DESC, id DESC LIMIT ?2",
+    )?;
+    stmt.query_map(params![task_id, limit as i64], |row| {
+        Ok(RoutineRun {
+            id: row.get(0)?,
+            task_id: row.get(1)?,
+            scope: row.get(2)?,
+            ran_at: row.get(3)?,
+            notified: row.get::<_, i64>(4)? != 0,
+            summary: row.get(5)?,
+            error: row.get(6)?,
+        })
+    })?
+    .collect()
+}
+
 #[cfg(test)]
 pub fn runs_for_task(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<RoutineRun>> {
     let mut stmt = conn.prepare(
@@ -1331,5 +1354,32 @@ mod tests {
                 run_count: 1
             }
         );
+    }
+
+    #[test]
+    fn recent_runs_returns_newest_first_up_to_limit() {
+        let mut conn = conn();
+        let id = add(&conn, &sample_task(100, Some(10), 2_000)).unwrap();
+        for (i, ts) in [1_000_i64, 2_000, 3_000, 4_000].into_iter().enumerate() {
+            record_success(
+                &mut conn,
+                id,
+                None,
+                "guild:10",
+                ts,
+                i % 2 == 0,
+                Some(&format!("run {i}")),
+                Some(&format!("run {i}")),
+                Some(ts + 3600),
+                None,
+            )
+            .unwrap();
+        }
+        let recent = recent_runs(&conn, id, 3).unwrap();
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0].ran_at, 4_000);
+        assert_eq!(recent[0].summary.as_deref(), Some("run 3"));
+        assert_eq!(recent[1].ran_at, 3_000);
+        assert_eq!(recent[2].ran_at, 2_000);
     }
 }

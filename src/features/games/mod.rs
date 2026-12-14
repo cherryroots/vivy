@@ -21,12 +21,26 @@ mod sources;
 mod who_said_it;
 
 use async_trait::async_trait;
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use twilight_interactions::command::{CommandModel, CommandOption, CreateCommand, CreateOption};
+use twilight_model::channel::message::component::ButtonStyle;
 use twilight_model::id::Id;
 use twilight_model::id::marker::UserMarker;
 
-use crate::core::{BotCtx, Command, CommandCtx, ComponentInteraction, Feature, Result};
+use crate::ai::ToolDef;
+use crate::core::{
+    Asker, BotCtx, Command, CommandCtx, ComponentInteraction, Feature, Respond as _, Response,
+    Result, user_error,
+};
+use crate::util::count;
+use crate::util::discord::{
+    Draft, button, buttons, emoji, no_pings, v2_container, v2_separator, v2_text,
+};
+
+const LEADERBOARD_TOOL: &str = "get_game_leaderboard";
+const LEADERBOARD_TOP: usize = 10;
 
 /// All SQL migrations owned by the `games` feature.
 /// Migrations 1–4 belong to Hunger Games (shipped; never edit); migration 5 adds Connect 4
@@ -68,12 +82,96 @@ impl Feature for Games {
         MIGRATIONS
     }
 
+    fn tools(&self) -> Vec<ToolDef> {
+        vec![ToolDef {
+            name: LEADERBOARD_TOOL,
+            description: "Check the server's game leaderboard or one member's stats for Hunger Games, Connect 4, or Jenga (read-only). Use when someone asks about game rankings, wins, kills, or server records.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "game": {
+                        "type": "string",
+                        "enum": ["hungergames", "connect4", "jenga", "all"],
+                        "description": "Which game's leaderboard to read (default: \"all\" for a summary across all three games)."
+                    },
+                    "user_id": {
+                        "type": "string",
+                        "description": "Optional Discord user ID to check one member's personal stats instead of the server leaderboard."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "How many top players to include (1 to 20, default 10)."
+                    }
+                }
+            }),
+        }]
+    }
+
+    fn tool_status(&self, tool: &str, _args: &Value) -> Option<&'static str> {
+        (tool == LEADERBOARD_TOOL).then_some("🏆 Checking game leaderboard…")
+    }
+
+    async fn run_tool(
+        &self,
+        ctx: &BotCtx,
+        asker: &Asker,
+        name: &str,
+        args: &Value,
+    ) -> Result<String> {
+        if name != LEADERBOARD_TOOL {
+            anyhow::bail!("games has no tool named {name}");
+        }
+        let Some(guild) = asker.guild else {
+            return Err(user_error("Game leaderboards are only tracked in servers."));
+        };
+        let game = args
+            .get("game")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "all".to_string());
+        let target_user = match args.get("user_id").and_then(Value::as_str).map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                let id = raw
+                    .trim_start_matches("<@")
+                    .trim_start_matches('!')
+                    .trim_end_matches('>')
+                    .parse::<u64>()
+                    .map_err(|_| user_error("`user_id` must be a numeric Discord user ID."))?;
+                Some(id)
+            }
+            _ => None,
+        };
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(LEADERBOARD_TOP as u64)
+            .clamp(1, 20) as usize;
+        let guild_id = guild.get();
+        let caller = asker.user.get();
+
+        ctx.db
+            .call(move |conn| {
+                Ok(run_leaderboard_tool_query(
+                    conn,
+                    guild_id,
+                    caller,
+                    &game,
+                    target_user,
+                    limit,
+                )?)
+            })
+            .await
+    }
+
     async fn on_component(
         &self,
         ctx: &BotCtx,
         interaction: &ComponentInteraction,
         action: &str,
     ) -> Result<()> {
+        if let Some(tab_str) = action.strip_prefix("lb:") {
+            return handle_leaderboard_tab(ctx, interaction, tab_str).await;
+        }
         if let Some(action) = action.strip_prefix("who_said_it:") {
             return who_said_it::on_component(ctx, interaction, action).await;
         }
@@ -87,6 +185,311 @@ impl Feature for Games {
             return connect4::on_component(ctx, interaction, action).await;
         }
         Ok(())
+    }
+}
+
+/// Active tab of the unified Components V2 `/games leaderboard` card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaderboardTab {
+    HungerGames,
+    Connect4,
+    Jenga,
+    MyStats,
+}
+
+impl LeaderboardTab {
+    fn key(self) -> &'static str {
+        match self {
+            Self::HungerGames => "hg",
+            Self::Connect4 => "c4",
+            Self::Jenga => "jenga",
+            Self::MyStats => "me",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "hg" => Some(Self::HungerGames),
+            "c4" => Some(Self::Connect4),
+            "jenga" => Some(Self::Jenga),
+            "me" => Some(Self::MyStats),
+            _ => None,
+        }
+    }
+}
+
+/// Consistent 🥇🥈🥉 medals for the top 3 ranks, numeric `4.`+ below.
+pub(crate) fn rank_badge(index: usize) -> String {
+    match index {
+        0 => "🥇".to_string(),
+        1 => "🥈".to_string(),
+        2 => "🥉".to_string(),
+        n => format!("{}.", n + 1),
+    }
+}
+
+/// Builds the unified tabbed Components V2 `/games leaderboard` card.
+pub(crate) fn leaderboard_v2_card(
+    active: LeaderboardTab,
+    body: String,
+    footer: Option<String>,
+) -> Draft {
+    let mut children = vec![v2_text(body)];
+    if let Some(foot) = footer
+        && !foot.is_empty()
+    {
+        children.push(v2_text(format!("-# {foot}")));
+    }
+    children.push(v2_separator());
+
+    let tab_btn = |tab: LeaderboardTab, label: &str, icon: &str| {
+        let is_active = tab == active;
+        let style = if is_active {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Secondary
+        };
+        // Keep `My Stats` clickable even when already on `My Stats` so another user viewing
+        // the public card can click it to see their own stats.
+        let disabled = is_active && tab != LeaderboardTab::MyStats;
+        button(format!("games:lb:{}", tab.key()), label, style)
+            .emoji(emoji(icon))
+            .disabled(disabled)
+    };
+    let tabs = buttons([
+        tab_btn(LeaderboardTab::HungerGames, "Hunger Games", "🏹"),
+        tab_btn(LeaderboardTab::Connect4, "Connect 4", "🔴"),
+        tab_btn(LeaderboardTab::Jenga, "Jenga", "🧱"),
+        tab_btn(LeaderboardTab::MyStats, "My Stats", "👤"),
+    ]);
+    children.push(tabs);
+
+    Draft::new()
+        .v2()
+        .components(vec![v2_container(Some(COLOR), children)])
+        .allowed_mentions(no_pings())
+}
+
+async fn handle_leaderboard_tab(
+    ctx: &BotCtx,
+    interaction: &ComponentInteraction,
+    tab_str: &str,
+) -> Result<()> {
+    let Some(tab) = LeaderboardTab::parse(tab_str) else {
+        return Ok(());
+    };
+    let Some(guild) = interaction.guild_id else {
+        return Ok(());
+    };
+    let guild_id = guild.get();
+    let caller = interaction.user.id.get();
+
+    let card = ctx
+        .db
+        .call(move |conn| {
+            let (body, footer) = match tab {
+                LeaderboardTab::HungerGames => {
+                    let (b, f) = load_hunger_games_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
+                    (b, Some(f))
+                }
+                LeaderboardTab::Connect4 => {
+                    let (b, f) =
+                        connect4::stats::load_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
+                    (b, Some(f))
+                }
+                LeaderboardTab::Jenga => {
+                    let (b, f) = jenga::stats::load_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
+                    (b, Some(f))
+                }
+                LeaderboardTab::MyStats => (load_all_member_stats(conn, guild_id, caller)?, None),
+            };
+            Ok(leaderboard_v2_card(tab, body, footer))
+        })
+        .await?;
+
+    interaction
+        .create_response(ctx, Response::UpdateMessage(card))
+        .await
+}
+
+fn load_hunger_games_board(
+    conn: &Connection,
+    guild: u64,
+    caller: u64,
+    limit: usize,
+) -> rusqlite::Result<(String, String)> {
+    let mut stmt = conn.prepare(
+        "SELECT t.user_id, COUNT(*), SUM(t.place = 1), SUM(t.kills), SUM(t.octagons)
+         FROM games_hunger_tributes t JOIN games_hunger_games g ON g.id = t.game_id
+         WHERE g.guild_id = ?1
+         GROUP BY t.user_id
+         ORDER BY 3 DESC, 4 DESC, 5 DESC, 2 ASC",
+    )?;
+    let all: Vec<(u64, u64, u64, u64, u64)> = stmt
+        .query_map([guild], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let total_players = all.len();
+    let rank = all.iter().position(|r| r.0 == caller).map(|i| i + 1);
+    let games: u64 = conn.query_row(
+        "SELECT COUNT(*) FROM games_hunger_games WHERE guild_id = ?1",
+        [guild],
+        |row| row.get(0),
+    )?;
+    let best: Option<(u64, u64)> = conn
+        .query_row(
+            "SELECT t.user_id, t.kills
+             FROM games_hunger_tributes t JOIN games_hunger_games g ON g.id = t.game_id
+             WHERE g.guild_id = ?1 AND t.kills > 0
+             ORDER BY t.kills DESC, g.at ASC
+             LIMIT 1",
+            [guild],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let body = if all.is_empty() {
+        "## 🏹 Hunger Games Leaderboard\nNo Hunger Games finished here yet. Start one with `/games hungergames`."
+            .to_string()
+    } else {
+        let mut text = String::from("## 🏹 Hunger Games Leaderboard\n");
+        for (i, &(user, played, wins, kills, octagons)) in all.iter().take(limit).enumerate() {
+            let oct = match octagons {
+                0 => String::new(),
+                n => format!(" · 🏟️ {n}"),
+            };
+            text.push_str(&format!(
+                "{} <@{user}> — **{wins}W** · 🗡️ {kills}{oct} ({})\n",
+                rank_badge(i),
+                count(played as usize, "game"),
+            ));
+        }
+        text.trim_end().to_string()
+    };
+
+    let mut parts = vec![format!("{} played", count(games as usize, "game"))];
+    if let Some((user, kills)) = best {
+        parts.push(format!("Most kills in 1 game: <@{user}> ({kills})"));
+    }
+    match rank {
+        Some(r) => parts.push(format!("Your rank: #{r} of {total_players}")),
+        None if total_players > 0 => parts.push("You haven't played yet".to_string()),
+        None => {}
+    }
+    Ok((body, parts.join(" · ")))
+}
+
+fn load_hunger_games_member(conn: &Connection, guild: u64, user: u64) -> rusqlite::Result<String> {
+    let rec: Option<(u64, u64, u64, u64, u64)> = conn.query_row(
+        "SELECT COUNT(*), SUM(t.place = 1), SUM(t.kills), MAX(t.kills), SUM(t.octagons)
+             FROM games_hunger_tributes t JOIN games_hunger_games g ON g.id = t.game_id
+             WHERE g.guild_id = ?1 AND t.user_id = ?2",
+        params![guild, user],
+        |row| {
+            let games: u64 = row.get(0)?;
+            if games == 0 {
+                return Ok(None);
+            }
+            Ok(Some((
+                games,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            )))
+        },
+    )?;
+    Ok(match rec {
+        Some((games, wins, kills, most_kills, octagons)) => format!(
+            "🏹 **Hunger Games:** **{}** in {} · 🗡️ {} (best {most_kills}) · 🏟️ {}",
+            count(wins as usize, "win"),
+            count(games as usize, "game"),
+            count(kills as usize, "kill"),
+            count(octagons as usize, "Octagon"),
+        ),
+        None => "🏹 **Hunger Games:** No finished games yet.".to_string(),
+    })
+}
+
+fn load_all_member_stats(conn: &Connection, guild: u64, user: u64) -> rusqlite::Result<String> {
+    let hg = load_hunger_games_member(conn, guild, user)?;
+    let c4 = match connect4::stats::record_of(conn, guild, user)? {
+        Some(r) => {
+            let pct = if r.games > 0 {
+                (r.wins as f64 / r.games as f64 * 100.0).round() as u64
+            } else {
+                0
+            };
+            format!(
+                "🔴 **Connect 4:** **{}W-{}L-{}D** ({pct}% across {} · PvP {}W · AI {}W)",
+                r.wins,
+                r.losses,
+                r.draws,
+                count(r.games as usize, "game"),
+                r.pvp_wins,
+                r.ai_wins,
+            )
+        }
+        None => "🔴 **Connect 4:** No finished games yet.".to_string(),
+    };
+    let jg = match jenga::stats::record_of(conn, guild, user)? {
+        Some(r) => format!(
+            "🧱 **Jenga:** **{}W-{}L** duels · {} · best {} · 💥 {} collapses",
+            r.duel_wins,
+            r.duel_losses,
+            count(r.pulls as usize, "pull"),
+            r.best_pulls,
+            r.collapses,
+        ),
+        None => "🧱 **Jenga:** No finished towers yet.".to_string(),
+    };
+    Ok(format!("## 👤 Game Stats for <@{user}>\n{hg}\n{c4}\n{jg}"))
+}
+
+fn run_leaderboard_tool_query(
+    conn: &Connection,
+    guild: u64,
+    caller: u64,
+    game: &str,
+    target_user: Option<u64>,
+    limit: usize,
+) -> rusqlite::Result<String> {
+    if let Some(uid) = target_user {
+        return match game {
+            "hungergames" | "hunger_games" => load_hunger_games_member(conn, guild, uid),
+            "connect4" | "c4" => connect4::stats::load_member(conn, guild, uid),
+            "jenga" => jenga::stats::load_member(conn, guild, uid),
+            _ => load_all_member_stats(conn, guild, uid),
+        };
+    }
+    match game {
+        "hungergames" | "hunger_games" => {
+            let (body, foot) = load_hunger_games_board(conn, guild, caller, limit)?;
+            Ok(format!("{body}\n{foot}"))
+        }
+        "connect4" | "c4" => {
+            let (body, foot) = connect4::stats::load_board(conn, guild, caller, limit)?;
+            Ok(format!("{body}\n{foot}"))
+        }
+        "jenga" => {
+            let (body, foot) = jenga::stats::load_board(conn, guild, caller, limit)?;
+            Ok(format!("{body}\n{foot}"))
+        }
+        _ => {
+            let (hg_b, hg_f) = load_hunger_games_board(conn, guild, caller, limit.min(5))?;
+            let (c4_b, c4_f) = connect4::stats::load_board(conn, guild, caller, limit.min(5))?;
+            let (jg_b, jg_f) = jenga::stats::load_board(conn, guild, caller, limit.min(5))?;
+            Ok(format!(
+                "{hg_b}\n{hg_f}\n\n{c4_b}\n{c4_f}\n\n{jg_b}\n{jg_f}"
+            ))
+        }
     }
 }
 
@@ -212,5 +615,46 @@ mod tests {
     fn names_keep_their_underscores() {
         assert_eq!(escape("_moss_"), "\\_moss\\_");
         assert_eq!(escape("Cherry"), "Cherry");
+    }
+
+    #[test]
+    fn leaderboard_v2_card_and_chat_tool_work() {
+        use crate::core::db::test_connection;
+        use twilight_model::channel::message::MessageFlags;
+
+        let tools = Games.tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, LEADERBOARD_TOOL);
+        assert_eq!(
+            Games.tool_status(LEADERBOARD_TOOL, &json!({})),
+            Some("🏆 Checking game leaderboard…")
+        );
+
+        let card = leaderboard_v2_card(
+            LeaderboardTab::Connect4,
+            "## 🔴 Connect 4 Leaderboard\n🥇 <@1> — **3W-1L** (75%)".into(),
+            Some("4 games played · Your rank: #1 of 2".into()),
+        );
+        assert!(
+            card.flags
+                .is_some_and(|f| f.contains(MessageFlags::IS_COMPONENTS_V2))
+        );
+        let j = serde_json::to_value(card.components.unwrap()).unwrap();
+        let tabs = j[0]["components"][3]["components"].as_array().unwrap();
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(tabs[0]["label"], "Hunger Games");
+        assert_eq!(tabs[1]["label"], "Connect 4");
+        assert_eq!(tabs[1]["disabled"], true);
+        assert_eq!(tabs[2]["label"], "Jenga");
+        assert_eq!(tabs[3]["label"], "My Stats");
+        assert!(!tabs[3]["disabled"].as_bool().unwrap_or(false));
+
+        let conn = test_connection("games", MIGRATIONS);
+        let all = run_leaderboard_tool_query(&conn, 42, 1, "all", None, 5).unwrap();
+        assert!(all.contains("Hunger Games Leaderboard"), "{all}");
+        assert!(all.contains("Connect 4 Leaderboard"), "{all}");
+        assert!(all.contains("Jenga Leaderboard"), "{all}");
+        let me = run_leaderboard_tool_query(&conn, 42, 1, "all", Some(1), 5).unwrap();
+        assert!(me.contains("Game Stats for <@1>"), "{me}");
     }
 }

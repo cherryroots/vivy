@@ -21,6 +21,17 @@ database = "vivy.db"
 # Lowest level posted there: "error", "warn" or "info".
 log_level = "warn"
 
+[pages]
+# Shared Caddy static hosting for interactive pages (`publish_page`, `sandbox_run`,
+# `antigravity_task`, and `/pages`). Legacy per-feature `pages_*` keys under
+# `[features.sandbox]` or `[features.antigravity]` still work as automatic fallbacks.
+pages_dir = "/var/www/vivy-pages"
+pages_base_url = "https://pages.kirei.moe"
+# Unpinned published page lifetime in days.
+page_ttl_days = 30
+# Maximum total bytes per published page (default 10 MiB).
+max_page_bytes = 10485760
+
 [ai]
 # Which provider chats: "claude", "openai" or "gemini" (left out: "openai"). Only that
 # provider's key in .env is used.
@@ -329,7 +340,8 @@ max_input_bytes = 209715200
 
 [features.sandbox]
 # Hardened gVisor Linux sandbox (`sandbox_run`, `sandbox_workspace`) and Caddy-hosted
-# interactive static pages (`publish_page`). Requires `vivy-sandboxd` on the host.
+# interactive static pages (`publish_page`, `/pages`). Requires `vivy-sandboxd` on the host.
+# Static page hosting settings live under top-level `[pages]` above.
 enabled = true
 # Override path to the `vivy-sandboxd` Unix socket (default `/run/vivy-sandbox/sandbox.sock`).
 # socket = "/run/vivy-sandbox/sandbox.sock"
@@ -337,18 +349,11 @@ enabled = true
 timeout_secs = 60
 # Maximum bytes allowed per staged Discord attachment (default 100 MiB).
 max_input_bytes = 104857600
-# Directory served by Caddy for `publish_page`.
-pages_dir = "/var/www/vivy-pages"
-# Public base URL for published interactive pages.
-pages_base_url = "https://pages.kirei.moe"
-# Unpinned published page lifetime in days.
-page_ttl_days = 30
-# Maximum total bytes per published page (default 10 MiB).
-max_page_bytes = 10485760
 
 [features.antigravity]
 # Owner-only personal Antigravity CLI worker (`antigravity_task`), isolated in `vivy-agyd`
 # on the VPS. Strictly gated to the bot owner (never shared with other Discord users).
+# Static page hosting settings live under top-level `[pages]` above.
 enabled = false
 # Optional exact Discord user ID of the bot owner (extra check on top of Discord app owner).
 # owner_id = 123456789012345678
@@ -363,11 +368,6 @@ timeout_secs = 300
 # model = ""
 # Optional default reasoning effort ("low", "medium", "high", "xhigh", "max").
 # effort = "medium"
-# Shared Caddy static page directory for auto-publishing `out/page/` bundles.
-pages_dir = "/var/www/vivy-pages"
-pages_base_url = "https://pages.kirei.moe"
-page_ttl_days = 30
-max_page_bytes = 10485760
 
 [features.tinyfish]
 # Web search with TinyFish: chat's `tinyfish_search` and `tinyfish_fetch` tools, with every

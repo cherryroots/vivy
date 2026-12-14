@@ -9,8 +9,8 @@ use twilight_model::id::marker::UserMarker;
 
 use super::game::{GameState, GameStatus, Piece};
 use crate::core::{CommandCtx, Result, user_error};
+use crate::features::games::{LeaderboardTab, leaderboard_v2_card, rank_badge};
 use crate::util::count;
-use crate::util::discord::{Draft, no_pings};
 
 /// Migration 5 of the `games` owner: stores finished Connect 4 matches per server.
 pub const MIGRATION: &str = "CREATE TABLE games_connect4_matches (
@@ -90,15 +90,15 @@ fn piece_str(piece: Piece) -> &'static str {
 }
 
 #[derive(Debug, PartialEq)]
-struct Ranked {
-    user: u64,
-    games: u64,
-    wins: u64,
-    draws: u64,
-    losses: u64,
+pub(crate) struct Ranked {
+    pub user: u64,
+    pub games: u64,
+    pub wins: u64,
+    pub draws: u64,
+    pub losses: u64,
 }
 
-fn top(conn: &Connection, guild: u64, limit: usize) -> rusqlite::Result<Vec<Ranked>> {
+pub(crate) fn top(conn: &Connection, guild: u64, limit: usize) -> rusqlite::Result<Vec<Ranked>> {
     let mut stmt = conn.prepare(
         "WITH participations AS (
              SELECT red_user_id AS user_id, winner_user_id, outcome
@@ -131,7 +131,7 @@ fn top(conn: &Connection, guild: u64, limit: usize) -> rusqlite::Result<Vec<Rank
     .collect()
 }
 
-fn games_played(conn: &Connection, guild: u64) -> rusqlite::Result<u64> {
+pub(crate) fn games_played(conn: &Connection, guild: u64) -> rusqlite::Result<u64> {
     conn.query_row(
         "SELECT COUNT(*) FROM games_connect4_matches WHERE guild_id = ?1",
         [guild],
@@ -139,18 +139,34 @@ fn games_played(conn: &Connection, guild: u64) -> rusqlite::Result<u64> {
     )
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct Record {
-    games: u64,
-    wins: u64,
-    draws: u64,
-    losses: u64,
-    pvp_wins: u64,
-    ai_wins: u64,
-    hard_ai_wins: u64,
+/// Returns `(caller_rank_1_based, total_players)` for `caller` in this guild's Connect 4 rankings.
+pub(crate) fn caller_rank(
+    conn: &Connection,
+    guild: u64,
+    caller: u64,
+) -> rusqlite::Result<(Option<usize>, usize)> {
+    let all = top(conn, guild, 1000)?;
+    let total = all.len();
+    let rank = all.iter().position(|r| r.user == caller).map(|idx| idx + 1);
+    Ok((rank, total))
 }
 
-fn record_of(conn: &Connection, guild: u64, user: u64) -> rusqlite::Result<Option<Record>> {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Record {
+    pub games: u64,
+    pub wins: u64,
+    pub draws: u64,
+    pub losses: u64,
+    pub pvp_wins: u64,
+    pub ai_wins: u64,
+    pub hard_ai_wins: u64,
+}
+
+pub(crate) fn record_of(
+    conn: &Connection,
+    guild: u64,
+    user: u64,
+) -> rusqlite::Result<Option<Record>> {
     conn.query_row(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN winner_user_id = ?2 THEN 1 ELSE 0 END), 0),
@@ -195,7 +211,8 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
         .guild_id()
         .context("server-only command without a server")?
         .get();
-    let text = match member {
+    let caller = ctx.author_id().get();
+    let card = match member {
         Some(member) => {
             let user = member.get();
             let record = ctx
@@ -203,20 +220,57 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
                 .db
                 .call(move |conn| Ok(record_of(conn, guild, user)?))
                 .await?;
-            member_text(user, record.as_ref())
+            leaderboard_v2_card(
+                LeaderboardTab::MyStats,
+                member_text(user, record.as_ref()),
+                None,
+            )
         }
         None => {
-            let (ranked, games) = ctx
+            let (ranked, games, (rank, total)) = ctx
                 .bot
                 .db
-                .call(move |conn| Ok((top(conn, guild, TOP)?, games_played(conn, guild)?)))
+                .call(move |conn| {
+                    Ok((
+                        top(conn, guild, TOP)?,
+                        games_played(conn, guild)?,
+                        caller_rank(conn, guild, caller)?,
+                    ))
+                })
                 .await?;
-            board(&ranked, games)
+            let footer = format_footer(games, rank, total);
+            leaderboard_v2_card(LeaderboardTab::Connect4, board(&ranked), Some(footer))
         }
     };
-    ctx.send(Draft::new().content(text).allowed_mentions(no_pings()))
-        .await?;
+    ctx.send(card).await?;
     Ok(())
+}
+
+/// Formatted server board + caller rank footer for the unified V2 leaderboard & chat tool.
+pub(crate) fn load_board(
+    conn: &Connection,
+    guild: u64,
+    caller: u64,
+    limit: usize,
+) -> rusqlite::Result<(String, String)> {
+    let ranked = top(conn, guild, limit)?;
+    let games = games_played(conn, guild)?;
+    let (rank, total) = caller_rank(conn, guild, caller)?;
+    Ok((board(&ranked), format_footer(games, rank, total)))
+}
+
+pub(crate) fn load_member(conn: &Connection, guild: u64, user: u64) -> rusqlite::Result<String> {
+    let rec = record_of(conn, guild, user)?;
+    Ok(member_text(user, rec.as_ref()))
+}
+
+fn format_footer(games: u64, rank: Option<usize>, total: usize) -> String {
+    let base = format!("{} played", count(games as usize, "game"));
+    match rank {
+        Some(r) => format!("{base} · Your rank: #{r} of {total}"),
+        None if total > 0 => format!("{base} · You haven't played yet"),
+        None => base,
+    }
 }
 
 /// `/games resetleaderboard game:connect4` (admin-only, ephemeral).
@@ -238,16 +292,16 @@ pub async fn reset_leaderboard(ctx: &CommandCtx) -> Result<()> {
     Ok(())
 }
 
-fn board(ranked: &[Ranked], games: u64) -> String {
+pub(crate) fn board(ranked: &[Ranked]) -> String {
     if ranked.is_empty() {
-        return "🔴🟡 No Connect 4 matches finished here yet. Start one with `/games connect4`."
+        return "## 🔴 Connect 4 Leaderboard\nNo Connect 4 matches finished here yet. Start one with `/games connect4`."
             .to_string();
     }
-    let mut text = String::from("## 🔴🟡 Connect 4 leaderboard\n");
+    let mut text = String::from("## 🔴 Connect 4 Leaderboard\n");
     for (i, r) in ranked.iter().enumerate() {
         let draws = match r.draws {
             0 => String::new(),
-            n => format!(" · 🤝 {n}D"),
+            n => format!("-{n}D"),
         };
         let win_pct = if r.games > 0 {
             (r.wins as f64 / r.games as f64 * 100.0).round() as u64
@@ -255,17 +309,14 @@ fn board(ranked: &[Ranked], games: u64) -> String {
             0
         };
         text.push_str(&format!(
-            "{}. <@{}> · 🏆 {} · ❌ {}L{draws} · {}% ({})\n",
-            i + 1,
+            "{} <@{}> — **{}W-{}L{draws}** ({win_pct}%)\n",
+            rank_badge(i),
             r.user,
-            count(r.wins as usize, "win"),
+            r.wins,
             r.losses,
-            win_pct,
-            count(r.games as usize, "game"),
         ));
     }
-    text.push_str(&format!("-# {} played.", count(games as usize, "game")));
-    text
+    text.trim_end().to_string()
 }
 
 fn member_text(user: u64, record: Option<&Record>) -> String {

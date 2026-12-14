@@ -101,7 +101,8 @@ async fn deliver(ctx: &BotCtx, mut reminder: Reminder) -> Result<()> {
         .await?
         .unwrap_or(Tz::UTC);
 
-    let mut sent = ui::fired_message(&reminder, now, true, zone)
+    let next = next_time(&reminder, now);
+    let mut sent = ui::fired_message(&reminder, now, true, zone, next)
         .send(&ctx.http, channel)
         .await;
     // If the images were the problem (too big for the server now, say), send it without
@@ -114,7 +115,7 @@ async fn deliver(ctx: &BotCtx, mut reminder: Reminder) -> Result<()> {
             reminder = id,
             "couldn't send a reminder with its images, sending it without: {err}"
         );
-        sent = ui::fired_message(&reminder, now, false, zone)
+        sent = ui::fired_message(&reminder, now, false, zone, next)
             .send(&ctx.http, channel)
             .await;
     }

@@ -28,7 +28,7 @@ use crate::ai::{
 };
 use crate::core::errors::is_user_error;
 use crate::core::{Asker, BotCtx, Feature};
-use crate::util::reply::LiveReply;
+use crate::util::reply::{LiveReply, page_link_buttons};
 use crate::util::shorten;
 use crate::util::split::{DISCORD_LIMIT, close_code_block, split_message};
 
@@ -265,7 +265,9 @@ fn render(text: &str, note: Option<&str>, status: Option<&str>) -> Vec<String> {
         lines.push(format!("-# 💬 {}", shorten(&note, NOTE_LENGTH)));
     }
     if let Some(status) = status {
-        lines.push(format!("-# {}", shorten(status, STATUS_LENGTH)));
+        for status_line in status.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            lines.push(format!("-# {}", shorten(status_line, STATUS_LENGTH)));
+        }
     }
     if !lines.is_empty() {
         let line = lines.join("\n");
@@ -308,8 +310,9 @@ fn friendly_error(err: &anyhow::Error) -> String {
         || text.contains("quota")
     {
         "The AI is out of credit this month. 🔁 later to try again."
+    } else if text.contains("timed out") || text.contains("timeout") {
+        "That took too long and timed out. 🔁 to try again."
     } else if text.contains("overloaded")
-        || text.contains("timed out")
         || text.contains("stream ended")
         || text.contains("answered 5")
         || text.contains("answered 429")
@@ -322,8 +325,51 @@ fn friendly_error(err: &anyhow::Error) -> String {
     format!("⚠️ {what}")
 }
 
+/// Appends a status notice without clobbering an existing error or stopped line.
+fn append_status(status: &mut Option<String>, notice: &str) {
+    match status {
+        Some(existing) if !existing.trim().is_empty() => {
+            existing.push('\n');
+            existing.push_str(notice);
+        }
+        _ => *status = Some(notice.to_string()),
+    }
+}
+
+/// Formats elapsed tool runtime cleanly (`5s`, `45s`, `1m`, `1m 15s`).
+fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+/// Formats a tool status line with optional multi-tool `(i/n)` prefix and elapsed timer +
+/// `(❌ to stop)` hint once the tool has been running for at least 5 seconds.
+fn format_tool_status(base: &str, index: usize, total: usize, elapsed: Option<Duration>) -> String {
+    let prefix = if total > 1 {
+        format!("({}/{}) ", index + 1, total)
+    } else {
+        String::new()
+    };
+    let suffix = match elapsed {
+        Some(d) if d >= Duration::from_secs(5) => {
+            format!(" · {} (❌ to stop)", format_elapsed(d))
+        }
+        _ => String::new(),
+    };
+    let max_base = STATUS_LENGTH
+        .saturating_sub(prefix.chars().count() + suffix.chars().count())
+        .max(12);
+    format!("{prefix}{}{suffix}", shorten(base, max_base))
+}
+
 /// The status line while a tool runs: the label its feature gives it
-/// ([`Feature::tool_status`]), or the tool's name as words.
+/// ([`Feature::dynamic_tool_status`]), or the tool's name as words.
 fn tool_status(
     owners: &HashMap<&'static str, Arc<dyn Feature>>,
     name: &str,
@@ -331,9 +377,9 @@ fn tool_status(
 ) -> String {
     match owners
         .get(name)
-        .and_then(|feature| feature.tool_status(name, args))
+        .and_then(|feature| feature.dynamic_tool_status(name, args))
     {
-        Some(label) => label.to_string(),
+        Some(label) => label,
         None => plain_tool_status(name),
     }
 }
@@ -415,12 +461,20 @@ pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome
     // Also when the answer stopped or failed: a picture that was drawn is still shown.
     if let Err(err) = attach_files(ctx, provider, &mut screen, &made).await {
         warn!("couldn't attach the answer's files: {err:#}");
-        screen.status = Some("⚠️ Some files couldn't be attached.".into());
+        append_status(&mut screen.status, "⚠️ Some files couldn't be attached.");
     }
     let end = match (screen.show(ctx).await, end) {
         (Err(err), End::Finished) => End::Failed(err.context("showing the answer")),
         (_, end) => end,
     };
+    if matches!(end, End::Finished) && !screen.reply.message_ids().is_empty() {
+        let link_rows = page_link_buttons(&screen.composed_text());
+        if !link_rows.is_empty()
+            && let Err(err) = screen.reply.set_components(&ctx.http, link_rows).await
+        {
+            warn!("couldn't attach page link buttons: {err:#}");
+        }
+    }
     let mut message_ids = screen.reply.message_ids();
     message_ids.extend(job.asker.posted.ids());
     // Saved for history as clean final text (without `-# ` preamble markup), so her
@@ -553,12 +607,35 @@ async fn stream_answer(
 
         // Run the tools, then continue the answer with their results.
         let mut results = Vec::new();
-        for call in &done.tool_calls {
-            screen.status = Some(tool_status(&owners, &call.name, &call.args));
+        let total_calls = done.tool_calls.len();
+        for (idx, call) in done.tool_calls.iter().enumerate() {
+            let base = tool_status(&owners, &call.name, &call.args);
+            screen.status = Some(format_tool_status(&base, idx, total_calls, None));
             screen.show(ctx).await?;
-            let reply = tokio::select! {
-                reply = run_tool(ctx, asker, &tools, &owners, call) => reply,
-                () = cancel.cancelled() => return Ok(None),
+            let started = tokio::time::Instant::now();
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate t=0 tick so the first update fires at 5s.
+            tick.tick().await;
+            let tool_fut = run_tool(ctx, asker, &tools, &owners, call);
+            tokio::pin!(tool_fut);
+            let reply = loop {
+                tokio::select! {
+                    reply = &mut tool_fut => break reply,
+                    () = cancel.cancelled() => return Ok(None),
+                    _ = tick.tick() => {
+                        let elapsed = started.elapsed();
+                        if elapsed >= Duration::from_secs(5) {
+                            screen.status = Some(format_tool_status(
+                                &base,
+                                idx,
+                                total_calls,
+                                Some(elapsed),
+                            ));
+                            screen.show(ctx).await?;
+                        }
+                    }
+                }
             };
             screen.tool_files.extend(reply.files);
             results.push(ToolOutput {
@@ -586,10 +663,8 @@ async fn stream_answer(
 
 /// Whether `send_voice_message` is available where `asker` is.
 pub(super) fn has_voice_tool(ctx: &BotCtx, asker: &Asker) -> bool {
-    ctx.features
-        .iter()
-        .filter(|f| ctx.allows(f.name(), asker.guild, asker.channel))
-        .any(|f| f.tools().iter().any(|t| t.name == "send_voice_message"))
+    ctx.tool_owner("send_voice_message", asker.guild, asker.channel)
+        .is_some()
 }
 
 /// Applies provider-specific tool overrides: only a model that opens files itself (Gemini)
@@ -704,16 +779,10 @@ async fn attach_files(
     screen: &mut Screen,
     made: &[GeneratedFile],
 ) -> anyhow::Result<()> {
-    if made.is_empty() && screen.tool_files.is_empty() {
+    let total_files = screen.tool_files.len() + made.len();
+    if total_files == 0 {
         return Ok(());
     }
-    // A message can't be only files here: with no text and no status line, showing the
-    // reply would delete its message.
-    if screen.is_empty() && screen.status.is_none() {
-        screen.text = "Files attached.".to_string();
-    }
-    // Make sure the final text is on screen first: attaching edits the last message.
-    screen.show(ctx).await?;
     let mut attachments = Vec::new();
     for file in &screen.tool_files {
         attachments.push((file.name.clone(), file.data.clone()));
@@ -724,6 +793,22 @@ async fn attach_files(
         let data = provider.download_file(file).await?;
         attachments.push((file_name(&file.filename), data));
     }
+    if total_files > MAX_FILES {
+        let skipped = total_files - MAX_FILES;
+        append_status(
+            &mut screen.status,
+            &format!(
+                "⚠️ Attached {MAX_FILES} of {total_files} files ({skipped} skipped; Discord limit is {MAX_FILES})."
+            ),
+        );
+    }
+    // A message can't be only files here: with no text and no status line, showing the
+    // reply would delete its message. List the attached filenames & sizes instead of bare text.
+    if screen.is_empty() && screen.status.is_none() {
+        screen.text = format_attached_files(&attachments);
+    }
+    // Make sure the final text is on screen first: attaching edits the last message.
+    screen.show(ctx).await?;
     let message = screen.reply.attach(&ctx.http, attachments).await?;
     let links: Vec<(String, String)> = message
         .attachments
@@ -735,6 +820,30 @@ async fn attach_files(
     }
     screen.text = link_files(&screen.text, &links);
     Ok(())
+}
+
+/// Compact summary of attached filenames and sizes for file-only replies.
+fn format_attached_files(files: &[(String, Vec<u8>)]) -> String {
+    if files.is_empty() {
+        return "Files attached.".to_string();
+    }
+    let items: Vec<String> = files
+        .iter()
+        .map(|(name, data)| format!("`{}` ({})", name.replace('`', "'"), format_size(data.len())))
+        .collect();
+    format!("📎 {}", items.join(", "))
+}
+
+fn format_size(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        format!("{:.1} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    }
 }
 
 /// The last part of a path, never empty: "/mnt/data/plot.png" → "plot.png".
@@ -1152,6 +1261,71 @@ mod tests {
                 .get("open_files")
                 .is_none(),
             "open_files must be stripped when opens_files is false"
+        );
+    }
+
+    #[test]
+    fn tool_status_formats_multi_tool_and_elapsed_timer() {
+        assert_eq!(
+            format_tool_status("🎨 Drawing (square)…", 0, 1, None),
+            "🎨 Drawing (square)…"
+        );
+        assert_eq!(
+            format_tool_status("🎨 Drawing (square)…", 0, 1, Some(Duration::from_secs(4))),
+            "🎨 Drawing (square)…"
+        );
+        assert_eq!(
+            format_tool_status("🎨 Drawing (square)…", 0, 1, Some(Duration::from_secs(5))),
+            "🎨 Drawing (square)… · 5s (❌ to stop)"
+        );
+        assert_eq!(
+            format_tool_status(
+                "🐟 Reading reddit.com…",
+                1,
+                3,
+                Some(Duration::from_secs(75))
+            ),
+            "(2/3) 🐟 Reading reddit.com… · 1m 15s (❌ to stop)"
+        );
+        assert_eq!(format_elapsed(Duration::from_secs(120)), "2m");
+        // Even a very long base status keeps the elapsed timer and stop hint intact.
+        let long = "x".repeat(120);
+        let formatted = format_tool_status(&long, 0, 2, Some(Duration::from_secs(30)));
+        assert!(formatted.starts_with("(1/2) "));
+        assert!(formatted.ends_with(" · 30s (❌ to stop)"));
+        assert!(formatted.chars().count() <= STATUS_LENGTH);
+    }
+
+    #[test]
+    fn friendly_error_splits_timeout_from_overload_and_append_status_preserves_existing() {
+        let timeout = friendly_error(&anyhow!("request timed out waiting for upstream"));
+        assert!(timeout.contains("timed out"), "{timeout}");
+        assert!(!timeout.contains("overloaded"), "{timeout}");
+
+        let overloaded = friendly_error(&anyhow!("provider answered 429 overloaded"));
+        assert!(overloaded.contains("overloaded"), "{overloaded}");
+
+        let mut status = Some(timeout.clone());
+        append_status(&mut status, "⚠️ Some files couldn't be attached.");
+        let rendered = render("Answer", None, status.as_deref());
+        assert_eq!(
+            rendered,
+            [format!(
+                "Answer\n-# {timeout}\n-# ⚠️ Some files couldn't be attached."
+            )]
+        );
+    }
+
+    #[test]
+    fn format_attached_files_lists_names_and_human_sizes() {
+        let files = vec![
+            ("plot.png".to_string(), vec![0u8; 2048]),
+            ("notes.txt".to_string(), vec![0u8; 512]),
+            ("video.mp4".to_string(), vec![0u8; 2 * 1024 * 1024]),
+        ];
+        assert_eq!(
+            format_attached_files(&files),
+            "📎 `plot.png` (2.0 KB), `notes.txt` (512 B), `video.mp4` (2.0 MB)"
         );
     }
 }

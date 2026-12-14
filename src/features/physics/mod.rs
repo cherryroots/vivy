@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
-use crate::core::{Asker, BotCtx, Command, Feature, Result, user_error};
+use crate::core::interaction::ComponentInteraction;
+use crate::core::{Asker, BotCtx, Command, Feature, Result, Stat, user_error};
 use crate::util::media::ModelImage;
 use crate::util::mujoco::{self, RenderRequest, Runner};
 
@@ -120,6 +121,23 @@ The video goes out attached to your reply, so keep your accompanying text brief.
         })
     }
 
+    async fn stats(&self, _ctx: &BotCtx) -> Result<Vec<Stat>> {
+        let health = mujoco::remote_health().await;
+        Ok(vec![Stat::new("GPU Worker", health.display_stat())])
+    }
+
+    async fn on_component(
+        &self,
+        ctx: &BotCtx,
+        interaction: &ComponentInteraction,
+        action: &str,
+    ) -> Result<()> {
+        if let Some(expr) = action.strip_prefix("roll:") {
+            return dice::handle_component(ctx, interaction, expr).await;
+        }
+        Ok(())
+    }
+
     async fn run_tool_with_pictures(
         &self,
         ctx: &BotCtx,
@@ -129,8 +147,9 @@ The video goes out attached to your reply, so keep your accompanying text brief.
     ) -> Result<ToolReply> {
         let settings: Settings = ctx.config.feature("physics")?;
         let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
+        let max_video_bytes = ctx.upload_limit(asker.guild);
         if name == dice::TOOL_NAME {
-            return dice::run_tool(&runner, args).await;
+            return dice::run_tool(&runner, args, max_video_bytes).await;
         }
         let mjcf = args
             .get("mjcf")
@@ -186,6 +205,7 @@ The video goes out attached to your reply, so keep your accompanying text brief.
             camera,
             initial_velocities,
             controls,
+            max_video_bytes,
         };
         let rendered = match mujoco::render_mjcf(&runner, &req).await {
             Ok(res) => res,

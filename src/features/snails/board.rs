@@ -10,13 +10,47 @@ use anyhow::Context as _;
 use chrono::Utc;
 use tracing::info;
 use twilight_interactions::command::{CommandModel, CreateCommand};
-use twilight_util::builder::embed::EmbedBuilder;
+use twilight_model::channel::message::component::ButtonStyle;
 
 use super::backfill::{SnailsBackfill, snail_backfill};
 use super::store::{self, RecentCatch};
-use crate::core::{Command, CommandCtx, Result, user_error};
+use crate::core::{
+    BotCtx, Command, CommandCtx, ComponentInteraction, Respond as _, Response, Result, user_error,
+};
 use crate::util::count;
-use crate::util::discord::{ChannelId, Draft, GuildId, no_pings};
+use crate::util::discord::{
+    ChannelId, Draft, GuildId, button, buttons, emoji, no_pings, v2_container, v2_separator,
+    v2_text,
+};
+
+const SNAIL_ACCENT: u32 = 0x2bc4b4;
+
+/// Active tab of the Components V2 `/snails top` card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardTab {
+    Week,
+    AllTime,
+    Recent,
+}
+
+impl BoardTab {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Week => "week",
+            Self::AllTime => "all",
+            Self::Recent => "recent",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "week" => Some(Self::Week),
+            "all" => Some(Self::AllTime),
+            "recent" => Some(Self::Recent),
+            _ => None,
+        }
+    }
+}
 
 /// How many people each list shows.
 const TOP: usize = 10;
@@ -64,24 +98,8 @@ async fn run(ctx: CommandCtx) -> Result<()> {
 pub struct SnailsTop;
 
 async fn top(ctx: CommandCtx, guild: u64) -> Result<()> {
-    let week_ago = Utc::now().timestamp() - WEEK_SECS;
-    let (week, all_time) = ctx
-        .bot
-        .db
-        .call(move |conn| {
-            Ok((
-                store::top_snailers(conn, guild, week_ago, TOP)?,
-                store::top_snailers(conn, guild, 0, TOP)?,
-            ))
-        })
-        .await?;
-    // Mentions show names without pinging anyone.
-    ctx.send(
-        Draft::new()
-            .content(board(&week, &all_time))
-            .allowed_mentions(no_pings()),
-    )
-    .await?;
+    let card = load_tab_card(&ctx.bot, guild, BoardTab::Week).await?;
+    ctx.send(card).await?;
     Ok(())
 }
 
@@ -93,31 +111,125 @@ async fn top(ctx: CommandCtx, guild: u64) -> Result<()> {
 pub struct SnailsRecent;
 
 async fn recent(ctx: CommandCtx, guild: u64) -> Result<()> {
-    let bot = ctx.bot.clone();
-    let guild_id = GuildId::new(guild);
-    let catches = ctx
-        .bot
-        .db
-        .call(move |conn| {
-            Ok(store::recent_caught_matching(conn, guild, RECENT, |c| {
-                recent_catch_allowed(c, |ch| {
-                    bot.allows("snails", Some(guild_id), ChannelId::new(ch))
-                })
-            })?)
-        })
-        .await?;
-    if catches.is_empty() {
-        ctx.say("🐌 No snails caught here yet.").await?;
-        return Ok(());
-    }
-    // An embed: ten lines of links are too long for a plain message (2000 characters), and
-    // mentions in an embed never ping anyone.
-    let embed = EmbedBuilder::new()
-        .title(format!("🐌 Last {}", count(catches.len(), "snail")))
-        .description(recent_list(guild, &catches))
-        .build();
-    ctx.send(Draft::new().embed(embed)).await?;
+    let card = load_tab_card(&ctx.bot, guild, BoardTab::Recent).await?;
+    ctx.send(card).await?;
     Ok(())
+}
+
+/// Handles clicks on `snails:tab:<week|all|recent>` buttons to switch leaderboard tabs in place.
+pub async fn handle_tab(
+    ctx: &BotCtx,
+    interaction: &ComponentInteraction,
+    tab_str: &str,
+) -> Result<()> {
+    let Some(tab) = BoardTab::parse(tab_str) else {
+        return Ok(());
+    };
+    let Some(guild) = interaction.guild_id else {
+        return Ok(());
+    };
+    let card = load_tab_card(ctx, guild.get(), tab).await?;
+    interaction
+        .create_response(ctx, Response::UpdateMessage(card))
+        .await
+}
+
+async fn load_tab_card(ctx: &BotCtx, guild: u64, tab: BoardTab) -> Result<Draft> {
+    let body = match tab {
+        BoardTab::Week => {
+            let week_ago = Utc::now().timestamp() - WEEK_SECS;
+            let week = ctx
+                .db
+                .call(move |conn| Ok(store::top_snailers(conn, guild, week_ago, TOP)?))
+                .await?;
+            tab_body_week(&week)
+        }
+        BoardTab::AllTime => {
+            let all_time = ctx
+                .db
+                .call(move |conn| Ok(store::top_snailers(conn, guild, 0, TOP)?))
+                .await?;
+            tab_body_all_time(&all_time)
+        }
+        BoardTab::Recent => {
+            let bot = ctx.clone();
+            let guild_id = GuildId::new(guild);
+            let catches = ctx
+                .db
+                .call(move |conn| {
+                    Ok(store::recent_caught_matching(conn, guild, RECENT, |c| {
+                        recent_catch_allowed(c, |ch| {
+                            bot.allows("snails", Some(guild_id), ChannelId::new(ch))
+                        })
+                    })?)
+                })
+                .await?;
+            tab_body_recent(guild, &catches)
+        }
+    };
+    Ok(board_v2_card(tab, body))
+}
+
+fn board_v2_card(active: BoardTab, body: String) -> Draft {
+    let tab_btn = |tab: BoardTab, label: &str, icon: &str| {
+        let is_active = tab == active;
+        button(
+            format!("snails:tab:{}", tab.key()),
+            label,
+            if is_active {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            },
+        )
+        .emoji(emoji(icon))
+        .disabled(is_active)
+    };
+    let tabs = buttons([
+        tab_btn(BoardTab::Week, "This Week", "📅"),
+        tab_btn(BoardTab::AllTime, "All Time", "🏆"),
+        tab_btn(BoardTab::Recent, "Recent", "🕒"),
+    ]);
+
+    let footer = "-# A snail is a link or picture the server had already seen. Counted since Vivy started watching, or since the last reset.";
+    Draft::new()
+        .v2()
+        .components(vec![v2_container(
+            Some(SNAIL_ACCENT),
+            vec![v2_text(body), v2_text(footer), v2_separator(), tabs],
+        )])
+        .allowed_mentions(no_pings())
+}
+
+fn tab_body_week(week: &[(u64, u64)]) -> String {
+    let mut text = String::from("## 🐌 Snail Leaderboard — This Week\n");
+    if week.is_empty() {
+        text.push_str("No snails caught in the last 7 days.");
+    } else {
+        text.push_str(list(week).trim_end());
+    }
+    text
+}
+
+fn tab_body_all_time(all_time: &[(u64, u64)]) -> String {
+    let mut text = String::from("## 🐌 Snail Leaderboard — All Time\n");
+    if all_time.is_empty() {
+        text.push_str("No snails caught here yet.");
+    } else {
+        text.push_str(list(all_time).trim_end());
+    }
+    text
+}
+
+fn tab_body_recent(guild: u64, catches: &[RecentCatch]) -> String {
+    if catches.is_empty() {
+        return "## 🐌 Recent Snails\nNo snails caught here yet.".to_string();
+    }
+    format!(
+        "## 🐌 Last {}\n{}",
+        count(catches.len(), "snail"),
+        recent_list(guild, catches).trim_end()
+    )
 }
 
 /// Whether a caught snail may be shown by `/snails recent`: both its own channel and the
@@ -147,22 +259,6 @@ async fn reset(ctx: CommandCtx, guild: u64) -> Result<()> {
     ))
     .await?;
     Ok(())
-}
-
-/// The leaderboard text from two lists of (user, snails).
-fn board(week: &[(u64, u64)], all_time: &[(u64, u64)]) -> String {
-    if all_time.is_empty() {
-        return "🐌 No snails caught here yet.".to_string();
-    }
-    let mut text = String::from("## 🐌 Snail leaderboard\n**This week**\n");
-    text.push_str(&list(week));
-    text.push_str("\n**All time**\n");
-    text.push_str(&list(all_time));
-    text.push_str(
-        "\n-# A snail is a link or picture the server had already seen. \
-         Counted since Vivy started watching, or since the last reset.",
-    );
-    text
 }
 
 /// The `/snails recent` list, one line per snail, newest first.
@@ -226,15 +322,32 @@ mod tests {
     }
 
     #[test]
-    fn board_text() {
-        assert_eq!(board(&[], &[]), "🐌 No snails caught here yet.");
-        let text = board(&[], &[(7, 3), (8, 1)]);
-        assert!(text.contains("**This week**\nNobody yet.\n"), "{text}");
+    fn board_v2_tabs_and_bodies() {
+        use twilight_model::channel::message::MessageFlags;
+
+        assert!(tab_body_week(&[]).contains("No snails caught in the last 7 days"));
+        let all = tab_body_all_time(&[(7, 3), (8, 1)]);
+        assert!(all.contains("🥇 <@7>: 3 snails\n🥈 <@8>: 1 snail"), "{all}");
+
+        let card = board_v2_card(BoardTab::Week, tab_body_week(&[(7, 2)]));
         assert!(
-            text.contains("🥇 <@7>: 3 snails\n🥈 <@8>: 1 snail\n"),
-            "{text}"
+            card.flags
+                .is_some_and(|f| f.contains(MessageFlags::IS_COMPONENTS_V2))
         );
-        assert!(text.chars().count() < 2000);
+        let j = serde_json::to_value(card.components.unwrap()).unwrap();
+        let tabs = j[0]["components"][3]["components"].as_array().unwrap();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0]["label"], "This Week");
+        assert_eq!(tabs[0]["disabled"], true);
+        assert_eq!(tabs[1]["label"], "All Time");
+        assert!(!tabs[1]["disabled"].as_bool().unwrap_or(false));
+        assert_eq!(tabs[2]["label"], "Recent");
+        assert!(!tabs[2]["disabled"].as_bool().unwrap_or(false));
+
+        assert_eq!(BoardTab::parse("week"), Some(BoardTab::Week));
+        assert_eq!(BoardTab::parse("all"), Some(BoardTab::AllTime));
+        assert_eq!(BoardTab::parse("recent"), Some(BoardTab::Recent));
+        assert_eq!(BoardTab::parse("other"), None);
     }
 
     #[test]

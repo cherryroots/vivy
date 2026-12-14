@@ -28,14 +28,7 @@ pub async fn speak(
     message: MessageId,
     line: String,
 ) {
-    if !ctx.allows("voice", Some(guild), channel) {
-        return;
-    }
-    let Some(voice) = ctx
-        .features
-        .iter()
-        .find(|f| f.tools().iter().any(|t| t.name == TOOL))
-    else {
+    let Some(voice) = ctx.tool_owner(TOOL, Some(guild), channel) else {
         return;
     };
     let herself = Asker {

@@ -32,7 +32,7 @@ const DEFAULT_HOURS: u64 = 24;
 pub fn def() -> ToolDef {
     ToolDef {
         name: TOOL,
-        description: "Posts a Discord poll in this channel, as its own message. Use it only when someone asks for a poll or a vote. Keep the question and answers short. Each answer can have an emoji: a plain one (🍿) or one of this server's own, as its code from list_server_emoji. Say in your answer that you made it; the result has its link.",
+        description: "Posts a native Discord poll in this channel, as its own message. Use `create_poll` for timed Discord polls (up to 10 emoji options); use `create_interactive_card(kind=\"poll\")` when someone wants anonymous voting, live progress bars, or manual close. Use it only when someone asks for a poll or a vote. Keep the question and answers short. Each answer can have an emoji: a plain one (🍿) or one of this server's own, as its code from list_server_emoji. Say in your answer that you made it; the result has its link.",
         parameters: json!({
             "type": "object",
             "properties": {

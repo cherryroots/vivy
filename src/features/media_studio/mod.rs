@@ -730,6 +730,7 @@ async fn run_media_studio_in_sandbox(
         timeout_secs,
         inputs: Vec::new(),
         fetch_outputs,
+        expect_page: false,
     };
 
     let result = sandbox.run(req, inputs).await?;

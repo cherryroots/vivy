@@ -42,7 +42,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use crate::core::{BotCtx, Command, Feature, Result, Stat};
+use crate::core::{BotCtx, Command, ComponentInteraction, Feature, Result, Stat};
 use crate::util::media;
 
 /// How long after a new message it's read again for late link previews.
@@ -239,6 +239,21 @@ impl Feature for Snails {
         ctx.db
             .call(move |conn| Ok(store::forget_all(conn, &ids)?))
             .await
+    }
+
+    async fn on_component(
+        &self,
+        ctx: &BotCtx,
+        interaction: &ComponentInteraction,
+        action: &str,
+    ) -> Result<()> {
+        if let Some(tok) = action.strip_prefix("callout:") {
+            return check::handle_callout(ctx, interaction, tok).await;
+        }
+        if let Some(tab) = action.strip_prefix("tab:") {
+            return board::handle_tab(ctx, interaction, tab).await;
+        }
+        Ok(())
     }
 
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<Stat>> {

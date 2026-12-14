@@ -13,10 +13,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::core::config::Config;
 use crate::util::sandbox::{sanitize_page_slug, sanitize_rel_path};
 
 pub const DEFAULT_PAGES_DIR: &str = "/var/www/vivy-pages";
@@ -128,6 +129,23 @@ impl PageStore {
         }
     }
 
+    /// Builds a [`PageStore`] from unified `[pages]` config (with automatic fallback to legacy
+    /// `[features.sandbox]` and `[features.antigravity]` keys).
+    pub fn from_config(config: &Config) -> Self {
+        let resolved = config.resolved_pages();
+        Self::new(
+            resolved.pages_dir,
+            resolved.pages_base_url,
+            resolved.page_ttl_days,
+            resolved.max_page_bytes,
+        )
+    }
+
+    /// Returns true if `caller` is permitted to modify, pin/unpin, or delete `meta`.
+    pub fn can_mutate(meta: &PageMeta, caller: &PageCaller) -> bool {
+        authorize_mutation(meta, caller).is_ok()
+    }
+
     #[cfg(test)]
     fn with_caps(mut self, total: usize, per_guild: usize, per_user: usize) -> Self {
         self.max_total_pages = total;
@@ -199,7 +217,7 @@ impl PageStore {
             );
         }
 
-        let (clean_files, total_bytes) = self.validate_files(files, "published")?;
+        let (mut clean_files, _) = self.validate_files(files, "published")?;
 
         let pages_root = self.pages_root();
         let meta_root = self.meta_root();
@@ -219,6 +237,22 @@ impl PageStore {
         }
         let id =
             allocated_id.ok_or_else(|| anyhow::anyhow!("failed to allocate unique page ID"))?;
+
+        let now = Utc::now().timestamp();
+        let expires_at = (!pinned).then_some(now + (self.ttl_days as i64) * 86_400);
+        let mut meta = PageMeta {
+            id: id.clone(),
+            title: title.chars().take(120).collect(),
+            guild_id: caller.guild_id,
+            author_id: caller.user_id,
+            author_is_owner: caller.is_owner,
+            created_at: now,
+            expires_at,
+            pinned,
+            bytes: 0,
+            files: Vec::new(),
+        };
+        meta.bytes = apply_index_enhancements(&mut clean_files, &meta, self.max_page_bytes)?;
 
         // Stage into a hidden temporary directory under `.meta/` then atomically rename into `p/<id>`.
         let nonce = format!("{:016x}", random_u64()?);
@@ -240,20 +274,7 @@ impl PageStore {
             format!("moving published page into {}", final_dir.display())
         })?;
 
-        let now = Utc::now().timestamp();
-        let expires_at = (!pinned).then_some(now + (self.ttl_days as i64) * 86_400);
-        let meta = PageMeta {
-            id: id.clone(),
-            title: title.chars().take(120).collect(),
-            guild_id: caller.guild_id,
-            author_id: caller.user_id,
-            author_is_owner: caller.is_owner,
-            created_at: now,
-            expires_at,
-            pinned,
-            bytes: total_bytes,
-            files: file_names,
-        };
+        meta.files = file_names;
         if let Err(err) = self.write_meta(&meta) {
             let _ = std::fs::remove_dir_all(&final_dir);
             return Err(err);
@@ -312,7 +333,17 @@ impl PageStore {
             bail!("too many files ({}, max {MAX_FILES_PER_PAGE})", files.len());
         }
 
-        let (clean_files, total_bytes) = self.validate_files(files, "updated")?;
+        let (mut clean_files, _) = self.validate_files(files, "updated")?;
+
+        if let Some(t) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
+            meta.title = t.chars().take(120).collect();
+        }
+        if let Some(p) = pinned_override {
+            meta.pinned = p;
+        }
+        meta.expires_at =
+            (!meta.pinned).then_some(Utc::now().timestamp() + (self.ttl_days as i64) * 86_400);
+        meta.bytes = apply_index_enhancements(&mut clean_files, &meta, self.max_page_bytes)?;
 
         let pages_root = self.pages_root();
         let meta_root = self.meta_root();
@@ -353,16 +384,7 @@ impl PageStore {
             let _ = std::fs::remove_dir_all(&backup_dir);
         }
 
-        if let Some(t) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
-            meta.title = t.chars().take(120).collect();
-        }
-        if let Some(p) = pinned_override {
-            meta.pinned = p;
-        }
-        meta.bytes = total_bytes;
         meta.files = file_names;
-        meta.expires_at =
-            (!meta.pinned).then_some(Utc::now().timestamp() + (self.ttl_days as i64) * 86_400);
         self.write_meta(&meta)?;
         Ok(meta)
     }
@@ -621,6 +643,162 @@ fn validate_page_extension(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Injects missing viewport, OpenGraph (`og:title`, `og:description`), and `theme-color` meta tags
+/// right before `</head>` (when present), plus an unobtrusive dismissible corner badge showing the
+/// page ID and pin/expiry status right before `</body>` (when present).
+pub fn ensure_head_meta(html: &str, meta: &PageMeta) -> String {
+    let mut out = html.to_string();
+
+    if let Some(head_end) = rfind_ascii_ignore_case(&out, "</head>") {
+        let head_lower = out[..head_end].to_ascii_lowercase();
+        let mut injected = String::new();
+
+        if !has_meta_attr(&head_lower, "name", "viewport") {
+            injected.push_str(
+                "\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            );
+        }
+        if !has_meta_attr(&head_lower, "property", "og:title") {
+            let title_esc = escape_html_attr(&meta.title);
+            injected.push_str(&format!(
+                "\n<meta property=\"og:title\" content=\"{title_esc}\">"
+            ));
+        }
+        if !has_meta_attr(&head_lower, "property", "og:description") {
+            let desc_esc = escape_html_attr(&format!(
+                "{} — interactive page hosted via Vivy",
+                meta.title
+            ));
+            injected.push_str(&format!(
+                "\n<meta property=\"og:description\" content=\"{desc_esc}\">"
+            ));
+        }
+        if !has_meta_attr(&head_lower, "name", "theme-color") {
+            injected.push_str("\n<meta name=\"theme-color\" content=\"#2bc4b4\">");
+        }
+        if !injected.is_empty() {
+            injected.push('\n');
+            out.insert_str(head_end, &injected);
+        }
+    }
+
+    if !out.contains("id=\"vivy-page-badge\"")
+        && let Some(body_end) = rfind_ascii_ignore_case(&out, "</body>")
+    {
+        let id_esc = escape_html_attr(&meta.id);
+        let status = if meta.pinned || meta.expires_at.is_none() {
+            "Pinned".to_string()
+        } else {
+            format!("Expires {}", format_date(meta.expires_at.unwrap_or(0)))
+        };
+        let badge = format!(
+            "\n<div id=\"vivy-page-badge\" style=\"position:fixed;right:10px;bottom:10px;z-index:2147483647;font:12px/1.3 system-ui,-apple-system,sans-serif;background:rgba(15,17,23,.82);color:#cbd5e1;border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:4px 10px;display:flex;align-items:center;gap:6px;backdrop-filter:blur(6px);opacity:.78\"><span>ID: {id_esc} · {status}</span><button type=\"button\" aria-label=\"Dismiss\" onclick=\"this.parentElement.remove()\" style=\"background:none;border:none;color:inherit;cursor:pointer;font:inherit;padding:0 2px;line-height:1;opacity:.8\">×</button></div>\n"
+        );
+        out.insert_str(body_end, &badge);
+    }
+
+    out
+}
+
+fn apply_index_enhancements(
+    clean_files: &mut [ValidatedFile],
+    meta: &PageMeta,
+    max_page_bytes: usize,
+) -> Result<usize> {
+    for (rel, data) in clean_files.iter_mut() {
+        if rel == Path::new("index.html")
+            && let Ok(html) = std::str::from_utf8(data)
+        {
+            let enhanced = ensure_head_meta(html, meta);
+            *data = enhanced.into_bytes();
+        }
+    }
+    let total_bytes = clean_files
+        .iter()
+        .fold(0usize, |acc, (_, b)| acc.saturating_add(b.len()));
+    if total_bytes > max_page_bytes {
+        bail!("page exceeds size limit ({total_bytes} bytes > {max_page_bytes} bytes)");
+    }
+    Ok(total_bytes)
+}
+
+fn rfind_ascii_ignore_case(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len())
+        .rev()
+        .find(|&start| h[start..start + n.len()].eq_ignore_ascii_case(n))
+}
+
+fn has_meta_attr(head_lower: &str, attr: &str, value: &str) -> bool {
+    head_lower.contains(&format!("{attr}=\"{value}\""))
+        || head_lower.contains(&format!("{attr}='{value}'"))
+}
+
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Human-readable byte size formatting shared across page publishers and `/pages`.
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats a Unix timestamp as `YYYY-MM-DD` (UTC).
+pub fn format_date(ts: i64) -> String {
+    DateTime::<Utc>::from_timestamp(ts, 0)
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+/// Formats pin/expiry status using Discord relative timestamps (`<t:ts:R>`).
+pub fn format_expiry_discord(meta: &PageMeta) -> String {
+    if meta.pinned || meta.expires_at.is_none() {
+        "📌 pinned (no expiry)".to_string()
+    } else if let Some(ts) = meta.expires_at {
+        format!("expires <t:{ts}:R>")
+    } else {
+        "active".to_string()
+    }
+}
+
+/// Unified confirmation copy for page publishing/updating across `sandbox` and `antigravity`.
+pub fn format_publish_summary(verb: &str, meta: &PageMeta, url: &str) -> String {
+    format!(
+        "{verb} \"{}\" ({}, {})\nID: `{}`\nURL: {url}",
+        meta.title,
+        format_bytes(meta.bytes as u64),
+        format_expiry_discord(meta),
+        meta.id,
+    )
 }
 
 #[cfg(test)]
@@ -974,5 +1152,102 @@ mod tests {
             }],
         );
         assert!(traversal.is_err());
+    }
+
+    #[test]
+    fn ensure_head_meta_injects_missing_tags_escapes_html_and_adds_badge() {
+        let meta = PageMeta {
+            id: "movie-stats-0123456789abcdef".into(),
+            title: "Movies <2026> & \"Ratings\"".into(),
+            guild_id: Some(1),
+            author_id: 2,
+            author_is_owner: false,
+            created_at: 1_700_000_000,
+            expires_at: Some(1_767_225_600), // 2026-01-01
+            pinned: false,
+            bytes: 100,
+            files: vec!["index.html".into()],
+        };
+        let raw =
+            "<!doctype html><html><head><title>Hi</title></head><body><h1>Hi</h1></body></html>";
+        let enhanced = ensure_head_meta(raw, &meta);
+        assert!(
+            enhanced.contains(
+                r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#
+            )
+        );
+        assert!(enhanced.contains(
+            r#"<meta property="og:title" content="Movies &lt;2026&gt; &amp; &quot;Ratings&quot;">"#
+        ));
+        assert!(enhanced.contains(r#"<meta property="og:description" content="Movies &lt;2026&gt; &amp; &quot;Ratings&quot; — interactive page hosted via Vivy">"#));
+        assert!(enhanced.contains(r##"<meta name="theme-color" content="#2bc4b4">"##));
+        assert!(enhanced.contains("id=\"vivy-page-badge\""));
+        assert!(enhanced.contains("ID: movie-stats-0123456789abcdef · Expires 2026-01-01"));
+
+        // Idempotent: running again must not duplicate meta tags or badge.
+        let again = ensure_head_meta(&enhanced, &meta);
+        assert_eq!(again, enhanced);
+
+        // Existing tags are preserved rather than duplicated.
+        let custom = "<html><head><meta name=\"viewport\" content=\"width=device-width\"><meta property=\"og:title\" content=\"Custom\"><meta property=\"og:description\" content=\"Desc\"><meta name=\"theme-color\" content=\"#000000\"></head><body>ok</body></html>";
+        let mut pinned_meta = meta.clone();
+        pinned_meta.pinned = true;
+        pinned_meta.expires_at = None;
+        let out = ensure_head_meta(custom, &pinned_meta);
+        assert_eq!(out.matches("viewport").count(), 1);
+        assert_eq!(out.matches("og:title").count(), 1);
+        assert_eq!(out.matches("og:description").count(), 1);
+        assert_eq!(out.matches("theme-color").count(), 1);
+        assert!(out.contains("ID: movie-stats-0123456789abcdef · Pinned"));
+    }
+
+    #[test]
+    fn publish_and_update_inject_head_meta_and_badge_and_from_config_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            r#"
+            [pages]
+            pages_dir = "{}"
+            pages_base_url = "https://custom.pages.test/"
+            page_ttl_days = 14
+            max_page_bytes = 524288
+            "#,
+            dir.path().display()
+        ))
+        .unwrap();
+        let store = PageStore::from_config(&cfg);
+        let caller = PageCaller::new(Some(1), 42, false, false, vec![]);
+        let doc =
+            "<!doctype html><html><head><title>Dash</title></head><body><p>v1</p></body></html>";
+        let meta = store
+            .publish("My Dash", None, &caller, false, html_file(doc))
+            .unwrap();
+        assert_eq!(
+            store.url_for(&meta.id),
+            format!("https://custom.pages.test/p/{}/", meta.id)
+        );
+        let on_disk =
+            std::fs::read_to_string(dir.path().join("p").join(&meta.id).join("index.html"))
+                .unwrap();
+        assert!(on_disk.contains(r#"<meta property="og:title" content="My Dash">"#));
+        assert!(on_disk.contains("vivy-page-badge"));
+
+        let updated = store
+            .update(
+                &meta.id,
+                &caller,
+                Some("My Dash v2"),
+                Some(true),
+                html_file("<!doctype html><html><head></head><body><p>v2</p></body></html>"),
+            )
+            .unwrap();
+        let on_disk_v2 =
+            std::fs::read_to_string(dir.path().join("p").join(&updated.id).join("index.html"))
+                .unwrap();
+        assert!(on_disk_v2.contains(r#"<meta property="og:title" content="My Dash v2">"#));
+        assert!(on_disk_v2.contains(" · Pinned<"));
+        let summary = format_publish_summary("Updated", &updated, &store.url_for(&updated.id));
+        assert!(summary.contains("📌 pinned (no expiry)"));
+        assert!(summary.contains("KiB") || summary.contains(" B"));
     }
 }

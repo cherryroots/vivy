@@ -6,9 +6,11 @@
 //! - Audio / Voice note: `Transcribe`, `1.5× Speed`, `2× Speed`, `Edit Audio…`
 //! - Images: `Meme Caption…`, `Rotate 90°`, `Flip`, `Grayscale`, plus `Collage` when 2+ images
 //!
-//! All media transformations run directly via `scripts/media_studio.py` (offloading to the
-//! Tailscale GPU worker with VPS fallback) at $0 AI cost. `Transcribe` uses the configured
-//! audio-capable AI provider (job `"transcribe"`) and includes a one-click `Share to Channel` button.
+//! All media transformations run directly via `scripts/media_studio.py` inside the offline
+//! VPS sandbox (with local fallback in dev) at $0 AI cost, returning an ephemeral preview
+//! with `Share to Channel`, `Tweak / Re-edit`, and `Menu` controls. `Transcribe` uses the
+//! configured audio-capable AI provider (job `"transcribe"`) and includes a one-click
+//! `Share to Channel` button.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -17,7 +19,9 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{info, warn};
-use twilight_model::channel::message::component::ButtonStyle;
+use twilight_model::channel::message::component::{
+    ButtonStyle, Component, FileDisplay, UnfurledMediaItem,
+};
 
 use super::{
     MediaOp, ProcessedMedia, Settings, download_discord_cdn, execute_edit_media_for_sources,
@@ -33,7 +37,7 @@ use crate::core::{
 use crate::util::count;
 use crate::util::discord::{
     ChannelId, Draft, GuildId, Message, MessageId, Modal, TextBox, UserId, button, buttons, emoji,
-    get_message, message_link, no_pings, v2_container, v2_separator, v2_text,
+    get_message, message_link, no_pings, v2_container, v2_media, v2_separator, v2_text,
 };
 use crate::util::mujoco::Runner;
 use crate::util::shorten;
@@ -42,6 +46,9 @@ use crate::util::split::{DISCORD_LIMIT, split_message};
 const ACCENT: u32 = 0x2bc4b4;
 const MAX_AUDIO_TRANSCRIBE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CACHED_TRANSCRIPTS: usize = 64;
+const MAX_CACHED_EDITS: usize = 16;
+const MAX_CACHED_EDIT_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CACHED_MEDIA_META: usize = 128;
 
 const TRANSCRIBE_SYSTEM: &str = "\
 You transcribe spoken audio from a Discord voice message, audio clip, or video cleanly and accurately.
@@ -110,6 +117,128 @@ impl TranscriptCache {
 static TRANSCRIPTS: LazyLock<Mutex<TranscriptCache>> =
     LazyLock::new(|| Mutex::new(TranscriptCache::default()));
 
+/// Completed media edit held briefly in memory so the user can preview it ephemerally,
+/// tweak parameters, or share it to the channel with one click.
+struct CachedEdit {
+    user_id: UserId,
+    channel_id: ChannelId,
+    target_message: MessageId,
+    op: MediaOp,
+    out_name: String,
+    data: Vec<u8>,
+    last_inputs: HashMap<String, String>,
+    shared: bool,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct EditCache {
+    entries: HashMap<u32, CachedEdit>,
+    total_bytes: usize,
+    next_seq: u64,
+}
+
+impl EditCache {
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        user_id: UserId,
+        channel_id: ChannelId,
+        target_message: MessageId,
+        op: MediaOp,
+        out_name: String,
+        data: Vec<u8>,
+        last_inputs: HashMap<String, String>,
+    ) -> u32 {
+        let new_bytes = data.len();
+        while self.entries.len() >= MAX_CACHED_EDITS
+            || (!self.entries.is_empty()
+                && self.total_bytes.saturating_add(new_bytes) > MAX_CACHED_EDIT_TOTAL_BYTES)
+        {
+            let Some(&oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+            }
+        }
+        let token = loop {
+            let candidate = fastrand::u32(1..=u32::MAX);
+            if !self.entries.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+        self.entries.insert(
+            token,
+            CachedEdit {
+                user_id,
+                channel_id,
+                target_message,
+                op,
+                out_name,
+                data,
+                last_inputs,
+                shared: false,
+                seq,
+            },
+        );
+        token
+    }
+}
+
+static EDITS: LazyLock<Mutex<EditCache>> = LazyLock::new(|| Mutex::new(EditCache::default()));
+
+/// Bounded FIFO cache of per-message clip duration (in seconds) so opening a modal can
+/// pre-fill smart defaults without waiting on a Discord REST round-trip.
+#[derive(Default)]
+struct MediaMetaCache {
+    entries: HashMap<u64, (Option<f64>, u64)>,
+    next_seq: u64,
+}
+
+impl MediaMetaCache {
+    fn remember(&mut self, msg_id: u64, duration_secs: Option<f64>) {
+        if self.entries.len() >= MAX_CACHED_MEDIA_META
+            && !self.entries.contains_key(&msg_id)
+            && let Some(&oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, seq))| *seq)
+                .map(|(k, _)| k)
+        {
+            self.entries.remove(&oldest_key);
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(msg_id, (duration_secs, seq));
+    }
+
+    fn duration(&self, msg_id: u64) -> Option<f64> {
+        self.entries.get(&msg_id).and_then(|(d, _)| *d)
+    }
+}
+
+static MEDIA_META: LazyLock<Mutex<MediaMetaCache>> =
+    LazyLock::new(|| Mutex::new(MediaMetaCache::default()));
+
+fn remember_media_meta(msg_id: u64, duration_secs: Option<f64>) {
+    let mut cache = MEDIA_META.lock().unwrap_or_else(|e| e.into_inner());
+    cache.remember(msg_id, duration_secs);
+}
+
+fn cached_clip_duration(msg_id: u64) -> Option<f64> {
+    let cache = MEDIA_META.lock().unwrap_or_else(|e| e.into_inner());
+    cache.duration(msg_id)
+}
+
 /// "Media Studio" right-click Apps command on a message.
 pub fn media_studio_app() -> Command {
     Command::message("Media Studio", |ctx| Box::pin(open_menu(ctx)))
@@ -131,6 +260,9 @@ pub enum AppAction {
     Grayscale(u64),
     Collage(u64),
     ShareTranscript(u32),
+    ShareEdit(u32),
+    TweakEdit(u32),
+    BackToMenu(u64),
 }
 
 impl AppAction {
@@ -150,6 +282,9 @@ impl AppAction {
             Self::Grayscale(m) => format!("media_studio:gray:{m}"),
             Self::Collage(m) => format!("media_studio:collage:{m}"),
             Self::ShareTranscript(tok) => format!("media_studio:share_tx:{tok}"),
+            Self::ShareEdit(tok) => format!("media_studio:share_ed:{tok}"),
+            Self::TweakEdit(tok) => format!("media_studio:tweak_ed:{tok}"),
+            Self::BackToMenu(m) => format!("media_studio:menu:{m}"),
         }
     }
 
@@ -157,6 +292,12 @@ impl AppAction {
         let (kind, raw_id) = action.split_once(':')?;
         if kind == "share_tx" {
             return Some(Self::ShareTranscript(raw_id.parse().ok()?));
+        }
+        if kind == "share_ed" {
+            return Some(Self::ShareEdit(raw_id.parse().ok()?));
+        }
+        if kind == "tweak_ed" {
+            return Some(Self::TweakEdit(raw_id.parse().ok()?));
         }
         let msg_id = raw_id.parse::<u64>().ok().filter(|&id| id > 0)?;
         match kind {
@@ -173,23 +314,59 @@ impl AppAction {
             "flip_h" => Some(Self::FlipH(msg_id)),
             "gray" => Some(Self::Grayscale(msg_id)),
             "collage" => Some(Self::Collage(msg_id)),
+            "menu" => Some(Self::BackToMenu(msg_id)),
             _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Concise attachment metadata surfaced in the Media Studio menu card.
+#[derive(Debug, Clone, PartialEq)]
+struct MediaSummary {
+    filename: String,
+    width: Option<u64>,
+    height: Option<u64>,
+    size_bytes: u64,
+    duration_secs: Option<f64>,
+}
+
+impl MediaSummary {
+    fn format_line(&self) -> String {
+        let mut parts = vec![format!("`{}`", shorten(&self.filename, 48))];
+        if let (Some(w), Some(h)) = (self.width, self.height)
+            && w > 0
+            && h > 0
+        {
+            parts.push(format!("{w}×{h}"));
+        }
+        if let Some(secs) = self.duration_secs
+            && secs.is_finite()
+            && secs > 0.0
+        {
+            parts.push(format_mm_ss(secs));
+        }
+        if self.size_bytes > 0 {
+            parts.push(format_human_bytes(self.size_bytes));
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct DetectedMedia {
     videos: usize,
     audio: usize,
     can_transcribe: bool,
     images: usize,
+    items: Vec<MediaSummary>,
+    primary_duration_secs: Option<f64>,
 }
 
 impl DetectedMedia {
     fn from_message(msg: &Message) -> Self {
         let video_urls = message_media_urls(msg, MediaOp::VideoToGif);
         let audio_urls = message_media_urls(msg, MediaOp::EditAudio);
+        let image_urls = message_media_urls(msg, MediaOp::EditImage);
         let video_set: HashSet<&str> = video_urls.iter().map(|(u, _)| u.as_str()).collect();
         // Count audio-only clips separately from videos (since EditAudio also accepts videos for
         // track extraction), while tracking whether any transcribable audio/video source exists.
@@ -197,17 +374,73 @@ impl DetectedMedia {
             .iter()
             .filter(|(u, _)| !video_set.contains(u.as_str()))
             .count();
-        let images = message_media_urls(msg, MediaOp::EditImage).len();
+
+        let all_urls: HashSet<&str> = video_urls
+            .iter()
+            .chain(audio_urls.iter())
+            .chain(image_urls.iter())
+            .map(|(u, _)| u.as_str())
+            .collect();
+
+        let mut items = Vec::new();
+        let mut primary_duration_secs = None;
+        for att in &msg.attachments {
+            if !all_urls.contains(att.url.as_str()) {
+                continue;
+            }
+            let dur = att.duration_secs.filter(|d| d.is_finite() && *d > 0.0);
+            if primary_duration_secs.is_none() && dur.is_some() {
+                primary_duration_secs = dur;
+            }
+            items.push(MediaSummary {
+                filename: att.filename.clone(),
+                width: att.width,
+                height: att.height,
+                size_bytes: att.size,
+                duration_secs: dur,
+            });
+        }
+
         Self {
             videos: video_urls.len(),
             audio: dedicated_audio,
             can_transcribe: !audio_urls.is_empty(),
-            images,
+            images: image_urls.len(),
+            items,
+            primary_duration_secs,
         }
     }
 
-    fn is_empty(self) -> bool {
+    fn is_empty(&self) -> bool {
         self.videos == 0 && self.audio == 0 && self.images == 0
+    }
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_mm_ss(secs: f64) -> String {
+    let total = secs.round().max(0.0) as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins}:{rem:02}")
+}
+
+fn format_duration_default(secs: f64) -> String {
+    let rounded = (secs * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{}", rounded.round() as u64)
+    } else {
+        format!("{rounded:.1}")
     }
 }
 
@@ -223,12 +456,13 @@ async fn open_menu(ctx: CommandCtx) -> Result<()> {
             "This message has no video, GIF, audio/voice note, or image attachment for Media Studio.",
         ));
     }
-    let card = build_menu_card(msg.id.get(), detected);
+    remember_media_meta(msg.id.get(), detected.primary_duration_secs);
+    let card = build_menu_card(msg.id.get(), &detected);
     ctx.send(card).await?;
     Ok(())
 }
 
-fn build_menu_card(msg_id: u64, detected: DetectedMedia) -> Draft {
+fn build_menu_card(msg_id: u64, detected: &DetectedMedia) -> Draft {
     let mut kinds = Vec::new();
     if detected.videos > 0 {
         kinds.push(format!("🎬 {}", count(detected.videos, "video/GIF")));
@@ -240,10 +474,23 @@ fn build_menu_card(msg_id: u64, detected: DetectedMedia) -> Draft {
         kinds.push(format!("🖼️ {}", count(detected.images, "image")));
     }
 
+    let mut meta_lines = Vec::new();
+    for item in detected.items.iter().take(3) {
+        meta_lines.push(format!("• {}", item.format_line()));
+    }
+    if detected.items.len() > 3 {
+        meta_lines.push(format!("• +{} more", detected.items.len() - 3));
+    }
+    let meta_block = if meta_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", meta_lines.join("\n"))
+    };
+
     let header = format!(
         "## 🎬 Media Studio\n\
-         Detected {} on that message — pick a quick action below.\n\
-         -# Edits run on the media worker ($0 AI cost) and post cleanly to this channel. Transcribe replies privately with a Share button.",
+         Detected {} on that message — pick a quick action below.{meta_block}\n\
+         -# Edits run in the VPS sandbox ($0 AI cost) with a private preview before sharing. Transcribe replies privately with a Share button.",
         kinds.join(" · "),
     );
 
@@ -378,6 +625,7 @@ fn status_card(title: &str, body: &str) -> Draft {
     Draft::new()
         .v2()
         .ephemeral()
+        .remove_all_files()
         .components(vec![v2_container(
             Some(ACCENT),
             vec![v2_text(format!("## {title}\n{body}"))],
@@ -385,11 +633,108 @@ fn status_card(title: &str, body: &str) -> Draft {
         .allowed_mentions(no_pings())
 }
 
-fn transcript_card(text: &str, share_token: Option<u32>, shared: bool) -> Draft {
+fn error_card(title: &str, body: &str, msg_id: u64) -> Draft {
+    let back_btn = button(
+        AppAction::BackToMenu(msg_id).custom_id(),
+        "Menu",
+        ButtonStyle::Secondary,
+    )
+    .emoji(emoji("↩️"));
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .remove_all_files()
+        .components(vec![v2_container(
+            Some(ACCENT),
+            vec![
+                v2_text(format!("## {title}\n{body}")),
+                v2_separator(),
+                buttons([back_btn]),
+            ],
+        )])
+        .allowed_mentions(no_pings())
+}
+
+fn preview_media_component(out_name: &str) -> Component {
+    let lower = out_name.to_ascii_lowercase();
+    if lower.ends_with(".mp3") || lower.ends_with(".ogg") || lower.ends_with(".wav") {
+        Component::File(FileDisplay {
+            id: None,
+            file: UnfurledMediaItem {
+                url: format!("attachment://{out_name}"),
+                proxy_url: None,
+                height: None,
+                width: None,
+                content_type: None,
+            },
+            spoiler: None,
+        })
+    } else {
+        v2_media(out_name, Some(format!("Media Studio preview ({out_name})")))
+    }
+}
+
+fn preview_card(msg_id: u64, token: u32, out_name: &str, data: Vec<u8>, shared: bool) -> Draft {
+    let size_label = format_human_bytes(data.len() as u64);
+    let header = if shared {
+        format!(
+            "## ✅ Shared to Channel\n`{out_name}` · {size_label}\n-# Posted publicly to this channel. You can still tweak or return to the menu."
+        )
+    } else {
+        format!(
+            "## 🎬 Preview Ready\n`{out_name}` · {size_label}\n-# Only you can see this preview. Share it to the channel or tweak your settings."
+        )
+    };
+
+    let share_btn = if shared {
+        button(
+            AppAction::ShareEdit(token).custom_id(),
+            "Shared to Channel",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("✅"))
+        .disabled(true)
+    } else {
+        button(
+            AppAction::ShareEdit(token).custom_id(),
+            "Share to Channel",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("📢"))
+    };
+    let tweak_btn = button(
+        AppAction::TweakEdit(token).custom_id(),
+        "Tweak / Re-edit",
+        ButtonStyle::Secondary,
+    )
+    .emoji(emoji("✏️"));
+    let menu_btn = button(
+        AppAction::BackToMenu(msg_id).custom_id(),
+        "Menu",
+        ButtonStyle::Secondary,
+    )
+    .emoji(emoji("↩️"));
+
+    let children = vec![
+        v2_text(header),
+        preview_media_component(out_name),
+        v2_separator(),
+        buttons([share_btn, tweak_btn, menu_btn]),
+    ];
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .file(out_name, data)
+        .components(vec![v2_container(Some(ACCENT), children)])
+        .allowed_mentions(no_pings())
+}
+
+fn transcript_card(text: &str, msg_id: u64, share_token: Option<u32>, shared: bool) -> Draft {
     let clipped = shorten(text.trim(), 3400);
     let mut children = vec![v2_text(format!("## 📝 Transcript\n{clipped}"))];
+    let mut row = Vec::new();
     if let Some(tok) = share_token {
-        children.push(v2_separator());
         let btn = if shared {
             button(
                 AppAction::ShareTranscript(tok).custom_id(),
@@ -406,13 +751,177 @@ fn transcript_card(text: &str, share_token: Option<u32>, shared: bool) -> Draft 
             )
             .emoji(emoji("📢"))
         };
-        children.push(buttons([btn]));
+        row.push(btn);
     }
+    row.push(
+        button(
+            AppAction::BackToMenu(msg_id).custom_id(),
+            "Menu",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("↩️")),
+    );
+    children.push(v2_separator());
+    children.push(buttons(row));
+
     Draft::new()
         .v2()
         .ephemeral()
+        .remove_all_files()
         .components(vec![v2_container(Some(ACCENT), children)])
         .allowed_mentions(no_pings())
+}
+
+fn build_modal_for_op(
+    msg_id: u64,
+    op: MediaOp,
+    prefill: Option<&HashMap<String, String>>,
+) -> Modal {
+    let clip_dur = cached_clip_duration(msg_id);
+    let pre = |key: &str| -> Option<&str> {
+        prefill
+            .and_then(|m| m.get(key))
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let start_val = pre("start").unwrap_or("0");
+
+    let default_duration = |max_dur: f64| -> Option<String> {
+        if let Some(prev) = pre("duration") {
+            return Some(prev.to_string());
+        }
+        clip_dur.map(|d| format_duration_default(d.clamp(0.5, max_dur)))
+    };
+
+    match op {
+        MediaOp::VideoToGif => {
+            let mut top = TextBox::short("top_text")
+                .placeholder("WHEN THE BUILD PASSES")
+                .max_length(120)
+                .required(false);
+            if let Some(v) = pre("top_text") {
+                top = top.value(v);
+            }
+            let mut bot = TextBox::short("bottom_text")
+                .placeholder("ON THE FIRST TRY")
+                .max_length(120)
+                .required(false);
+            if let Some(v) = pre("bottom_text") {
+                bot = bot.value(v);
+            }
+            let start = TextBox::short("start")
+                .placeholder("e.g. 0 or 1:15")
+                .value(start_val)
+                .max_length(16)
+                .required(false);
+            let mut dur = TextBox::short("duration")
+                .placeholder("e.g. 6 or 0:10")
+                .max_length(16)
+                .required(false);
+            if let Some(v) = default_duration(15.0) {
+                dur = dur.value(v);
+            }
+            Modal::new(
+                AppAction::GifCaptionModal(msg_id).custom_id(),
+                "GIF + Caption",
+            )
+            .input("Top text (optional)", top)
+            .input("Bottom text (optional)", bot)
+            .input("Start time (seconds or mm:ss)", start)
+            .input("Duration (seconds or mm:ss, max 15s)", dur)
+        }
+        MediaOp::EditVideo => {
+            let start = TextBox::short("start")
+                .placeholder("e.g. 0 or 1:15")
+                .value(start_val)
+                .max_length(16)
+                .required(false);
+            let mut dur = TextBox::short("duration")
+                .placeholder("e.g. 10 or 0:30")
+                .max_length(16)
+                .required(false);
+            if let Some(v) = default_duration(60.0) {
+                dur = dur.value(v);
+            }
+            let mut speed = TextBox::short("speed")
+                .placeholder("e.g. 2.0")
+                .max_length(16)
+                .required(false);
+            if let Some(v) = pre("speed") {
+                speed = speed.value(v);
+            }
+            let mut mute = TextBox::short("mute")
+                .placeholder("no")
+                .max_length(8)
+                .required(false);
+            if let Some(v) = pre("mute") {
+                mute = mute.value(v);
+            }
+            Modal::new(
+                AppAction::VideoEditModal(msg_id).custom_id(),
+                "Trim / Speed Video",
+            )
+            .input("Start time (seconds or mm:ss)", start)
+            .input("Duration (seconds or mm:ss, max 60s)", dur)
+            .input("Speed (optional, 0.25 to 4.0)", speed)
+            .input("Mute audio? (yes / no)", mute)
+        }
+        MediaOp::EditAudio => {
+            let start = TextBox::short("start")
+                .placeholder("e.g. 0 or 0:30")
+                .value(start_val)
+                .max_length(16)
+                .required(false);
+            let mut dur = TextBox::short("duration")
+                .placeholder("e.g. 15 or 1:00")
+                .max_length(16)
+                .required(false);
+            if let Some(v) = default_duration(180.0) {
+                dur = dur.value(v);
+            }
+            let mut speed = TextBox::short("speed")
+                .placeholder("e.g. 1.5")
+                .max_length(16)
+                .required(false);
+            if let Some(v) = pre("speed") {
+                speed = speed.value(v);
+            }
+            let mut vol = TextBox::short("volume_db")
+                .placeholder("e.g. 6")
+                .max_length(16)
+                .required(false);
+            if let Some(v) = pre("volume_db") {
+                vol = vol.value(v);
+            }
+            Modal::new(AppAction::AudioEditModal(msg_id).custom_id(), "Edit Audio")
+                .input("Start time (seconds or mm:ss)", start)
+                .input("Duration (seconds or mm:ss, max 180s)", dur)
+                .input("Speed (optional, 0.5 to 3.0)", speed)
+                .input("Volume dB (optional, -24 to +18)", vol)
+        }
+        MediaOp::EditImage => {
+            let mut top = TextBox::short("top_text")
+                .placeholder("TOP TEXT")
+                .max_length(140)
+                .required(false);
+            if let Some(v) = pre("top_text") {
+                top = top.value(v);
+            }
+            let mut bot = TextBox::short("bottom_text")
+                .placeholder("BOTTOM TEXT")
+                .max_length(140)
+                .required(false);
+            if let Some(v) = pre("bottom_text") {
+                bot = bot.value(v);
+            }
+            Modal::new(
+                AppAction::ImageCaptionModal(msg_id).custom_id(),
+                "Meme Caption",
+            )
+            .input("Top text", top)
+            .input("Bottom text", bot)
+        }
+    }
 }
 
 pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &str) -> Result<()> {
@@ -422,129 +931,25 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
 
     match action {
         AppAction::GifCaptionModal(msg_id) => {
-            let modal = Modal::new(
-                AppAction::GifCaptionModal(msg_id).custom_id(),
-                "GIF + Caption",
-            )
-            .input(
-                "Top text (optional)",
-                TextBox::short("top_text")
-                    .placeholder("WHEN THE BUILD PASSES")
-                    .max_length(120)
-                    .required(false),
-            )
-            .input(
-                "Bottom text (optional)",
-                TextBox::short("bottom_text")
-                    .placeholder("ON THE FIRST TRY")
-                    .max_length(120)
-                    .required(false),
-            )
-            .input(
-                "Start second (optional, default 0)",
-                TextBox::short("start")
-                    .placeholder("e.g. 2.5")
-                    .max_length(16)
-                    .required(false),
-            )
-            .input(
-                "Duration seconds (optional, max 15)",
-                TextBox::short("duration")
-                    .placeholder("e.g. 6")
-                    .max_length(16)
-                    .required(false),
-            );
+            let modal = build_modal_for_op(msg_id, MediaOp::VideoToGif, None);
             i.create_response(ctx, Response::Modal(modal)).await
         }
         AppAction::VideoEditModal(msg_id) => {
-            let modal = Modal::new(
-                AppAction::VideoEditModal(msg_id).custom_id(),
-                "Trim / Speed Video",
-            )
-            .input(
-                "Start second (optional, default 0)",
-                TextBox::short("start")
-                    .placeholder("e.g. 1.5")
-                    .max_length(16)
-                    .required(false),
-            )
-            .input(
-                "Duration seconds (optional, max 60)",
-                TextBox::short("duration")
-                    .placeholder("e.g. 10")
-                    .max_length(16)
-                    .required(false),
-            )
-            .input(
-                "Speed (optional, 0.25 to 4.0)",
-                TextBox::short("speed")
-                    .placeholder("e.g. 2.0")
-                    .max_length(16)
-                    .required(false),
-            )
-            .input(
-                "Mute audio? (yes / no)",
-                TextBox::short("mute")
-                    .placeholder("no")
-                    .max_length(8)
-                    .required(false),
-            );
+            let modal = build_modal_for_op(msg_id, MediaOp::EditVideo, None);
             i.create_response(ctx, Response::Modal(modal)).await
         }
         AppAction::AudioEditModal(msg_id) => {
-            let modal = Modal::new(AppAction::AudioEditModal(msg_id).custom_id(), "Edit Audio")
-                .input(
-                    "Start second (optional, default 0)",
-                    TextBox::short("start")
-                        .placeholder("e.g. 0")
-                        .max_length(16)
-                        .required(false),
-                )
-                .input(
-                    "Duration seconds (optional, max 180)",
-                    TextBox::short("duration")
-                        .placeholder("e.g. 15")
-                        .max_length(16)
-                        .required(false),
-                )
-                .input(
-                    "Speed (optional, 0.5 to 3.0)",
-                    TextBox::short("speed")
-                        .placeholder("e.g. 1.5")
-                        .max_length(16)
-                        .required(false),
-                )
-                .input(
-                    "Volume dB (optional, -24 to +18)",
-                    TextBox::short("volume_db")
-                        .placeholder("e.g. 6")
-                        .max_length(16)
-                        .required(false),
-                );
+            let modal = build_modal_for_op(msg_id, MediaOp::EditAudio, None);
             i.create_response(ctx, Response::Modal(modal)).await
         }
         AppAction::ImageCaptionModal(msg_id) => {
-            let modal = Modal::new(
-                AppAction::ImageCaptionModal(msg_id).custom_id(),
-                "Meme Caption",
-            )
-            .input(
-                "Top text",
-                TextBox::short("top_text")
-                    .placeholder("TOP TEXT")
-                    .max_length(140)
-                    .required(false),
-            )
-            .input(
-                "Bottom text",
-                TextBox::short("bottom_text")
-                    .placeholder("BOTTOM TEXT")
-                    .max_length(140)
-                    .required(false),
-            );
+            let modal = build_modal_for_op(msg_id, MediaOp::EditImage, None);
             i.create_response(ctx, Response::Modal(modal)).await
         }
         AppAction::ShareTranscript(token) => handle_share_transcript(ctx, i, token).await,
+        AppAction::ShareEdit(token) => handle_share_edit(ctx, i, token).await,
+        AppAction::TweakEdit(token) => handle_tweak_edit(ctx, i, token).await,
+        AppAction::BackToMenu(msg_id) => handle_back_to_menu(ctx, i, msg_id).await,
         AppAction::Transcribe(msg_id) => {
             i.create_response(
                 ctx,
@@ -562,13 +967,13 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                         MessageId::new(msg_id),
                         text.clone(),
                     );
-                    i.edit_response(ctx, transcript_card(&text, Some(tok), false))
+                    i.edit_response(ctx, transcript_card(&text, msg_id, Some(tok), false))
                         .await?;
                 }
                 Err(err) => {
                     i.edit_response(
                         ctx,
-                        status_card("⚠️ Couldn't Transcribe", &format!("{err:#}")),
+                        error_card("⚠️ Couldn't Transcribe", &format!("{err:#}"), msg_id),
                     )
                     .await?;
                 }
@@ -582,6 +987,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 msg_id,
                 MediaOp::VideoToGif,
                 json!({ "op": "video_to_gif" }),
+                HashMap::new(),
                 "🎞️ Making GIF…",
                 false,
             )
@@ -594,6 +1000,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 msg_id,
                 MediaOp::EditVideo,
                 json!({ "op": "edit_video", "mute": true }),
+                HashMap::from([("mute".to_string(), "yes".to_string())]),
                 "🔇 Muting video…",
                 false,
             )
@@ -606,6 +1013,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 msg_id,
                 MediaOp::EditAudio,
                 json!({ "op": "edit_audio", "speed": 1.5 }),
+                HashMap::from([("speed".to_string(), "1.5".to_string())]),
                 "⏩ Speeding up audio (1.5×)…",
                 false,
             )
@@ -618,6 +1026,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 msg_id,
                 MediaOp::EditAudio,
                 json!({ "op": "edit_audio", "speed": 2.0 }),
+                HashMap::from([("speed".to_string(), "2.0".to_string())]),
                 "⚡ Speeding up audio (2×)…",
                 false,
             )
@@ -630,6 +1039,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 msg_id,
                 MediaOp::EditImage,
                 json!({ "op": "edit_image", "rotate_deg": 90 }),
+                HashMap::new(),
                 "🔄 Rotating image 90°…",
                 false,
             )
@@ -642,6 +1052,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 msg_id,
                 MediaOp::EditImage,
                 json!({ "op": "edit_image", "flip": "h" }),
+                HashMap::new(),
                 "🪞 Flipping image…",
                 false,
             )
@@ -654,6 +1065,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 msg_id,
                 MediaOp::EditImage,
                 json!({ "op": "edit_image", "grayscale": true }),
+                HashMap::new(),
                 "🖤 Applying grayscale…",
                 false,
             )
@@ -666,6 +1078,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 msg_id,
                 MediaOp::EditImage,
                 json!({ "op": "edit_image", "layout": "grid" }),
+                HashMap::new(),
                 "🧩 Building collage…",
                 true,
             )
@@ -682,6 +1095,11 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
         .inputs
         .iter()
         .map(|(k, v)| (k.as_str(), v.trim()))
+        .collect();
+    let owned_inputs: HashMap<String, String> = inputs
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
 
     let (msg_id, op, args, label) = match action {
@@ -732,12 +1150,11 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
     let (payload_map, out_ext) = validate_edit_media_params(op, &args).map_err(user_error)?;
     i.defer_ephemeral(ctx).await?;
 
-    match run_edit_and_post(
+    match run_edit_for_preview(
         ctx,
         i.guild_id,
         i.channel_id,
         MessageId::new(msg_id),
-        i.user.id,
         op,
         payload_map,
         out_ext,
@@ -746,71 +1163,29 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
     .await
     {
         Ok(processed) => {
-            let kb = processed.data.len() / 1024;
+            let token = store_edit(
+                i.user.id,
+                i.channel_id,
+                MessageId::new(msg_id),
+                op,
+                processed.out_name.clone(),
+                processed.data.clone(),
+                owned_inputs,
+            );
             i.edit_response(
                 ctx,
-                status_card(
-                    "✅ Done!",
-                    &format!("Posted `{}` ({kb} KB) to this channel.", processed.out_name),
-                ),
+                preview_card(msg_id, token, &processed.out_name, processed.data, false),
             )
             .await?;
         }
         Err(err) => {
             i.edit_response(
                 ctx,
-                status_card(&format!("⚠️ Couldn't Edit {label}"), &format!("{err:#}")),
-            )
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-async fn run_quick_edit_component(
-    ctx: &BotCtx,
-    i: &ComponentInteraction,
-    msg_id: u64,
-    op: MediaOp,
-    args: Value,
-    working_title: &str,
-    want_multiple: bool,
-) -> Result<()> {
-    let (payload_map, out_ext) = validate_edit_media_params(op, &args).map_err(user_error)?;
-    i.create_response(
-        ctx,
-        Response::UpdateMessage(status_card(working_title, "Processing on media worker…")),
-    )
-    .await?;
-
-    match run_edit_and_post(
-        ctx,
-        i.guild_id,
-        i.channel_id,
-        MessageId::new(msg_id),
-        i.user.id,
-        op,
-        payload_map,
-        out_ext,
-        want_multiple,
-    )
-    .await
-    {
-        Ok(processed) => {
-            let kb = processed.data.len() / 1024;
-            i.edit_response(
-                ctx,
-                status_card(
-                    "✅ Done!",
-                    &format!("Posted `{}` ({kb} KB) to this channel.", processed.out_name),
+                error_card(
+                    &format!("⚠️ Couldn't Edit {label}"),
+                    &format!("{err:#}"),
+                    msg_id,
                 ),
-            )
-            .await?;
-        }
-        Err(err) => {
-            i.edit_response(
-                ctx,
-                status_card("⚠️ Media Edit Failed", &format!("{err:#}")),
             )
             .await?;
         }
@@ -819,12 +1194,68 @@ async fn run_quick_edit_component(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_edit_and_post(
+async fn run_quick_edit_component(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    msg_id: u64,
+    op: MediaOp,
+    args: Value,
+    last_inputs: HashMap<String, String>,
+    working_title: &str,
+    want_multiple: bool,
+) -> Result<()> {
+    let (payload_map, out_ext) = validate_edit_media_params(op, &args).map_err(user_error)?;
+    i.create_response(
+        ctx,
+        Response::UpdateMessage(status_card(working_title, "Processing in VPS sandbox…")),
+    )
+    .await?;
+
+    match run_edit_for_preview(
+        ctx,
+        i.guild_id,
+        i.channel_id,
+        MessageId::new(msg_id),
+        op,
+        payload_map,
+        out_ext,
+        want_multiple,
+    )
+    .await
+    {
+        Ok(processed) => {
+            let token = store_edit(
+                i.user.id,
+                i.channel_id,
+                MessageId::new(msg_id),
+                op,
+                processed.out_name.clone(),
+                processed.data.clone(),
+                last_inputs,
+            );
+            i.edit_response(
+                ctx,
+                preview_card(msg_id, token, &processed.out_name, processed.data, false),
+            )
+            .await?;
+        }
+        Err(err) => {
+            i.edit_response(
+                ctx,
+                error_card("⚠️ Media Edit Failed", &format!("{err:#}"), msg_id),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_edit_for_preview(
     ctx: &BotCtx,
     guild_id: Option<GuildId>,
     channel: ChannelId,
     target_msg_id: MessageId,
-    requester: UserId,
     op: MediaOp,
     payload_map: serde_json::Map<String, Value>,
     out_ext: &'static str,
@@ -851,7 +1282,7 @@ async fn run_edit_and_post(
 
     let guild = guild_id.or_else(|| ctx.cache.channel(channel).and_then(|c| c.guild_id));
     let max_output_bytes = ctx.upload_limit(guild);
-    let processed = execute_edit_media_for_sources(
+    execute_edit_media_for_sources(
         &settings,
         &runner,
         channel,
@@ -861,19 +1292,143 @@ async fn run_edit_and_post(
         &sources,
         max_output_bytes,
     )
-    .await?;
+    .await
+}
 
-    let caption = format!("-# Made by <@{requester}> via Media Studio");
-    Draft::new()
+async fn handle_back_to_menu(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) -> Result<()> {
+    i.defer(ctx).await?;
+    let msg = match get_message(&ctx.http, i.channel_id, MessageId::new(msg_id)).await {
+        Ok(m) => m,
+        Err(err) => {
+            i.edit_response(
+                ctx,
+                status_card("⚠️ Message Unavailable", &format!("{err:#}")),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let detected = DetectedMedia::from_message(&msg);
+    if detected.is_empty() {
+        i.edit_response(
+            ctx,
+            status_card(
+                "⚠️ No Media Found",
+                "That message no longer has a video, GIF, audio, or image attachment.",
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+    remember_media_meta(msg_id, detected.primary_duration_secs);
+    i.edit_response(ctx, build_menu_card(msg_id, &detected).remove_all_files())
+        .await?;
+    Ok(())
+}
+
+async fn handle_tweak_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -> Result<()> {
+    let info = {
+        let cache = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(item) = cache.entries.get(&token) else {
+            return Err(user_error(
+                "That preview expired — open `Apps → Media Studio` on the message again.",
+            ));
+        };
+        if item.user_id != i.user.id || item.channel_id != i.channel_id {
+            return Err(user_error("You can only tweak your own Media Studio edit."));
+        }
+        (item.target_message.get(), item.op, item.last_inputs.clone())
+    };
+    let (msg_id, op, last_inputs) = info;
+    let modal = build_modal_for_op(msg_id, op, Some(&last_inputs));
+    i.create_response(ctx, Response::Modal(modal)).await
+}
+
+async fn handle_share_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -> Result<()> {
+    let entry = {
+        let mut cache = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(item) = cache.entries.get_mut(&token) else {
+            return Err(user_error(
+                "That preview expired — open `Apps → Media Studio` on the message again.",
+            ));
+        };
+        if item.user_id != i.user.id || item.channel_id != i.channel_id {
+            return Err(user_error("You can only share your own Media Studio edit."));
+        }
+        if item.shared {
+            return Err(user_error("Already shared to this channel!"));
+        }
+        item.shared = true;
+        (
+            item.target_message,
+            item.out_name.clone(),
+            item.data.clone(),
+        )
+    };
+
+    if let Err(err) = i.defer(ctx).await {
+        rollback_edit_shared(token);
+        return Err(err);
+    }
+
+    let (target_msg, out_name, data) = entry;
+    let caption = format!("-# Made by <@{}> via Media Studio", i.user.id);
+    if let Err(err) = Draft::new()
         .content(caption)
-        .reply_to(target_msg_id)
+        .reply_to(target_msg)
         .allowed_mentions(no_pings())
-        .file(&processed.out_name, processed.data.clone())
-        .send(&ctx.http, channel)
+        .file(&out_name, data.clone())
+        .send(&ctx.http, i.channel_id)
         .await
-        .context("posting processed media to channel")?;
+    {
+        warn!("failed sharing media edit: {err:#}");
+        rollback_edit_shared(token);
+        let _ = i
+            .create_followup(
+                ctx,
+                Draft::new()
+                    .content(format!("⚠️ Couldn't share to channel: {err:#}"))
+                    .ephemeral(),
+            )
+            .await;
+        return Ok(());
+    }
 
-    Ok(processed)
+    i.edit_response(
+        ctx,
+        preview_card(target_msg.get(), token, &out_name, data, true),
+    )
+    .await?;
+    Ok(())
+}
+
+fn rollback_edit_shared(token: u32) {
+    let mut cache = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = cache.entries.get_mut(&token) {
+        item.shared = false;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_edit(
+    user_id: UserId,
+    channel_id: ChannelId,
+    target_message: MessageId,
+    op: MediaOp,
+    out_name: String,
+    data: Vec<u8>,
+    last_inputs: HashMap<String, String>,
+) -> u32 {
+    let mut cache = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        user_id,
+        channel_id,
+        target_message,
+        op,
+        out_name,
+        data,
+        last_inputs,
+    )
 }
 
 async fn run_transcribe(
@@ -1023,8 +1578,11 @@ async fn handle_share_transcript(ctx: &BotCtx, i: &ComponentInteraction, token: 
         }
     }
 
-    i.edit_response(ctx, transcript_card(&text, Some(token), true))
-        .await?;
+    i.edit_response(
+        ctx,
+        transcript_card(&text, target_msg.get(), Some(token), true),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1093,20 +1651,46 @@ fn insert_opt_str(
     }
 }
 
+fn parse_timestamp_or_f64(raw: &str, allow_timestamp: bool) -> Option<f64> {
+    let trimmed = raw.trim();
+    if allow_timestamp && trimmed.contains(':') {
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() == 2 {
+            let mins: u64 = parts[0].trim().parse().ok()?;
+            let secs: f64 = parts[1].trim().parse().ok()?;
+            if !secs.is_finite() || secs < 0.0 || secs >= 60.0 {
+                return None;
+            }
+            return Some((mins as f64) * 60.0 + secs);
+        } else if parts.len() == 3 {
+            let hours: u64 = parts[0].trim().parse().ok()?;
+            let mins: u64 = parts[1].trim().parse().ok()?;
+            let secs: f64 = parts[2].trim().parse().ok()?;
+            if mins >= 60 || !secs.is_finite() || secs < 0.0 || secs >= 60.0 {
+                return None;
+            }
+            return Some((hours as f64) * 3600.0 + (mins as f64) * 60.0 + secs);
+        }
+        return None;
+    }
+    let num: f64 = trimmed.parse().ok()?;
+    num.is_finite().then_some(num)
+}
+
 fn insert_opt_f64(
     inputs: &HashMap<&str, &str>,
     key: &str,
     obj: &mut serde_json::Map<String, Value>,
 ) -> Result<()> {
     if let Some(raw) = inputs.get(key).copied().filter(|s| !s.is_empty()) {
-        let num: f64 = raw
-            .parse()
-            .map_err(|_| user_error(format!("`{key}` must be a number (got '{raw}').")))?;
-        if !num.is_finite() {
-            return Err(user_error(format!(
-                "`{key}` must be a finite number (got '{raw}')."
-            )));
-        }
+        let allow_ts = matches!(key, "start" | "duration");
+        let num = parse_timestamp_or_f64(raw, allow_ts).ok_or_else(|| {
+            if allow_ts {
+                user_error(format!("`{key}` must be seconds or `mm:ss` (got '{raw}')."))
+            } else {
+                user_error(format!("`{key}` must be a finite number (got '{raw}')."))
+            }
+        })?;
         obj.insert(key.to_string(), json!(num));
     }
     Ok(())
@@ -1155,6 +1739,9 @@ mod tests {
             AppAction::Grayscale(12345),
             AppAction::Collage(12345),
             AppAction::ShareTranscript(999),
+            AppAction::ShareEdit(777),
+            AppAction::TweakEdit(778),
+            AppAction::BackToMenu(12345),
         ] {
             let full = action.custom_id();
             let rest = full.strip_prefix("media_studio:").unwrap();
@@ -1170,11 +1757,19 @@ mod tests {
         // Pure video (can transcribe, no separate audio clip): 1 video row with 5 buttons.
         let video_card = build_menu_card(
             555,
-            DetectedMedia {
+            &DetectedMedia {
                 videos: 1,
                 audio: 0,
                 can_transcribe: true,
                 images: 0,
+                items: vec![MediaSummary {
+                    filename: "clip.mp4".into(),
+                    width: Some(1920),
+                    height: Some(1080),
+                    size_bytes: 4_404_019,
+                    duration_secs: Some(42.0),
+                }],
+                primary_duration_secs: Some(42.0),
             },
         );
         assert!(video_card.content.is_none());
@@ -1185,6 +1780,14 @@ mod tests {
         let Component::Container(c) = &video_card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 Container");
         };
+        let Component::TextDisplay(header) = &c.components[0] else {
+            panic!("expected header text");
+        };
+        assert!(header.content.contains("clip.mp4"), "{}", header.content);
+        assert!(header.content.contains("1920×1080"), "{}", header.content);
+        assert!(header.content.contains("0:42"), "{}", header.content);
+        assert!(header.content.contains("4.2 MB"), "{}", header.content);
+        assert!(header.content.contains("VPS sandbox"), "{}", header.content);
         assert_eq!(c.components.len(), 3);
         let Component::ActionRow(row) = &c.components[2] else {
             panic!("expected ActionRow");
@@ -1194,11 +1797,13 @@ mod tests {
         // Pure GIF (cannot transcribe): 4 video buttons (no Transcribe) + image row.
         let gif_card = build_menu_card(
             555,
-            DetectedMedia {
+            &DetectedMedia {
                 videos: 1,
                 audio: 0,
                 can_transcribe: false,
                 images: 1,
+                items: Vec::new(),
+                primary_duration_secs: None,
             },
         );
         let Component::Container(gc) = &gif_card.components.as_ref().unwrap()[0] else {
@@ -1218,11 +1823,13 @@ mod tests {
         // Mixed video + audio + image: 3 action rows with no duplicate custom_ids.
         let mixed_card = build_menu_card(
             555,
-            DetectedMedia {
+            &DetectedMedia {
                 videos: 1,
                 audio: 1,
                 can_transcribe: true,
                 images: 2,
+                items: Vec::new(),
+                primary_duration_secs: None,
             },
         );
         let Component::Container(mc) = &mixed_card.components.as_ref().unwrap()[0] else {
@@ -1247,11 +1854,13 @@ mod tests {
         // Multi-image message includes Collage button (5 buttons).
         let collage_card = build_menu_card(
             555,
-            DetectedMedia {
+            &DetectedMedia {
                 videos: 0,
                 audio: 0,
                 can_transcribe: false,
                 images: 3,
+                items: Vec::new(),
+                primary_duration_secs: None,
             },
         );
         let Component::Container(ic) = &collage_card.components.as_ref().unwrap()[0] else {
@@ -1264,19 +1873,95 @@ mod tests {
     }
 
     #[test]
-    fn insert_opt_f64_rejects_non_finite_values() {
-        for bad in ["NaN", "nan", "inf", "-inf", "Infinity"] {
-            let inputs = HashMap::from([("speed", bad)]);
+    fn insert_opt_f64_accepts_timestamps_and_rejects_non_finite() {
+        for bad in [
+            "NaN", "nan", "inf", "-inf", "Infinity", "1:60", "1:2:3:4", "-1:00",
+        ] {
+            let inputs = HashMap::from([("start", bad)]);
             let mut obj = serde_json::Map::new();
             assert!(
-                insert_opt_f64(&inputs, "speed", &mut obj).is_err(),
+                insert_opt_f64(&inputs, "start", &mut obj).is_err(),
                 "expected {bad:?} to be rejected"
             );
         }
-        let inputs = HashMap::from([("speed", "1.5")]);
+        // Speed rejects colon timestamps
+        let bad_speed = HashMap::from([("speed", "1:30")]);
+        assert!(insert_opt_f64(&bad_speed, "speed", &mut serde_json::Map::new()).is_err());
+
+        let inputs = HashMap::from([("start", "1:15"), ("duration", "0:08.5"), ("speed", "1.5")]);
         let mut obj = serde_json::Map::new();
+        insert_opt_f64(&inputs, "start", &mut obj).unwrap();
+        insert_opt_f64(&inputs, "duration", &mut obj).unwrap();
         insert_opt_f64(&inputs, "speed", &mut obj).unwrap();
+        assert_eq!(obj["start"], json!(75.0));
+        assert_eq!(obj["duration"], json!(8.5));
         assert_eq!(obj["speed"], json!(1.5));
+
+        let hms = HashMap::from([("start", "1:02:03.5")]);
+        let mut hms_obj = serde_json::Map::new();
+        insert_opt_f64(&hms, "start", &mut hms_obj).unwrap();
+        assert_eq!(hms_obj["start"], json!(3723.5));
+    }
+
+    #[test]
+    fn edit_cache_evicts_oldest_fifo_and_preview_card_has_controls() {
+        let mut cache = EditCache::default();
+        let u = UserId::new(1);
+        let c = ChannelId::new(2);
+        let m = MessageId::new(3);
+
+        let mut tokens = Vec::new();
+        for i in 0..MAX_CACHED_EDITS {
+            tokens.push(cache.insert(
+                u,
+                c,
+                m,
+                MediaOp::VideoToGif,
+                format!("clip_{i}.gif"),
+                vec![0u8; 32],
+                HashMap::new(),
+            ));
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_EDITS);
+        let newest = cache.insert(
+            u,
+            c,
+            m,
+            MediaOp::VideoToGif,
+            "newest.gif".into(),
+            vec![0u8; 32],
+            HashMap::new(),
+        );
+        assert_eq!(cache.entries.len(), MAX_CACHED_EDITS);
+        assert!(!cache.entries.contains_key(&tokens[0]));
+        assert!(cache.entries.contains_key(&tokens[1]));
+        assert!(cache.entries.contains_key(&newest));
+
+        let card = preview_card(3, newest, "newest.gif", vec![1, 2, 3], false);
+        assert_eq!(card.files.len(), 1);
+        let Component::Container(container) = &card.components.as_ref().unwrap()[0] else {
+            panic!("expected V2 container");
+        };
+        assert!(matches!(
+            container.components[1],
+            Component::MediaGallery(_)
+        ));
+        let Component::ActionRow(row) = &container.components[3] else {
+            panic!("expected button row");
+        };
+        assert_eq!(row.components.len(), 3);
+
+        let audio_card = preview_card(3, newest, "edited.mp3", vec![1, 2, 3], false);
+        let Component::Container(ac) = &audio_card.components.as_ref().unwrap()[0] else {
+            panic!("expected V2 container");
+        };
+        assert!(matches!(ac.components[1], Component::File(_)));
+
+        let err = error_card("Oops", "failed", 3);
+        let Component::Container(ec) = &err.components.as_ref().unwrap()[0] else {
+            panic!("expected V2 container");
+        };
+        assert!(matches!(ec.components[2], Component::ActionRow(_)));
     }
 
     #[test]
