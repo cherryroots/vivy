@@ -15,8 +15,8 @@ use crate::util::discord::UserId;
 use crate::util::schedule::{self, Repeat, When};
 use crate::util::shorten;
 
-/// Maximum prompt length for a scheduled routine.
-const MAX_PROMPT_CHARS: usize = 2000;
+/// Maximum prompt length for a scheduled routine (matches Discord's 4,000-char modal TextInput cap).
+pub(super) const MAX_PROMPT_CHARS: usize = 4000;
 
 /// Maximum total (active + paused) routines one user may store: `max_active_per_user * 2`,
 /// with a floor of `10` so paused routines cannot be created without bound.
