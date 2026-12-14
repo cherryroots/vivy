@@ -32,7 +32,7 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/opt/vivy -/run/vivy-sandbox -/var/www/vivy-pages
+ReadWritePaths=/opt/vivy -/run/vivy-sandbox -/run/vivy-agy -/var/www/vivy-pages
 
 [Install]
 WantedBy=multi-user.target

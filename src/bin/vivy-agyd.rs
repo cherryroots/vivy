@@ -1,0 +1,1133 @@
+//! `vivy-agyd`: dedicated isolated runner daemon for the bot owner's personal Antigravity CLI
+//! (`agy`) on the VPS.
+//!
+//! Runs as its own OS user (`vivy-agy`, group `vivy`) and listens on a restricted Unix domain
+//! socket (`/run/vivy-agy/agy.sock`, mode `0660`). Because `vivy.service` runs as a separate OS
+//! user (`vivy`) and owns `/opt/vivy/.env` (`0600`) and `/opt/vivy/vivy.db` (`0600`), the
+//! Antigravity agent can never read Vivy's Discord token, AI API keys, or database.
+//!
+//! Harness compliance (Antigravity Terms Section 6):
+//! - Invokes the unmodified official `agy` CLI binary in headless mode (`agy -p --output-format json`).
+//! - Antigravity owns its own agent loop, tools, skills, and OAuth credentials.
+//! - Access is strictly gated to the single bot owner in `vivy` (no multi-user sharing).
+
+#[path = "../util/agy_proto.rs"]
+mod proto;
+
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use serde::Deserialize;
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tracing::{info, warn};
+
+use proto::{
+    AgyRunRequest, AgyRunResponse, AgyUsage, DEFAULT_SOCKET_PATH, DaemonRequest, DaemonResponse,
+    FileMeta, HealthInfo, MAX_CONTROL_FRAME_BYTES, MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES,
+    MAX_OUTPUT_FILES, MAX_PAGE_BYTES, MAX_PAGE_FILES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES,
+    MAX_TOTAL_OUTPUT_BYTES, MIN_TIMEOUT_SECS, read_frame, sanitize_rel_path,
+    validate_conversation_id, validate_effort, write_frame,
+};
+
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_RESPONSE_CHARS: usize = 32_000;
+const MAX_STDERR_CHARS: usize = 4_000;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone)]
+struct DaemonConfig {
+    socket_path: Option<PathBuf>,
+    http_bind: Option<SocketAddr>,
+    http_token: Option<String>,
+    agy_bin: PathBuf,
+    state_dir: PathBuf,
+    max_concurrent: usize,
+    default_model: Option<String>,
+    default_effort: Option<String>,
+    sandbox: bool,
+}
+
+impl DaemonConfig {
+    fn from_env() -> Result<Self> {
+        let env_str = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let env_usize = |k: &str, default: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default)
+        };
+        let sandbox = env_str("VIVY_AGY_SANDBOX")
+            .map(|v| {
+                !matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
+            .unwrap_or(true);
+
+        let http_bind = match env_str("VIVY_AGY_HTTP_BIND") {
+            Some(raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .with_context(|| format!("parsing VIVY_AGY_HTTP_BIND={raw:?} as ip:port"))?,
+            ),
+            None => None,
+        };
+        let http_token = env_str("VIVY_AGY_TOKEN");
+        if http_bind.is_some() && http_token.as_deref().is_none_or(|t| t.len() < 16) {
+            bail!(
+                "VIVY_AGY_TOKEN (at least 16 chars) is required whenever VIVY_AGY_HTTP_BIND is set"
+            );
+        }
+
+        let socket_path = match env_str("VIVY_AGY_SOCKET") {
+            Some(raw) if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") => {
+                None
+            }
+            Some(raw) => Some(PathBuf::from(raw)),
+            None if http_bind.is_some() => None,
+            None => Some(PathBuf::from(DEFAULT_SOCKET_PATH)),
+        };
+
+        if socket_path.is_none() && http_bind.is_none() {
+            bail!("neither VIVY_AGY_SOCKET nor VIVY_AGY_HTTP_BIND is configured");
+        }
+
+        Ok(Self {
+            socket_path,
+            http_bind,
+            http_token,
+            agy_bin: PathBuf::from(
+                env_str("VIVY_AGY_BIN")
+                    .unwrap_or_else(|| "/home/vivy-agy/.local/bin/agy".to_string()),
+            ),
+            state_dir: PathBuf::from(
+                env_str("VIVY_AGY_STATE_DIR").unwrap_or_else(|| "/var/lib/vivy-agy".to_string()),
+            ),
+            max_concurrent: env_usize("VIVY_AGY_MAX_CONCURRENT", 1).clamp(1, 4),
+            default_model: env_str("VIVY_AGY_DEFAULT_MODEL"),
+            default_effort: env_str("VIVY_AGY_DEFAULT_EFFORT"),
+            sandbox,
+        })
+    }
+
+    fn workspace_dir(&self) -> PathBuf {
+        self.state_dir.join("workspace")
+    }
+
+    fn jobs_dir(&self) -> PathBuf {
+        self.state_dir.join("jobs")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedHealth {
+    checked_at: Instant,
+    agy_version: String,
+    logged_in: bool,
+}
+
+struct DaemonState {
+    cfg: DaemonConfig,
+    sem: Arc<Semaphore>,
+    active_jobs: AtomicUsize,
+    next_job_id: AtomicU64,
+    health_cache: Mutex<Option<CachedHealth>>,
+}
+
+struct JobDirGuard(PathBuf);
+
+impl Drop for JobDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ActiveJobGuard<'a>(&'a AtomicUsize);
+
+impl<'a> Drop for ActiveJobGuard<'a> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// JSON envelope printed by `agy -p ... --output-format json`.
+#[derive(Debug, Deserialize)]
+struct AgyCliJson {
+    #[serde(default)]
+    conversation_id: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    response: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    num_turns: u32,
+    #[serde(default)]
+    usage: Option<AgyUsage>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .compact()
+        .init();
+
+    let cfg = DaemonConfig::from_env()?;
+    std::fs::create_dir_all(cfg.workspace_dir())
+        .with_context(|| format!("creating {}", cfg.workspace_dir().display()))?;
+    std::fs::create_dir_all(cfg.jobs_dir())
+        .with_context(|| format!("creating {}", cfg.jobs_dir().display()))?;
+    cleanup_stale_jobs(&cfg.jobs_dir());
+
+    let unix_listener = if let Some(ref sock) = cfg.socket_path {
+        if let Some(parent) = sock.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating socket parent {}", parent.display()))?;
+        }
+        if sock.exists() {
+            let _ = std::fs::remove_file(sock);
+        }
+        let listener = UnixListener::bind(sock)
+            .with_context(|| format!("binding Unix socket {}", sock.display()))?;
+        std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o660))
+            .with_context(|| format!("chmod 0660 {}", sock.display()))?;
+        info!(socket = %sock.display(), "vivy-agyd Unix listener ready");
+        Some(listener)
+    } else {
+        None
+    };
+
+    let http_listener = if let Some(addr) = cfg.http_bind {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding HTTP listener on {addr}"))?;
+        info!(http = %addr, "vivy-agyd authenticated HTTP listener ready");
+        Some(listener)
+    } else {
+        None
+    };
+
+    info!(
+        agy_bin = %cfg.agy_bin.display(),
+        workspace = %cfg.workspace_dir().display(),
+        max_concurrent = cfg.max_concurrent,
+        sandbox = cfg.sandbox,
+        "vivy-agyd started"
+    );
+
+    let state = Arc::new(DaemonState {
+        sem: Arc::new(Semaphore::new(cfg.max_concurrent)),
+        cfg,
+        active_jobs: AtomicUsize::new(0),
+        next_job_id: AtomicU64::new(1),
+        health_cache: Mutex::new(None),
+    });
+
+    let unix_task = unix_listener.map(|listener| {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let st = st.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_unix_connection(st, stream).await {
+                                warn!("vivy-agyd Unix client error: {err:#}");
+                            }
+                        });
+                    }
+                    Err(err) => warn!("Unix accept error: {err:#}"),
+                }
+            }
+        })
+    });
+
+    let http_task = http_listener.map(|listener| {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        let st = st.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_http_connection(st, stream).await {
+                                warn!(%peer, "vivy-agyd HTTP client error: {err:#}");
+                            }
+                        });
+                    }
+                    Err(err) => warn!("HTTP accept error: {err:#}"),
+                }
+            }
+        })
+    });
+
+    let _ = tokio::signal::ctrl_c().await;
+    info!("vivy-agyd shutting down");
+    if let Some(t) = unix_task {
+        t.abort();
+    }
+    if let Some(t) = http_task {
+        t.abort();
+    }
+    if let Some(ref sock) = state.cfg.socket_path {
+        let _ = std::fs::remove_file(sock);
+    }
+    Ok(())
+}
+
+fn cleanup_stale_jobs(jobs_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(jobs_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+async fn handle_unix_connection(state: Arc<DaemonState>, mut stream: UnixStream) -> Result<()> {
+    let req: DaemonRequest = match read_frame(&mut stream).await {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = write_frame(
+                &mut stream,
+                &DaemonResponse::Error {
+                    message: format!("invalid request: {err:#}"),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    match req {
+        DaemonRequest::Health => {
+            let info = check_health(&state).await;
+            write_frame(&mut stream, &DaemonResponse::Health(info)).await?;
+            stream.flush().await?;
+        }
+        DaemonRequest::Run(run_req) => match execute_run(&state, &mut stream, run_req).await {
+            Ok((resp, out_payloads, page_payloads)) => {
+                write_frame(&mut stream, &DaemonResponse::Run(resp)).await?;
+                for bytes in out_payloads {
+                    stream.write_all(&bytes).await?;
+                }
+                for bytes in page_payloads {
+                    stream.write_all(&bytes).await?;
+                }
+                stream.flush().await?;
+            }
+            Err(err) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: format!("{err:#}"),
+                    },
+                )
+                .await;
+                let _ = stream.flush().await;
+            }
+        },
+    }
+    Ok(())
+}
+
+async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut header_bytes = 0usize;
+    let mut request_line = String::new();
+    let read_res =
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut request_line)).await;
+    if !matches!(read_res, Ok(Ok(n)) if n > 0) {
+        return Ok(());
+    }
+    header_bytes += request_line.len();
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+
+    let mut auth_header: Option<String> = None;
+    let mut content_length: u64 = 0;
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+            .await
+            .context("timed out reading HTTP headers")??;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_bytes += n;
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            write_http_text(
+                reader.get_mut(),
+                431,
+                "Headers Too Large",
+                "headers too large",
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k_low = k.trim().to_ascii_lowercase();
+            let v_trim = v.trim();
+            if k_low == "authorization" {
+                auth_header = Some(v_trim.to_string());
+            } else if k_low == "content-length" {
+                content_length = v_trim.parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let expected = state.cfg.http_token.as_deref().unwrap_or_default();
+    let provided = auth_header
+        .as_deref()
+        .and_then(|h| {
+            h.strip_prefix("Bearer ")
+                .or_else(|| h.strip_prefix("bearer "))
+        })
+        .unwrap_or_default();
+    if expected.is_empty() || !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+        write_http_text(reader.get_mut(), 401, "Unauthorized", "unauthorized").await?;
+        return Ok(());
+    }
+
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/health") => {
+            let info = check_health(&state).await;
+            let body = serde_json::to_vec(&info)?;
+            write_http_bytes(reader.get_mut(), 200, "OK", "application/json", &body).await?;
+        }
+        ("POST", "/run") => {
+            let max_body = MAX_TOTAL_INPUT_BYTES + MAX_CONTROL_FRAME_BYTES as u64;
+            if content_length == 0 || content_length > max_body {
+                write_http_text(
+                    reader.get_mut(),
+                    413,
+                    "Payload Too Large",
+                    "invalid or oversized Content-Length",
+                )
+                .await?;
+                return Ok(());
+            }
+            let mut limited = reader.take(content_length);
+            let req = match read_frame::<_, DaemonRequest>(&mut limited).await {
+                Ok(DaemonRequest::Run(r)) => r,
+                Ok(_) => {
+                    let mut stream = limited.into_inner().into_inner();
+                    write_http_text(&mut stream, 400, "Bad Request", "expected Run request")
+                        .await?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    let mut stream = limited.into_inner().into_inner();
+                    write_http_text(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &format!("invalid request frame: {err:#}"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            let run_result = execute_run(&state, &mut limited, req).await;
+            let mut stream = limited.into_inner().into_inner();
+            match run_result {
+                Ok((resp, out_payloads, page_payloads)) => {
+                    let mut frame_buf = Vec::new();
+                    write_frame(&mut frame_buf, &DaemonResponse::Run(resp)).await?;
+                    let total_len: usize = frame_buf.len()
+                        + out_payloads.iter().map(Vec::len).sum::<usize>()
+                        + page_payloads.iter().map(Vec::len).sum::<usize>();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(head.as_bytes()).await?;
+                    stream.write_all(&frame_buf).await?;
+                    for bytes in out_payloads {
+                        stream.write_all(&bytes).await?;
+                    }
+                    for bytes in page_payloads {
+                        stream.write_all(&bytes).await?;
+                    }
+                    stream.flush().await?;
+                }
+                Err(err) => {
+                    let mut frame_buf = Vec::new();
+                    write_frame(
+                        &mut frame_buf,
+                        &DaemonResponse::Error {
+                            message: format!("{err:#}"),
+                        },
+                    )
+                    .await?;
+                    write_http_bytes(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/octet-stream",
+                        &frame_buf,
+                    )
+                    .await?;
+                }
+            }
+        }
+        _ => {
+            write_http_text(reader.get_mut(), 404, "Not Found", "not found").await?;
+        }
+    }
+    Ok(())
+}
+
+async fn write_http_text(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    body: &str,
+) -> Result<()> {
+    write_http_bytes(
+        stream,
+        code,
+        reason,
+        "text/plain; charset=utf-8",
+        body.as_bytes(),
+    )
+    .await
+}
+
+async fn write_http_bytes(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn check_health(state: &DaemonState) -> HealthInfo {
+    let cached = state
+        .health_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (agy_version, logged_in) = match cached {
+        Some(c) if c.checked_at.elapsed() < HEALTH_CACHE_TTL => (c.agy_version, c.logged_in),
+        _ => {
+            let version = probe_agy_version(&state.cfg.agy_bin).await;
+            let logged_in = probe_agy_login(&state.cfg.agy_bin).await;
+            *state.health_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedHealth {
+                checked_at: Instant::now(),
+                agy_version: version.clone(),
+                logged_in,
+            });
+            (version, logged_in)
+        }
+    };
+
+    let workspace = state.cfg.workspace_dir();
+    let workspace_bytes = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&workspace))
+        .await
+        .unwrap_or(0);
+
+    HealthInfo {
+        agy_version,
+        logged_in,
+        active_jobs: state.active_jobs.load(Ordering::SeqCst),
+        max_concurrent: state.cfg.max_concurrent,
+        workspace_bytes,
+    }
+}
+
+async fn probe_agy_version(bin: &Path) -> String {
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await;
+    match out {
+        Ok(Ok(o)) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if text.is_empty() {
+                "unknown".to_string()
+            } else {
+                text
+            }
+        }
+        _ => "missing".to_string(),
+    }
+}
+
+async fn probe_agy_login(bin: &Path) -> bool {
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(bin)
+            .args(["login", "--status"])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await;
+    matches!(out, Ok(Ok(o)) if o.status.success())
+}
+
+async fn execute_run<R: AsyncRead + Unpin>(
+    state: &DaemonState,
+    stream: &mut R,
+    req: AgyRunRequest,
+) -> Result<(AgyRunResponse, Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        bail!("task prompt cannot be empty");
+    }
+    let timeout_secs = req.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+    if let Some(id) = req.resume_conversation_id.as_deref() {
+        validate_conversation_id(id)?;
+    }
+    if let Some(effort) = req.effort.as_deref() {
+        validate_effort(effort)?;
+    }
+
+    // Validate input file metadata before allocating or reading bytes.
+    let mut total_in: u64 = 0;
+    let mut clean_inputs: Vec<(PathBuf, u64)> = Vec::with_capacity(req.inputs.len());
+    for meta in &req.inputs {
+        let rel = sanitize_rel_path(&meta.path)?;
+        if meta.size > MAX_INPUT_FILE_BYTES {
+            bail!("staged input '{}' exceeds size limit", meta.path);
+        }
+        total_in = total_in.saturating_add(meta.size);
+        if total_in > MAX_TOTAL_INPUT_BYTES {
+            bail!("total staged inputs exceed size limit");
+        }
+        clean_inputs.push((rel, meta.size));
+    }
+
+    let job_num = state.next_job_id.fetch_add(1, Ordering::SeqCst);
+    let job_dir = state
+        .cfg
+        .jobs_dir()
+        .join(format!("job-{}-{job_num}", std::process::id()));
+    let inputs_dir = job_dir.join("inputs");
+    let out_dir = job_dir.join("out");
+    let page_dir = out_dir.join("page");
+    std::fs::create_dir_all(&inputs_dir)?;
+    std::fs::create_dir_all(&page_dir)?;
+    let _job_guard = JobDirGuard(job_dir.clone());
+
+    let mut staged_names = Vec::with_capacity(clean_inputs.len());
+    for (rel, size) in clean_inputs {
+        let dest = inputs_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut buf = vec![0u8; size as usize];
+        stream.read_exact(&mut buf).await?;
+        std::fs::write(&dest, &buf)?;
+        staged_names.push(rel.to_string_lossy().into_owned());
+    }
+
+    let _permit = match tokio::time::timeout(
+        Duration::from_secs(10),
+        state.sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => bail!(
+            "Antigravity worker is already busy running another task (max_concurrent = {}). Try again shortly.",
+            state.cfg.max_concurrent
+        ),
+    };
+    state.active_jobs.fetch_add(1, Ordering::SeqCst);
+    let _active_guard = ActiveJobGuard(&state.active_jobs);
+
+    let full_prompt = build_worker_prompt(
+        prompt,
+        &state.cfg.workspace_dir(),
+        &inputs_dir,
+        &out_dir,
+        &page_dir,
+        &staged_names,
+        req.expect_page,
+    );
+
+    let mut cmd = Command::new(&state.cfg.agy_bin);
+    cmd.arg("-p")
+        .arg(&full_prompt)
+        .arg("--output-format")
+        .arg("json")
+        .arg("--print-timeout")
+        .arg(format!("{timeout_secs}s"))
+        .arg("--mode")
+        .arg("auto")
+        .arg("--add-dir")
+        .arg(&job_dir)
+        .current_dir(state.cfg.workspace_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    if state.cfg.sandbox {
+        cmd.arg("--sandbox");
+    }
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(state.cfg.default_model.as_deref());
+    if let Some(m) = model {
+        cmd.arg("--model").arg(m);
+    }
+    let effort = req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(state.cfg.default_effort.as_deref());
+    if let Some(e) = effort {
+        cmd.arg("--effort").arg(e);
+    }
+    if let Some(conv) = req.resume_conversation_id.as_deref() {
+        cmd.arg("--conversation").arg(conv.trim());
+    }
+
+    info!(
+        job = job_num,
+        timeout_secs,
+        inputs = staged_names.len(),
+        expect_page = req.expect_page,
+        resumed = req.resume_conversation_id.is_some(),
+        "starting agy headless task"
+    );
+
+    let started = Instant::now();
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("spawning {}", state.cfg.agy_bin.display()))?;
+    let wait_limit = Duration::from_secs(timeout_secs + 15);
+    let output = match tokio::time::timeout(wait_limit, child.wait_with_output()).await {
+        Ok(res) => res.context("waiting for agy process")?,
+        Err(_) => {
+            warn!(job = job_num, timeout_secs, "agy task hit hard timeout");
+            return Ok((
+                AgyRunResponse {
+                    status: "TIMEOUT".to_string(),
+                    response: String::new(),
+                    error: Some(format!("Antigravity task timed out after {timeout_secs}s.")),
+                    conversation_id: String::new(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    num_turns: 0,
+                    usage: None,
+                    output_files: Vec::new(),
+                    page_files: Vec::new(),
+                },
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parsed = parse_agy_json(&stdout);
+
+    let (status, response, error, conversation_id, num_turns, usage) = match parsed {
+        Some(env) => {
+            let status = if env.status.is_empty() {
+                if output.status.success() {
+                    "SUCCESS".to_string()
+                } else {
+                    "ERROR".to_string()
+                }
+            } else {
+                env.status
+            };
+            let error = env.error.filter(|s| !s.trim().is_empty()).or_else(|| {
+                if status != "SUCCESS" && !stderr.trim().is_empty() {
+                    Some(truncate_chars(stderr.trim(), MAX_STDERR_CHARS))
+                } else {
+                    None
+                }
+            });
+            (
+                status,
+                truncate_chars(env.response.trim(), MAX_RESPONSE_CHARS),
+                error,
+                env.conversation_id,
+                env.num_turns,
+                env.usage,
+            )
+        }
+        None => {
+            let status = if output.status.success() {
+                "SUCCESS".to_string()
+            } else {
+                "ERROR".to_string()
+            };
+            let err_msg = if !output.status.success() {
+                let msg = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                Some(truncate_chars(
+                    if msg.is_empty() {
+                        "agy exited with non-zero status"
+                    } else {
+                        msg
+                    },
+                    MAX_STDERR_CHARS,
+                ))
+            } else {
+                None
+            };
+            (
+                status,
+                truncate_chars(stdout.trim(), MAX_RESPONSE_CHARS),
+                err_msg,
+                String::new(),
+                0,
+                None,
+            )
+        }
+    };
+
+    // Refresh cached login flag if auth failed so `/status` reflects it immediately.
+    if error
+        .as_deref()
+        .is_some_and(|e| e.to_ascii_lowercase().contains("authentication"))
+    {
+        *state.health_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    let out_dir_clone = out_dir.clone();
+    let page_dir_clone = page_dir.clone();
+    let (out_collected, page_collected) = tokio::task::spawn_blocking(move || {
+        let out_files = collect_files_no_symlinks(
+            &out_dir_clone,
+            Some(Path::new("page")),
+            MAX_OUTPUT_FILES,
+            MAX_OUTPUT_FILE_BYTES,
+            MAX_TOTAL_OUTPUT_BYTES,
+        );
+        let page_files = collect_files_no_symlinks(
+            &page_dir_clone,
+            None,
+            MAX_PAGE_FILES,
+            MAX_PAGE_BYTES,
+            MAX_PAGE_BYTES,
+        );
+        (out_files, page_files)
+    })
+    .await
+    .context("collecting agy output files")?;
+
+    let mut output_metas = Vec::with_capacity(out_collected.len());
+    let mut output_payloads = Vec::with_capacity(out_collected.len());
+    for (path, bytes) in out_collected {
+        output_metas.push(FileMeta {
+            path,
+            size: bytes.len() as u64,
+        });
+        output_payloads.push(bytes);
+    }
+
+    let mut page_metas = Vec::with_capacity(page_collected.len());
+    let mut page_payloads = Vec::with_capacity(page_collected.len());
+    for (path, bytes) in page_collected {
+        page_metas.push(FileMeta {
+            path,
+            size: bytes.len() as u64,
+        });
+        page_payloads.push(bytes);
+    }
+
+    info!(
+        job = job_num,
+        status = %status,
+        ms = duration_ms,
+        turns = num_turns,
+        out_files = output_metas.len(),
+        page_files = page_metas.len(),
+        "agy headless task finished"
+    );
+
+    Ok((
+        AgyRunResponse {
+            status,
+            response,
+            error,
+            conversation_id,
+            duration_ms,
+            num_turns,
+            usage,
+            output_files: output_metas,
+            page_files: page_metas,
+        },
+        output_payloads,
+        page_payloads,
+    ))
+}
+
+fn build_worker_prompt(
+    user_task: &str,
+    workspace_dir: &Path,
+    inputs_dir: &Path,
+    out_dir: &Path,
+    page_dir: &Path,
+    staged_names: &[String],
+    expect_page: bool,
+) -> String {
+    let mut header = format!(
+        "[Vivy Owner Worker Job]\n\
+         - Persistent workspace (cwd): `{}`\n\
+         - Output files to attach to Discord (up to {MAX_OUTPUT_FILES} files): `{}`\n\
+         - Static web page bundle for pages.kirei.moe (must include `index.html`): `{}`\n",
+        workspace_dir.display(),
+        out_dir.display(),
+        page_dir.display(),
+    );
+    if staged_names.is_empty() {
+        header.push_str("- Staged Discord attachments: none\n");
+    } else {
+        header.push_str(&format!(
+            "- Staged Discord attachments in `{}`: {}\n",
+            inputs_dir.display(),
+            staged_names.join(", ")
+        ));
+    }
+    if expect_page {
+        header.push_str(
+            "- This task expects a self-contained static web page written to `<page_dir>/index.html` \
+             (use locally vendored `/vendor/...` assets; no external CDNs or `fetch()`).\n",
+        );
+    }
+    header.push_str("\nTask:\n");
+    header.push_str(user_task);
+    header
+}
+
+/// Parses the JSON object from `agy --output-format json`, tolerating any stray leading
+/// non-JSON lines before the final JSON line.
+fn parse_agy_json(stdout: &str) -> Option<AgyCliJson> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<AgyCliJson>(trimmed) {
+        return Some(parsed);
+    }
+    // Fallback: scan lines from the bottom for a JSON object.
+    for line in trimmed.lines().rev() {
+        let line = line.trim();
+        if line.starts_with('{')
+            && line.ends_with('}')
+            && let Ok(parsed) = serde_json::from_str::<AgyCliJson>(line)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+/// Recursively collects regular files under `root` without following any symlinks.
+fn collect_files_no_symlinks(
+    root: &Path,
+    skip_top_dir: Option<&Path>,
+    max_files: usize,
+    max_single: u64,
+    max_total: u64,
+) -> Vec<(String, Vec<u8>)> {
+    let mut results = Vec::new();
+    let mut total_bytes: u64 = 0;
+    collect_walk(
+        root,
+        root,
+        skip_top_dir,
+        max_files,
+        max_single,
+        max_total,
+        &mut total_bytes,
+        &mut results,
+    );
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_walk(
+    root: &Path,
+    dir: &Path,
+    skip_top_dir: Option<&Path>,
+    max_files: usize,
+    max_single: u64,
+    max_total: u64,
+    total_bytes: &mut u64,
+    results: &mut Vec<(String, Vec<u8>)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    for path in paths {
+        if results.len() >= max_files {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            warn!(path = %path.display(), "ignoring symlink in agy output dir");
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        if let Some(skip) = skip_top_dir
+            && rel == skip
+        {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_walk(
+                root,
+                &path,
+                None,
+                max_files,
+                max_single,
+                max_total,
+                total_bytes,
+                results,
+            );
+        } else if meta.is_file() {
+            let size = meta.len();
+            if size > max_single || total_bytes.saturating_add(size) > max_total {
+                warn!(path = %path.display(), size, "skipping oversized agy output file");
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                results.push((rel.to_string_lossy().into_owned(), bytes));
+            }
+        }
+    }
+}
+
+fn dir_size_no_symlinks(root: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            sum = sum.saturating_add(dir_size_no_symlinks(&path));
+        } else if meta.is_file() {
+            sum = sum.saturating_add(meta.len());
+        }
+    }
+    sum
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_agy_json_handles_clean_and_prefixed_stdout() {
+        let raw = r#"{"conversation_id":"abc-123","status":"SUCCESS","response":"Done!","num_turns":2,"usage":{"input_tokens":100,"output_tokens":50,"total_tokens":150}}"#;
+        let parsed = parse_agy_json(raw).unwrap();
+        assert_eq!(parsed.conversation_id, "abc-123");
+        assert_eq!(parsed.status, "SUCCESS");
+        assert_eq!(parsed.response, "Done!");
+        assert_eq!(parsed.num_turns, 2);
+        assert_eq!(parsed.usage.unwrap().total_tokens, 150);
+
+        let noisy = format!("notice: loading skill\n{raw}\n");
+        let parsed2 = parse_agy_json(&noisy).unwrap();
+        assert_eq!(parsed2.conversation_id, "abc-123");
+    }
+
+    #[test]
+    fn collect_files_skips_symlinks_and_page_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let page = out.join("page");
+        std::fs::create_dir_all(&page).unwrap();
+        std::fs::write(out.join("chart.png"), b"png-bytes").unwrap();
+        std::fs::write(page.join("index.html"), b"<h1>hi</h1>").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", out.join("escape.txt")).unwrap();
+
+        let non_page = collect_files_no_symlinks(&out, Some(Path::new("page")), 4, 1024, 2048);
+        assert_eq!(non_page.len(), 1);
+        assert_eq!(non_page[0].0, "chart.png");
+
+        let page_files = collect_files_no_symlinks(&page, None, 10, 1024, 2048);
+        assert_eq!(page_files.len(), 1);
+        assert_eq!(page_files[0].0, "index.html");
+    }
+}

@@ -3,6 +3,7 @@
 //! To add a feature: create a folder here with a struct that implements
 //! [`crate::core::Feature`], then add one line to [`all`].
 
+mod antigravity;
 mod cards;
 mod chat;
 mod control_panel;
@@ -38,6 +39,7 @@ pub fn all() -> Vec<Arc<dyn Feature>> {
         Arc::new(physics::Physics),
         Arc::new(media_studio::MediaStudio),
         Arc::new(sandbox::Sandbox),
+        Arc::new(antigravity::Antigravity),
         Arc::new(games::Games),
         Arc::new(help::Help),
         Arc::new(tinyfish::TinyFish),
@@ -53,6 +55,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
     struct GateOnly {}
 
     let checked = [
+        "antigravity",
         "cards",
         "chat",
         "control_panel",
@@ -77,6 +80,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
         "update features::check_all_settings when adding or removing a feature"
     );
 
+    config.feature::<antigravity::Settings>("antigravity")?;
     config.feature::<GateOnly>("cards")?;
     config.feature::<chat::chime::Settings>("chat")?;
     config.feature::<control_panel::Settings>("control_panel")?;

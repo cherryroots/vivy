@@ -346,6 +346,29 @@ page_ttl_days = 30
 # Maximum total bytes per published page (default 10 MiB).
 max_page_bytes = 10485760
 
+[features.antigravity]
+# Owner-only personal Antigravity CLI worker (`antigravity_task`), isolated in `vivy-agyd`
+# on the VPS. Strictly gated to the bot owner (never shared with other Discord users).
+enabled = false
+# Optional exact Discord user ID of the bot owner (extra check on top of Discord app owner).
+# owner_id = 123456789012345678
+# HTTP URL of `vivy-agyd` running in an isolated Hyper-V VM over Tailscale
+# (requires `VIVY_AGY_TOKEN` in `.env`). When omitted, falls back to local Unix socket.
+# url = "http://100.x.y.z:8766"
+# Override path to a local `vivy-agyd` Unix socket (default `/run/vivy-agy/agy.sock`).
+# socket = "/run/vivy-agy/agy.sock"
+# Default wall-clock timeout in seconds (15–600).
+timeout_secs = 300
+# Optional default Antigravity model slug (`agy models`).
+# model = ""
+# Optional default reasoning effort ("low", "medium", "high", "xhigh", "max").
+# effort = "medium"
+# Shared Caddy static page directory for auto-publishing `out/page/` bundles.
+pages_dir = "/var/www/vivy-pages"
+pages_base_url = "https://pages.kirei.moe"
+page_ttl_days = 30
+max_page_bytes = 10485760
+
 [features.tinyfish]
 # Web search with TinyFish: chat's `tinyfish_search` and `tinyfish_fetch` tools, with every
 # provider, next to their own web tools. TinyFish reaches sites those often can't, like

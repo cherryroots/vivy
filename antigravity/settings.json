@@ -1,0 +1,37 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/settings.json",
+  "agentMode": "auto",
+  "toolPermission": "proceed-in-sandbox",
+  "enableTerminalSandbox": true,
+  "allowNonWorkspaceAccess": false,
+  "artifactReviewPolicy": "always-proceed",
+  "notifications": false,
+  "showTips": false,
+  "showFeedbackSurvey": false,
+  "permissions": {
+    "allow": [
+      "read_url(*)",
+      "mcp(*)",
+      "write_file(/var/lib/vivy-agy)",
+      "read_file(/var/www/vivy-pages/vendor)",
+      "command(python)",
+      "command(python3)",
+      "command(curl)",
+      "command(node)",
+      "command(jq)",
+      "command(ffmpeg)"
+    ],
+    "deny": [
+      "read_file(/opt/vivy)",
+      "read_file(/home/bot)",
+      "read_file(/root)",
+      "read_file(/var/lib/vivy-sandbox)",
+      "read_file(/etc/shadow)",
+      "command(sudo)",
+      "command(su)",
+      "command(ssh)",
+      "command(systemctl)",
+      "command(docker)"
+    ]
+  }
+}

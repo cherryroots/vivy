@@ -122,13 +122,14 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "sandbox_run",
     "sandbox_workspace",
     "publish_page",
+    "antigravity_task",
 ];
 
 const SYSTEM_PROMPT: &str = "\
 You are Vivy, a Discord bot running a scheduled background routine that a user asked you to perform.
 
 Guidelines:
-- Complete the user's routine prompt concisely and directly using web search, read-only lookup tools, the isolated gVisor sandbox (`sandbox_run` / `sandbox_workspace`), and `publish_page` (including `action: \"update\"` to refresh an existing page at its same URL).
+- Complete the user's routine prompt concisely and directly using web search, read-only lookup tools, the isolated gVisor sandbox (`sandbox_run` / `sandbox_workspace`), `publish_page` (including `action: \"update\"` to refresh an existing page at its same URL), or—for the bot owner's heavy multi-step data/scraping/page-rebuilding routines—`antigravity_task` (which runs on the owner's personal Antigravity worker and can auto-update a published page in one call).
 - Write a clean, plain Discord message (no bloated preambles or filler). Cite URLs as masked links `[label](<url>)` when helpful.
 - If a previous run summary is provided in `<previous_run>`, focus on what is new or changed since then.
 - If `only_if_triggered` mode is active and there is nothing noteworthy, new, or matching the user's condition since the last run, reply starting with `NO_NOTIFY` (optionally followed by a one-line internal note of what you checked). When you reply starting with `NO_NOTIFY`, nothing is posted to Discord.

@@ -2,12 +2,15 @@
 //! media, drawing pictures, and pulling text out of messages. Nothing here knows about a
 //! specific feature.
 
+pub mod agy;
+pub mod agy_proto;
 pub mod discord;
 pub mod frames;
 pub mod http;
 pub mod media;
 pub mod message_links;
 pub mod mujoco;
+pub mod pages;
 pub mod people;
 pub mod reply;
 pub mod sandbox;
