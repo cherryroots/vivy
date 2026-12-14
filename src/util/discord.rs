@@ -50,6 +50,9 @@ pub type AttachmentId = Id<AttachmentMarker>;
 pub type ApplicationId = Id<ApplicationMarker>;
 pub type InteractionId = Id<InteractionMarker>;
 
+/// Vivy's signature teal accent color used across Components V2 cards and embeds.
+pub const VIVY_TEAL: u32 = 0x2bc4b4;
+
 // ---------------------------------------------------------------------------------------
 // Drafts: messages to send or edits to make
 // ---------------------------------------------------------------------------------------
@@ -332,6 +335,11 @@ pub fn button(
     style: ButtonStyle,
 ) -> ButtonBuilder {
     ButtonBuilder::new(style).custom_id(custom_id).label(label)
+}
+
+/// A link button that opens `url` in the user's browser. Put it in a row with [`buttons`].
+pub fn link_button(url: impl Into<String>, label: impl Into<String>) -> ButtonBuilder {
+    ButtonBuilder::new(ButtonStyle::Link).url(url).label(label)
 }
 
 /// An emoji like "🎯" for a button or menu option.

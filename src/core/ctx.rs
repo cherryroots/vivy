@@ -1,7 +1,7 @@
 //! `BotCtx`: the shared services every feature handler receives.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
@@ -298,6 +298,20 @@ impl BotCtx {
     pub fn is_owner(&self, user: UserId) -> bool {
         self.app_owners.contains(&user)
     }
+
+    /// Returns the enabled [`Feature`] that owns `tool_name` in `guild`/`channel`, backed by
+    /// a lazily built tool-name index so callers don't allocate every feature's `Vec<ToolDef>`
+    /// per lookup.
+    pub fn tool_owner(
+        &self,
+        tool_name: &str,
+        guild: Option<GuildId>,
+        channel: ChannelId,
+    ) -> Option<Arc<dyn Feature>> {
+        let feature = lookup_tool_owner(&self.features, tool_name)?;
+        self.allows(feature.name(), guild, channel)
+            .then_some(feature)
+    }
 }
 
 /// Who owns the bot's Discord application, asked from Discord: the owner, or the team's
@@ -339,6 +353,44 @@ fn upload_limit_for_tier(tier: Option<PremiumTier>) -> usize {
 
 /// Upper bound on memoized REST thread-parent entries so long-running bots stay bounded.
 const MAX_THREAD_PARENT_CACHE: usize = 4096;
+
+/// Cached `tool_name -> Feature` index keyed by a `Weak` pointer to `BotCtx::features`.
+/// Dead entries (e.g. from dropped test contexts) are pruned automatically on lookup.
+type ToolIndex = HashMap<String, Arc<dyn Feature>>;
+type ToolOwnerCacheEntry = (Weak<Vec<Arc<dyn Feature>>>, ToolIndex);
+
+static TOOL_OWNER_CACHE: LazyLock<Mutex<Vec<ToolOwnerCacheEntry>>> =
+    LazyLock::new(Default::default);
+
+fn lookup_tool_owner(
+    features: &Arc<Vec<Arc<dyn Feature>>>,
+    tool_name: &str,
+) -> Option<Arc<dyn Feature>> {
+    let target = Arc::downgrade(features);
+    {
+        let mut cache = TOOL_OWNER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(weak, _)| weak.strong_count() > 0);
+        if let Some((_, index)) = cache.iter().find(|(weak, _)| Weak::ptr_eq(weak, &target)) {
+            return index.get(tool_name).cloned();
+        }
+    }
+
+    // Build the index outside the lock so `Feature::tools()` never runs under the mutex.
+    let mut index = HashMap::new();
+    for feature in features.iter() {
+        for tool in feature.tools() {
+            index.insert(tool.name.to_string(), Arc::clone(feature));
+        }
+    }
+    let found = index.get(tool_name).cloned();
+
+    let mut cache = TOOL_OWNER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(weak, _)| weak.strong_count() > 0);
+    if !cache.iter().any(|(weak, _)| Weak::ptr_eq(weak, &target)) {
+        cache.push((target, index));
+    }
+    found
+}
 
 /// Memoized `channel_id -> parent_id` (`None` for non-threads) populated by REST fallback
 /// when an archived/evicted thread isn't in Twilight's gateway cache.
@@ -465,5 +517,48 @@ mod tests {
         remember_in_map(&mut map, ChannelId::new(3), Some(ChannelId::new(30)), 2);
         assert_eq!(map.len(), 1);
         assert_eq!(map.get(&ChannelId::new(3)), Some(&Some(ChannelId::new(30))));
+    }
+
+    #[test]
+    fn tool_owner_index_is_cached_lazily_and_prunes_dropped_feature_lists() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::ai::ToolDef;
+
+        struct CountingFeature {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Feature for CountingFeature {
+            fn name(&self) -> &'static str {
+                "counting"
+            }
+
+            fn tools(&self) -> Vec<ToolDef> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                vec![ToolDef {
+                    name: "count_me",
+                    description: "",
+                    parameters: serde_json::json!({"type": "object"}),
+                }]
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let features: Arc<Vec<Arc<dyn Feature>>> = Arc::new(vec![Arc::new(CountingFeature {
+            calls: Arc::clone(&calls),
+        })]);
+
+        let first = lookup_tool_owner(&features, "count_me").expect("tool found");
+        assert_eq!(first.name(), "counting");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second lookup and unknown-tool lookup reuse the cached index without calling `tools()`.
+        assert_eq!(
+            lookup_tool_owner(&features, "count_me").unwrap().name(),
+            "counting"
+        );
+        assert!(lookup_tool_owner(&features, "nonexistent").is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

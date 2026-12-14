@@ -53,6 +53,12 @@ pub trait Feature: Send + Sync + 'static {
         None
     }
 
+    /// Argument-aware status line shown while one of [`Feature::tools`] runs, like
+    /// `"🔍 Searching messages for “cats”…"`. Defaults to [`Feature::tool_status`].
+    fn dynamic_tool_status(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
+        self.tool_status(tool, args).map(str::to_string)
+    }
+
     /// Runs one of [`Feature::tools`] for the person who asked. Returns text for the model.
     /// An error is shown to the model as the result, so it can fix its call and try again;
     /// use [`crate::core::user_error`] for messages meant for it.
@@ -259,5 +265,32 @@ impl Panel {
             rows,
             picture: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StaticStatusFeature;
+
+    impl Feature for StaticStatusFeature {
+        fn name(&self) -> &'static str {
+            "static_status"
+        }
+
+        fn tool_status(&self, tool: &str, _args: &serde_json::Value) -> Option<&'static str> {
+            (tool == "ping").then_some("🏓 Pinging…")
+        }
+    }
+
+    #[test]
+    fn dynamic_tool_status_defaults_to_tool_status() {
+        let f = StaticStatusFeature;
+        assert_eq!(
+            f.dynamic_tool_status("ping", &serde_json::json!({})),
+            Some("🏓 Pinging…".to_string())
+        );
+        assert_eq!(f.dynamic_tool_status("other", &serde_json::json!({})), None);
     }
 }

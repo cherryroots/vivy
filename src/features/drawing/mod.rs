@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Datelike as _, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -101,22 +101,107 @@ fn has_key() -> bool {
     env_key("OPENAI_TOKEN").is_some()
 }
 
+/// Start of next month in UTC as a Unix timestamp, for Discord `<t:ts:R>` reset timers.
+fn next_month_start(now: DateTime<Utc>) -> i64 {
+    let (year, month) = if now.month() == 12 {
+        (now.year() + 1, 1)
+    } else {
+        (now.year(), now.month() + 1)
+    };
+    NaiveDate::from_ymd_opt(year, month, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc().timestamp())
+        .unwrap_or_else(|| now.timestamp())
+}
+
 /// Why no picture can be drawn now: the month's pictures are used up, for everyone or for
 /// the asker. `drawn` is this month's count and `by_asker` the asker's part of it.
-fn over_limit(settings: &Settings, drawn: u64, by_asker: u64) -> Option<String> {
+fn over_limit(settings: &Settings, drawn: u64, by_asker: u64, reset_at: i64) -> Option<String> {
     let limit = settings.monthly_pictures;
     if limit > 0 && drawn >= limit {
         return Some(format!(
-            "the month's pictures are used up ({drawn} of {limit}, all servers together); drawing starts again on the 1st. Tell the asker plainly, and don't draw with code instead."
+            "the month's pictures are used up ({drawn} of {limit}, all servers together; 0 remaining, resets <t:{reset_at}:R>). Tell the asker plainly, and don't draw with code instead."
         ));
     }
     let own = settings.per_user_monthly_pictures;
     if own > 0 && by_asker >= own {
+        let global_left = if limit > 0 {
+            format!(
+                ", {} of {limit} overall remaining",
+                limit.saturating_sub(drawn)
+            )
+        } else {
+            String::new()
+        };
         return Some(format!(
-            "the asker has had their {own} pictures for this month ({by_asker} drawn); it starts again on the 1st. Tell them plainly, and don't draw with code instead."
+            "the asker has had their {own} pictures for this month ({by_asker} of {own} drawn, 0 remaining{global_left}; resets <t:{reset_at}:R>). Tell them plainly, and don't draw with code instead."
         ));
     }
     None
+}
+
+/// Compact allowance summary appended to tool output after drawing a picture.
+fn remaining_allowance_note(
+    settings: &Settings,
+    drawn_after: u64,
+    by_asker_after: u64,
+    reset_at: i64,
+) -> String {
+    let own = settings.per_user_monthly_pictures;
+    let limit = settings.monthly_pictures;
+    let mut parts = Vec::new();
+    if own > 0 {
+        parts.push(format!(
+            "{} of {own} left for this user",
+            own.saturating_sub(by_asker_after)
+        ));
+    }
+    if limit > 0 {
+        parts.push(format!(
+            "{} of {limit} left overall",
+            limit.saturating_sub(drawn_after)
+        ));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Monthly allowance: {} (resets <t:{reset_at}:R>).",
+            parts.join(", ")
+        )
+    }
+}
+
+/// Slugifies `prompt` into a clean Discord attachment filename, prefixing `SPOILER_` when
+/// requested so Discord blurs the image until clicked.
+fn output_filename(prompt: &str, format: &str, spoiler: bool) -> String {
+    const MAX_SLUG_LEN: usize = 40;
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in prompt.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= MAX_SLUG_LEN {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let base = if slug.is_empty() { "drawing" } else { slug };
+    let ext = match format.trim().to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => "jpeg",
+        "webp" => "webp",
+        _ => "png",
+    };
+    if spoiler {
+        format!("SPOILER_{base}.{ext}")
+    } else {
+        format!("{base}.{ext}")
+    }
 }
 
 /// The size for a shape the model asks for. Anything else is square.
@@ -407,6 +492,7 @@ impl Reservations {
         drawn: u64,
         by_asker: u64,
         user: u64,
+        reset_at: i64,
     ) -> Result<Reservation> {
         let mut in_flight = self
             .in_flight
@@ -415,7 +501,7 @@ impl Reservations {
         let total = drawn.saturating_add(in_flight.total);
         let user_total =
             by_asker.saturating_add(in_flight.by_user.get(&user).copied().unwrap_or(0));
-        if let Some(refusal) = over_limit(settings, total, user_total) {
+        if let Some(refusal) = over_limit(settings, total, user_total, reset_at) {
             return Err(user_error(refusal));
         }
         in_flight.total = in_flight.total.saturating_add(1);
@@ -462,6 +548,10 @@ Drawing takes up to a minute. The picture is your answer, so write at most a sho
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Pictures to draw from, in order, the first being the base. Each is \"message\" (the pictures in the asker's message and the one it replies to), someone's profile picture (a mention, user ID or name, or \"me\" for yours), a Discord message link (its pictures), a custom emoji code, or a picture's https link. At most 4 pictures in all. Leave out for a new picture."
+                    },
+                    "spoiler": {
+                        "type": "boolean",
+                        "description": "Mark the attached picture as a Discord spoiler (blurred until clicked). Default false."
                     }
                 },
                 "required": ["prompt"]
@@ -471,6 +561,18 @@ Drawing takes up to a minute. The picture is your answer, so write at most a sho
 
     fn tool_status(&self, _tool: &str, _args: &Value) -> Option<&'static str> {
         Some("🎨 Drawing, this can take a minute…")
+    }
+
+    fn dynamic_tool_status(&self, _tool: &str, args: &Value) -> Option<String> {
+        if !sources(args).is_empty() {
+            return Some("🎨 Editing picture…".to_string());
+        }
+        let shape = match args.get("shape").and_then(Value::as_str) {
+            Some("landscape") => "landscape",
+            Some("portrait") => "portrait",
+            _ => "square",
+        };
+        Some(format!("🎨 Drawing ({shape})…"))
     }
 
     async fn run_tool_with_pictures(
@@ -493,7 +595,9 @@ Drawing takes up to a minute. The picture is your answer, so write at most a sho
             .filter(|s| !s.is_empty())
             .ok_or_else(|| user_error("give a prompt: what to draw"))?
             .to_string();
-        let since = month_start(Utc::now());
+        let now = Utc::now();
+        let since = month_start(now);
+        let reset_at = next_month_start(now);
         let user = asker.user.get();
         let ((drawn, _), by_asker) = ctx
             .db
@@ -506,7 +610,7 @@ Drawing takes up to a minute. The picture is your answer, so write at most a sho
             .await?;
         let _reservation = self
             .reservations
-            .try_reserve(&settings, drawn, by_asker, user)?;
+            .try_reserve(&settings, drawn, by_asker, user, reset_at)?;
 
         let mut pictures: Vec<ModelImage> = Vec::new();
         for source in sources(args) {
@@ -538,6 +642,16 @@ Drawing takes up to a minute. The picture is your answer, so write at most a sho
 
         // Another feature posts the picture itself, with its own message.
         let handed_back = args.get("post").and_then(Value::as_bool) == Some(false);
+        let spoiler = args
+            .get("spoiler")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let allowance = remaining_allowance_note(
+            &settings,
+            drawn.saturating_add(1),
+            by_asker.saturating_add(1),
+            reset_at,
+        );
         let reply = if handed_back {
             let mime = match picture.format.as_str() {
                 "jpeg" => "image/jpeg",
@@ -545,7 +659,7 @@ Drawing takes up to a minute. The picture is your answer, so write at most a sho
                 _ => "image/png",
             };
             ToolReply {
-                text: "The picture is drawn and handed back, not posted.".to_string(),
+                text: format!("The picture is drawn and handed back, not posted.{allowance}"),
                 images: vec![ModelImage {
                     mime,
                     data: picture.data,
@@ -554,11 +668,14 @@ Drawing takes up to a minute. The picture is your answer, so write at most a sho
                 opened: Vec::new(),
             }
         } else {
+            let filename = output_filename(&prompt, &picture.format, spoiler);
             ToolReply {
-                text: "The picture is drawn and goes out attached to your answer. It is your answer: write at most a short line with it, and don't describe it.".to_string(),
+                text: format!(
+                    "The picture is drawn and goes out attached to your answer. It is your answer: write at most a short line with it, and don't describe it.{allowance}"
+                ),
                 images: Vec::new(),
                 files: vec![ReplyFile {
-                    name: format!("drawing.{}", picture.format),
+                    name: filename,
                     data: picture.data,
                     note: format!("[Picture you drew] {prompt}"),
                 }],
@@ -755,21 +872,22 @@ mod tests {
     #[test]
     fn limits_for_everyone_and_each_person() {
         let settings = Settings::default();
-        assert_eq!(over_limit(&settings, 0, 0), None);
-        assert_eq!(over_limit(&settings, 99, 19), None);
-        assert!(over_limit(&settings, 100, 0).unwrap().contains("used up"));
-        assert!(
-            over_limit(&settings, 50, 20)
-                .unwrap()
-                .contains("for this month")
-        );
+        let reset = 1_796_083_200;
+        assert_eq!(over_limit(&settings, 0, 0, reset), None);
+        assert_eq!(over_limit(&settings, 99, 19, reset), None);
+        let global_msg = over_limit(&settings, 100, 0, reset).unwrap();
+        assert!(global_msg.contains("used up"));
+        assert!(global_msg.contains("<t:1796083200:R>"));
+        let user_msg = over_limit(&settings, 50, 20, reset).unwrap();
+        assert!(user_msg.contains("for this month"));
+        assert!(user_msg.contains("<t:1796083200:R>"));
         // 0 turns a limit off.
         let open = Settings {
             monthly_pictures: 0,
             per_user_monthly_pictures: 0,
             ..Settings::default()
         };
-        assert_eq!(over_limit(&open, 1000, 1000), None);
+        assert_eq!(over_limit(&open, 1000, 1000, reset), None);
     }
 
     #[test]
@@ -791,21 +909,28 @@ mod tests {
             ..Settings::default()
         };
         let reservations = Reservations::default();
+        let reset = 1_796_083_200;
 
         // User 1 reserves two slots concurrently (reaches per-user limit of 2).
-        let u1_a = reservations.try_reserve(&settings, 0, 0, 1).unwrap();
-        let u1_b = reservations.try_reserve(&settings, 0, 0, 1).unwrap();
-        let err = reservations.try_reserve(&settings, 0, 0, 1).err().unwrap();
+        let u1_a = reservations.try_reserve(&settings, 0, 0, 1, reset).unwrap();
+        let u1_b = reservations.try_reserve(&settings, 0, 0, 1, reset).unwrap();
+        let err = reservations
+            .try_reserve(&settings, 0, 0, 1, reset)
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("for this month"));
 
         // User 2 can still take the 3rd overall slot, then the monthly cap blocks everyone.
-        let u2_a = reservations.try_reserve(&settings, 0, 0, 2).unwrap();
-        let err = reservations.try_reserve(&settings, 0, 0, 3).err().unwrap();
+        let u2_a = reservations.try_reserve(&settings, 0, 0, 2, reset).unwrap();
+        let err = reservations
+            .try_reserve(&settings, 0, 0, 3, reset)
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("used up"));
 
         // Dropping a guard (error or cancellation) releases both total and per-user counts.
         drop(u1_a);
-        let u1_c = reservations.try_reserve(&settings, 0, 0, 1).unwrap();
+        let u1_c = reservations.try_reserve(&settings, 0, 0, 1, reset).unwrap();
         drop(u1_b);
         drop(u1_c);
         drop(u2_a);
@@ -813,5 +938,52 @@ mod tests {
         let state = reservations.in_flight.lock().unwrap();
         assert_eq!(state.total, 0);
         assert!(state.by_user.is_empty());
+    }
+
+    #[test]
+    fn slugifies_output_filename_with_optional_spoiler_prefix() {
+        assert_eq!(
+            output_filename("A cozy rainy cafe, pixel art!", "png", false),
+            "a-cozy-rainy-cafe-pixel-art.png"
+        );
+        assert_eq!(
+            output_filename("Boss fight reveal!!", "webp", true),
+            "SPOILER_boss-fight-reveal.webp"
+        );
+        assert_eq!(output_filename("日本語だけ", "png", false), "drawing.png");
+        assert_eq!(
+            output_filename("日本語だけ", "jpeg", true),
+            "SPOILER_drawing.jpeg"
+        );
+    }
+
+    #[test]
+    fn dynamic_status_and_allowance_note_and_next_month_rollover() {
+        let d = Drawing::default();
+        assert_eq!(
+            d.dynamic_tool_status(TOOL, &json!({"prompt": "cat"})),
+            Some("🎨 Drawing (square)…".to_string())
+        );
+        assert_eq!(
+            d.dynamic_tool_status(TOOL, &json!({"prompt": "cat", "shape": "landscape"})),
+            Some("🎨 Drawing (landscape)…".to_string())
+        );
+        assert_eq!(
+            d.dynamic_tool_status(TOOL, &json!({"prompt": "hat", "pictures": ["message"]})),
+            Some("🎨 Editing picture…".to_string())
+        );
+
+        let dec = DateTime::parse_from_rfc3339("2026-12-14T21:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let jan = DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(next_month_start(dec), jan);
+
+        let note = remaining_allowance_note(&Settings::default(), 10, 3, jan);
+        assert!(note.contains("17 of 20 left for this user"), "{note}");
+        assert!(note.contains("90 of 100 left overall"), "{note}");
+        assert!(note.contains(&format!("<t:{jan}:R>")), "{note}");
     }
 }
