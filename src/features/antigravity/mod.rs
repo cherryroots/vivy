@@ -31,7 +31,7 @@ use crate::util::discord::{MessageId, UserId, get_message};
 use crate::util::media::{self, ModelImage};
 use crate::util::pages::{
     DEFAULT_MAX_PAGE_BYTES, DEFAULT_PAGE_TTL_DAYS, DEFAULT_PAGES_BASE_URL, DEFAULT_PAGES_DIR,
-    PageFile, PageStore,
+    PageCaller, PageFile, PageStore,
 };
 
 const TOOL_TASK: &str = "antigravity_task";
@@ -355,18 +355,25 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
                 .to_string();
             attached_names.push(filename.clone());
             reply_files.push(ReplyFile {
-                note: String::new(),
+                note: format!("[Antigravity output: {filename}]"),
                 name: filename,
                 data: file.data,
             });
         }
 
-        // Auto-publish or update `out/page/` if Antigravity produced a static page bundle.
+        // Only publish or update `out/page/` when the caller explicitly requested a page
+        // (`publish_page_title` or `update_page_id` set). Prevents prompt-injected tasks from
+        // silently publishing arbitrary HTML onto `pages.kirei.moe`.
         let mut page_notice: Option<String> = None;
-        if !result.page_files.is_empty() {
+        if expect_page && !result.page_files.is_empty() {
             let store = settings.page_store();
-            let guild_id = asker.guild.map(|g| g.get());
-            let author_id = asker.user.get();
+            let caller = PageCaller::new(
+                asker.guild.map(|g| g.get()),
+                asker.user.get(),
+                ctx.is_admin(asker.user),
+                ctx.is_owner(asker.user),
+                ctx.app_owners.iter().map(|id| id.get()).collect(),
+            );
             let files: Vec<PageFile> = result
                 .page_files
                 .into_iter()
@@ -380,7 +387,7 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
                 let title_opt = publish_page_title.clone();
                 let store_c = store.clone();
                 let updated = tokio::task::spawn_blocking(move || {
-                    store_c.update(&page_id, guild_id, title_opt.as_deref(), pin_page, files)
+                    store_c.update(&page_id, &caller, title_opt.as_deref(), pin_page, files)
                 })
                 .await
                 .context("update page task panicked")?;
@@ -403,12 +410,11 @@ automatically published or updated on `pages.kirei.moe` when `publish_page_title
                         page_notice = Some(format!("Page update failed: {err:#}"));
                     }
                 }
-            } else {
-                let title = publish_page_title.unwrap_or_else(|| "Antigravity Report".to_string());
+            } else if let Some(title) = publish_page_title {
                 let pinned = pin_page.unwrap_or(false);
                 let store_c = store.clone();
                 let published = tokio::task::spawn_blocking(move || {
-                    store_c.publish(&title, None, guild_id, author_id, pinned, files)
+                    store_c.publish(&title, None, &caller, pinned, files)
                 })
                 .await
                 .context("publish page task panicked")?;

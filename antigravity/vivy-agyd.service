@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=vivy-agy
+# On a standalone Hyper-V VM (HTTP over Tailscale), keep Group=vivy-agy.
+# For local VPS Unix socket mode (/run/vivy-agy/agy.sock, mode 0660), set Group=vivy.
 Group=vivy-agy
 ExecStart=/usr/local/bin/vivy-agyd
 RuntimeDirectory=vivy-agy
@@ -33,7 +35,7 @@ RestrictRealtime=true
 LockPersonality=true
 ReadWritePaths=/var/lib/vivy-agy /run/vivy-agy /home/vivy-agy
 ReadOnlyPaths=-/var/www/vivy-pages/vendor
-InaccessiblePaths=-/opt/vivy -/home/bot -/root -/var/lib/vivy-sandbox -/var/www/vivy-pages/.meta
+InaccessiblePaths=-/etc/vivy-agy -/opt/vivy -/home/bot -/root -/var/lib/vivy-sandbox -/var/www/vivy-pages/.meta
 
 [Install]
 WantedBy=multi-user.target

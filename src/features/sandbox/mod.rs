@@ -24,7 +24,7 @@ use crate::util::discord::{MessageId, get_message};
 use crate::util::media::{self, ModelImage};
 use crate::util::pages::{
     self, DEFAULT_MAX_PAGE_BYTES, DEFAULT_PAGE_TTL_DAYS, DEFAULT_PAGES_BASE_URL, DEFAULT_PAGES_DIR,
-    PageFile, PageStore,
+    PageCaller, PageFile, PageStore,
 };
 use crate::util::sandbox::{
     DEFAULT_TIMEOUT_SECS, InputSource, Language, MAX_TIMEOUT_SECS, RunRequest, SandboxClient,
@@ -45,6 +45,8 @@ const MAX_TOTAL_DOWNLOAD_BYTES: usize = 250 * 1024 * 1024;
 const MAX_SEND_FILES: usize = 4;
 /// Maximum images returned for visual inspection by the model in one call.
 const MAX_INSPECT_IMAGES: usize = 4;
+/// Maximum size per image passed back to the model via `inspect_images` (15 MiB).
+const MAX_INSPECT_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 /// Maximum stdout/stderr characters shown back to the model.
 const MAX_OUTPUT_CHARS: usize = 16_000;
 
@@ -290,7 +292,7 @@ Locally vendored libraries available under `/vendor/` (NO external CDNs allowed)
         match name {
             TOOL_RUN => run_sandbox(ctx, &settings, asker, args).await,
             TOOL_WORKSPACE => Ok(run_workspace(&settings, asker, args).await?.into()),
-            TOOL_PUBLISH_PAGE => Ok(run_publish_page(&settings, asker, args).await?.into()),
+            TOOL_PUBLISH_PAGE => Ok(run_publish_page(ctx, &settings, asker, args).await?.into()),
             _ => anyhow::bail!("sandbox has no tool named {name}"),
         }
     }
@@ -423,10 +425,19 @@ async fn run_sandbox(
     }
 
     let mut reply_images = Vec::new();
+    let mut skipped_inspect = Vec::new();
     for path in &inspect_images {
         let Some(data) = files_by_path.remove(path) else {
             continue;
         };
+        if data.len() > MAX_INSPECT_IMAGE_BYTES {
+            skipped_inspect.push(format!(
+                "{path} ({} > {} inspect cap)",
+                fmt_bytes(data.len() as u64),
+                fmt_bytes(MAX_INSPECT_IMAGE_BYTES as u64),
+            ));
+            continue;
+        }
         if let Some(mime) = image_mime_for(path) {
             reply_images.push(ModelImage { mime, data });
         }
@@ -489,6 +500,12 @@ async fn run_sandbox(
         lines.push(format!(
             "Returned {} image(s) for your visual inspection.",
             reply_images.len()
+        ));
+    }
+    if !skipped_inspect.is_empty() {
+        lines.push(format!(
+            "Skipped oversized inspect_images: {}",
+            skipped_inspect.join(", ")
         ));
     }
     if network {
@@ -711,7 +728,22 @@ async fn run_workspace(settings: &Settings, asker: &Asker, args: &Value) -> Resu
     Ok(out.join("\n"))
 }
 
-async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> Result<String> {
+fn page_caller_for(ctx: &BotCtx, asker: &Asker) -> PageCaller {
+    PageCaller::new(
+        asker.guild.map(|g| g.get()),
+        asker.user.get(),
+        ctx.is_admin(asker.user),
+        ctx.is_owner(asker.user),
+        ctx.app_owners.iter().map(|id| id.get()).collect(),
+    )
+}
+
+async fn run_publish_page(
+    ctx: &BotCtx,
+    settings: &Settings,
+    asker: &Asker,
+    args: &Value,
+) -> Result<String> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -719,8 +751,7 @@ async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> R
         .trim()
         .to_ascii_lowercase();
     let store = settings.page_store();
-    let guild_id = asker.guild.map(|g| g.get());
-    let author_id = asker.user.get();
+    let caller = page_caller_for(ctx, asker);
 
     match action.as_str() {
         "publish" => {
@@ -770,7 +801,7 @@ async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> R
 
             let st = store.clone();
             let meta = tokio::task::spawn_blocking(move || {
-                st.publish(&title, slug.as_deref(), guild_id, author_id, pinned, files)
+                st.publish(&title, slug.as_deref(), &caller, pinned, files)
             })
             .await
             .context("publish task panicked")?
@@ -843,7 +874,7 @@ async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> R
 
             let st = store.clone();
             let meta = tokio::task::spawn_blocking(move || {
-                st.update(&id, guild_id, title.as_deref(), pinned, files)
+                st.update(&id, &caller, title.as_deref(), pinned, files)
             })
             .await
             .context("update page task panicked")?
@@ -871,12 +902,16 @@ async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> R
         }
         "list" => {
             let st = store.clone();
-            let list = tokio::task::spawn_blocking(move || st.list(guild_id))
+            let list = tokio::task::spawn_blocking(move || st.list(&caller))
                 .await
                 .context("list pages task panicked")?
                 .map_err(|err| user_error(format!("Could not list pages: {err:#}")))?;
             if list.is_empty() {
-                return Ok("No published pages in this server yet.".to_string());
+                return Ok(if asker.guild.is_some() {
+                    "No published pages in this server yet.".to_string()
+                } else {
+                    "You have no published DM pages yet.".to_string()
+                });
             }
             let mut lines = Vec::with_capacity(list.len());
             for m in list {
@@ -904,7 +939,7 @@ async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> R
                 .ok_or_else(|| user_error("`id` is required for action 'delete'"))?
                 .to_string();
             let st = store.clone();
-            let meta = tokio::task::spawn_blocking(move || st.delete(&id, guild_id))
+            let meta = tokio::task::spawn_blocking(move || st.delete(&id, &caller))
                 .await
                 .context("delete page task panicked")?
                 .map_err(|err| user_error(format!("Could not delete page: {err:#}")))?;
@@ -921,7 +956,7 @@ async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> R
                 .to_string();
             let pinned = action == "pin";
             let st = store.clone();
-            let meta = tokio::task::spawn_blocking(move || st.set_pinned(&id, guild_id, pinned))
+            let meta = tokio::task::spawn_blocking(move || st.set_pinned(&id, &caller, pinned))
                 .await
                 .context("pin page task panicked")?
                 .map_err(|err| user_error(format!("Could not update page: {err:#}")))?;

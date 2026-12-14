@@ -44,6 +44,12 @@ const HEALTH_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_CHARS: usize = 32_000;
 const MAX_STDERR_CHARS: usize = 4_000;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const INPUT_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_HTTP_CONNECTIONS: usize = 32;
+const MAX_AGY_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_AGY_STDERR_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 struct DaemonConfig {
@@ -88,12 +94,27 @@ impl DaemonConfig {
             ),
             None => None,
         };
-        let http_token = env_str("VIVY_AGY_TOKEN");
+        let http_token = env_str("VIVY_AGY_TOKEN").or_else(|| {
+            let dir = env_str("CREDENTIALS_DIRECTORY")?;
+            std::fs::read_to_string(Path::new(&dir).join("vivy_agy_token"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
         if http_bind.is_some() && http_token.as_deref().is_none_or(|t| t.len() < 16) {
             bail!(
                 "VIVY_AGY_TOKEN (at least 16 chars) is required whenever VIVY_AGY_HTTP_BIND is set"
             );
         }
+
+        let default_model = match env_str("VIVY_AGY_DEFAULT_MODEL") {
+            Some(m) => Some(validate_model(&m)?.to_string()),
+            None => None,
+        };
+        let default_effort = match env_str("VIVY_AGY_DEFAULT_EFFORT") {
+            Some(e) => Some(validate_effort(&e)?.to_string()),
+            None => None,
+        };
 
         let socket_path = match env_str("VIVY_AGY_SOCKET") {
             Some(raw) if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") => {
@@ -120,8 +141,8 @@ impl DaemonConfig {
                 env_str("VIVY_AGY_STATE_DIR").unwrap_or_else(|| "/var/lib/vivy-agy".to_string()),
             ),
             max_concurrent: env_usize("VIVY_AGY_MAX_CONCURRENT", 1).clamp(1, 4),
-            default_model: env_str("VIVY_AGY_DEFAULT_MODEL"),
-            default_effort: env_str("VIVY_AGY_DEFAULT_EFFORT"),
+            default_model,
+            default_effort,
             sandbox,
         })
     }
@@ -145,6 +166,7 @@ struct CachedHealth {
 struct DaemonState {
     cfg: DaemonConfig,
     sem: Arc<Semaphore>,
+    http_conns: Arc<Semaphore>,
     active_jobs: AtomicUsize,
     next_job_id: AtomicU64,
     health_cache: Mutex<Option<CachedHealth>>,
@@ -238,6 +260,7 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(DaemonState {
         sem: Arc::new(Semaphore::new(cfg.max_concurrent)),
+        http_conns: Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS)),
         cfg,
         active_jobs: AtomicUsize::new(0),
         next_job_id: AtomicU64::new(1),
@@ -269,8 +292,14 @@ async fn main() -> Result<()> {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer)) => {
+                        let Ok(conn_permit) = st.http_conns.clone().try_acquire_owned() else {
+                            warn!(%peer, "vivy-agyd HTTP connection limit reached; dropping client");
+                            drop(stream);
+                            continue;
+                        };
                         let st = st.clone();
                         tokio::spawn(async move {
+                            let _permit = conn_permit;
                             if let Err(err) = handle_http_connection(st, stream).await {
                                 warn!(%peer, "vivy-agyd HTTP client error: {err:#}");
                             }
@@ -282,8 +311,22 @@ async fn main() -> Result<()> {
         })
     });
 
-    let _ = tokio::signal::ctrl_c().await;
-    info!("vivy-agyd shutting down");
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("SIGINT received, shutting down vivy-agyd");
+        }
+        _ = async {
+            if let Some(sig) = sigterm.as_mut() {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            info!("SIGTERM received, shutting down vivy-agyd");
+        }
+    }
     if let Some(t) = unix_task {
         t.abort();
     }
@@ -306,19 +349,30 @@ fn cleanup_stale_jobs(jobs_dir: &Path) {
 }
 
 async fn handle_unix_connection(state: Arc<DaemonState>, mut stream: UnixStream) -> Result<()> {
-    let req: DaemonRequest = match read_frame(&mut stream).await {
-        Ok(r) => r,
-        Err(err) => {
-            let _ = write_frame(
-                &mut stream,
-                &DaemonResponse::Error {
-                    message: format!("invalid request: {err:#}"),
-                },
-            )
-            .await;
-            return Ok(());
-        }
-    };
+    let req: DaemonRequest =
+        match tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame(&mut stream)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: format!("invalid request: {err:#}"),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+            Err(_) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: "timed out reading request frame".to_string(),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+        };
 
     match req {
         DaemonRequest::Health => {
@@ -352,49 +406,114 @@ async fn handle_unix_connection(state: Arc<DaemonState>, mut stream: UnixStream)
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HeaderReadOutcome {
+    Eof,
+    TooLarge,
+    Lines(Vec<String>),
+}
+
+/// Reads HTTP request headers strictly capped at `max_bytes` before line splitting so an
+/// unauthenticated client sending gigabytes without `\n` cannot OOM the daemon.
+async fn read_http_headers_bounded<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<HeaderReadOutcome> {
+    let mut raw = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let buf = tokio::time::timeout_at(deadline, reader.fill_buf())
+            .await
+            .context("timed out reading HTTP headers")??;
+        if buf.is_empty() {
+            if raw.is_empty() {
+                return Ok(HeaderReadOutcome::Eof);
+            }
+            break;
+        }
+        let mut consumed = 0usize;
+        let mut done = false;
+        for &b in buf {
+            consumed += 1;
+            raw.push(b);
+            if raw.len() > max_bytes {
+                reader.consume(consumed);
+                return Ok(HeaderReadOutcome::TooLarge);
+            }
+            if raw.ends_with(b"\r\n\r\n")
+                || raw.ends_with(b"\n\n")
+                || raw.ends_with(b"\r\n\n")
+                || raw.ends_with(b"\n\r\n")
+            {
+                done = true;
+                break;
+            }
+        }
+        reader.consume(consumed);
+        if done {
+            break;
+        }
+    }
+    let text = std::str::from_utf8(&raw).context("HTTP headers are not valid UTF-8")?;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .take_while(|l| !l.is_empty())
+        .collect();
+    Ok(HeaderReadOutcome::Lines(lines))
+}
+
 async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut header_bytes = 0usize;
-    let mut request_line = String::new();
-    let read_res =
-        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut request_line)).await;
-    if !matches!(read_res, Ok(Ok(n)) if n > 0) {
-        return Ok(());
-    }
-    header_bytes += request_line.len();
+    let header_lines =
+        match read_http_headers_bounded(&mut reader, MAX_HTTP_HEADER_BYTES, HTTP_HEADER_TIMEOUT)
+            .await?
+        {
+            HeaderReadOutcome::Eof => return Ok(()),
+            HeaderReadOutcome::TooLarge => {
+                write_http_text(
+                    reader.get_mut(),
+                    431,
+                    "Headers Too Large",
+                    "headers too large",
+                )
+                .await?;
+                return Ok(());
+            }
+            HeaderReadOutcome::Lines(lines) => lines,
+        };
 
+    let Some(request_line) = header_lines.first() else {
+        return Ok(());
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
     let path = parts.next().unwrap_or_default().to_string();
 
     let mut auth_header: Option<String> = None;
-    let mut content_length: u64 = 0;
-    loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-            .await
-            .context("timed out reading HTTP headers")??;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        header_bytes += n;
-        if header_bytes > MAX_HTTP_HEADER_BYTES {
-            write_http_text(
-                reader.get_mut(),
-                431,
-                "Headers Too Large",
-                "headers too large",
-            )
-            .await?;
-            return Ok(());
-        }
+    let mut content_length: Option<u64> = None;
+    for line in header_lines.iter().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let k_low = k.trim().to_ascii_lowercase();
             let v_trim = v.trim();
             if k_low == "authorization" {
                 auth_header = Some(v_trim.to_string());
             } else if k_low == "content-length" {
-                content_length = v_trim.parse().unwrap_or(0);
+                let parsed = match v_trim.parse::<u64>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        write_http_text(
+                            reader.get_mut(),
+                            400,
+                            "Bad Request",
+                            "invalid Content-Length",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                };
+                content_length = Some(parsed);
             }
         }
     }
@@ -420,6 +539,7 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
         }
         ("POST", "/run") => {
             let max_body = MAX_TOTAL_INPUT_BYTES + MAX_CONTROL_FRAME_BYTES as u64;
+            let content_length = content_length.unwrap_or(0);
             if content_length == 0 || content_length > max_body {
                 write_http_text(
                     reader.get_mut(),
@@ -431,21 +551,37 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
                 return Ok(());
             }
             let mut limited = reader.take(content_length);
-            let req = match read_frame::<_, DaemonRequest>(&mut limited).await {
-                Ok(DaemonRequest::Run(r)) => r,
-                Ok(_) => {
+            let req = match tokio::time::timeout(
+                FRAME_READ_TIMEOUT,
+                read_frame::<_, DaemonRequest>(&mut limited),
+            )
+            .await
+            {
+                Ok(Ok(DaemonRequest::Run(r))) => r,
+                Ok(Ok(_)) => {
                     let mut stream = limited.into_inner().into_inner();
                     write_http_text(&mut stream, 400, "Bad Request", "expected Run request")
                         .await?;
                     return Ok(());
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let mut stream = limited.into_inner().into_inner();
                     write_http_text(
                         &mut stream,
                         400,
                         "Bad Request",
                         &format!("invalid request frame: {err:#}"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(_) => {
+                    let mut stream = limited.into_inner().into_inner();
+                    write_http_text(
+                        &mut stream,
+                        408,
+                        "Request Timeout",
+                        "timed out reading request frame",
                     )
                     .await?;
                     return Ok(());
@@ -534,15 +670,35 @@ async fn write_http_bytes(
     Ok(())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+/// Non-short-circuiting constant-time byte slice comparison that avoids early length returns.
+fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
+    let len_diff = expected.len() ^ provided.len();
+    let max_len = expected.len().max(provided.len());
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for i in 0..max_len {
+        let x = if i < expected.len() { expected[i] } else { 0 };
+        let y = if i < provided.len() { provided[i] } else { 0 };
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0 && std::hint::black_box(len_diff) == 0
+}
+
+/// Validates a model slug passed via `--model` against `[A-Za-z0-9._:/-]+` without a leading `-`.
+fn validate_model(raw: &str) -> Result<&str> {
+    let m = raw.trim();
+    if m.is_empty() || m.len() > 128 {
+        bail!("model must be 1–128 characters");
+    }
+    if m.starts_with('-') {
+        bail!("model cannot start with '-'");
+    }
+    if !m
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        bail!("model contains invalid characters");
+    }
+    Ok(m)
 }
 
 async fn check_health(state: &DaemonState) -> HealthInfo {
@@ -584,7 +740,10 @@ async fn probe_agy_version(bin: &Path) -> String {
         Duration::from_secs(5),
         Command::new(bin)
             .arg("--version")
+            .env_remove("VIVY_AGY_TOKEN")
+            .env_remove("CREDENTIALS_DIRECTORY")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await;
@@ -606,7 +765,10 @@ async fn probe_agy_login(bin: &Path) -> bool {
         Duration::from_secs(5),
         Command::new(bin)
             .args(["login", "--status"])
+            .env_remove("VIVY_AGY_TOKEN")
+            .env_remove("CREDENTIALS_DIRECTORY")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await;
@@ -628,6 +790,14 @@ async fn execute_run<R: AsyncRead + Unpin>(
     }
     if let Some(effort) = req.effort.as_deref() {
         validate_effort(effort)?;
+    }
+    if let Some(model) = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_model(model)?;
     }
 
     // Validate input file metadata before allocating or reading bytes.
@@ -654,18 +824,33 @@ async fn execute_run<R: AsyncRead + Unpin>(
     let out_dir = job_dir.join("out");
     let page_dir = out_dir.join("page");
     std::fs::create_dir_all(&inputs_dir)?;
-    std::fs::create_dir_all(&page_dir)?;
+    if req.expect_page {
+        std::fs::create_dir_all(&page_dir)?;
+    } else {
+        std::fs::create_dir_all(&out_dir)?;
+    }
     let _job_guard = JobDirGuard(job_dir.clone());
 
     let mut staged_names = Vec::with_capacity(clean_inputs.len());
     for (rel, size) in clean_inputs {
         let dest = inputs_dir.join(&rel);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
-        let mut buf = vec![0u8; size as usize];
-        stream.read_exact(&mut buf).await?;
-        std::fs::write(&dest, &buf)?;
+        let mut file = tokio::fs::File::create(&dest).await?;
+        let mut limited = stream.take(size);
+        let copied = tokio::time::timeout(
+            INPUT_STREAM_TIMEOUT,
+            tokio::io::copy(&mut limited, &mut file),
+        )
+        .await
+        .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
+        if copied != size {
+            bail!(
+                "unexpected EOF while streaming input '{}' ({copied}/{size} bytes)",
+                rel.display()
+            );
+        }
         staged_names.push(rel.to_string_lossy().into_owned());
     }
 
@@ -706,10 +891,14 @@ async fn execute_run<R: AsyncRead + Unpin>(
         .arg("--add-dir")
         .arg(&job_dir)
         .current_dir(state.cfg.workspace_dir())
+        .env_remove("VIVY_AGY_TOKEN")
+        .env_remove("CREDENTIALS_DIRECTORY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     if state.cfg.sandbox {
         cmd.arg("--sandbox");
@@ -721,7 +910,8 @@ async fn execute_run<R: AsyncRead + Unpin>(
         .filter(|s| !s.is_empty())
         .or(state.cfg.default_model.as_deref());
     if let Some(m) = model {
-        cmd.arg("--model").arg(m);
+        let validated = validate_model(m)?;
+        cmd.arg("--model").arg(validated);
     }
     let effort = req
         .effort
@@ -746,14 +936,31 @@ async fn execute_run<R: AsyncRead + Unpin>(
     );
 
     let started = Instant::now();
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", state.cfg.agy_bin.display()))?;
+    let mut pg_guard = ProcessGroupGuard(child.id());
+    let stdout_pipe = child.stdout.take().context("missing agy stdout")?;
+    let stderr_pipe = child.stderr.take().context("missing agy stderr")?;
+    let stdout_task = tokio::spawn(read_capped(stdout_pipe, MAX_AGY_STDOUT_BYTES));
+    let stderr_task = tokio::spawn(read_capped(stderr_pipe, MAX_AGY_STDERR_BYTES));
+
     let wait_limit = Duration::from_secs(timeout_secs + 15);
-    let output = match tokio::time::timeout(wait_limit, child.wait_with_output()).await {
-        Ok(res) => res.context("waiting for agy process")?,
+    let exit_status = match tokio::time::timeout(wait_limit, child.wait()).await {
+        Ok(res) => {
+            pg_guard.disarm();
+            res.context("waiting for agy process")?
+        }
         Err(_) => {
-            warn!(job = job_num, timeout_secs, "agy task hit hard timeout");
+            warn!(
+                job = job_num,
+                timeout_secs, "agy task hit hard timeout; killing process group"
+            );
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            stdout_task.abort();
+            stderr_task.abort();
             return Ok((
                 AgyRunResponse {
                     status: "TIMEOUT".to_string(),
@@ -772,15 +979,17 @@ async fn execute_run<R: AsyncRead + Unpin>(
         }
     };
     let duration_ms = started.elapsed().as_millis() as u64;
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let parsed = parse_agy_json(&stdout);
 
     let (status, response, error, conversation_id, num_turns, usage) = match parsed {
         Some(env) => {
             let status = if env.status.is_empty() {
-                if output.status.success() {
+                if exit_status.success() {
                     "SUCCESS".to_string()
                 } else {
                     "ERROR".to_string()
@@ -805,12 +1014,12 @@ async fn execute_run<R: AsyncRead + Unpin>(
             )
         }
         None => {
-            let status = if output.status.success() {
+            let status = if exit_status.success() {
                 "SUCCESS".to_string()
             } else {
                 "ERROR".to_string()
             };
-            let err_msg = if !output.status.success() {
+            let err_msg = if !exit_status.success() {
                 let msg = if !stderr.trim().is_empty() {
                     stderr.trim()
                 } else {
@@ -848,6 +1057,7 @@ async fn execute_run<R: AsyncRead + Unpin>(
 
     let out_dir_clone = out_dir.clone();
     let page_dir_clone = page_dir.clone();
+    let expect_page = req.expect_page;
     let (out_collected, page_collected) = tokio::task::spawn_blocking(move || {
         let out_files = collect_files_no_symlinks(
             &out_dir_clone,
@@ -856,13 +1066,17 @@ async fn execute_run<R: AsyncRead + Unpin>(
             MAX_OUTPUT_FILE_BYTES,
             MAX_TOTAL_OUTPUT_BYTES,
         );
-        let page_files = collect_files_no_symlinks(
-            &page_dir_clone,
-            None,
-            MAX_PAGE_FILES,
-            MAX_PAGE_BYTES,
-            MAX_PAGE_BYTES,
-        );
+        let page_files = if expect_page {
+            collect_files_no_symlinks(
+                &page_dir_clone,
+                None,
+                MAX_PAGE_FILES,
+                MAX_PAGE_BYTES,
+                MAX_PAGE_BYTES,
+            )
+        } else {
+            Vec::new()
+        };
         (out_files, page_files)
     })
     .await
@@ -927,12 +1141,16 @@ fn build_worker_prompt(
     let mut header = format!(
         "[Vivy Owner Worker Job]\n\
          - Persistent workspace (cwd): `{}`\n\
-         - Output files to attach to Discord (up to {MAX_OUTPUT_FILES} files): `{}`\n\
-         - Static web page bundle for pages.kirei.moe (must include `index.html`): `{}`\n",
+         - Output files to attach to Discord (up to {MAX_OUTPUT_FILES} files): `{}`\n",
         workspace_dir.display(),
         out_dir.display(),
-        page_dir.display(),
     );
+    if expect_page {
+        header.push_str(&format!(
+            "- Static web page bundle for pages.kirei.moe (must include `index.html`): `{}`\n",
+            page_dir.display()
+        ));
+    }
     if staged_names.is_empty() {
         header.push_str("- Staged Discord attachments: none\n");
     } else {
@@ -951,6 +1169,67 @@ fn build_worker_prompt(
     header.push_str("\nTask:\n");
     header.push_str(user_task);
     header
+}
+
+/// Kills an entire Unix process group on timeout or cancellation so orphaned helpers (e.g.
+/// Chromium/ffmpeg spawned by `agy`) never linger after a timed-out job.
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_process_group(pid);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn killpg(pgrp: i32, sig: i32) -> i32;
+        }
+        if let Ok(pgid) = i32::try_from(pid)
+            && pgid > 0
+        {
+            // SIGKILL = 9 across POSIX/Linux/macOS.
+            // SAFETY: `pgid` was created as the leader of a new process group via `process_group(0)`.
+            unsafe {
+                let _ = killpg(pgid, 9);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Reads up to `limit` bytes from `reader`, draining any excess so the child never stalls on a
+/// full pipe while bounding memory usage.
+async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = (limit - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Parses the JSON object from `agy --output-format json`, tolerating any stray leading
@@ -1129,5 +1408,87 @@ mod tests {
         let page_files = collect_files_no_symlinks(&page, None, 10, 1024, 2048);
         assert_eq!(page_files.len(), 1);
         assert_eq!(page_files[0].0, "index.html");
+    }
+
+    #[test]
+    fn constant_time_eq_checks_content_and_length() {
+        assert!(constant_time_eq(
+            b"super-secret-token",
+            b"super-secret-token"
+        ));
+        assert!(!constant_time_eq(
+            b"super-secret-token",
+            b"super-secret-tokeN"
+        ));
+        assert!(!constant_time_eq(b"super-secret-token", b"short"));
+        assert!(!constant_time_eq(b"short", b"short-extra"));
+        assert!(!constant_time_eq(b"abc\0", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abc\0"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn validate_model_accepts_safe_slugs_and_rejects_flags_or_shell_chars() {
+        for ok in [
+            "gemini-4-neon",
+            "anthropic/claude-opus-4:latest",
+            "gpt_5.1-preview",
+        ] {
+            assert_eq!(validate_model(ok).unwrap(), ok);
+        }
+        for bad in [
+            "",
+            "   ",
+            "-dangerous-flag",
+            "--sandbox=false",
+            "bad model",
+            "model;rm -rf /",
+            "model\nnewline",
+            &"a".repeat(129),
+        ] {
+            assert!(validate_model(bad).is_err(), "expected {bad:?} rejected");
+        }
+    }
+
+    #[test]
+    fn build_worker_prompt_gates_page_dir_on_expect_page() {
+        let ws = Path::new("/ws");
+        let inp = Path::new("/job/inputs");
+        let out = Path::new("/job/out");
+        let page = Path::new("/job/out/page");
+        let no_page = build_worker_prompt("do research", ws, inp, out, page, &[], false);
+        assert!(!no_page.contains("/job/out/page"));
+        let with_page = build_worker_prompt("build app", ws, inp, out, page, &[], true);
+        assert!(with_page.contains("/job/out/page"));
+    }
+
+    #[tokio::test]
+    async fn read_http_headers_bounded_preserves_body_and_blocks_newline_free_flood() {
+        // Valid request with body immediately following \r\n\r\n.
+        let payload =
+            b"POST /run HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: 4\r\n\r\nBODY";
+        let mut reader = BufReader::new(&payload[..]);
+        let res = read_http_headers_bounded(&mut reader, 1024, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            HeaderReadOutcome::Lines(vec![
+                "POST /run HTTP/1.1".to_string(),
+                "Authorization: Bearer tok".to_string(),
+                "Content-Length: 4".to_string(),
+            ])
+        );
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"BODY");
+
+        // Unauthenticated flood without any newline must stop at max_bytes instead of OOMing.
+        let flood = vec![b'A'; 4096];
+        let mut flood_reader = BufReader::new(&flood[..]);
+        let res = read_http_headers_bounded(&mut flood_reader, 512, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(res, HeaderReadOutcome::TooLarge);
     }
 }
