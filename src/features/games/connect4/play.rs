@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 use twilight_interactions::command::{CommandModel, CommandOption, CreateCommand, CreateOption};
@@ -12,14 +13,18 @@ use twilight_model::user::User;
 use super::game::{Difficulty, GameState, GameStatus};
 use super::render::render_board_png;
 use super::stats;
-use super::ui::{Action, board_card, parse_action};
+use super::ui::{Action, board_card, cancelled_card, parse_action};
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
 };
 use crate::util::discord::{ChannelId, Draft, no_pings};
 
+/// Finished Connect 4 games older than this are pruned from memory.
+const FINISHED_GAME_TTL: Duration = Duration::from_secs(3600);
+
 struct ActiveGame {
     state: Mutex<GameState>,
+    updated_at: Mutex<Instant>,
     busy: AtomicBool,
 }
 
@@ -31,6 +36,66 @@ impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+/// Removes a reserved channel slot from `GAMES` if game creation fails before posting.
+struct ChannelSlotGuard {
+    channel: ChannelId,
+    game_id: u32,
+    committed: bool,
+}
+
+impl ChannelSlotGuard {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ChannelSlotGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
+            if games
+                .get(&self.channel)
+                .is_some_and(|g| g.state.lock().unwrap().game_id == self.game_id)
+            {
+                games.remove(&self.channel);
+            }
+        }
+    }
+}
+
+fn prune_stale_finished(games: &mut HashMap<ChannelId, Arc<ActiveGame>>, now: Instant) {
+    games.retain(|_, active| {
+        let finished = active.state.lock().unwrap().is_finished();
+        if !finished {
+            return true;
+        }
+        let updated = *active.updated_at.lock().unwrap();
+        now.saturating_duration_since(updated) < FINISHED_GAME_TTL
+    });
+}
+
+fn reserve_channel_slot(
+    channel: ChannelId,
+    active: Arc<ActiveGame>,
+    game_id: u32,
+) -> std::result::Result<ChannelSlotGuard, &'static str> {
+    let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
+    prune_stale_finished(&mut games, Instant::now());
+    if let Some(existing) = games.get(&channel)
+        && !existing.state.lock().unwrap().is_finished()
+    {
+        return Err(
+            "A Connect 4 game is already running in this channel. Finish or resign it first!",
+        );
+    }
+    games.insert(channel, active);
+    Ok(ChannelSlotGuard {
+        channel,
+        game_id,
+        committed: false,
+    })
 }
 
 #[derive(CommandOption, CreateOption, Clone, Copy, Debug)]
@@ -124,17 +189,21 @@ pub async fn connect4(ctx: &CommandCtx, args: Connect4) -> Result<()> {
         difficulty,
     );
 
+    let active = Arc::new(ActiveGame {
+        state: Mutex::new(state.clone()),
+        updated_at: Mutex::new(Instant::now()),
+        busy: AtomicBool::new(true),
+    });
+    let mut slot_guard =
+        reserve_channel_slot(channel, Arc::clone(&active), game_id).map_err(user_error)?;
+    let _busy_guard = BusyGuard(&active.busy);
+
     let render_state = state.clone();
     let png = tokio::task::spawn_blocking(move || render_board_png(&render_state)).await??;
     let card = board_card(&state, png);
 
-    let active = Arc::new(ActiveGame {
-        state: Mutex::new(state),
-        busy: AtomicBool::new(false),
-    });
-    GAMES.lock().unwrap().insert(channel, active);
-
     ctx.send(card).await?;
+    slot_guard.commit();
     info!(game_id, channel = %channel, "Started Connect 4 game");
     Ok(())
 }
@@ -204,6 +273,9 @@ async fn handle_drop(
         Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
+    // Defer before blocking depth-7 AI search + PNG render so Discord's 3s ACK limit never trips.
+    interaction.defer(bot).await?;
+
     // Apply player's move, optional AI reply, and render board PNG off the async thread.
     let (updated, png) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<(GameState, Vec<u8>)> {
@@ -218,15 +290,18 @@ async fn handle_drop(
 
     let card = board_card(&updated, png);
     let finished = updated.is_finished().then(|| updated.clone());
+
+    // Edit the Discord message before committing state/stats so a failed HTTP update cannot
+    // desync the in-memory board from what players see.
+    interaction.edit_response(bot, card).await?;
+
     *active.state.lock().unwrap() = updated;
+    *active.updated_at.lock().unwrap() = Instant::now();
 
     if let Some(finished_state) = finished {
         record_finished(bot, interaction, finished_state).await;
     }
 
-    interaction
-        .create_response(bot, Response::UpdateMessage(card))
-        .await?;
     Ok(())
 }
 
@@ -244,33 +319,43 @@ async fn handle_resign(
         } else if let Some(piece) = state.piece_of_user(user_id) {
             let mut copy = state.clone();
             copy.resign(piece);
-            Ok(copy)
+            Ok((copy, true))
         } else if is_admin {
+            // Non-player admin cancels/voids the match without recording stats.
             let mut copy = state.clone();
             let loser = copy.turn;
             copy.resign(loser);
-            Ok(copy)
+            Ok((copy, false))
         } else {
             Err("Only players in this game can resign.".to_string())
         }
     };
 
-    let updated = match next_state {
+    let (updated, is_player_resign) = match next_state {
         Ok(s) => s,
         Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
+    interaction.defer(bot).await?;
+
     let render_copy = updated.clone();
     let png = tokio::task::spawn_blocking(move || render_board_png(&render_copy)).await??;
-    let card = board_card(&updated, png);
-    let finished = updated.clone();
+    let card = if is_player_resign {
+        board_card(&updated, png)
+    } else {
+        cancelled_card(&updated, png, user_id)
+    };
+    let finished = is_player_resign.then(|| updated.clone());
+
+    interaction.edit_response(bot, card).await?;
+
     *active.state.lock().unwrap() = updated;
+    *active.updated_at.lock().unwrap() = Instant::now();
 
-    record_finished(bot, interaction, finished).await;
+    if let Some(finished) = finished {
+        record_finished(bot, interaction, finished).await;
+    }
 
-    interaction
-        .create_response(bot, Response::UpdateMessage(card))
-        .await?;
     Ok(())
 }
 
@@ -300,6 +385,8 @@ async fn handle_rematch(
         Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
+    interaction.defer(bot).await?;
+
     // If Vivy swapped to Red (goes first), play her opening move immediately!
     let (updated, png) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<(GameState, Vec<u8>)> {
@@ -312,18 +399,17 @@ async fn handle_rematch(
         .await??;
 
     let card = board_card(&updated, png);
+    interaction.edit_response(bot, card).await?;
+
     let new_active = Arc::new(ActiveGame {
         state: Mutex::new(updated),
+        updated_at: Mutex::new(Instant::now()),
         busy: AtomicBool::new(false),
     });
-    GAMES
-        .lock()
-        .unwrap()
-        .insert(interaction.channel_id, new_active);
+    let mut games = GAMES.lock().unwrap();
+    prune_stale_finished(&mut games, Instant::now());
+    games.insert(interaction.channel_id, new_active);
 
-    interaction
-        .create_response(bot, Response::UpdateMessage(card))
-        .await?;
     Ok(())
 }
 
@@ -358,4 +444,68 @@ async fn tell_ephemeral(
             ),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::games::connect4::game::Piece;
+
+    #[test]
+    fn reserve_rejects_active_game_and_prunes_stale_finished() {
+        let ch_active = ChannelId::new(9_002_001);
+        let ch_stale = ChannelId::new(9_002_002);
+
+        let mut finished_state = GameState::new(
+            201,
+            Some(1),
+            "A".into(),
+            Some(2),
+            "B".into(),
+            Difficulty::Easy,
+        );
+        finished_state.resign(Piece::Red);
+        let stale_active = Arc::new(ActiveGame {
+            state: Mutex::new(finished_state),
+            updated_at: Mutex::new(Instant::now() - FINISHED_GAME_TTL - Duration::from_secs(5)),
+            busy: AtomicBool::new(false),
+        });
+        GAMES.lock().unwrap().insert(ch_stale, stale_active);
+
+        let live_state = GameState::new(
+            202,
+            Some(1),
+            "A".into(),
+            Some(2),
+            "B".into(),
+            Difficulty::Easy,
+        );
+        let live_active = Arc::new(ActiveGame {
+            state: Mutex::new(live_state),
+            updated_at: Mutex::new(Instant::now()),
+            busy: AtomicBool::new(false),
+        });
+        let mut guard = reserve_channel_slot(ch_active, live_active, 202).unwrap();
+        guard.commit();
+
+        // Stale finished game in ch_stale was pruned during reserve_channel_slot.
+        assert!(!GAMES.lock().unwrap().contains_key(&ch_stale));
+
+        // Second game in ch_active must be rejected while unfinished.
+        let dup_active = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(
+                203,
+                Some(3),
+                "C".into(),
+                Some(4),
+                "D".into(),
+                Difficulty::Easy,
+            )),
+            updated_at: Mutex::new(Instant::now()),
+            busy: AtomicBool::new(false),
+        });
+        assert!(reserve_channel_slot(ch_active, dup_active, 203).is_err());
+
+        GAMES.lock().unwrap().remove(&ch_active);
+    }
 }

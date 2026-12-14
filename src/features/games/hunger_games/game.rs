@@ -1312,15 +1312,21 @@ pub fn tags_in(text: &str) -> Vec<usize> {
     let mut found = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("{T") {
-        rest = &rest[start + 2..];
-        let Some(end) = rest.find('}') else { break };
-        if let Ok(number) = rest[..end].parse::<usize>()
-            && number >= 1
-            && !found.contains(&(number - 1))
+        let after = &rest[start + 2..];
+        match after
+            .find('}')
+            .and_then(|end| Some((end, after[..end].parse::<usize>().ok()?)))
         {
-            found.push(number - 1);
+            Some((end, number)) if number >= 1 => {
+                if !found.contains(&(number - 1)) {
+                    found.push(number - 1);
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                rest = after;
+            }
         }
-        rest = &rest[end + 1..];
     }
     found
 }
@@ -2357,5 +2363,12 @@ mod tests {
         let filled = fill("{T1} hugs {T12}. {T} {Tx} {T0}", |i| format!("<{i}>"));
         assert_eq!(filled, "<0> hugs <11>. {T} {Tx} {T0}");
         assert_eq!(tags_in("{T2} and {T1} and {T2}"), vec![1, 0]);
+        // Malformed `{T` prefixes must advance past `{T`, matching `fill`, instead of skipping
+        // over a valid tag that follows.
+        assert_eq!(tags_in("{Toops {T1} and {T{T3}"), vec![0, 2]);
+        assert_eq!(
+            fill("{Toops {T1} and {T{T3}", |i| format!("<{i}>")),
+            "{Toops <0> and {T<2>"
+        );
     }
 }

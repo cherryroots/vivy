@@ -9,9 +9,13 @@ mod store;
 mod tools;
 mod ui;
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Weak};
+
 use anyhow::bail;
 use async_trait::async_trait;
 use chrono::Utc;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::info;
 
 use self::store::{CloseOutcome, RevealNav, ToggleOutcome};
@@ -21,6 +25,24 @@ use crate::core::{
     Asker, BotCtx, ComponentInteraction, Feature, Respond as _, Response, Result, Stat,
 };
 use crate::util::discord::{Draft, member_name, no_pings};
+
+static CARD_LOCKS: LazyLock<std::sync::Mutex<HashMap<i64, Weak<AsyncMutex<()>>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Returns a per-card async mutex used to serialize DB state transitions with their
+/// corresponding Discord `UpdateMessage`/edit HTTP calls.
+pub(super) fn card_lock(card_id: i64) -> Arc<AsyncMutex<()>> {
+    let mut map = CARD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(&card_id).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() > 256 {
+        map.retain(|_, v| v.strong_count() > 0);
+    }
+    let lock = Arc::new(AsyncMutex::new(()));
+    map.insert(card_id, Arc::downgrade(&lock));
+    lock
+}
 
 pub struct Cards;
 
@@ -81,6 +103,9 @@ impl Feature for Cards {
         let is_admin = ctx.is_admin(i.user.id);
         let now = Utc::now().timestamp();
 
+        let lock = card_lock(parsed.card_id());
+        let _card_guard = lock.lock().await;
+
         match parsed {
             Action::Option { card_id, idx } => {
                 let user_name =
@@ -103,47 +128,7 @@ impl Feature for Cards {
                         )?)
                     })
                     .await?;
-                match outcome {
-                    ToggleOutcome::Updated(view) => {
-                        let card = ui::render_card(&view);
-                        i.create_response(ctx, Response::UpdateMessage(card))
-                            .await?;
-                    }
-                    ToggleOutcome::NotFound => {
-                        tell_ephemeral(ctx, i, "This card no longer exists.").await?;
-                    }
-                    ToggleOutcome::Closed => {
-                        tell_ephemeral(ctx, i, "This card is already closed.").await?;
-                    }
-                    ToggleOutcome::InvalidOption => {
-                        tell_ephemeral(ctx, i, "That option is no longer valid.").await?;
-                    }
-                    ToggleOutcome::OptionFull {
-                        option_label,
-                        limit,
-                    } => {
-                        tell_ephemeral(
-                            ctx,
-                            i,
-                            &format!("**{option_label}** is full ({limit}/{limit})."),
-                        )
-                        .await?;
-                    }
-                    ToggleOutcome::ClaimedByOther {
-                        item_label,
-                        claimant_name,
-                        ..
-                    } => {
-                        tell_ephemeral(
-                            ctx,
-                            i,
-                            &format!(
-                                "**{item_label}** is already claimed by **{claimant_name}**. Only they, the card creator, or an admin can release it."
-                            ),
-                        )
-                        .await?;
-                    }
-                }
+                respond_toggle_outcome(ctx, i, outcome).await?;
             }
             Action::Increment { card_id, idx } | Action::Decrement { card_id, idx } => {
                 let delta = if matches!(parsed, Action::Increment { .. }) {
@@ -315,11 +300,12 @@ async fn respond_toggle_outcome(
             claimant_name,
             ..
         } => {
+            let safe_claimant = ui::escape_markdown(&claimant_name);
             tell_ephemeral(
                 ctx,
                 i,
                 &format!(
-                    "**{item_label}** is already claimed by **{claimant_name}**. Only they, the card creator, or an admin can release it."
+                    "**{item_label}** is already claimed by **{safe_claimant}**. Only they, the card creator, or an admin can release it."
                 ),
             )
             .await?;
@@ -334,4 +320,23 @@ async fn tell_ephemeral(ctx: &BotCtx, i: &ComponentInteraction, text: &str) -> R
         .allowed_mentions(no_pings())
         .ephemeral();
     i.create_response(ctx, Response::Message(draft)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn card_lock_reuses_same_mutex_per_id_and_releases_when_dropped() {
+        let a = card_lock(99_001);
+        let b = card_lock(99_001);
+        let c = card_lock(99_002);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+
+        let guard = a.lock().await;
+        assert!(b.try_lock().is_err());
+        drop(guard);
+        assert!(b.try_lock().is_ok());
+    }
 }

@@ -423,13 +423,14 @@ async fn insert_bet(ctx: CommandCtx, args: WheelBet) -> Result<()> {
 
     let names = names::lookup(&ctx.bot, guild, &[bet.by, bet.on]).await;
     let (by, on) = (ui::name(&names, bet.by), ui::name(&names, bet.on));
-    let text = match (amount, changed) {
+    let mut text = match (amount, changed) {
         (0, true) => format!("Removed the bet by {by} on {on} in round {round}."),
         (0, false) => format!("{by} has no bet on {on} in round {round}."),
         _ => format!("Set the bet by {by} on {on} in round {round} to {amount}."),
     };
     if changed {
         info!("{text}");
+        text = format!("{text}\n{}", redraw_note(&ctx.bot, guild).await);
     }
     ctx.say(text).await?;
     Ok(())

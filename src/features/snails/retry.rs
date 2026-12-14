@@ -84,12 +84,21 @@ async fn retry_due(ctx: &BotCtx) -> Result<()> {
             ChannelId::new(first.channel),
         ) {
             let until = now + OFF_WAIT;
-            ctx.db
+            if let Err(err) = ctx
+                .db
                 .call(move |conn| Ok(store::postpone_failures(conn, message, until)?))
-                .await?;
+                .await
+            {
+                warn!(message, "couldn't postpone snail retry: {err:#}");
+            }
             continue;
         }
-        retry_message(ctx, failures).await?;
+        if let Err(err) = retry_message(ctx, failures).await {
+            warn!(
+                message,
+                "retrying failed snail pictures for message failed: {err:#}"
+            );
+        }
     }
     Ok(())
 }

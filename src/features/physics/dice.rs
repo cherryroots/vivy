@@ -16,6 +16,7 @@ use crate::util::mujoco::{Runner, run_script};
 
 pub const TOOL_NAME: &str = "roll_physics_dice";
 pub const MAX_DICE: usize = 8;
+pub const MAX_MODIFIER: i32 = 10_000;
 pub const VALID_SIDES: [u32; 7] = [2, 4, 6, 8, 10, 12, 20];
 
 const SCRIPT_PATH: &str = "scripts/mujoco_dice.py";
@@ -75,7 +76,7 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
 
     let terms = split_signed_terms(trimmed)?;
     let mut dice: Vec<u32> = Vec::new();
-    let mut modifier: i32 = 0;
+    let mut modifier: i64 = 0;
 
     for (sign, raw_term) in terms {
         let term = raw_term.trim();
@@ -129,14 +130,17 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
         }
 
         // Flat integer modifier
-        let value: i32 = lower.parse::<i32>().map_err(|_| {
+        let value: i64 = lower.parse::<i64>().map_err(|_| {
             format!(
                 "Couldn't understand `{term}` in `{trimmed}`. Try `d20`, `2d6+3`, `3 coins`, or `d6 + d20`."
             )
         })?;
-        modifier = modifier
-            .checked_add(sign * value)
-            .ok_or_else(|| "Modifier is way too large.".to_string())?;
+        let signed = value.checked_mul(i64::from(sign)).ok_or_else(|| {
+            format!("Modifier must be between -{MAX_MODIFIER} and +{MAX_MODIFIER}.")
+        })?;
+        modifier = modifier.checked_add(signed).ok_or_else(|| {
+            format!("Modifier must be between -{MAX_MODIFIER} and +{MAX_MODIFIER}.")
+        })?;
     }
 
     if dice.is_empty() {
@@ -146,10 +150,16 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
         );
     }
 
+    if !(-i64::from(MAX_MODIFIER)..=i64::from(MAX_MODIFIER)).contains(&modifier) {
+        return Err(format!(
+            "Modifier must be between -{MAX_MODIFIER} and +{MAX_MODIFIER}."
+        ));
+    }
+
     Ok(DiceSpec {
         expr: trimmed.to_string(),
         dice,
-        modifier,
+        modifier: modifier as i32,
     })
 }
 
@@ -245,12 +255,14 @@ pub fn format_roll_result(spec: &DiceSpec, rolls: &[DieResult]) -> String {
 
     let numeric_rolls: Vec<&DieResult> = rolls.iter().filter(|r| r.sides != 2).collect();
 
-    let sum: i32 = if numeric_rolls.is_empty() {
-        rolls.iter().map(|r| r.value as i32).sum()
+    let sum: i64 = if numeric_rolls.is_empty() {
+        rolls.iter().map(|r| i64::from(r.value)).sum()
     } else {
-        numeric_rolls.iter().map(|r| r.value as i32).sum()
+        numeric_rolls.iter().map(|r| i64::from(r.value)).sum()
     };
-    let total = sum + spec.modifier;
+    let total = sum
+        .checked_add(i64::from(spec.modifier))
+        .unwrap_or_else(|| sum.saturating_add(i64::from(spec.modifier)));
 
     let parts: Vec<String> = rolls
         .iter()
@@ -267,7 +279,7 @@ pub fn format_roll_result(spec: &DiceSpec, rolls: &[DieResult]) -> String {
     if spec.modifier > 0 {
         breakdown.push_str(&format!(" + {}", spec.modifier));
     } else if spec.modifier < 0 {
-        breakdown.push_str(&format!(" - {}", spec.modifier.abs()));
+        breakdown.push_str(&format!(" - {}", spec.modifier.unsigned_abs()));
     }
 
     let mut line = if rolls.len() == 1 && spec.modifier == 0 {
@@ -350,19 +362,6 @@ async fn run_dice_spec(runner: &Runner, spec: DiceSpec) -> Result<RollOutcome> {
     Ok(RollOutcome { summary, video_mp4 })
 }
 
-fn runner_from_settings(settings: &super::Settings) -> Runner {
-    let python = settings
-        .python
-        .clone()
-        .or_else(|| std::env::var("VIVY_MUJOCO_PYTHON").ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "python3".to_string());
-    Runner {
-        python,
-        timeout_secs: settings.timeout_secs,
-    }
-}
-
 // ---------------------------------------------------------------------------------------
 // Slash command: `/roll [expr]`
 // ---------------------------------------------------------------------------------------
@@ -390,7 +389,7 @@ async fn run_command(ctx: CommandCtx) -> Result<()> {
     let settings: super::Settings = ctx.config_feature_physics()?;
 
     ctx.defer().await?;
-    let runner = runner_from_settings(&settings);
+    let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
     let outcome = run_dice_spec(&runner, spec).await?;
 
     ctx.send(
@@ -551,6 +550,39 @@ mod tests {
         assert!(parse_dice_expr("2d6 - d4").is_err());
         assert!(parse_dice_expr("banana").is_err());
         assert!(parse_dice_expr("2d6+").is_err());
+        // Overflow / out-of-bounds modifier expressions must be rejected without panicking.
+        assert!(parse_dice_expr("d20 - 2147483647 - 1").is_err());
+        assert!(parse_dice_expr("d20 + 2147483647").is_err());
+        assert!(parse_dice_expr("d20 + 10001").is_err());
+        assert!(parse_dice_expr("d20 - 10001").is_err());
+        assert_eq!(parse_dice_expr("d20 + 10000").unwrap().modifier, 10_000);
+        assert_eq!(parse_dice_expr("d20 - 10000").unwrap().modifier, -10_000);
+    }
+
+    #[test]
+    fn format_roll_result_handles_extreme_modifiers_without_overflow() {
+        let rolls = [DieResult {
+            sides: 20,
+            value: 15,
+            label: "15".into(),
+        }];
+        let min_spec = DiceSpec {
+            expr: "d20 - 2147483648".into(),
+            dice: vec![20],
+            modifier: i32::MIN,
+        };
+        let min_out = format_roll_result(&min_spec, &rolls);
+        assert!(min_out.contains("- 2147483648"));
+        assert!(min_out.contains("**-2147483633**"));
+
+        let max_spec = DiceSpec {
+            expr: "d20 + 2147483647".into(),
+            dice: vec![20],
+            modifier: i32::MAX,
+        };
+        let max_out = format_roll_result(&max_spec, &rolls);
+        assert!(max_out.contains("+ 2147483647"));
+        assert!(max_out.contains("**2147483662**"));
     }
 
     #[test]

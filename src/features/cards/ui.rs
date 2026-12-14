@@ -47,6 +47,21 @@ pub enum Action {
     Close { card_id: i64 },
 }
 
+impl Action {
+    pub fn card_id(self) -> i64 {
+        match self {
+            Action::Option { card_id, .. }
+            | Action::Increment { card_id, .. }
+            | Action::Decrement { card_id, .. }
+            | Action::Reset { card_id }
+            | Action::PrevPage { card_id }
+            | Action::NextPage { card_id }
+            | Action::ToggleReveal { card_id }
+            | Action::Close { card_id } => card_id,
+        }
+    }
+}
+
 /// Full `custom_id` for an option/RSVP/checklist/team button: `cards:opt:<card_id>:<idx>`.
 pub fn option_button_id(card_id: i64, idx: usize) -> String {
     format!("cards:opt:{card_id}:{idx}")
@@ -226,7 +241,7 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
     let header_chars = header.chars().count();
     let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header_chars);
     let mut body = build_poll_body(&option_rows, &footer, card.anonymous, body_budget);
-    clamp_v2_texts(&mut header, &mut body);
+    clamp_v2_texts(&mut header, &mut body, &footer);
 
     let mut children = vec![
         v2_text(header),
@@ -322,7 +337,7 @@ fn build_rsvp_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
 
     let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
     let mut body = build_rsvp_body(&going_heading, &going, &maybe, &cant, &footer, body_budget);
-    clamp_v2_texts(&mut header, &mut body);
+    clamp_v2_texts(&mut header, &mut body, &footer);
 
     let rsvp_row = buttons([
         button(
@@ -396,7 +411,7 @@ fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Comp
                 lines.push(format!(
                     "{}. ✅ **{item_clean}** — {}",
                     idx + 1,
-                    sanitize_inline(&resp.user_name)
+                    escape_markdown(&resp.user_name)
                 ));
             }
             None => {
@@ -415,10 +430,10 @@ fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Comp
         format!("*Card #{} · Click an item to claim or unclaim it*", card.id)
     };
     lines.push(String::new());
-    lines.push(footer);
+    lines.push(footer.clone());
 
     let mut body = lines.join("\n");
-    clamp_v2_texts(&mut header, &mut body);
+    clamp_v2_texts(&mut header, &mut body, &footer);
 
     let mut children = vec![
         v2_text(header),
@@ -487,7 +502,7 @@ fn build_counter_children(card: &Card) -> Vec<Component> {
         .state
         .last_actor
         .as_deref()
-        .map(|a| format!(" · Last updated by {}", sanitize_inline(a)))
+        .map(|a| format!(" · Last updated by {}", escape_markdown(a)))
         .unwrap_or_default();
     let footer = if card.closed {
         format!("🔒 **Closed** · *Card #{}{actor_note}*", card.id)
@@ -495,10 +510,10 @@ fn build_counter_children(card: &Card) -> Vec<Component> {
         format!("*Card #{}{actor_note} · Click + / − to adjust*", card.id)
     };
     lines.push(String::new());
-    lines.push(footer);
+    lines.push(footer.clone());
 
     let mut body = lines.join("\n");
-    clamp_v2_texts(&mut header, &mut body);
+    clamp_v2_texts(&mut header, &mut body, &footer);
 
     let mut children = vec![
         v2_text(header),
@@ -625,7 +640,7 @@ fn build_reveal_children(card: &Card) -> Vec<Component> {
         )
     };
     let mut body = format!("{content_text}\n\n{footer}");
-    clamp_v2_texts(&mut header, &mut body);
+    clamp_v2_texts(&mut header, &mut body, &footer);
 
     let close_label = if card.closed { "Closed" } else { "Close" };
     let controls = if is_single_spoiler {
@@ -749,7 +764,7 @@ fn build_teams_children(card: &Card, responses: &[CardResponse]) -> Vec<Componen
 
     let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
     let mut body = build_poll_body(&option_rows, &footer, false, body_budget);
-    clamp_v2_texts(&mut header, &mut body);
+    clamp_v2_texts(&mut header, &mut body, &footer);
 
     let mut children = vec![
         v2_text(header),
@@ -849,6 +864,20 @@ fn sanitize_inline(text: &str) -> String {
     text.replace(['\n', '\r'], " ").trim().to_string()
 }
 
+/// Sanitizes an untrusted display name for inline Markdown so characters like `*`, `_`,
+/// `` ` ``, `~`, `|`, `>`, `[`, `]`, and `\` cannot inject formatting or masked links.
+pub(super) fn escape_markdown(text: &str) -> String {
+    let clean = sanitize_inline(text);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn format_names(names: &[&str], limit: usize) -> String {
     if limit == 0 {
         return format!("(+{} more)", names.len());
@@ -856,7 +885,7 @@ fn format_names(names: &[&str], limit: usize) -> String {
     let shown: Vec<String> = names
         .iter()
         .take(limit)
-        .map(|n| sanitize_inline(n))
+        .map(|n| escape_markdown(n))
         .collect();
     if names.len() > limit {
         format!("{} (+{} more)", shown.join(", "), names.len() - limit)
@@ -874,7 +903,7 @@ fn format_names_fitted(names: &[&str], max_names: usize, max_chars: usize) -> Op
     let mut shown = String::new();
     let mut count = 0usize;
     for name in names.iter().take(max_names) {
-        let clean = sanitize_inline(name);
+        let clean = escape_markdown(name);
         let sep = if count == 0 { "" } else { ", " };
         let remaining = names.len().saturating_sub(count + 1);
         let suffix_len = if remaining > 0 {
@@ -999,20 +1028,46 @@ fn build_rsvp_body(
     render(0)
 }
 
-/// Final safety net guaranteeing `header + body <= MAX_V2_TEXT_CHARS` across all card types.
-fn clamp_v2_texts(header: &mut String, body: &mut String) {
+/// Final safety net guaranteeing `header + body <= MAX_V2_TEXT_CHARS` across all card types
+/// while keeping `body` non-empty (`remaining >= 1`) and preserving `footer` when truncating.
+fn clamp_v2_texts(header: &mut String, body: &mut String, footer: &str) {
     let h_len = header.chars().count();
     let b_len = body.chars().count();
     if h_len + b_len <= MAX_V2_TEXT_CHARS {
         return;
     }
-    let max_header = MAX_V2_TEXT_CHARS / 2;
+    let max_header = (MAX_V2_TEXT_CHARS / 2).min(MAX_V2_TEXT_CHARS.saturating_sub(1));
     if h_len > max_header {
         *header = truncate_chars(header, max_header);
     }
-    let remaining = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
+    let remaining = MAX_V2_TEXT_CHARS
+        .saturating_sub(header.chars().count())
+        .max(1);
     if body.chars().count() > remaining {
-        *body = truncate_chars(body, remaining);
+        if !footer.is_empty()
+            && let Some(prefix) = body.strip_suffix(footer)
+        {
+            let sep = if prefix.ends_with("\n\n") {
+                "\n\n"
+            } else if prefix.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let content_part = prefix.strip_suffix(sep).unwrap_or(prefix);
+            let tail_len = sep.chars().count() + footer.chars().count();
+            if remaining > tail_len {
+                let content_budget = remaining - tail_len;
+                *body = format!(
+                    "{}{sep}{footer}",
+                    truncate_chars(content_part, content_budget)
+                );
+            } else {
+                *body = truncate_chars(footer, remaining);
+            }
+        } else {
+            *body = truncate_chars(body, remaining);
+        }
     }
 }
 
@@ -1610,6 +1665,35 @@ mod tests {
         assert!(
             extreme_total <= MAX_V2_TEXT_CHARS,
             "extreme worst-case poll total_chars={extreme_total} > {MAX_V2_TEXT_CHARS}"
+        );
+    }
+
+    #[test]
+    fn clamp_v2_texts_preserves_footer_and_stays_non_empty() {
+        let footer = "🔒 **Closed** · *Card #42*";
+        let mut header = "H".repeat(3000);
+        let mut body = format!("{}\n\n{footer}", "B".repeat(3000));
+        clamp_v2_texts(&mut header, &mut body, footer);
+
+        assert!(header.chars().count() + body.chars().count() <= MAX_V2_TEXT_CHARS);
+        assert!(!header.is_empty());
+        assert!(!body.is_empty());
+        assert!(
+            body.ends_with(footer),
+            "expected footer preserved at end of body, got: {body:?}"
+        );
+    }
+
+    #[test]
+    fn user_names_escape_markdown_characters() {
+        let mut view = sample_poll(vec!["Pizza".into(), "Ramen".into()], false, false);
+        view.responses[0].user_name = "**evil**_name_`code`[link](https://example.com)".into();
+        let draft = render_card(&view);
+        let (_, texts, _, _) = assert_v2_invariants(&draft);
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains(r"\*\*evil\*\*\_name\_\`code\`\[link\](https://example.com)"),
+            "expected escaped markdown in rendered card, got:\n{joined}"
         );
     }
 }

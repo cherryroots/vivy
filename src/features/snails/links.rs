@@ -258,14 +258,8 @@ fn post_id(site: &str, host: &str, segs: &[&str], url: &Url) -> Option<String> {
             let dev = host.strip_suffix(".itch.io")?;
             format!("{dev}/{}", first?)
         }
-        "discord" => {
-            after(segs, "channels")?;
-            segs[1..].join("/")
-        }
         // The same file from either host; the query is a signature that changes daily.
         "discord-cdn" => segs.join("/"),
-        // klipy.com/gifs/<slug>, tenor.com/view/<slug>-<id>, giphy.com/gifs/<slug>-<id>
-        "gif" => segs.last()?.to_string(),
         _ => return None,
     };
     Some(format!("{site}:{id}"))

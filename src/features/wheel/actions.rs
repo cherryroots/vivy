@@ -211,6 +211,38 @@ impl Redraw {
     }
 }
 
+/// RAII guard for [`Redraw::queue`] so cancelling a task while awaiting the redraw lock
+/// still releases its queued slot instead of permanently starving future redraws.
+struct QueueGuard<'a> {
+    redraw: &'a Redraw,
+    round: i64,
+    consumed: bool,
+}
+
+impl<'a> QueueGuard<'a> {
+    fn new(redraw: &'a Redraw, round: i64) -> Self {
+        redraw.queue(round);
+        Self {
+            redraw,
+            round,
+            consumed: false,
+        }
+    }
+
+    fn take_turn(mut self) -> bool {
+        self.consumed = true;
+        self.redraw.superseded(self.round)
+    }
+}
+
+impl Drop for QueueGuard<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            let _ = self.redraw.superseded(self.round);
+        }
+    }
+}
+
 static REDRAWS: LazyLock<Mutex<HashMap<u64, Weak<Redraw>>>> = LazyLock::new(Mutex::default);
 
 /// The message's redraw lock (made while a redraw is running, and pruned once idle).
@@ -726,6 +758,9 @@ async fn picked(
     message: MessageId,
 ) -> Result<()> {
     let on: u64 = i.values.first().context("nothing selected")?.parse()?;
+    if on == 0 {
+        bail!("invalid user id 0 in wheel pick menu");
+    }
     let user = i.user.id.get();
     match kind {
         PickKind::Place => {
@@ -799,20 +834,21 @@ async fn picked(
             let text = format!("Set {winner} as the winner of round {number}.");
             i.create_response(ctx, update_text(text)).await?;
             edit_status(ctx, i.channel_id, message, guild, &game, resolved).await;
-            // The channel only saw a blurred picture so far: open the new round under it,
-            // with its buttons, so nobody has to press View Current Round first.
-            let next = game.season.rounds[game.latest()].number;
-            let line =
-                format!("Round {number} is over. Round {next} is open: claim and bet below.");
-            if let Err(err) =
-                post_status(ctx, i.channel_id, guild, &game, game.latest(), &line).await
-            {
-                warn!("couldn't post the new round: {err:#}");
-            }
-            if ledger::is_season_over(&game.season)
-                && let Err(err) = post_history(ctx, i.channel_id, guild, &game.season).await
-            {
-                warn!("couldn't post the season balance history: {err:#}");
+            if ledger::is_season_over(&game.season) {
+                if let Err(err) = post_history(ctx, i.channel_id, guild, &game.season).await {
+                    warn!("couldn't post the season balance history: {err:#}");
+                }
+            } else {
+                // The channel only saw a blurred picture so far: open the new round under it,
+                // with its buttons, so nobody has to press View Current Round first.
+                let next = game.season.rounds[game.latest()].number;
+                let line =
+                    format!("Round {number} is over. Round {next} is open: claim and bet below.");
+                if let Err(err) =
+                    post_status(ctx, i.channel_id, guild, &game, game.latest(), &line).await
+                {
+                    warn!("couldn't post the new round: {err:#}");
+                }
             }
         }
     }
@@ -993,6 +1029,12 @@ async fn reset(
             for (user, movie) in movies {
                 store::set_movie(&tx, new, user, Some(&movie))?;
             }
+            // Clear the previous season's remembered status message so new-season edits
+            // don't overwrite the old season's final card.
+            tx.execute(
+                "DELETE FROM wheel_status_messages WHERE guild_id = ?1",
+                [guild.get()],
+            )?;
             let number = store::seasons(&tx, guild.get())?.len();
             tx.commit()?;
             Ok(number)
@@ -1036,12 +1078,12 @@ async fn edit_status(
 ) -> bool {
     let round = game.season.rounds[index].id;
     let redraw = redraw_lock(message);
-    redraw.queue(round);
+    let queued = QueueGuard::new(&redraw, round);
     let _turn = redraw.lock.lock().await;
     // Ten people claiming at once would mean ten pictures in a row. When another redraw
     // for the same message and round is queued behind this one, it reads the season fresh
     // and shows this change too: let it draw.
-    if redraw.superseded(round) {
+    if queued.take_turn() {
         return true;
     }
     let edit = match fresh_status(ctx, guild, game, index).await {
@@ -1108,6 +1150,13 @@ mod tests {
         redraw.queue(11);
         assert!(!redraw.superseded(10));
         assert!(!redraw.superseded(11));
+        assert!(redraw.waiting.lock().unwrap().is_empty());
+
+        // Dropping a QueueGuard without taking a turn (e.g., cancelled task) cleans up its slot.
+        let cancelled = QueueGuard::new(&redraw, 42);
+        let active = QueueGuard::new(&redraw, 42);
+        drop(cancelled);
+        assert!(!active.take_turn());
         assert!(redraw.waiting.lock().unwrap().is_empty());
     }
 
