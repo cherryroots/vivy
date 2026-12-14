@@ -17,17 +17,18 @@ mod ui;
 mod watch;
 
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use async_trait::async_trait;
 use chrono::Utc;
 use chrono_tz::Tz;
 use serde::Deserialize;
-use tokio::sync::Notify;
-use tracing::{info, warn};
+use tokio::sync::{Notify, mpsc};
+use tracing::{debug, info, warn};
 use twilight_model::channel::message::MessageFlags;
 
-use self::scheduler::{InFlight, RunOutcome};
+use self::scheduler::{InFlight, InFlightGuard, RunOutcome, RunProgress};
 use self::ui::Action;
 use crate::ai::ToolDef;
 use crate::core::{
@@ -66,6 +67,14 @@ impl Default for Settings {
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
+static IN_FLIGHT: OnceLock<InFlight> = OnceLock::new();
+
+/// Minimum gap between live progress edits on the `/routines` interaction message.
+const PROGRESS_EDIT_INTERVAL: Duration = Duration::from_millis(1500);
+
+pub(super) fn shared_in_flight() -> InFlight {
+    IN_FLIGHT.get_or_init(InFlight::default).clone()
+}
 
 pub(super) fn settings(ctx: &BotCtx) -> &'static Settings {
     SETTINGS.get_or_init(|| {
@@ -85,12 +94,20 @@ pub(super) fn job_name(cfg: &'static Settings) -> &'static str {
         .unwrap_or("routines")
 }
 
-#[derive(Default)]
 pub struct Routines {
     /// Wakes the scheduler whenever a routine is added, resumed, paused, or deleted.
     wake: Arc<Notify>,
-    /// Shared per-task in-flight guard between the scheduler loop and manual `Run` clicks.
+    /// Shared per-task in-flight guard between the scheduler loop, `/routines`, and manual `Run` clicks.
     in_flight: InFlight,
+}
+
+impl Default for Routines {
+    fn default() -> Self {
+        Self {
+            wake: Arc::new(Notify::new()),
+            in_flight: shared_in_flight(),
+        }
+    }
 }
 
 #[async_trait]
@@ -184,7 +201,13 @@ impl Routines {
         info!(routine = id, user = %i.user.id, "routine paused");
 
         if is_ephemeral_list(i) {
-            let draft = render_list(ctx, i, Some(&format!("⏸️ Routine #{id} paused."))).await?;
+            let draft = render_list(
+                ctx,
+                i,
+                &self.in_flight,
+                Some(&format!("⏸️ Routine #{id} paused.")),
+            )
+            .await?;
             i.create_response(ctx, Response::UpdateMessage(draft))
                 .await?;
         } else {
@@ -224,7 +247,13 @@ impl Routines {
         self.wake.notify_one();
         info!(routine = id, user = %i.user.id, "routine resumed");
 
-        let draft = render_list(ctx, i, Some(&format!("▶️ Routine #{id} resumed."))).await?;
+        let draft = render_list(
+            ctx,
+            i,
+            &self.in_flight,
+            Some(&format!("▶️ Routine #{id} resumed.")),
+        )
+        .await?;
         i.create_response(ctx, Response::UpdateMessage(draft))
             .await?;
         Ok(())
@@ -239,7 +268,13 @@ impl Routines {
         info!(routine = id, user = %i.user.id, "routine cancelled");
 
         if is_ephemeral_list(i) {
-            let draft = render_list(ctx, i, Some(&format!("🗑 Routine #{id} cancelled."))).await?;
+            let draft = render_list(
+                ctx,
+                i,
+                &self.in_flight,
+                Some(&format!("🗑 Routine #{id} cancelled.")),
+            )
+            .await?;
             i.create_response(ctx, Response::UpdateMessage(draft))
                 .await?;
         } else {
@@ -260,37 +295,167 @@ impl Routines {
         if ctx.ai.chat().is_none() {
             return Err(user_error("No AI model is configured right now."));
         }
-        // Running a routine calls the AI model and may take longer than Discord's 3s window.
-        i.defer(ctx).await?;
-        let note = match scheduler::run_now(ctx, task, &self.in_flight).await {
-            Ok(RunOutcome::Notified) => format!("⚡ Ran routine #{id} and posted to the channel."),
-            Ok(RunOutcome::Silent) => {
-                format!("🤫 Ran routine #{id} — nothing new to report (`NO_NOTIFY`).")
-            }
-            Ok(RunOutcome::Unchanged) => {
-                format!("🔍 Checked watch URL for routine #{id} — nothing changed ($0 AI cost).")
-            }
-            Ok(RunOutcome::BudgetExceeded) => {
-                format!("⚠️ Routine #{id} skipped: daily run budget reached for this scope.")
-            }
-            Ok(RunOutcome::Disabled) => {
-                format!("⚠️ Routine #{id} skipped: routines are disabled in that channel.")
-            }
-            Ok(RunOutcome::AlreadyRunning) => {
-                format!("⏳ Routine #{id} is already running right now.")
-            }
-            Ok(RunOutcome::Skipped) => {
-                format!("⏭️ Routine #{id} was cancelled or paused while running.")
-            }
-            Err(err) => format!(
-                "⚠️ Routine #{id} failed: {}",
-                shorten(&format!("{err:#}"), 300)
-            ),
+
+        // Acquire the per-task guard before responding so the initial UI update immediately
+        // reflects the running state and prevents concurrent double-clicks.
+        let Some(guard) = InFlightGuard::acquire(&self.in_flight, id) else {
+            let draft = render_list(
+                ctx,
+                i,
+                &self.in_flight,
+                Some(&format!("⏳ Routine #{id} is already running right now.")),
+            )
+            .await?;
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+            return Ok(());
         };
+
+        let started_instant = Instant::now();
+        let started_unix = Utc::now().timestamp();
+        let initial_step = match task.watch_url.as_deref() {
+            Some(url) => format!("🔍 Checking {}…", watch::display_host(url)),
+            None => "💭 Thinking…".to_string(),
+        };
+        let initial_note = ui::running_note(id, started_unix, &initial_step, 0);
+        let initial_draft = render_list(ctx, i, &self.in_flight, Some(&initial_note)).await?;
+        i.create_response(ctx, Response::UpdateMessage(initial_draft))
+            .await?;
+
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let progress_task = tokio::spawn(forward_progress(
+            ctx.clone(),
+            i.clone(),
+            self.in_flight.clone(),
+            id,
+            started_unix,
+            initial_note,
+            progress_rx,
+        ));
+
+        let result = scheduler::run_now(ctx, task, &self.in_flight, guard, Some(progress_tx)).await;
+        // `progress_tx` was moved into `run_now` and is now dropped; wait for the updater
+        // task to exit so a late progress edit can never overwrite the final result.
+        let _ = progress_task.await;
+
+        let elapsed = ui::format_duration(started_instant.elapsed());
+        let note = format_run_result(id, &elapsed, result);
         self.wake.notify_one();
-        let draft = render_list(ctx, i, Some(&note)).await?;
-        i.edit_response(ctx, draft).await?;
+        let draft = render_list(ctx, i, &self.in_flight, Some(&note)).await?;
+        if let Err(err) = i.edit_response(ctx, draft).await {
+            debug!(routine = id, "final routine list edit failed: {err:#}");
+        }
         Ok(())
+    }
+}
+
+fn format_run_result(id: i64, elapsed: &str, result: Result<RunOutcome>) -> String {
+    match result {
+        Ok(RunOutcome::Notified {
+            channel_id,
+            message_url,
+            tool_calls,
+            files,
+        }) => {
+            let stats = ui::run_stats_suffix(tool_calls, files);
+            let jump = message_url
+                .as_deref()
+                .map(|url| format!(" ([jump](<{url}>))"))
+                .unwrap_or_default();
+            format!("⚡ Ran routine #{id} in {elapsed}{stats} — posted to <#{channel_id}>{jump}.")
+        }
+        Ok(RunOutcome::Silent { note, tool_calls }) => {
+            let stats = ui::run_stats_suffix(tool_calls, 0);
+            match note {
+                Some(reason) => format!(
+                    "🤫 Ran routine #{id} in {elapsed}{stats} — nothing new to report: {reason}"
+                ),
+                None => format!(
+                    "🤫 Ran routine #{id} in {elapsed}{stats} — nothing new to report (`NO_NOTIFY`)."
+                ),
+            }
+        }
+        Ok(RunOutcome::Unchanged) => {
+            format!(
+                "🔍 Checked watch URL for routine #{id} in {elapsed} — nothing changed ($0 AI cost)."
+            )
+        }
+        Ok(RunOutcome::BudgetExceeded) => {
+            format!("⚠️ Routine #{id} skipped: daily run budget reached for this scope.")
+        }
+        Ok(RunOutcome::Disabled) => {
+            format!("⚠️ Routine #{id} skipped: routines are disabled in that channel.")
+        }
+        Ok(RunOutcome::AlreadyRunning) => {
+            format!("⏳ Routine #{id} is already running right now.")
+        }
+        Ok(RunOutcome::Skipped) => {
+            format!("⏭️ Routine #{id} was cancelled or paused while running ({elapsed}).")
+        }
+        Err(err) => format!(
+            "⚠️ Routine #{id} failed after {elapsed}: {}",
+            shorten(&format!("{err:#}"), 260)
+        ),
+    }
+}
+
+/// Streams throttled live progress updates onto the `/routines` interaction message while
+/// a manual run is in flight, coalescing rapid bursts and stopping cleanly when the run ends.
+async fn forward_progress(
+    ctx: BotCtx,
+    i: ComponentInteraction,
+    in_flight: InFlight,
+    id: i64,
+    started_unix: i64,
+    mut last_shown: String,
+    mut rx: mpsc::UnboundedReceiver<RunProgress>,
+) {
+    let mut last_edit = Instant::now();
+    loop {
+        let Some(mut latest) = rx.recv().await else {
+            return;
+        };
+        while let Ok(newer) = rx.try_recv() {
+            latest = newer;
+        }
+        let mut note = ui::running_note(id, started_unix, &latest.status, latest.tool_calls);
+        if note == last_shown {
+            continue;
+        }
+
+        let wait = PROGRESS_EDIT_INTERVAL.saturating_sub(last_edit.elapsed());
+        if !wait.is_zero() {
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    () = &mut sleep => break,
+                    msg = rx.recv() => match msg {
+                        Some(ev) => latest = ev,
+                        None => return,
+                    }
+                }
+            }
+            note = ui::running_note(id, started_unix, &latest.status, latest.tool_calls);
+            if note == last_shown {
+                continue;
+            }
+        }
+
+        match render_list(&ctx, &i, &in_flight, Some(&note)).await {
+            Ok(draft) => {
+                if let Err(err) = i.edit_response(&ctx, draft).await {
+                    debug!(routine = id, "stopping routine progress edits: {err:#}");
+                    return;
+                }
+                last_shown = note;
+                last_edit = Instant::now();
+            }
+            Err(err) => {
+                debug!(routine = id, "rendering routine progress failed: {err:#}");
+                return;
+            }
+        }
     }
 }
 
@@ -326,7 +491,12 @@ fn is_ephemeral_list(i: &ComponentInteraction) -> bool {
         .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL))
 }
 
-async fn render_list(ctx: &BotCtx, i: &ComponentInteraction, note: Option<&str>) -> Result<Draft> {
+async fn render_list(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    in_flight: &InFlight,
+    note: Option<&str>,
+) -> Result<Draft> {
     let user = i.user.id;
     let guild = i.guild_id.map(|g| g.get());
     let is_admin = ctx.is_admin(user);
@@ -346,7 +516,8 @@ async fn render_list(ctx: &BotCtx, i: &ComponentInteraction, note: Option<&str>)
     let zone = user_settings::timezone(&ctx.db, user)
         .await?
         .unwrap_or(Tz::UTC);
-    let (text, rows) = ui::list_message(&tasks, note, zone, show_owners);
+    let running = scheduler::snapshot(in_flight);
+    let (text, rows) = ui::list_message(&tasks, note, zone, show_owners, &running);
     Ok(Draft::new()
         .content(text)
         .components(rows)
@@ -384,5 +555,52 @@ mod tests {
         assert_eq!(cfg.min_interval_minutes, 60);
         assert_eq!(cfg.max_tool_rounds, 6);
         assert_eq!(cfg.job.as_deref(), Some("routines_fast"));
+    }
+
+    #[test]
+    fn format_run_result_covers_notified_silent_and_errors() {
+        let notified = format_run_result(
+            3,
+            "12.4s",
+            Ok(RunOutcome::Notified {
+                channel_id: 99,
+                message_url: Some("https://discord.com/channels/1/99/555".into()),
+                tool_calls: 2,
+                files: 1,
+            }),
+        );
+        assert_eq!(
+            notified,
+            "⚡ Ran routine #3 in 12.4s (2 tools, 1 file) — posted to <#99> ([jump](<https://discord.com/channels/1/99/555>))."
+        );
+
+        let silent_with_note = format_run_result(
+            4,
+            "3.1s",
+            Ok(RunOutcome::Silent {
+                note: Some("no new releases".into()),
+                tool_calls: 1,
+            }),
+        );
+        assert_eq!(
+            silent_with_note,
+            "🤫 Ran routine #4 in 3.1s (1 tool) — nothing new to report: no new releases"
+        );
+
+        let silent_plain = format_run_result(
+            4,
+            "2.0s",
+            Ok(RunOutcome::Silent {
+                note: None,
+                tool_calls: 0,
+            }),
+        );
+        assert_eq!(
+            silent_plain,
+            "🤫 Ran routine #4 in 2.0s — nothing new to report (`NO_NOTIFY`)."
+        );
+
+        let failed = format_run_result(5, "8.2s", Err(anyhow::anyhow!("boom")));
+        assert_eq!(failed, "⚠️ Routine #5 failed after 8.2s: boom");
     }
 }

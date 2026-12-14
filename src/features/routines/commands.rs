@@ -41,7 +41,8 @@ async fn list(ctx: CommandCtx) -> Result<()> {
     let zone = settings::timezone(&ctx.bot.db, user)
         .await?
         .unwrap_or(Tz::UTC);
-    let (text, rows) = ui::list_message(&tasks, None, zone, show_owners);
+    let running = super::scheduler::snapshot(&super::shared_in_flight());
+    let (text, rows) = ui::list_message(&tasks, None, zone, show_owners, &running);
     ctx.send(
         Draft::new()
             .content(text)

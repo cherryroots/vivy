@@ -6,6 +6,7 @@
 //! quiet watchers, and auto-pauses tasks after 5 consecutive failures.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,15 +14,15 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tracing::{Instrument as _, error, info, info_span, warn};
 
 use super::store::{self, RoutineTask, WatchUpdate};
 use super::watch::{self, WatchCheck, WatchSnapshot};
 use super::{job_name, settings, ui};
 use crate::ai::{
-    ChatRequest, Input, Part, ReplyFile, Role, ToolCall, ToolDef, ToolReply, ToolRunner, Turn,
-    complete,
+    Activity, ChatRequest, Input, Part, ReplyFile, Role, ToolCall, ToolDef, ToolReply, ToolRunner,
+    Turn, complete,
 };
 use crate::core::errors::is_user_error;
 use crate::core::{Asker, BotCtx, Feature, Result, settings as user_settings};
@@ -42,13 +43,18 @@ const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 /// Shared set of routine task IDs currently executing (either scheduled or manual `Run`).
 pub type InFlight = Arc<Mutex<HashSet<i64>>>;
 
-struct InFlightGuard {
+/// Returns a snapshot of routine IDs currently executing.
+pub fn snapshot(in_flight: &InFlight) -> HashSet<i64> {
+    in_flight.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub struct InFlightGuard {
     in_flight: InFlight,
     task_id: i64,
 }
 
 impl InFlightGuard {
-    fn acquire(in_flight: &InFlight, task_id: i64) -> Option<Self> {
+    pub fn acquire(in_flight: &InFlight, task_id: i64) -> Option<Self> {
         let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if !set.insert(task_id) {
             return None;
@@ -57,6 +63,26 @@ impl InFlightGuard {
             in_flight: in_flight.clone(),
             task_id,
         })
+    }
+}
+
+/// Live status update streamed back to the `/routines` view during a manual Run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunProgress {
+    pub status: String,
+    pub tool_calls: usize,
+}
+
+fn emit_progress(
+    tx: Option<&mpsc::UnboundedSender<RunProgress>>,
+    status: impl Into<String>,
+    tool_calls: usize,
+) {
+    if let Some(tx) = tx {
+        let _ = tx.send(RunProgress {
+            status: status.into(),
+            tool_calls,
+        });
     }
 }
 
@@ -112,9 +138,17 @@ Guidelines:
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
     /// Posted a notification to Discord.
-    Notified,
+    Notified {
+        channel_id: u64,
+        message_url: Option<String>,
+        tool_calls: usize,
+        files: usize,
+    },
     /// Quiet watcher returned `NO_NOTIFY`; nothing posted.
-    Silent,
+    Silent {
+        note: Option<String>,
+        tool_calls: usize,
+    },
     /// Zero-cost `watch_url` pre-check saw no change (skipped AI completely).
     Unchanged,
     /// Skipped because the daily budget cap for this scope was reached.
@@ -191,16 +225,23 @@ async fn run_due(ctx: &BotCtx, in_flight: &InFlight) -> Result<Option<Duration>>
             break;
         }
         let id = task.id;
-        if let Err(err) = execute_task(ctx, task, false, in_flight).await {
+        if let Err(err) = execute_task(ctx, task, false, in_flight, None, None).await {
             error!(routine = id, "unexpected routine scheduler error: {err:#}");
         }
     }
     Ok(None)
 }
 
-/// Runs a routine immediately on demand (from the `/routines` Run button).
-pub async fn run_now(ctx: &BotCtx, task: RoutineTask, in_flight: &InFlight) -> Result<RunOutcome> {
-    execute_task(ctx, task, true, in_flight).await
+/// Runs a routine immediately on demand (from the `/routines` Run button), holding a
+/// pre-acquired [`InFlightGuard`] and optionally streaming live [`RunProgress`] updates.
+pub async fn run_now(
+    ctx: &BotCtx,
+    task: RoutineTask,
+    in_flight: &InFlight,
+    guard: InFlightGuard,
+    progress: Option<mpsc::UnboundedSender<RunProgress>>,
+) -> Result<RunOutcome> {
+    execute_task(ctx, task, true, in_flight, Some(guard), progress).await
 }
 
 async fn execute_task(
@@ -208,13 +249,21 @@ async fn execute_task(
     task: RoutineTask,
     manual: bool,
     in_flight: &InFlight,
+    preacquired_guard: Option<InFlightGuard>,
+    progress: Option<mpsc::UnboundedSender<RunProgress>>,
 ) -> Result<RunOutcome> {
-    let Some(_guard) = InFlightGuard::acquire(in_flight, task.id) else {
-        info!(
-            routine = task.id,
-            manual, "routine is already running; skipping"
-        );
-        return Ok(RunOutcome::AlreadyRunning);
+    let _guard = match preacquired_guard {
+        Some(guard) => guard,
+        None => match InFlightGuard::acquire(in_flight, task.id) {
+            Some(guard) => guard,
+            None => {
+                info!(
+                    routine = task.id,
+                    manual, "routine is already running; skipping"
+                );
+                return Ok(RunOutcome::AlreadyRunning);
+            }
+        },
     };
 
     // Re-fetch fresh DB state after acquiring the per-task guard so stale snapshots
@@ -264,6 +313,11 @@ async fn execute_task(
     // turn and daily budget completely ($0 cost).
     let mut watch_snapshot: Option<WatchSnapshot> = None;
     if let Some(url) = task.watch_url.as_deref() {
+        emit_progress(
+            progress.as_ref(),
+            format!("🔍 Checking {}…", watch::display_host(url)),
+            0,
+        );
         match watch::poll_url(
             url,
             task.watch_etag.as_deref(),
@@ -331,7 +385,10 @@ async fn execute_task(
                 if manual {
                     return Err(err);
                 }
-                return Ok(RunOutcome::Silent);
+                return Ok(RunOutcome::Silent {
+                    note: None,
+                    tool_calls: 0,
+                });
             }
         }
     }
@@ -379,11 +436,13 @@ async fn execute_task(
         snippet: Some(s.snippet.clone()),
     });
 
-    match run_agent_turn(ctx, &task, now, watch_snapshot.as_ref()).await {
-        Ok((raw_text, reply_files)) => {
+    emit_progress(progress.as_ref(), "💭 Thinking…", 0);
+    match run_agent_turn(ctx, &task, now, watch_snapshot.as_ref(), progress.clone()).await {
+        Ok((raw_text, reply_files, tool_calls)) => {
             if task.only_if_triggered
                 && let Some(note) = parse_no_notify(&raw_text)
             {
+                let note_display = (!note.is_empty()).then(|| shorten(note, 140));
                 let run_summary = if note.is_empty() {
                     Some("NO_NOTIFY".to_string())
                 } else {
@@ -410,7 +469,10 @@ async fn execute_task(
                     })
                     .await?;
                 info!(routine = task.id, "routine checked silently (NO_NOTIFY)");
-                return Ok(RunOutcome::Silent);
+                return Ok(RunOutcome::Silent {
+                    note: note_display,
+                    tool_calls,
+                });
             }
 
             // Re-check `(exists, paused)` right before posting so a routine cancelled (or
@@ -432,21 +494,41 @@ async fn execute_task(
                 return Ok(RunOutcome::Skipped);
             }
 
+            emit_progress(progress.as_ref(), "📨 Posting to channel…", tool_calls);
             let body = raw_text.trim();
             let zone = task_zone(ctx, &task).await;
             let mut drafts = ui::fired_messages(&task, body, zone, next_scheduled.is_some());
+            let file_count = reply_files.len();
             if let Some(last) = drafts.last_mut() {
                 for f in reply_files {
                     *last = std::mem::take(last).file(f.name, f.data);
                 }
             }
+            let mut first_message_id = None;
             for draft in drafts {
-                if let Err(err) = draft.send(&ctx.http, channel).await {
-                    record_task_failure(ctx, &task, Some(run_id), &scope, now, &err, manual)
-                        .await?;
-                    return Err(err);
+                match draft.send(&ctx.http, channel).await {
+                    Ok(msg) => {
+                        if first_message_id.is_none() {
+                            first_message_id = Some(msg.id);
+                        }
+                    }
+                    Err(err) => {
+                        record_task_failure(ctx, &task, Some(run_id), &scope, now, &err, manual)
+                            .await?;
+                        return Err(err);
+                    }
                 }
             }
+            let message_url = first_message_id.map(|msg_id| {
+                let guild_part = task
+                    .guild_id
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "@me".to_string());
+                format!(
+                    "https://discord.com/channels/{guild_part}/{}/{}",
+                    task.channel_id, msg_id
+                )
+            });
 
             let summary = shorten(body, MAX_SUMMARY_CHARS);
             let id = task.id;
@@ -468,14 +550,22 @@ async fn execute_task(
                 })
                 .await?;
             info!(routine = task.id, "routine ran and notified channel");
-            Ok(RunOutcome::Notified)
+            Ok(RunOutcome::Notified {
+                channel_id: task.channel_id,
+                message_url,
+                tool_calls,
+                files: file_count,
+            })
         }
         Err(err) => {
             record_task_failure(ctx, &task, Some(run_id), &scope, now, &err, manual).await?;
             if manual {
                 Err(err)
             } else {
-                Ok(RunOutcome::Silent)
+                Ok(RunOutcome::Silent {
+                    note: None,
+                    tool_calls: 0,
+                })
             }
         }
     }
@@ -547,7 +637,8 @@ async fn run_agent_turn(
     task: &RoutineTask,
     now: i64,
     watch_snapshot: Option<&WatchSnapshot>,
-) -> Result<(String, Vec<ReplyFile>)> {
+    progress: Option<mpsc::UnboundedSender<RunProgress>>,
+) -> Result<(String, Vec<ReplyFile>, usize)> {
     let provider = ctx.ai.chat().context("no AI model configured")?;
     let cfg = settings(ctx);
     let asker = Asker {
@@ -578,10 +669,13 @@ async fn run_agent_turn(
         tools,
         owners,
         files: Mutex::new(Vec::new()),
+        progress,
+        tool_calls: AtomicUsize::new(0),
     };
     let completed = complete(provider.as_ref(), request, &runner, cfg.max_tool_rounds).await?;
     let files = std::mem::take(&mut *runner.files.lock().unwrap_or_else(|e| e.into_inner()));
-    Ok((completed.text, files))
+    let tool_calls = runner.tool_calls.load(Ordering::Relaxed);
+    Ok((completed.text, files, tool_calls))
 }
 
 /// Builds the per-run user message, including current local time, the routine prompt,
@@ -709,10 +803,20 @@ struct RoutineToolRunner {
     tools: Vec<ToolDef>,
     owners: HashMap<&'static str, Arc<dyn Feature>>,
     files: Mutex<Vec<ReplyFile>>,
+    progress: Option<mpsc::UnboundedSender<RunProgress>>,
+    tool_calls: AtomicUsize,
 }
 
 #[async_trait]
 impl ToolRunner for RoutineToolRunner {
+    fn on_activity(&self, activity: &Activity) {
+        emit_progress(
+            self.progress.as_ref(),
+            ui::activity_status(activity),
+            self.tool_calls.load(Ordering::Relaxed),
+        );
+    }
+
     async fn run(&self, call: &ToolCall) -> ToolReply {
         if !is_tool_allowed(&call.name) {
             return format!(
@@ -728,6 +832,12 @@ impl ToolRunner for RoutineToolRunner {
             Some(def) => filter_tool_args(def, &call.args),
             None => serde_json::json!({}),
         };
+        let step = self.tool_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let label = feature
+            .tool_status(&call.name, &args)
+            .map(str::to_string)
+            .unwrap_or_else(|| ui::plain_tool_status(&call.name));
+        emit_progress(self.progress.as_ref(), label, step);
         match feature
             .run_tool_with_pictures(&self.ctx, &self.asker, &call.name, &args)
             .await

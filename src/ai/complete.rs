@@ -3,7 +3,8 @@
 //! chiming in or tidying memory; chat's answers stream into Discord with their own loop.
 
 use super::{
-    ChatEvent, ChatProvider, ChatRequest, NativeRound, ToolCall, ToolOutput, ToolReply, next_input,
+    Activity, ChatEvent, ChatProvider, ChatRequest, NativeRound, ToolCall, ToolOutput, ToolReply,
+    next_input,
 };
 use async_trait::async_trait;
 
@@ -12,6 +13,10 @@ use async_trait::async_trait;
 #[async_trait]
 pub trait ToolRunner: Send + Sync {
     async fn run(&self, call: &ToolCall) -> ToolReply;
+
+    /// Called when the model reports what it is doing (thinking, searching, writing, ...).
+    /// Background callers that do not show live progress leave this as a no-op.
+    fn on_activity(&self, _activity: &Activity) {}
 }
 
 /// A finished answer.
@@ -73,7 +78,8 @@ pub async fn complete(
                 None => anyhow::bail!("the model's stream closed early"),
                 Some(Err(err)) => return Err(err),
                 Some(Ok(ChatEvent::TextDelta(delta))) => completed.text.push_str(&delta),
-                Some(Ok(ChatEvent::Activity(_) | ChatEvent::Progress(_))) => {}
+                Some(Ok(ChatEvent::Activity(activity))) => tools.on_activity(&activity),
+                Some(Ok(ChatEvent::Progress(_))) => {}
                 Some(Ok(ChatEvent::Done(done))) => break done,
             }
         };
@@ -273,5 +279,74 @@ mod tests {
         complete(&plain, with_tools, &Saved, 0).await.unwrap();
 
         assert_eq!(*plain.answer_now.lock().unwrap(), [false, true]);
+    }
+
+    #[tokio::test]
+    async fn forwards_activity_events_to_tool_runner() {
+        struct Active;
+
+        #[async_trait]
+        impl ChatProvider for Active {
+            fn name(&self) -> &'static str {
+                "active"
+            }
+            fn model(&self) -> &str {
+                "m1"
+            }
+            async fn stream(
+                &self,
+                _request: ChatRequest,
+            ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<ChatEvent>>> {
+                let (sender, receiver) = mpsc::channel(8);
+                sender
+                    .send(Ok(ChatEvent::Activity(Activity::Thinking)))
+                    .await?;
+                sender
+                    .send(Ok(ChatEvent::Activity(Activity::Searching(
+                        "rust 1.90".into(),
+                    ))))
+                    .await?;
+                sender.send(Ok(ChatEvent::TextDelta("done".into()))).await?;
+                sender.send(Ok(ChatEvent::Done(Done::default()))).await?;
+                Ok(receiver)
+            }
+            async fn download_file(&self, _file: &GeneratedFile) -> anyhow::Result<Vec<u8>> {
+                unimplemented!()
+            }
+        }
+
+        #[derive(Default)]
+        struct Recorder {
+            seen: Mutex<Vec<Activity>>,
+        }
+
+        #[async_trait]
+        impl ToolRunner for Recorder {
+            async fn run(&self, _call: &ToolCall) -> ToolReply {
+                String::new().into()
+            }
+            fn on_activity(&self, activity: &Activity) {
+                self.seen.lock().unwrap().push(activity.clone());
+            }
+        }
+
+        let recorder = Recorder::default();
+        let request = ChatRequest {
+            system: "system".into(),
+            input: Input::Full(vec![Turn {
+                role: Role::User,
+                parts: vec![Part::Text("hi".into())],
+            }]),
+            tools: Vec::new(),
+            cache_key: "test".into(),
+            job: "routines",
+            answer_now: false,
+        };
+        let done = complete(&Active, request, &recorder, 1).await.unwrap();
+        assert_eq!(done.text, "done");
+        assert_eq!(
+            *recorder.seen.lock().unwrap(),
+            vec![Activity::Thinking, Activity::Searching("rust 1.90".into()),]
+        );
     }
 }
