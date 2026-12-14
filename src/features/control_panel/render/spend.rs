@@ -39,6 +39,21 @@ pub(super) fn spend(svg: &mut Svg, d: &Dashboard) {
         return;
     }
     section(svg, "AI spend this month");
+    let views = || d.spends.iter().filter_map(|spend| spend.view.as_ref().ok());
+    let total_usd: f64 = views().map(|v| v.usd).sum();
+    let total_budget: f64 = views().map(|v| v.budget.max(0.0)).sum();
+    let total_label = if total_budget > 0.0 {
+        format!("Total: ${total_usd:.2} / ${total_budget:.0}")
+    } else {
+        format!("Total: ${total_usd:.2}")
+    };
+    svg.text(
+        RIGHT - 8.0,
+        svg.y - 10.0,
+        &total_label,
+        Style::new(11.0, MUTED).weight(600).end(),
+    );
+
     let (start, end) = month_bounds(d.now);
     let elapsed = (d.now - start).num_seconds() as f64;
     let length = (end - start).num_seconds() as f64;
@@ -48,7 +63,6 @@ pub(super) fn spend(svg: &mut Svg, d: &Dashboard) {
     // The cards, all as tall as the one with the most jobs and the longest summary.
     let count = d.spends.len() as f32;
     let width = (RIGHT - LEFT - GAP * (count - 1.0)) / count;
-    let views = || d.spends.iter().filter_map(|spend| spend.view.as_ref().ok());
     let rows = views()
         .map(|view| view.jobs.as_ref().map_or(0, Vec::len).min(MAX_JOB_ROWS))
         .max()
@@ -58,7 +72,10 @@ pub(super) fn spend(svg: &mut Svg, d: &Dashboard) {
         .max()
         .unwrap_or(1)
         .max(1);
-    let height = 150.0 + SUMMARY_LINE * (summary_rows - 1) as f32 + 20.0 * rows as f32;
+    let any_admin_line = views().any(show_admin_key_line);
+    let admin_extra = if any_admin_line { 20.0 } else { 0.0 };
+    let height =
+        130.0 + admin_extra + SUMMARY_LINE * (summary_rows - 1) as f32 + 20.0 * rows as f32;
     let y = svg.y;
     for (n, spend) in d.spends.iter().enumerate() {
         let x = LEFT + (width + GAP) * n as f32;
@@ -66,7 +83,16 @@ pub(super) fn spend(svg: &mut Svg, d: &Dashboard) {
         match &spend.view {
             Ok(view) => {
                 let pace = pace_of(view.usd);
-                spend_card(svg, d, area, spend.provider, view, pace, summary_rows);
+                spend_card(
+                    svg,
+                    d,
+                    area,
+                    spend.provider,
+                    view,
+                    pace,
+                    summary_rows,
+                    any_admin_line,
+                );
             }
             Err(err) => {
                 svg.rect(area, ROW, 8.0, "");
@@ -82,17 +108,23 @@ pub(super) fn spend(svg: &mut Svg, d: &Dashboard) {
     }
     svg.y += height + GAP;
 
-    // The month so far, in one graph.
-    let chart_height = 150.0;
+    // The month so far, in one graph with Y-axis dollar ticks and provider color legend.
+    let chart_height = 164.0;
     let y = svg.y;
     svg.rect([LEFT, y, RIGHT - LEFT, chart_height], ROW, 8.0, "");
-    let area = [32.0, y + 24.0, RIGHT - LEFT - 32.0, chart_height - 50.0];
+    let area = [
+        LEFT + 46.0,
+        y + 32.0,
+        RIGHT - LEFT - 62.0,
+        chart_height - 56.0,
+    ];
     let lines: Vec<SpendLine> = d
         .spends
         .iter()
         .filter_map(|spend| {
             let view = spend.view.as_ref().ok()?;
             Some(SpendLine {
+                label: display_name(spend.provider),
                 color: provider_color(spend.provider),
                 points: series(
                     &d.history,
@@ -106,7 +138,7 @@ pub(super) fn spend(svg: &mut Svg, d: &Dashboard) {
             })
         })
         .collect();
-    month_chart(svg, area, &lines, (start, end), d.now);
+    month_chart(svg, [LEFT, y], area, &lines, (start, end), d.now);
     svg.y += chart_height;
 }
 
@@ -143,9 +175,16 @@ fn summary_lines(spend: &SpendView, pace: Option<f64>, width: f32) -> Vec<String
     lines
 }
 
+/// Whether to show the admin-key status line on a spend card: hide noisy "Admin key: off"
+/// on healthy/Gemini cards, showing it only when failing or when a bill read was recorded.
+fn show_admin_key_line(spend: &SpendView) -> bool {
+    spend.admin_key_failing || spend.last_read.is_some()
+}
+
 /// One provider's card: its total, budget bar, pace, admin key, cache hits and jobs.
 /// `summary_rows` is how many lines every card leaves for its summary, so the rows below
 /// line up across the cards.
+#[allow(clippy::too_many_arguments)]
 fn spend_card(
     svg: &mut Svg,
     d: &Dashboard,
@@ -154,6 +193,7 @@ fn spend_card(
     spend: &SpendView,
     pace: Option<f64>,
     summary_rows: usize,
+    any_admin_line: bool,
 ) {
     let color = provider_color(provider);
     let (inner, right) = (x + 16.0, x + w - 16.0);
@@ -209,26 +249,29 @@ fn spend_card(
     // Everything below moves down for the extra summary lines.
     let y = y + SUMMARY_LINE * (summary_rows - 1) as f32;
 
-    // The admin key and the last bill read.
-    let mut key = spend.admin_key.clone();
-    if let Some(read) = &spend.last_read {
-        key = format!("{key}  ·  {}", plain(read, d.now));
+    // The admin key and the last bill read (hidden when healthy & unused, e.g. Gemini).
+    if show_admin_key_line(spend) {
+        let mut key = spend.admin_key.clone();
+        if let Some(read) = &spend.last_read {
+            key = format!("{key}  ·  {}", plain(read, d.now));
+        }
+        let key_color = if spend.admin_key_failing { AMBER } else { DIM };
+        let fits = ((right - inner) / 5.6) as usize;
+        svg.text(
+            inner,
+            y + 114.0,
+            &shorten(&key, fits),
+            Style::new(11.0, key_color).weight(500),
+        );
     }
-    let key_color = if spend.admin_key_failing { AMBER } else { DIM };
-    let fits = ((right - inner) / 5.6) as usize;
-    svg.text(
-        inner,
-        y + 114.0,
-        &shorten(&key, fits),
-        Style::new(11.0, key_color).weight(500),
-    );
 
     // Cost per job as bars.
+    let jobs_base = if any_admin_line { y + 142.0 } else { y + 122.0 };
     let jobs = spend.jobs.as_deref().unwrap_or_default();
     let most = jobs.first().map_or(0.0, |(_, usd)| *usd).max(0.000_001);
     let (bar_x, bar_width) = (inner + 82.0, right - inner - 82.0 - 58.0);
     for (n, (job, usd)) in jobs.iter().take(MAX_JOB_ROWS).enumerate() {
-        let row_y = y + 142.0 + 20.0 * n as f32;
+        let row_y = jobs_base + 20.0 * n as f32;
         svg.text(
             inner,
             row_y,
@@ -249,6 +292,7 @@ fn spend_card(
 
 /// One provider on the spend graph.
 struct SpendLine {
+    label: &'static str,
     color: &'static str,
     /// Spend samples this month, the current total last.
     points: Vec<(i64, f64)>,
@@ -258,10 +302,23 @@ struct SpendLine {
     pace: Option<f64>,
 }
 
+/// Formats a Y-axis dollar tick cleanly (`$0`, `$5.00`, `$50`).
+fn format_y_tick(usd: f64) -> String {
+    if usd <= 0.005 {
+        "$0".to_string()
+    } else if usd >= 10.0 {
+        format!("${usd:.0}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
 /// Spend over the month: each provider's line so far, its pace to the month's end
-/// (dotted) and its budget (dashed), in its color, with the days along the bottom.
+/// (dotted) and its budget (dashed), in its color, with Y-axis dollar ticks, provider
+/// color legend, and days along the bottom.
 fn month_chart(
     svg: &mut Svg,
+    [card_x, card_y]: [f32; 2],
     area: [f32; 4],
     lines: &[SpendLine],
     (start, end): (DateTime<Utc>, DateTime<Utc>),
@@ -276,12 +333,42 @@ fn month_chart(
         * 1.1;
     let range = (0.0, top);
 
-    // The floor and the days of the month.
-    svg.raw(format!(
-        "<path d=\"M{x},{} H{}\" stroke=\"{LINE}\" stroke-width=\"1\"/>",
-        y + h,
-        x + w
-    ));
+    // Provider color legend across the top of the chart card.
+    let mut lx = card_x + 16.0;
+    let ly = card_y + 18.0;
+    for line in lines {
+        svg.raw(format!(
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3.5\" fill=\"{}\"/>",
+            lx + 3.5,
+            ly - 3.5,
+            line.color
+        ));
+        svg.text(
+            lx + 11.0,
+            ly,
+            line.label,
+            Style::new(11.0, MUTED).weight(600),
+        );
+        lx += 11.0 + text_width(line.label, 11.0) + 16.0;
+    }
+
+    // Y-axis dollar ticks and horizontal reference gridlines (0%, 50%, 100%).
+    for &(frac, val) in &[(0.0_f32, 0.0_f64), (0.5, top * 0.5), (1.0, top)] {
+        let ty = y + h * (1.0 - frac);
+        let opacity = if frac == 0.0 { "1" } else { "0.45" };
+        svg.raw(format!(
+            "<path d=\"M{x},{ty:.1} H{}\" stroke=\"{LINE}\" stroke-opacity=\"{opacity}\" stroke-width=\"1\"/>",
+            x + w
+        ));
+        svg.text(
+            x - 6.0,
+            ty + 3.5,
+            &format_y_tick(val),
+            Style::new(10.0, DIM).end(),
+        );
+    }
+
+    // The days of the month along the bottom.
     let days = (end - start).num_days();
     for day in [1, 8, 15, 22, days] {
         let at = start + TimeDelta::days(day - 1) + TimeDelta::hours(12);

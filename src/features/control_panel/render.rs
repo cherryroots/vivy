@@ -128,6 +128,10 @@ pub fn online_svg(d: &Dashboard) -> String {
     ];
     header(&mut svg, &d.bot_name, "ONLINE", GREEN, &right, &sub);
     tiles(&mut svg, d);
+    let promoted_error = has_recent_error(d);
+    if promoted_error {
+        last_error(&mut svg, d);
+    }
     ai(&mut svg, d);
     for panel in &d.panels {
         if panel.rows.is_empty() && panel.picture.is_none() {
@@ -138,7 +142,9 @@ pub fn online_svg(d: &Dashboard) -> String {
     spend(&mut svg, d);
     features(&mut svg, d);
     timers(&mut svg, d);
-    last_error(&mut svg, d);
+    if !promoted_error {
+        last_error(&mut svg, d);
+    }
 
     svg.y += 22.0;
     svg.text(
@@ -405,8 +411,8 @@ fn text_panel(svg: &mut Svg, d: &Dashboard, panel: &Panel) {
     svg.y += height;
 }
 
-/// Feature cards side by side.
-const FEATURE_COLUMNS: usize = 3;
+/// Feature cards side by side (2 columns so stat labels never clip).
+const FEATURE_COLUMNS: usize = 2;
 /// Space between a feature card's stat lines.
 const STAT_LINE: f32 = 22.0;
 
@@ -539,17 +545,18 @@ fn label(svg: &mut Svg, x: f32, y: f32, name: &str, room: f32) {
     );
 }
 
-/// The most recent error, in a red box.
-/// One small card per background loop, two side by side: its name and when it runs next on
-/// top, how often it runs and when it last ran below.
+/// One small card per background loop, two side by side, sorted by urgency (`running` →
+/// `due Xm` → soonest): its name and when it runs next on top, how often it runs and when
+/// it last ran below.
 fn timers(svg: &mut Svg, d: &Dashboard) {
     if d.timers.is_empty() {
         return;
     }
     section(svg, "Timers");
+    let sorted = sort_timers_by_urgency(&d.timers, d.now);
     let width = (RIGHT - LEFT - GAP) / 2.0;
     let height = 44.0;
-    for (n, pair) in d.timers.chunks(2).enumerate() {
+    for (n, pair) in sorted.chunks(2).enumerate() {
         if n > 0 {
             svg.y += 6.0;
         }
@@ -590,12 +597,36 @@ fn timers(svg: &mut Svg, d: &Dashboard) {
     }
 }
 
-/// "in 12m", "running" while it works, or "due" when it's late: a loop busy with something
-/// else, or stuck.
+/// Sorts timers by urgency: `running` first, then overdue (`due Xm`, most overdue first),
+/// then upcoming soonest first.
+fn sort_timers_by_urgency(timers: &[TimerState], now: DateTime<Utc>) -> Vec<&TimerState> {
+    let overdue_cutoff = now - TimeDelta::seconds(60);
+    let mut sorted: Vec<&TimerState> = timers.iter().collect();
+    sorted.sort_by_key(|t| match t.next {
+        None => (0u8, i64::MIN, t.name),
+        Some(at) if at < overdue_cutoff => (1u8, at.timestamp(), t.name),
+        Some(at) => (2u8, at.timestamp(), t.name),
+    });
+    sorted
+}
+
+/// Whether `last_error` is recent enough (`last_hour > 0` or <6h old) to promote directly
+/// under the 4 KPI tiles at the top of the status picture.
+fn has_recent_error(d: &Dashboard) -> bool {
+    let Some((at, _)) = &d.errors.last else {
+        return false;
+    };
+    d.errors.last_hour > 0 || (d.now - *at) < TimeDelta::hours(6)
+}
+
+/// "in 12m", "running" while it works, or "due 4m" when it's late: a loop busy with
+/// something else, or stuck.
 fn timer_next(timer: &TimerState, now: DateTime<Utc>) -> (String, &'static str) {
     match timer.next {
         None => ("running".to_string(), GREEN),
-        Some(at) if at < now - TimeDelta::seconds(60) => ("due".to_string(), AMBER),
+        Some(at) if at < now - TimeDelta::seconds(60) => {
+            (format!("due {}", human_duration(now - at)), AMBER)
+        }
         Some(at) if at <= now => ("now".to_string(), ACCENT),
         Some(at) => (relative(at, now), ACCENT),
     }
@@ -948,7 +979,38 @@ mod tests {
         assert!(svg.contains(">12m ago  ·  10 Oct 08:28 UTC<"));
         assert!(svg.contains(">TIMERS<"));
         assert!(svg.contains(">in 1h 15m<") && svg.contains(">ran 3m ago<"));
-        assert!(svg.contains(">running<") && svg.contains(">due<"));
+        assert!(svg.contains(">running<") && svg.contains(">due 4m<"));
+        // Combined spend total header, legend, and suppressed "Admin key: off" on healthy card.
+        assert!(svg.contains(">Total: $32.46 / $125<"));
+        assert!(!svg.contains("Admin key: off"));
+        // Recent error is promoted above AI section.
+        let err_pos = svg.find(">LAST ERROR<").unwrap();
+        let ai_pos = svg.find(">AI<").unwrap();
+        assert!(
+            err_pos < ai_pos,
+            "recent error should appear above AI section"
+        );
+        // Full 2-column feature label does not clip.
+        assert!(svg.contains(">Caught this week<"));
+
+        // Older error (>6h, 0 in last hour) stays at the bottom after TIMERS.
+        let mut stale_err = sample(now);
+        stale_err.errors.last_hour = 0;
+        stale_err.errors.last = Some((now - TimeDelta::hours(12), "old error".into()));
+        let stale_svg = online_svg(&stale_err);
+        let stale_err_pos = stale_svg.find(">LAST ERROR<").unwrap();
+        let timers_pos = stale_svg.find(">TIMERS<").unwrap();
+        assert!(stale_err_pos > timers_pos);
+
+        // Timers sort by urgency: running -> due Xm -> soonest.
+        let sorted_names: Vec<&str> = sort_timers_by_urgency(&full.timers, now)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(sorted_names[0], "Memory upkeep"); // running
+        assert_eq!(sorted_names[1], "Snail picture retries"); // due 4m
+        assert_eq!(sorted_names[2], "Anthropic bill"); // in 5m (tied with Status graphs, alpha)
+        assert_eq!(sorted_names[3], "Status graphs"); // in 5m
 
         // A new install: no history, no spend, a fallback, no errors.
         let mut fresh = sample(now);

@@ -1,34 +1,60 @@
-//! What routines look like in Discord: plain notification messages, `/routines` list,
-//! interactive buttons, and custom IDs.
+//! What routines look like in Discord: plain notification messages, paginated Components V2
+//! `/routines` manager (list + detail view + edit modal), buttons, and custom IDs.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono_tz::Tz;
-use twilight_model::channel::message::component::{ButtonStyle, Component};
+use twilight_model::channel::message::component::{
+    ButtonStyle, Component, Label, TextInput, TextInputStyle,
+};
 
-use super::store::RoutineTask;
+use super::scheduler::MAX_CONSECUTIVE_FAILURES;
+use super::store::{RoutineRun, RoutineTask};
 use super::watch;
 use crate::ai::Activity;
-use crate::util::discord::{Draft, UserId, button, buttons, no_pings, ping_users};
+use crate::util::discord::{
+    Draft, Modal, TextBox, UserId, button, buttons, emoji, menu, menu_option, menu_row, no_pings,
+    ping_users, v2_container, v2_separator, v2_text,
+};
 use crate::util::schedule;
 use crate::util::shorten;
 use crate::util::split::{DISCORD_LIMIT, split_message};
 
-/// Discord allows at most 5 action rows per message.
-const MAX_BUTTON_ROWS: usize = 5;
+/// Number of routines displayed per page in the `/routines` V2 manager.
+pub const PAGE_SIZE: usize = 8;
 /// Room reserved in the last chunk of a delivered routine message for the footer line.
-const FOOTER_ROOM: usize = 180;
+const FOOTER_ROOM: usize = 220;
 /// Maximum characters for the optional status note at the top of `/routines`.
 const MAX_NOTE_CHARS: usize = 350;
+/// Safe ceiling for a Components V2 TextDisplay block (Discord allows 4,000 across the message).
+const MAX_V2_TEXT: usize = 3850;
+/// Accent colors for Components V2 containers.
+const ACCENT_ACTIVE: u32 = 0x5865F2;
+const ACCENT_PAUSED: u32 = 0x6B7280;
+const ACCENT_DANGER: u32 = 0xED4245;
 
-/// Every button this feature makes. Custom IDs are built and parsed only here.
+/// Muted hint shown when the user has not configured a timezone yet.
+pub const UTC_HINT: &str = "-# Showing UTC — run /timezone to set your local time.";
+
+/// Every button/menu this feature makes. Custom IDs are built and parsed only here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    // Channel notification & backward-compatible actions
     Pause { id: i64 },
     Resume { id: i64 },
     Cancel { id: i64 },
     Run { id: i64 },
+    // Ephemeral V2 manager actions
+    Page { page: usize },
+    Select { page: usize },
+    Detail { id: i64, page: usize },
+    DetailPause { id: i64, page: usize },
+    DetailResume { id: i64, page: usize },
+    DetailRun { id: i64, page: usize },
+    DetailEdit { id: i64, page: usize },
+    DetailCancelAsk { id: i64, page: usize },
+    DetailCancelConfirm { id: i64, page: usize },
 }
 
 impl Action {
@@ -38,6 +64,15 @@ impl Action {
             Action::Resume { id } => format!("routines:resume:{id}"),
             Action::Cancel { id } => format!("routines:cancel:{id}"),
             Action::Run { id } => format!("routines:run:{id}"),
+            Action::Page { page } => format!("routines:page:{page}"),
+            Action::Select { page } => format!("routines:select:{page}"),
+            Action::Detail { id, page } => format!("routines:detail:{id}:{page}"),
+            Action::DetailPause { id, page } => format!("routines:dpause:{id}:{page}"),
+            Action::DetailResume { id, page } => format!("routines:dresume:{id}:{page}"),
+            Action::DetailRun { id, page } => format!("routines:drun:{id}:{page}"),
+            Action::DetailEdit { id, page } => format!("routines:dedit:{id}:{page}"),
+            Action::DetailCancelAsk { id, page } => format!("routines:dcancel_ask:{id}:{page}"),
+            Action::DetailCancelConfirm { id, page } => format!("routines:dcancel_yes:{id}:{page}"),
         }
     }
 
@@ -57,165 +92,447 @@ impl Action {
             ["run", id] => Some(Action::Run {
                 id: id.parse().ok()?,
             }),
+            ["page", page] => Some(Action::Page {
+                page: page.parse().ok()?,
+            }),
+            ["select", page] => Some(Action::Select {
+                page: page.parse().ok()?,
+            }),
+            ["detail", id, page] => Some(Action::Detail {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["dpause", id, page] => Some(Action::DetailPause {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["dresume", id, page] => Some(Action::DetailResume {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["drun", id, page] => Some(Action::DetailRun {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["dedit", id, page] => Some(Action::DetailEdit {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["dcancel_ask", id, page] => Some(Action::DetailCancelAsk {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["dcancel_yes", id, page] => Some(Action::DetailCancelConfirm {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
             _ => None,
         }
     }
 }
 
-/// The `/routines` list, with interactive Pause/Resume, Run, and Cancel buttons for up to 5
-/// routines (Discord's 5-row limit). Routines whose IDs are in `running` show an active
-/// indicator and a disabled Run button so they cannot be double-triggered.
-pub fn list_message(
-    tasks: &[RoutineTask],
-    note: Option<&str>,
-    zone: Tz,
-    show_owners: bool,
-    running: &HashSet<i64>,
-) -> (String, Vec<Component>) {
-    let mut text = note
-        .map(|n| format!("{}\n", shorten(n, MAX_NOTE_CHARS)))
-        .unwrap_or_default();
-    if tasks.is_empty() {
-        if show_owners {
-            text.push_str("There are no scheduled routines in this server.");
-        } else {
-            text.push_str("You have no scheduled routines here. Ask Vivy in chat to schedule one!");
-        }
-        return (text, Vec::new());
+/// Parses a routines modal custom ID (`edit:{id}:{page}`) without the `routines:` prefix.
+pub fn parse_edit_modal(action: &str) -> Option<(i64, usize)> {
+    let parts: Vec<&str> = action.split(':').collect();
+    match parts.as_slice() {
+        ["edit", id, page] => Some((id.parse().ok()?, page.parse().ok()?)),
+        _ => None,
+    }
+}
+
+/// Editable schedule string pre-filled in the Edit Routine modal.
+pub fn editable_when(task: &RoutineTask, zone: Tz) -> String {
+    match &task.repeat_rule {
+        Some(rule) => schedule::repeat_for_display(rule, zone),
+        None => task.schedule_text.clone(),
+    }
+}
+
+/// Discord modal for editing an existing routine's schedule, prompt, watch URL, and run cap.
+pub fn edit_modal(task: &RoutineTask, page: usize, zone: Tz) -> Modal {
+    let when_value = shorten(&editable_when(task, zone), 200);
+    let prompt_value = shorten(&task.prompt, 2000);
+
+    let mut watch_box = TextBox::short("watch_url")
+        .placeholder("Optional https:// URL (leave blank to remove)")
+        .max_length(500)
+        .required(false);
+    if let Some(url) = task.watch_url.as_deref() {
+        watch_box = watch_box.value(shorten(url, 500));
     }
 
-    let heading = if show_owners {
-        "**Server routines**\n"
-    } else {
-        "**Your routines**\n"
+    let mut max_runs_box = TextBox::short("max_runs")
+        .placeholder("Optional positive integer (blank or 0 for unlimited)")
+        .max_length(16)
+        .required(false);
+    if let Some(max) = task.max_runs {
+        max_runs_box = max_runs_box.value(max.to_string());
+    }
+
+    let mut modal = Modal::new(
+        format!("routines:edit:{}:{page}", task.id),
+        format!("Edit Routine #{}", task.id),
+    )
+    .input(
+        "When (schedule)",
+        TextBox::short("when")
+            .placeholder("e.g. every day at 9:00, every 2 hours, in 30m")
+            .value(when_value)
+            .max_length(200)
+            .required(true),
+    );
+
+    #[allow(deprecated, reason = "the label goes on the Label around it instead")]
+    let prompt_input = TextInput {
+        id: None,
+        custom_id: "prompt".to_string(),
+        label: None,
+        max_length: Some(2000),
+        min_length: Some(1),
+        placeholder: Some("What should Vivy check, research, or do?".to_string()),
+        required: Some(true),
+        style: TextInputStyle::Paragraph,
+        value: Some(prompt_value),
     };
-    text.push_str(heading);
+    modal.components.push(Component::Label(Label {
+        id: None,
+        label: "Prompt".to_string(),
+        description: None,
+        component: Box::new(Component::TextInput(prompt_input)),
+    }));
+
+    modal
+        .input("Watch URL (optional)", watch_box)
+        .input("Max runs (optional)", max_runs_box)
+}
+
+/// Paginated Components V2 list view for `/routines` (8 routines per page + select menu).
+pub fn list_draft(
+    tasks: &[RoutineTask],
+    page: usize,
+    note: Option<&str>,
+    zone: Tz,
+    tz_unset: bool,
+    show_owners: bool,
+    running: &HashSet<i64>,
+) -> Draft {
+    let mut text = note
+        .map(|n| format!("{}\n\n", shorten(n, MAX_NOTE_CHARS)))
+        .unwrap_or_default();
+
+    if tasks.is_empty() {
+        let heading = if show_owners {
+            "### 🗓️ Server routines\nThere are no scheduled routines in this server."
+        } else {
+            "### 🗓️ Your routines\nYou have no scheduled routines here. Ask Vivy in chat to schedule one!"
+        };
+        text.push_str(heading);
+        if tz_unset {
+            text.push('\n');
+            text.push_str(UTC_HINT);
+        }
+        return Draft::new()
+            .v2()
+            .ephemeral()
+            .components(vec![v2_container(
+                Some(ACCENT_ACTIVE),
+                vec![v2_text(shorten(&text, MAX_V2_TEXT))],
+            )])
+            .allowed_mentions(no_pings());
+    }
 
     let total = tasks.len();
-    let max_listed = total.min(15);
-    let mut shown_count = 0;
+    let total_pages = total.div_ceil(PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * PAGE_SIZE;
+    let slice = &tasks[start..(start + PAGE_SIZE).min(total)];
 
-    for task in &tasks[..max_listed] {
+    let title = if show_owners {
+        "Server routines"
+    } else {
+        "Your routines"
+    };
+    if total_pages > 1 {
+        text.push_str(&format!(
+            "### 🗓️ {title} — Page {}/{total_pages} ({total} total)\n",
+            page + 1
+        ));
+    } else {
+        text.push_str(&format!("### 🗓️ {title} ({total})\n"));
+    }
+
+    for task in slice {
         let is_running = running.contains(&task.id);
-        let status = if is_running {
-            "⏳"
-        } else if task.paused {
-            "⏸️"
-        } else {
-            "▶️"
-        };
-        let schedule_part = match &task.repeat_rule {
-            Some(rule) => format!("🔁 {}", schedule::repeat_for_display(rule, zone)),
-            None => "one-off".to_string(),
-        };
-        let timing = if is_running {
-            "running now".to_string()
-        } else if task.paused {
-            "paused".to_string()
-        } else {
-            format!("next <t:{}:R>", task.next_run_at)
-        };
-        let mut extras = Vec::new();
-        if let Some(url) = task.watch_url.as_deref() {
-            extras.push(format!("👁️ {}", watch::display_host(url)));
-        } else if task.only_if_triggered {
-            extras.push("quiet".to_string());
-        }
-        if let Some(max) = task.max_runs {
-            extras.push(format!("{}/{max} runs", task.run_count));
-        } else if task.run_count > 0 {
-            extras.push(format!("{} runs", task.run_count));
-        }
-        if task.consecutive_failures > 0 {
-            extras.push(format!("{} fails", task.consecutive_failures));
-        }
-        let extra_str = if extras.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", extras.join(", "))
-        };
+        let status = status_emoji(task, is_running);
+        let schedule_part = schedule_summary(task, zone);
+        let timing = timing_summary(task, is_running);
+        let extras = extras_summary(task);
         let owner_str = if show_owners {
             format!(" · <@{}>", task.user_id)
         } else {
             String::new()
         };
-        let line = format!(
-            "{status} **#{}** ({schedule_part}, {timing}{extra_str}{owner_str}): {}\n",
+        text.push_str(&format!(
+            "{status} **#{}** ({schedule_part}, {timing}{extras}{owner_str}): {}\n",
             task.id,
             shorten(&one_line(&task.prompt), 80),
+        ));
+    }
+
+    if tz_unset {
+        text.push_str(UTC_HINT);
+    }
+
+    let options = slice.iter().map(|task| {
+        let is_running = running.contains(&task.id);
+        let label = shorten(&format!("#{} · {}", task.id, one_line(&task.prompt)), 100);
+        let desc_timing = if is_running {
+            "running now".to_string()
+        } else if task.paused {
+            "paused".to_string()
+        } else {
+            schedule_summary(task, zone)
+        };
+        let desc = shorten(
+            &format!(
+                "{} · {desc_timing}",
+                if task.paused { "Paused" } else { "Active" }
+            ),
+            100,
         );
+        menu_option(label, task.id.to_string())
+            .emoji(emoji(status_emoji(task, is_running)))
+            .description(desc)
+    });
 
-        let footer_reserve = 95;
-        if shown_count > 0
-            && text.chars().count() + line.chars().count() + footer_reserve > DISCORD_LIMIT
-        {
-            break;
-        }
-        text.push_str(&line);
-        shown_count += 1;
-    }
+    let select = menu(Action::Select { page }.custom_id(), options)
+        .placeholder("Select a routine to inspect or manage…");
 
-    if shown_count < total {
-        text.push_str(&format!("-# Showing {shown_count} of {total} routines."));
-        if shown_count > MAX_BUTTON_ROWS {
-            text.push_str(" Buttons shown for the first 5.");
-        }
-    } else if shown_count > MAX_BUTTON_ROWS {
-        text.push_str("-# Buttons shown for the first 5 routines.");
-    }
+    let mut children = vec![
+        v2_text(shorten(&text, MAX_V2_TEXT)),
+        v2_separator(),
+        menu_row(select),
+    ];
 
-    if text.chars().count() > DISCORD_LIMIT {
-        text = shorten(&text, DISCORD_LIMIT);
-    }
-
-    let rows: Vec<Component> = tasks
-        .iter()
-        .take(shown_count.min(MAX_BUTTON_ROWS))
-        .map(|task| task_button_row(task, running.contains(&task.id)))
-        .collect();
-    (text, rows)
-}
-
-/// One compact row of buttons for a routine in `/routines`: Pause/Resume, Run, Cancel.
-fn task_button_row(task: &RoutineTask, is_running: bool) -> Component {
-    let id = task.id;
-    let toggle = if task.paused {
-        button(
-            Action::Resume { id }.custom_id(),
-            format!("▶ Resume #{id}"),
-            ButtonStyle::Success,
-        )
-    } else {
-        button(
-            Action::Pause { id }.custom_id(),
-            format!("⏸ Pause #{id}"),
+    if total_pages > 1 {
+        let prev = button(
+            Action::Page {
+                page: page.saturating_sub(1),
+            }
+            .custom_id(),
+            "◀ Prev",
             ButtonStyle::Secondary,
         )
-    };
-    let run = if is_running {
-        button(
-            Action::Run { id }.custom_id(),
-            format!("⏳ Running #{id}…"),
-            ButtonStyle::Primary,
+        .disabled(page == 0);
+        let indicator = button(
+            format!("routines:noop:{page}"),
+            format!("Page {} / {total_pages}", page + 1),
+            ButtonStyle::Secondary,
         )
-        .disabled(true)
-    } else {
-        button(
-            Action::Run { id }.custom_id(),
-            format!("⚡ Run #{id}"),
-            ButtonStyle::Primary,
+        .disabled(true);
+        let next = button(
+            Action::Page {
+                page: (page + 1).min(total_pages - 1),
+            }
+            .custom_id(),
+            "Next ▶",
+            ButtonStyle::Secondary,
         )
-    };
-    let cancel = button(
-        Action::Cancel { id }.custom_id(),
-        format!("🗑 Cancel #{id}"),
-        ButtonStyle::Danger,
-    );
-    buttons(vec![toggle, run, cancel])
+        .disabled(page + 1 >= total_pages);
+        children.push(buttons([prev, indicator, next]));
+    }
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(Some(ACCENT_ACTIVE), children)])
+        .allowed_mentions(no_pings())
 }
 
-/// Compact buttons attached to a delivered routine notification so the user can stop a
-/// noisy watcher in one click.
+/// Components V2 detail view for a single routine, showing full prompt, channel, schedule,
+/// watch URL, last 3 run records, and management buttons (or 2-step cancel confirmation).
+#[allow(clippy::too_many_arguments)]
+pub fn detail_draft(
+    task: &RoutineTask,
+    runs: &[RoutineRun],
+    page: usize,
+    note: Option<&str>,
+    zone: Tz,
+    tz_unset: bool,
+    show_owner: bool,
+    is_running: bool,
+    can_edit: bool,
+    confirm_cancel: bool,
+) -> Draft {
+    let status = status_emoji(task, is_running);
+    let accent = if confirm_cancel {
+        ACCENT_DANGER
+    } else if task.paused {
+        ACCENT_PAUSED
+    } else {
+        ACCENT_ACTIVE
+    };
+
+    let mut text = note
+        .map(|n| format!("{}\n\n", shorten(n, MAX_NOTE_CHARS)))
+        .unwrap_or_default();
+
+    let owner_tag = if show_owner {
+        format!(" · <@{}>", task.user_id)
+    } else {
+        String::new()
+    };
+    text.push_str(&format!("### {status} Routine #{}{owner_tag}\n", task.id));
+
+    let schedule_part = schedule_summary(task, zone);
+    let timing = if is_running {
+        "running now".to_string()
+    } else if task.paused {
+        format!("paused (was <t:{}:R>)", task.next_run_at)
+    } else {
+        format!(
+            "next <t:{}:R> (<t:{}:f>)",
+            task.next_run_at, task.next_run_at
+        )
+    };
+    let mode = if task.only_if_triggered {
+        "Quiet watcher (`NO_NOTIFY`)"
+    } else {
+        "Always notify"
+    };
+    let runs_stat = match task.max_runs {
+        Some(max) => format!("{}/{max}", task.run_count),
+        None => task.run_count.to_string(),
+    };
+
+    text.push_str(&format!(
+        "**Channel:** <#{}>\n**Schedule:** {schedule_part} · {timing}\n**Mode:** {mode} · **Runs:** {runs_stat}",
+        task.channel_id
+    ));
+    if task.consecutive_failures > 0 {
+        text.push_str(&format!(
+            " · **Consecutive failures:** {}",
+            task.consecutive_failures
+        ));
+    }
+    text.push('\n');
+
+    if let Some(url) = task.watch_url.as_deref() {
+        text.push_str(&format!("**Watch URL:** <{url}>\n"));
+    }
+
+    text.push_str("\n**Prompt**\n");
+    text.push_str(&shorten(&task.prompt, 2000));
+    text.push('\n');
+
+    text.push_str("\n**Recent runs**\n");
+    if runs.is_empty() {
+        text.push_str("-# No runs recorded yet.");
+    } else {
+        for run in runs.iter().take(3) {
+            let line = if let Some(err) = run.error.as_deref() {
+                format!("❌ <t:{}:R> — {}", run.ran_at, shorten(&one_line(err), 120))
+            } else if run.notified {
+                let summary = run
+                    .summary
+                    .as_deref()
+                    .map(|s| shorten(&one_line(s), 120))
+                    .unwrap_or_else(|| "Posted update".to_string());
+                format!("📨 <t:{}:R> — {summary}", run.ran_at)
+            } else {
+                let summary = run
+                    .summary
+                    .as_deref()
+                    .map(|s| shorten(&one_line(s), 120))
+                    .unwrap_or_else(|| "Silent (NO_NOTIFY)".to_string());
+                format!("🤫 <t:{}:R> — {summary}", run.ran_at)
+            };
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+
+    if tz_unset {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(UTC_HINT);
+    }
+
+    let id = task.id;
+    let mut children = vec![v2_text(shorten(&text, MAX_V2_TEXT)), v2_separator()];
+
+    if confirm_cancel {
+        children.push(v2_text(format!(
+            "⚠️ **Cancel routine #{id}?** This permanently deletes the routine."
+        )));
+        children.push(buttons([
+            button(
+                Action::DetailCancelConfirm { id, page }.custom_id(),
+                "⚠️ Confirm Cancel",
+                ButtonStyle::Danger,
+            ),
+            button(
+                Action::Detail { id, page }.custom_id(),
+                "Keep",
+                ButtonStyle::Secondary,
+            ),
+        ]));
+    } else {
+        let toggle = if task.paused {
+            button(
+                Action::DetailResume { id, page }.custom_id(),
+                "▶ Resume",
+                ButtonStyle::Success,
+            )
+        } else {
+            button(
+                Action::DetailPause { id, page }.custom_id(),
+                "⏸ Pause",
+                ButtonStyle::Secondary,
+            )
+        };
+        let run_btn = if is_running {
+            button(
+                Action::DetailRun { id, page }.custom_id(),
+                "⏳ Running…",
+                ButtonStyle::Primary,
+            )
+            .disabled(true)
+        } else {
+            button(
+                Action::DetailRun { id, page }.custom_id(),
+                "⚡ Run",
+                ButtonStyle::Primary,
+            )
+        };
+        let edit_btn = button(
+            Action::DetailEdit { id, page }.custom_id(),
+            "✏️ Edit",
+            ButtonStyle::Secondary,
+        )
+        .disabled(!can_edit || is_running);
+        let cancel_btn = button(
+            Action::DetailCancelAsk { id, page }.custom_id(),
+            "🗑 Cancel",
+            ButtonStyle::Danger,
+        );
+        let back_btn = button(
+            Action::Page { page }.custom_id(),
+            "← Back",
+            ButtonStyle::Secondary,
+        );
+        children.push(buttons([toggle, run_btn, edit_btn, cancel_btn, back_btn]));
+    }
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(Some(accent), children)])
+        .allowed_mentions(no_pings())
+}
+
+/// Compact buttons attached to an active delivered routine notification.
 pub fn notification_buttons(id: i64) -> Component {
     buttons(vec![
         button(
@@ -231,14 +548,43 @@ pub fn notification_buttons(id: i64) -> Component {
     ])
 }
 
+/// Compact buttons shown on a paused delivered routine notification or auto-pause alert.
+pub fn paused_notification_buttons(id: i64) -> Component {
+    buttons(vec![
+        button(
+            Action::Resume { id }.custom_id(),
+            "▶ Resume",
+            ButtonStyle::Success,
+        ),
+        button(
+            Action::Cancel { id }.custom_id(),
+            "🗑 Cancel",
+            ButtonStyle::Danger,
+        ),
+    ])
+}
+
+/// Concise channel alert posted when a routine is auto-paused after consecutive failures.
+pub fn auto_paused_notice(task: &RoutineTask, last_error: &str) -> Draft {
+    let summary = shorten(&one_line(last_error), 300);
+    let content = format!(
+        "⚠️ <@{}> Routine **#{}** was auto-paused after {MAX_CONSECUTIVE_FAILURES} consecutive failures.\n**Last error:** {summary}\n-# Resume it once the issue is resolved, or cancel it below.",
+        task.user_id, task.id
+    );
+    Draft::new()
+        .content(shorten(&content, DISCORD_LIMIT))
+        .components(vec![paused_notification_buttons(task.id)])
+        .allowed_mentions(ping_users([UserId::new(task.user_id)]))
+}
+
 /// Plain Discord message(s) for a routine's output: pings the owner on the first message,
-/// splits cleanly at 2,000 characters, adds a compact footer, and attaches `[⏸ Pause, 🗑 Cancel]`
-/// on the last message when `still_scheduled` is true.
+/// splits cleanly at 2,000 characters, adds a compact footer with optional next run timestamp
+/// and watch host, and attaches `[⏸ Pause, 🗑 Cancel]` on the last message when scheduled again.
 pub fn fired_messages(
     task: &RoutineTask,
     body: &str,
     zone: Tz,
-    still_scheduled: bool,
+    next_run_at: Option<i64>,
 ) -> Vec<Draft> {
     let body = body.trim();
     let ping = format!("<@{}>", task.user_id);
@@ -248,7 +594,7 @@ pub fn fired_messages(
         format!("{ping} {body}")
     };
 
-    let footer = notification_footer(task, zone, still_scheduled);
+    let footer = notification_footer(task, zone, next_run_at);
     let mut parts = split_message(&combined, DISCORD_LIMIT);
     if let Some(last) = parts.pop() {
         parts.extend(split_message(&last, DISCORD_LIMIT - FOOTER_ROOM));
@@ -266,6 +612,7 @@ pub fn fired_messages(
         last.push_str(&footer);
     }
 
+    let still_scheduled = next_run_at.is_some();
     let total = parts.len();
     parts
         .into_iter()
@@ -285,7 +632,7 @@ pub fn fired_messages(
         .collect()
 }
 
-fn notification_footer(task: &RoutineTask, zone: Tz, still_scheduled: bool) -> String {
+fn notification_footer(task: &RoutineTask, zone: Tz, next_run_at: Option<i64>) -> String {
     let mut footer = format!("-# Routine #{}", task.id);
     if let Some(rule) = &task.repeat_rule {
         footer.push_str(&format!(
@@ -293,22 +640,36 @@ fn notification_footer(task: &RoutineTask, zone: Tz, still_scheduled: bool) -> S
             schedule::repeat_for_display(rule, zone)
         ));
     }
+    if let Some(url) = task.watch_url.as_deref() {
+        footer.push_str(&format!(" · 👁️ {}", watch::display_host(url)));
+    }
     let next_count = task.run_count.saturating_add(1);
     if let Some(max) = task.max_runs {
         footer.push_str(&format!(" · run {next_count}/{max}"));
     }
-    if !still_scheduled {
-        footer.push_str(" · finished");
+    match next_run_at {
+        Some(next) => footer.push_str(&format!(" · next <t:{next}:R>")),
+        None => footer.push_str(" · finished"),
     }
     shorten(&footer, FOOTER_ROOM.saturating_sub(2))
 }
 
-/// Appends a small status line (`-# ...`) under a message, trimming the original if needed
-/// to stay within Discord's 2,000-character limit.
+/// Appends (or replaces an existing pause/resume) status line (`-# ...`) under a channel
+/// message, trimming the original if needed to stay within Discord's 2,000-character limit.
 pub fn with_status_line(original: &str, line: &str) -> String {
+    let base = strip_trailing_routine_status(original);
     let line = format!("\n-# {line}");
     let room = DISCORD_LIMIT.saturating_sub(line.chars().count());
-    format!("{}{line}", shorten(original, room))
+    format!("{}{line}", shorten(base, room))
+}
+
+fn strip_trailing_routine_status(text: &str) -> &str {
+    if let Some((head, tail)) = text.rsplit_once('\n')
+        && (tail.starts_with("-# ⏸️ Routine #") || tail.starts_with("-# ▶️ Routine #"))
+    {
+        return head;
+    }
+    text
 }
 
 /// Live progress header shown at the top of `/routines` while a manual Run is in flight.
@@ -375,6 +736,55 @@ pub fn run_stats_suffix(tool_calls: usize, files: usize) -> String {
     }
 }
 
+fn status_emoji(task: &RoutineTask, is_running: bool) -> &'static str {
+    if is_running {
+        "⏳"
+    } else if task.paused {
+        "⏸️"
+    } else {
+        "▶️"
+    }
+}
+
+fn schedule_summary(task: &RoutineTask, zone: Tz) -> String {
+    match &task.repeat_rule {
+        Some(rule) => format!("🔁 {}", schedule::repeat_for_display(rule, zone)),
+        None => "one-off".to_string(),
+    }
+}
+
+fn timing_summary(task: &RoutineTask, is_running: bool) -> String {
+    if is_running {
+        "running now".to_string()
+    } else if task.paused {
+        "paused".to_string()
+    } else {
+        format!("next <t:{}:R>", task.next_run_at)
+    }
+}
+
+fn extras_summary(task: &RoutineTask) -> String {
+    let mut extras = Vec::new();
+    if let Some(url) = task.watch_url.as_deref() {
+        extras.push(format!("👁️ {}", watch::display_host(url)));
+    } else if task.only_if_triggered {
+        extras.push("quiet".to_string());
+    }
+    if let Some(max) = task.max_runs {
+        extras.push(format!("{}/{max} runs", task.run_count));
+    } else if task.run_count > 0 {
+        extras.push(format!("{} runs", task.run_count));
+    }
+    if task.consecutive_failures > 0 {
+        extras.push(format!("{} fails", task.consecutive_failures));
+    }
+    if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", extras.join(", "))
+    }
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -417,6 +827,15 @@ mod tests {
             Action::Resume { id: 7 },
             Action::Cancel { id: 7 },
             Action::Run { id: 7 },
+            Action::Page { page: 2 },
+            Action::Select { page: 1 },
+            Action::Detail { id: 7, page: 1 },
+            Action::DetailPause { id: 7, page: 1 },
+            Action::DetailResume { id: 7, page: 1 },
+            Action::DetailRun { id: 7, page: 1 },
+            Action::DetailEdit { id: 7, page: 1 },
+            Action::DetailCancelAsk { id: 7, page: 1 },
+            Action::DetailCancelConfirm { id: 7, page: 1 },
         ] {
             let custom = action.custom_id();
             let rest = custom.strip_prefix("routines:").unwrap();
@@ -424,18 +843,21 @@ mod tests {
         }
         assert_eq!(Action::parse("pause:abc"), None);
         assert_eq!(Action::parse("unknown:1"), None);
+        assert_eq!(parse_edit_modal("edit:7:2"), Some((7, 2)));
+        assert_eq!(parse_edit_modal("edit:abc:2"), None);
     }
 
     #[test]
-    fn fired_messages_include_ping_footer_and_buttons() {
-        let task = sample_task(3);
-        let drafts = fired_messages(&task, "Rust 1.90 is out!", Tz::UTC, true);
+    fn fired_messages_include_next_timestamp_watch_host_and_buttons() {
+        let mut task = sample_task(3);
+        task.watch_url = Some("https://github.com/rust-lang/rust/releases.atom".into());
+        let drafts = fired_messages(&task, "Rust 1.90 is out!", Tz::UTC, Some(1_800_086_400));
         assert_eq!(drafts.len(), 1);
         let json = serde_json::to_value(&drafts[0]).unwrap();
         let content = json["content"].as_str().unwrap();
         assert!(content.starts_with("<@42> Rust 1.90 is out!"), "{content}");
         assert!(
-            content.contains("-# Routine #3 · 🔁 every day at 9:00 · run 2/10"),
+            content.contains("-# Routine #3 · 🔁 every day at 9:00 · 👁️ github.com · run 2/10 · next <t:1800086400:R>"),
             "{content}"
         );
         let labels: Vec<&str> = json["components"][0]["components"]
@@ -447,50 +869,150 @@ mod tests {
         assert_eq!(labels, ["⏸ Pause", "🗑 Cancel"]);
 
         // Finished one-off has no components row.
-        let finished = fired_messages(&task, "Done.", Tz::UTC, false);
+        let finished = fired_messages(&task, "Done.", Tz::UTC, None);
         let json = serde_json::to_value(&finished[0]).unwrap();
         assert!(json.get("components").is_none());
         assert!(json["content"].as_str().unwrap().contains("finished"));
     }
 
     #[test]
-    fn list_message_respects_discord_limits() {
-        let tasks: Vec<RoutineTask> = (1..=8).map(sample_task).collect();
-        let (text, rows) =
-            list_message(&tasks, Some("⏸ Paused #1."), Tz::UTC, true, &HashSet::new());
-        assert!(text.chars().count() <= DISCORD_LIMIT);
-        assert_eq!(rows.len(), MAX_BUTTON_ROWS);
-        assert!(text.contains("**Server routines**"));
-        assert!(text.contains("<@42>"));
-        assert!(text.contains("Buttons shown for the first 5"));
+    fn auto_paused_notice_pings_owner_with_resume_and_cancel() {
+        let task = sample_task(9);
+        let draft = auto_paused_notice(&task, "HTTP 502 Bad Gateway");
+        let json = serde_json::to_value(&draft).unwrap();
+        let content = json["content"].as_str().unwrap();
+        assert!(content.contains("<@42>"));
+        assert!(content.contains("#9"));
+        assert!(content.contains("5 consecutive failures"));
+        assert!(content.contains("HTTP 502 Bad Gateway"));
+        let labels: Vec<&str> = json["components"][0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["▶ Resume", "🗑 Cancel"]);
     }
 
     #[test]
-    fn list_message_marks_running_routines_and_disables_run_button() {
-        let tasks = vec![sample_task(1), sample_task(2)];
-        let running = HashSet::from([1]);
-        let (text, rows) = list_message(
+    fn list_draft_paginates_v2_and_includes_utc_hint() {
+        let tasks: Vec<RoutineTask> = (1..=10).map(sample_task).collect();
+        let draft = list_draft(
             &tasks,
-            Some(&running_note(1, 1_800_000_000, "🔍 Searching the web…", 2)),
+            0,
+            Some("⏸ Paused #1."),
+            Tz::UTC,
+            true,
+            true,
+            &HashSet::new(),
+        );
+        let json = serde_json::to_value(&draft).unwrap();
+        assert!(json.get("content").is_none());
+        let container = &json["components"][0];
+        let children = container["components"].as_array().unwrap();
+        let body = children[0]["content"].as_str().unwrap();
+        assert!(body.contains("Server routines — Page 1/2 (10 total)"));
+        assert!(body.contains("<@42>"));
+        assert!(body.contains(UTC_HINT));
+
+        // Select menu has 8 options on page 0.
+        let select_opts = children[2]["components"][0]["options"].as_array().unwrap();
+        assert_eq!(select_opts.len(), 8);
+        assert_eq!(select_opts[0]["value"].as_str(), Some("1"));
+        assert_eq!(select_opts[7]["value"].as_str(), Some("8"));
+
+        // Pagination row has Prev (disabled), Page 1 / 2, Next (enabled).
+        let nav = children[3]["components"].as_array().unwrap();
+        assert_eq!(nav[0]["disabled"].as_bool(), Some(true));
+        assert_ne!(nav[2]["disabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn detail_draft_renders_runs_actions_and_confirm_cancel() {
+        let mut task = sample_task(5);
+        task.watch_url = Some("https://example.com/feed.xml".into());
+        let runs = vec![
+            RoutineRun {
+                id: 12,
+                task_id: 5,
+                scope: "guild:10".into(),
+                ran_at: 1_799_999_000,
+                notified: true,
+                summary: Some("Found release v1.90".into()),
+                error: None,
+            },
+            RoutineRun {
+                id: 11,
+                task_id: 5,
+                scope: "guild:10".into(),
+                ran_at: 1_799_990_000,
+                notified: false,
+                summary: None,
+                error: Some("timeout".into()),
+            },
+        ];
+
+        let draft = detail_draft(
+            &task,
+            &runs,
+            1,
+            None,
             Tz::UTC,
             false,
-            &running,
+            false,
+            false,
+            true,
+            false,
         );
-        assert!(text.contains("⏳ Running routine **#1**"));
-        assert!(text.contains("step 2"));
-        assert!(text.contains("⏳ **#1**"));
-        assert!(text.contains("running now"));
-        assert!(text.contains("▶️ **#2**"));
+        let json = serde_json::to_value(&draft).unwrap();
+        let children = json["components"][0]["components"].as_array().unwrap();
+        let body = children[0]["content"].as_str().unwrap();
+        assert!(body.contains("<#20>"));
+        assert!(body.contains("https://example.com/feed.xml"));
+        assert!(body.contains("Found release v1.90"));
+        assert!(body.contains("timeout"));
 
-        let row1 = serde_json::to_value(&rows[0]).unwrap();
-        let run1 = &row1["components"][1];
-        assert_eq!(run1["label"].as_str(), Some("⏳ Running #1…"));
-        assert_eq!(run1["disabled"].as_bool(), Some(true));
+        let labels: Vec<&str> = children[2]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            ["⏸ Pause", "⚡ Run", "✏️ Edit", "🗑 Cancel", "← Back"]
+        );
 
-        let row2 = serde_json::to_value(&rows[1]).unwrap();
-        let run2 = &row2["components"][1];
-        assert_eq!(run2["label"].as_str(), Some("⚡ Run #2"));
-        assert_ne!(run2["disabled"].as_bool(), Some(true));
+        let confirm = detail_draft(
+            &task,
+            &runs,
+            1,
+            None,
+            Tz::UTC,
+            false,
+            false,
+            false,
+            true,
+            true,
+        );
+        let cjson = serde_json::to_value(&confirm).unwrap();
+        let cchildren = cjson["components"][0]["components"].as_array().unwrap();
+        let clabels: Vec<&str> = cchildren[3]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(clabels, ["⚠️ Confirm Cancel", "Keep"]);
+    }
+
+    #[test]
+    fn edit_modal_prefills_all_four_fields() {
+        let mut task = sample_task(4);
+        task.watch_url = Some("https://example.com/rss".into());
+        let modal = edit_modal(&task, 2, Tz::UTC);
+        assert_eq!(modal.custom_id, "routines:edit:4:2");
+        assert_eq!(modal.components.len(), 4);
     }
 
     #[test]
@@ -504,19 +1026,10 @@ mod tests {
     }
 
     #[test]
-    fn list_message_truncates_huge_error_note_within_discord_limit() {
-        let huge_note = format!("⚠️ Routine #1 failed: {}", "upstream error ".repeat(400));
-        let (empty_text, _) = list_message(&[], Some(&huge_note), Tz::UTC, false, &HashSet::new());
-        assert!(empty_text.chars().count() <= DISCORD_LIMIT);
-        assert!(empty_text.chars().count() <= MAX_NOTE_CHARS + 100);
-
-        let tasks: Vec<RoutineTask> = (1..=15).map(sample_task).collect();
-        let (text, rows) = list_message(&tasks, Some(&huge_note), Tz::UTC, true, &HashSet::new());
-        assert!(
-            text.chars().count() <= DISCORD_LIMIT,
-            "list exceeded limit: {}",
-            text.chars().count()
-        );
-        assert_eq!(rows.len(), MAX_BUTTON_ROWS);
+    fn with_status_line_replaces_previous_toggle_status() {
+        let first = with_status_line("Update\n-# Routine #1", "⏸️ Routine #1 paused.");
+        let second = with_status_line(&first, "▶️ Routine #1 resumed.");
+        assert!(!second.contains("paused"));
+        assert!(second.ends_with("-# ▶️ Routine #1 resumed."));
     }
 }

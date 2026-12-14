@@ -123,7 +123,7 @@ pub async fn post_due(ctx: &BotCtx) -> Result<()> {
                 }
             },
         };
-        match post(ctx, &channels, &unsent.entry).await {
+        match post(ctx, &channels, &unsent.entry, now).await {
             Posted::Somewhere => {
                 RETRY.done(&key);
                 set_posted(ctx, &channels, now).await?;
@@ -307,13 +307,22 @@ enum Posted {
     },
 }
 
+/// Formats a weekly diary entry with a subtle muted date header.
+fn format_diary_post(entry: &str, now: i64) -> String {
+    format!(
+        "-# 📖 Vivy's Weekly Diary · <t:{now}:D>\n\n{}",
+        entry.trim()
+    )
+}
+
 /// Posts an entry in each of `channels`.
-async fn post(ctx: &BotCtx, channels: &[ChannelId], entry: &str) -> Posted {
+async fn post(ctx: &BotCtx, channels: &[ChannelId], entry: &str, now: i64) -> Posted {
+    let formatted = format_diary_post(entry, now);
     let mut sent = 0;
     let mut all_no_access = true;
     for &channel in channels {
         // One target failing (deleted, no permission) doesn't stop the others.
-        match send(ctx, channel, entry).await {
+        match send(ctx, channel, &formatted).await {
             Ok(()) => sent += 1,
             // No access is warned about once by the caller, not on every try.
             Err(err) if is_no_access(&err) => {
@@ -416,5 +425,14 @@ mod tests {
     fn skips_zero_diary_channel_id() {
         assert_eq!(valid_channel_id(0), None);
         assert_eq!(valid_channel_id(123), Some(ChannelId::new(123)));
+    }
+
+    #[test]
+    fn diary_post_has_muted_weekly_header() {
+        let formatted = format_diary_post("  This week was cozy.  ", 1_800_000_000);
+        assert_eq!(
+            formatted,
+            "-# 📖 Vivy's Weekly Diary · <t:1800000000:D>\n\nThis week was cozy."
+        );
     }
 }

@@ -6,7 +6,7 @@
 //! - `store.rs`: SQLite migrations and queries (`routines_tasks`, `routines_runs`)
 //! - `tools.rs`: chat tools (`schedule_routine`, `edit_routine`, `list_routines`, `cancel_routine`, `pause_routine`, `resume_routine`)
 //! - `commands.rs`: `/routines` slash command
-//! - `ui.rs`: plain notification messages, `/routines` list, buttons and custom IDs
+//! - `ui.rs`: plain notification messages, `/routines` V2 manager, modals, buttons and custom IDs
 //! - `scheduler.rs`: background loop, safe read-only tool runner, `NO_NOTIFY`, auto-pause
 
 mod commands;
@@ -29,13 +29,15 @@ use tracing::{debug, info, warn};
 use twilight_model::channel::message::MessageFlags;
 
 use self::scheduler::{InFlight, InFlightGuard, RunOutcome, RunProgress};
+use self::store::{PatchOutcome, SchedulePatch, TaskPatch, WatchPatch};
 use self::ui::Action;
+use self::watch::WatchCheck;
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, Command, ComponentInteraction, Feature, Respond as _, Response, Result, Stat,
-    settings as user_settings, user_error,
+    Asker, BotCtx, Command, ComponentInteraction, Feature, ModalInteraction, Respond as _,
+    Response, Result, Stat, settings as user_settings, user_error,
 };
-use crate::util::discord::{Draft, UserId, no_pings};
+use crate::util::discord::{Draft, GuildId, UserId, no_pings};
 use crate::util::shorten;
 
 /// `[features.routines]` settings.
@@ -71,6 +73,8 @@ static IN_FLIGHT: OnceLock<InFlight> = OnceLock::new();
 
 /// Minimum gap between live progress edits on the `/routines` interaction message.
 const PROGRESS_EDIT_INTERVAL: Duration = Duration::from_millis(1500);
+/// Maximum prompt length for a routine edited via modal.
+const MAX_PROMPT_CHARS: usize = 2000;
 
 pub(super) fn shared_in_flight() -> InFlight {
     IN_FLIGHT.get_or_init(InFlight::default).clone()
@@ -182,30 +186,121 @@ impl Feature for Routines {
         action: &str,
     ) -> Result<()> {
         match Action::parse(action) {
-            Some(Action::Pause { id }) => self.pause_button(ctx, i, id).await,
-            Some(Action::Resume { id }) => self.resume_button(ctx, i, id).await,
-            Some(Action::Cancel { id }) => self.cancel_button(ctx, i, id).await,
-            Some(Action::Run { id }) => self.run_button(ctx, i, id).await,
+            Some(Action::Pause { id }) => self.pause_button(ctx, i, id, None).await,
+            Some(Action::Resume { id }) => self.resume_button(ctx, i, id, None).await,
+            Some(Action::Cancel { id }) => self.cancel_button(ctx, i, id, None).await,
+            Some(Action::Run { id }) => self.run_button(ctx, i, id, None).await,
+            Some(Action::Page { page }) => {
+                let draft =
+                    render_list(ctx, i.user.id, i.guild_id, &self.in_flight, page, None).await?;
+                i.create_response(ctx, Response::UpdateMessage(draft))
+                    .await?;
+                Ok(())
+            }
+            Some(Action::Select { page }) => {
+                let raw = i
+                    .values
+                    .first()
+                    .ok_or_else(|| user_error("Pick a routine first."))?;
+                let id: i64 = raw
+                    .parse()
+                    .map_err(|_| user_error("Invalid routine selection."))?;
+                self.show_detail(ctx, i, id, page, None, false).await
+            }
+            Some(Action::Detail { id, page }) => {
+                self.show_detail(ctx, i, id, page, None, false).await
+            }
+            Some(Action::DetailPause { id, page }) => {
+                self.pause_button(ctx, i, id, Some(page)).await
+            }
+            Some(Action::DetailResume { id, page }) => {
+                self.resume_button(ctx, i, id, Some(page)).await
+            }
+            Some(Action::DetailRun { id, page }) => self.run_button(ctx, i, id, Some(page)).await,
+            Some(Action::DetailEdit { id, page }) => self.open_edit_modal(ctx, i, id, page).await,
+            Some(Action::DetailCancelAsk { id, page }) => {
+                self.show_detail(ctx, i, id, page, None, true).await
+            }
+            Some(Action::DetailCancelConfirm { id, page }) => {
+                self.cancel_button(ctx, i, id, Some(page)).await
+            }
             None => bail!("unknown routines action {action:?}"),
         }
+    }
+
+    async fn on_modal(&self, ctx: &BotCtx, m: &ModalInteraction, action: &str) -> Result<()> {
+        let Some((id, page)) = ui::parse_edit_modal(action) else {
+            bail!("unknown routines modal {action:?}");
+        };
+        self.submit_edit_modal(ctx, m, id, page).await
     }
 }
 
 impl Routines {
-    async fn pause_button(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
-        let task = load_managed_task(ctx, i, id, ManageAction::Control).await?;
+    async fn show_detail(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        page: usize,
+        note: Option<&str>,
+        confirm_cancel: bool,
+    ) -> Result<()> {
+        let task = load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Control).await?;
+        let draft = render_detail(
+            ctx,
+            i.user.id,
+            i.guild_id,
+            &self.in_flight,
+            &task,
+            page,
+            note,
+            confirm_cancel,
+        )
+        .await?;
+        i.create_response(ctx, Response::UpdateMessage(draft))
+            .await?;
+        Ok(())
+    }
+
+    async fn pause_button(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        detail_page: Option<usize>,
+    ) -> Result<()> {
+        let mut task =
+            load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Control).await?;
         if task.paused {
             return Err(user_error(format!("Routine #{id} is already paused.")));
         }
         ctx.db.call(move |conn| Ok(store::pause(conn, id)?)).await?;
+        task.paused = true;
         self.wake.notify_one();
         info!(routine = id, user = %i.user.id, "routine paused");
 
-        if is_ephemeral_list(i) {
+        if let Some(page) = detail_page {
+            let draft = render_detail(
+                ctx,
+                i.user.id,
+                i.guild_id,
+                &self.in_flight,
+                &task,
+                page,
+                Some(&format!("⏸️ Routine #{id} paused.")),
+                false,
+            )
+            .await?;
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+        } else if is_ephemeral_list(i) {
             let draft = render_list(
                 ctx,
-                i,
+                i.user.id,
+                i.guild_id,
                 &self.in_flight,
+                0,
                 Some(&format!("⏸️ Routine #{id} paused.")),
             )
             .await?;
@@ -216,7 +311,7 @@ impl Routines {
                 ui::with_status_line(&i.message.content, &format!("⏸️ Routine #{id} paused."));
             let draft = Draft::new()
                 .content(updated)
-                .components(Vec::new())
+                .components(vec![ui::paused_notification_buttons(id)])
                 .allowed_mentions(no_pings());
             i.create_response(ctx, Response::UpdateMessage(draft))
                 .await?;
@@ -224,8 +319,15 @@ impl Routines {
         Ok(())
     }
 
-    async fn resume_button(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
-        let task = load_managed_task(ctx, i, id, ManageAction::Trigger).await?;
+    async fn resume_button(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        detail_page: Option<usize>,
+    ) -> Result<()> {
+        let mut task =
+            load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Trigger).await?;
         if !task.paused {
             return Err(user_error(format!("Routine #{id} is already active.")));
         }
@@ -245,34 +347,87 @@ impl Routines {
         ctx.db
             .call(move |conn| Ok(store::resume(conn, id, next)?))
             .await?;
+        task.paused = false;
+        task.consecutive_failures = 0;
+        if let Some(next_ts) = next {
+            task.next_run_at = next_ts;
+        }
         self.wake.notify_one();
         info!(routine = id, user = %i.user.id, "routine resumed");
 
-        let draft = render_list(
-            ctx,
-            i,
-            &self.in_flight,
-            Some(&format!("▶️ Routine #{id} resumed.")),
-        )
-        .await?;
-        i.create_response(ctx, Response::UpdateMessage(draft))
+        if let Some(page) = detail_page {
+            let draft = render_detail(
+                ctx,
+                i.user.id,
+                i.guild_id,
+                &self.in_flight,
+                &task,
+                page,
+                Some(&format!("▶️ Routine #{id} resumed.")),
+                false,
+            )
             .await?;
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+        } else if is_ephemeral_list(i) {
+            let draft = render_list(
+                ctx,
+                i.user.id,
+                i.guild_id,
+                &self.in_flight,
+                0,
+                Some(&format!("▶️ Routine #{id} resumed.")),
+            )
+            .await?;
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+        } else {
+            let updated =
+                ui::with_status_line(&i.message.content, &format!("▶️ Routine #{id} resumed."));
+            let draft = Draft::new()
+                .content(updated)
+                .components(vec![ui::notification_buttons(id)])
+                .allowed_mentions(no_pings());
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+        }
         Ok(())
     }
 
-    async fn cancel_button(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
-        let _task = load_managed_task(ctx, i, id, ManageAction::Control).await?;
+    async fn cancel_button(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        return_page: Option<usize>,
+    ) -> Result<()> {
+        let _task =
+            load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Control).await?;
         ctx.db
             .call(move |conn| Ok(store::delete(conn, id)?))
             .await?;
         self.wake.notify_one();
         info!(routine = id, user = %i.user.id, "routine cancelled");
 
-        if is_ephemeral_list(i) {
+        if let Some(page) = return_page {
             let draft = render_list(
                 ctx,
-                i,
+                i.user.id,
+                i.guild_id,
                 &self.in_flight,
+                page,
+                Some(&format!("🗑 Routine #{id} cancelled.")),
+            )
+            .await?;
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+        } else if is_ephemeral_list(i) {
+            let draft = render_list(
+                ctx,
+                i.user.id,
+                i.guild_id,
+                &self.in_flight,
+                0,
                 Some(&format!("🗑 Routine #{id} cancelled.")),
             )
             .await?;
@@ -291,8 +446,207 @@ impl Routines {
         Ok(())
     }
 
-    async fn run_button(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
-        let task = load_managed_task(ctx, i, id, ManageAction::Trigger).await?;
+    async fn open_edit_modal(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        page: usize,
+    ) -> Result<()> {
+        let task = load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Edit).await?;
+        if scheduler::snapshot(&self.in_flight).contains(&id) {
+            return Err(user_error(format!(
+                "Routine #{id} is currently running. Wait for it to finish before editing it."
+            )));
+        }
+        let zone = user_settings::timezone(&ctx.db, i.user.id)
+            .await?
+            .unwrap_or(Tz::UTC);
+        let modal = ui::edit_modal(&task, page, zone);
+        i.create_response(ctx, Response::Modal(modal)).await?;
+        Ok(())
+    }
+
+    async fn submit_edit_modal(
+        &self,
+        ctx: &BotCtx,
+        m: &ModalInteraction,
+        id: i64,
+        page: usize,
+    ) -> Result<()> {
+        let task = load_managed_task(ctx, m.user.id, m.guild_id, id, ManageAction::Edit).await?;
+        let Some(_guard) = InFlightGuard::acquire(&self.in_flight, id) else {
+            return Err(user_error(format!(
+                "Routine #{id} is currently running. Wait for it to finish before editing it."
+            )));
+        };
+
+        let when_raw = modal_field(m, "when").trim();
+        let prompt_raw = modal_field(m, "prompt").trim();
+        let watch_raw = modal_field(m, "watch_url").trim();
+        let max_runs_raw = modal_field(m, "max_runs").trim();
+
+        if prompt_raw.is_empty() {
+            return Err(user_error("Prompt cannot be empty."));
+        }
+        if prompt_raw.chars().count() > MAX_PROMPT_CHARS {
+            return Err(user_error(format!(
+                "Prompt is too long (max {MAX_PROMPT_CHARS} characters)."
+            )));
+        }
+        if when_raw.is_empty() {
+            return Err(user_error("Schedule (`when`) cannot be empty."));
+        }
+
+        let user_zone = user_settings::timezone(&ctx.db, m.user.id).await?;
+        let home = user_zone.unwrap_or(Tz::UTC);
+        let cfg = settings(ctx);
+
+        let previous_when = ui::editable_when(&task, home);
+        let schedule = if when_raw == previous_when.trim() {
+            None
+        } else {
+            let parsed =
+                tools::parse_schedule(when_raw, Utc::now(), home, cfg.min_interval_minutes)?;
+            Some(SchedulePatch {
+                schedule_text: parsed.schedule_text,
+                repeat_rule: parsed.repeat_rule,
+                tz: home.name().to_string(),
+                next_run_at: parsed.next_run_at,
+            })
+        };
+
+        let max_runs = if max_runs_raw.is_empty() {
+            if task.max_runs.is_some() {
+                Some(None)
+            } else {
+                None
+            }
+        } else {
+            let parsed_max: i64 = max_runs_raw
+                .parse()
+                .map_err(|_| user_error("Max runs must be 0 (unlimited) or a positive integer."))?;
+            if parsed_max < 0 || parsed_max > i64::from(u32::MAX) {
+                return Err(user_error(
+                    "Max runs must be 0 (unlimited) or a positive integer.",
+                ));
+            }
+            let next_max = (parsed_max > 0).then_some(parsed_max as u32);
+            if let Some(max) = next_max
+                && max <= task.run_count
+            {
+                return Err(user_error(format!(
+                    "Max runs ({max}) must be greater than the routine's current run count ({}).",
+                    task.run_count
+                )));
+            }
+            Some(next_max)
+        };
+
+        let needs_watch_seed =
+            !watch_raw.is_empty() && task.watch_url.as_deref() != Some(watch_raw);
+        if needs_watch_seed {
+            watch::validate_watch_url(watch_raw).map_err(user_error)?;
+        }
+
+        // Defer before any network seed call so Discord's 3-second interaction window never expires.
+        m.defer(ctx).await?;
+
+        let watch_patch = if watch_raw.is_empty() {
+            if task.watch_url.is_some() {
+                WatchPatch::Clear
+            } else {
+                WatchPatch::Unchanged
+            }
+        } else if !needs_watch_seed {
+            WatchPatch::Unchanged
+        } else {
+            match watch::check_url(watch_raw, None, None, None, watch::SEED_TIMEOUT).await {
+                Ok(WatchCheck::Changed(snap)) => WatchPatch::Set {
+                    url: watch_raw.to_string(),
+                    etag: snap.etag,
+                    last_modified: snap.last_modified,
+                    hash: Some(snap.hash),
+                    snippet: Some(snap.snippet),
+                },
+                Ok(WatchCheck::Unchanged { .. }) | Err(_) => WatchPatch::Set {
+                    url: watch_raw.to_string(),
+                    etag: None,
+                    last_modified: None,
+                    hash: None,
+                    snippet: None,
+                },
+            }
+        };
+
+        let patch = TaskPatch {
+            prompt: Some(prompt_raw.to_string()),
+            only_if_triggered: None,
+            schedule,
+            max_runs,
+            watch: watch_patch,
+        };
+        let outcome = ctx
+            .db
+            .call(move |conn| Ok(store::apply_patch(conn, id, &patch)?))
+            .await?;
+
+        let draft =
+            match outcome {
+                PatchOutcome::Updated(updated) => {
+                    self.wake.notify_one();
+                    info!(routine = id, user = %m.user.id, "routine edited via modal");
+                    render_detail(
+                        ctx,
+                        m.user.id,
+                        m.guild_id,
+                        &self.in_flight,
+                        &updated,
+                        page,
+                        Some(&format!("✏️ Routine #{id} updated.")),
+                        false,
+                    )
+                    .await?
+                }
+                PatchOutcome::NotFound => {
+                    render_list(
+                        ctx,
+                        m.user.id,
+                        m.guild_id,
+                        &self.in_flight,
+                        page,
+                        Some(&format!(
+                            "⚠️ Routine #{id} has already finished or been cancelled."
+                        )),
+                    )
+                    .await?
+                }
+                PatchOutcome::MaxRunsTooLow { max, run_count } => render_detail(
+                    ctx,
+                    m.user.id,
+                    m.guild_id,
+                    &self.in_flight,
+                    &task,
+                    page,
+                    Some(&format!(
+                        "⚠️ Max runs ({max}) must be greater than current run count ({run_count})."
+                    )),
+                    false,
+                )
+                .await?,
+            };
+        m.edit_response(ctx, draft).await?;
+        Ok(())
+    }
+
+    async fn run_button(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        detail_page: Option<usize>,
+    ) -> Result<()> {
+        let task = load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Trigger).await?;
         if ctx.ai.chat().is_none() {
             return Err(user_error("No AI model is configured right now."));
         }
@@ -300,13 +654,25 @@ impl Routines {
         // Acquire the per-task guard before responding so the initial UI update immediately
         // reflects the running state and prevents concurrent double-clicks.
         let Some(guard) = InFlightGuard::acquire(&self.in_flight, id) else {
-            let draft = render_list(
-                ctx,
-                i,
-                &self.in_flight,
-                Some(&format!("⏳ Routine #{id} is already running right now.")),
-            )
-            .await?;
+            let note = format!("⏳ Routine #{id} is already running right now.");
+            let draft = match detail_page {
+                Some(page) => {
+                    render_detail(
+                        ctx,
+                        i.user.id,
+                        i.guild_id,
+                        &self.in_flight,
+                        &task,
+                        page,
+                        Some(&note),
+                        false,
+                    )
+                    .await?
+                }
+                None => {
+                    render_list(ctx, i.user.id, i.guild_id, &self.in_flight, 0, Some(&note)).await?
+                }
+            };
             i.create_response(ctx, Response::UpdateMessage(draft))
                 .await?;
             return Ok(());
@@ -319,7 +685,32 @@ impl Routines {
             None => "💭 Thinking…".to_string(),
         };
         let initial_note = ui::running_note(id, started_unix, &initial_step, 0);
-        let initial_draft = render_list(ctx, i, &self.in_flight, Some(&initial_note)).await?;
+        let initial_draft = match detail_page {
+            Some(page) => {
+                render_detail(
+                    ctx,
+                    i.user.id,
+                    i.guild_id,
+                    &self.in_flight,
+                    &task,
+                    page,
+                    Some(&initial_note),
+                    false,
+                )
+                .await?
+            }
+            None => {
+                render_list(
+                    ctx,
+                    i.user.id,
+                    i.guild_id,
+                    &self.in_flight,
+                    0,
+                    Some(&initial_note),
+                )
+                .await?
+            }
+        };
         i.create_response(ctx, Response::UpdateMessage(initial_draft))
             .await?;
 
@@ -329,6 +720,7 @@ impl Routines {
             i.clone(),
             self.in_flight.clone(),
             id,
+            detail_page,
             started_unix,
             initial_note,
             progress_rx,
@@ -342,12 +734,51 @@ impl Routines {
         let elapsed = ui::format_duration(started_instant.elapsed());
         let note = format_run_result(id, &elapsed, result);
         self.wake.notify_one();
-        let draft = render_list(ctx, i, &self.in_flight, Some(&note)).await?;
+
+        let draft = if let Some(page) = detail_page {
+            let fresh = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
+            match fresh {
+                Some(updated_task) => {
+                    render_detail(
+                        ctx,
+                        i.user.id,
+                        i.guild_id,
+                        &self.in_flight,
+                        &updated_task,
+                        page,
+                        Some(&note),
+                        false,
+                    )
+                    .await?
+                }
+                None => {
+                    render_list(
+                        ctx,
+                        i.user.id,
+                        i.guild_id,
+                        &self.in_flight,
+                        page,
+                        Some(&note),
+                    )
+                    .await?
+                }
+            }
+        } else {
+            render_list(ctx, i.user.id, i.guild_id, &self.in_flight, 0, Some(&note)).await?
+        };
         if let Err(err) = i.edit_response(ctx, draft).await {
-            debug!(routine = id, "final routine list edit failed: {err:#}");
+            debug!(routine = id, "final routine view edit failed: {err:#}");
         }
         Ok(())
     }
+}
+
+fn modal_field<'a>(m: &'a ModalInteraction, custom_id: &str) -> &'a str {
+    m.inputs
+        .iter()
+        .find(|(k, _)| k == custom_id)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default()
 }
 
 fn format_run_result(id: i64, elapsed: &str, result: Result<RunOutcome>) -> String {
@@ -402,11 +833,13 @@ fn format_run_result(id: i64, elapsed: &str, result: Result<RunOutcome>) -> Stri
 
 /// Streams throttled live progress updates onto the `/routines` interaction message while
 /// a manual run is in flight, coalescing rapid bursts and stopping cleanly when the run ends.
+#[allow(clippy::too_many_arguments)]
 async fn forward_progress(
     ctx: BotCtx,
     i: ComponentInteraction,
     in_flight: InFlight,
     id: i64,
+    detail_page: Option<usize>,
     started_unix: i64,
     mut last_shown: String,
     mut rx: mpsc::UnboundedReceiver<RunProgress>,
@@ -443,7 +876,31 @@ async fn forward_progress(
             }
         }
 
-        match render_list(&ctx, &i, &in_flight, Some(&note)).await {
+        let draft_res = if let Some(page) = detail_page {
+            match ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await {
+                Ok(Some(task)) => {
+                    render_detail(
+                        &ctx,
+                        i.user.id,
+                        i.guild_id,
+                        &in_flight,
+                        &task,
+                        page,
+                        Some(&note),
+                        false,
+                    )
+                    .await
+                }
+                Ok(None) => {
+                    render_list(&ctx, i.user.id, i.guild_id, &in_flight, page, Some(&note)).await
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            render_list(&ctx, i.user.id, i.guild_id, &in_flight, 0, Some(&note)).await
+        };
+
+        match draft_res {
             Ok(draft) => {
                 if let Err(err) = i.edit_response(&ctx, draft).await {
                     debug!(routine = id, "stopping routine progress edits: {err:#}");
@@ -462,17 +919,20 @@ async fn forward_progress(
 
 #[derive(Clone, Copy)]
 enum ManageAction {
-    /// Pause or cancel: creator, or a bot admin/owner in a server.
+    /// Inspect, pause, or cancel: creator, or a bot admin/owner in a server.
     Control,
     /// Manual run or resume: creator, or a bot admin/owner in a server (owner-authored
     /// routines require a bot owner).
     Trigger,
+    /// Edit prompt/schedule/watcher: creator, or a bot owner in a server.
+    Edit,
 }
 
 /// Loads routine `id` and enforces guild/DM scope match and action-appropriate authorization.
 async fn load_managed_task(
     ctx: &BotCtx,
-    i: &ComponentInteraction,
+    caller: UserId,
+    guild_id: Option<GuildId>,
     id: i64,
     action: ManageAction,
 ) -> Result<store::RoutineTask> {
@@ -481,8 +941,7 @@ async fn load_managed_task(
         .call(move |conn| Ok(store::get(conn, id)?))
         .await?
         .ok_or_else(|| user_error("That routine has already finished or been cancelled."))?;
-    let caller = i.user.id;
-    if task.guild_id != i.guild_id.map(|g| g.get())
+    if task.guild_id != guild_id.map(|g| g.get())
         || (task.guild_id.is_none() && task.user_id != caller.get())
     {
         return Err(user_error(
@@ -497,9 +956,14 @@ async fn load_managed_task(
         ManageAction::Trigger => {
             store::can_trigger(&task, caller.get(), is_admin, is_owner, author_is_owner)
         }
+        ManageAction::Edit => store::can_edit(&task, caller.get(), is_owner),
     };
     if !allowed {
         let msg = match action {
+            ManageAction::Edit => format!(
+                "Only <@{}> (or the bot owner) can edit routine #{id}.",
+                task.user_id
+            ),
             ManageAction::Trigger if author_is_owner => format!(
                 "Only <@{}> (the bot owner) can run or resume routine #{id}.",
                 task.user_id
@@ -522,12 +986,13 @@ fn is_ephemeral_list(i: &ComponentInteraction) -> bool {
 
 async fn render_list(
     ctx: &BotCtx,
-    i: &ComponentInteraction,
+    user: UserId,
+    guild_id: Option<GuildId>,
     in_flight: &InFlight,
+    page: usize,
     note: Option<&str>,
 ) -> Result<Draft> {
-    let user = i.user.id;
-    let guild = i.guild_id.map(|g| g.get());
+    let guild = guild_id.map(|g| g.get());
     let is_admin = ctx.is_admin(user);
     let show_owners = is_admin && guild.is_some();
     let tasks = ctx
@@ -542,15 +1007,55 @@ async fn render_list(
             }
         })
         .await?;
-    let zone = user_settings::timezone(&ctx.db, user)
-        .await?
-        .unwrap_or(Tz::UTC);
+    let user_zone = user_settings::timezone(&ctx.db, user).await?;
+    let tz_unset = user_zone.is_none();
+    let zone = user_zone.unwrap_or(Tz::UTC);
     let running = scheduler::snapshot(in_flight);
-    let (text, rows) = ui::list_message(&tasks, note, zone, show_owners, &running);
-    Ok(Draft::new()
-        .content(text)
-        .components(rows)
-        .allowed_mentions(no_pings()))
+    Ok(ui::list_draft(
+        &tasks,
+        page,
+        note,
+        zone,
+        tz_unset,
+        show_owners,
+        &running,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_detail(
+    ctx: &BotCtx,
+    user: UserId,
+    guild_id: Option<GuildId>,
+    in_flight: &InFlight,
+    task: &store::RoutineTask,
+    page: usize,
+    note: Option<&str>,
+    confirm_cancel: bool,
+) -> Result<Draft> {
+    let task_id = task.id;
+    let runs = ctx
+        .db
+        .call(move |conn| Ok(store::recent_runs(conn, task_id, 3)?))
+        .await?;
+    let user_zone = user_settings::timezone(&ctx.db, user).await?;
+    let tz_unset = user_zone.is_none();
+    let zone = user_zone.unwrap_or(Tz::UTC);
+    let is_running = scheduler::snapshot(in_flight).contains(&task_id);
+    let show_owner = ctx.is_admin(user) && guild_id.is_some();
+    let can_edit = store::can_edit(task, user.get(), ctx.is_owner(user));
+    Ok(ui::detail_draft(
+        task,
+        &runs,
+        page,
+        note,
+        zone,
+        tz_unset,
+        show_owner,
+        is_running,
+        can_edit,
+        confirm_cancel,
+    ))
 }
 
 #[cfg(test)]

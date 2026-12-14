@@ -16,15 +16,15 @@ use anyhow::bail;
 use async_trait::async_trait;
 use chrono::Utc;
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::info;
+use tracing::{info, warn};
 
-use self::store::{CloseOutcome, RevealNav, ToggleOutcome};
+use self::store::{CardKind, CloseOutcome, ReopenOutcome, RevealNav, ToggleOutcome};
 use self::ui::Action;
 use crate::ai::ToolDef;
 use crate::core::{
     Asker, BotCtx, ComponentInteraction, Feature, Respond as _, Response, Result, Stat,
 };
-use crate::util::discord::{Draft, member_name, no_pings};
+use crate::util::discord::{ChannelId, Draft, MessageId, member_name, no_pings};
 
 static CARD_LOCKS: LazyLock<std::sync::Mutex<HashMap<i64, Weak<AsyncMutex<()>>>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
@@ -157,45 +157,117 @@ impl Feature for Cards {
                 respond_toggle_outcome(ctx, i, outcome).await?;
             }
             Action::Reset { card_id } => {
-                let user_name =
-                    member_name(i.member.as_ref().and_then(|m| m.nick.as_deref()), &i.user)
-                        .replace(['\n', '\r'], " ");
-                let outcome = ctx
+                let view = ctx
                     .db
                     .call(move |conn| {
-                        Ok(store::reset_counter(
+                        Ok(store::get_card_view_in_scope(
                             conn,
                             card_id,
                             guild_id,
                             channel_id,
                             Some(message_id),
-                            user_id,
-                            is_admin,
+                        )?)
+                    })
+                    .await?;
+                match view {
+                    None => {
+                        tell_ephemeral(ctx, i, "This card no longer exists.").await?;
+                    }
+                    Some(v) if v.card.closed => {
+                        tell_ephemeral(ctx, i, "This card is already closed.").await?;
+                    }
+                    Some(v) if v.card.kind != CardKind::Counter => {
+                        tell_ephemeral(ctx, i, "This card cannot be reset.").await?;
+                    }
+                    Some(v) if user_id != v.card.creator_id && !is_admin => {
+                        tell_ephemeral(
+                            ctx,
+                            i,
+                            &format!(
+                                "Only <@{}> or a bot admin can reset this counter.",
+                                v.card.creator_id
+                            ),
+                        )
+                        .await?;
+                    }
+                    Some(v) => {
+                        i.create_response(
+                            ctx,
+                            Response::Message(ui::render_reset_confirm_ephemeral(&v.card)),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Action::ResetConfirm { card_id } => {
+                let user_name =
+                    member_name(i.member.as_ref().and_then(|m| m.nick.as_deref()), &i.user)
+                        .replace(['\n', '\r'], " ");
+                // Confirmation comes from an ephemeral message, so verify guild+channel and
+                // omit `expected_message` (then edit the original public card by its saved message_id).
+                let outcome = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::reset_counter(
+                            conn, card_id, guild_id, channel_id, None, user_id, is_admin,
                             &user_name,
                         )?)
                     })
                     .await?;
                 match outcome {
                     CloseOutcome::Closed(view) => {
-                        let card = ui::render_card(&view);
-                        i.create_response(ctx, Response::UpdateMessage(card))
+                        if let Some(msg_id) = view.card.message_id {
+                            let card = ui::render_card(&view);
+                            if let Err(err) = card
+                                .edit(
+                                    &ctx.http,
+                                    ChannelId::new(view.card.channel_id),
+                                    MessageId::new(msg_id),
+                                )
+                                .await
+                            {
+                                warn!(card_id, "couldn't edit reset counter card: {err:#}");
+                            }
+                        }
+                        let done = Draft::new()
+                            .content("🔄 Counter reset to 0.")
+                            .components(Vec::new())
+                            .allowed_mentions(no_pings());
+                        i.create_response(ctx, Response::UpdateMessage(done))
                             .await?;
                     }
                     CloseOutcome::NotFound => {
-                        tell_ephemeral(ctx, i, "This card no longer exists.").await?;
+                        let done = Draft::new()
+                            .content("This card no longer exists.")
+                            .components(Vec::new());
+                        i.create_response(ctx, Response::UpdateMessage(done))
+                            .await?;
                     }
                     CloseOutcome::AlreadyClosed => {
-                        tell_ephemeral(ctx, i, "This card is already closed.").await?;
+                        let done = Draft::new()
+                            .content("This card is already closed.")
+                            .components(Vec::new());
+                        i.create_response(ctx, Response::UpdateMessage(done))
+                            .await?;
                     }
                     CloseOutcome::NotAuthorized { creator_id } => {
-                        tell_ephemeral(
-                            ctx,
-                            i,
-                            &format!("Only <@{creator_id}> or a bot admin can reset this counter."),
-                        )
-                        .await?;
+                        let done = Draft::new()
+                            .content(format!(
+                                "Only <@{creator_id}> or a bot admin can reset this counter."
+                            ))
+                            .components(Vec::new())
+                            .allowed_mentions(no_pings());
+                        i.create_response(ctx, Response::UpdateMessage(done))
+                            .await?;
                     }
                 }
+            }
+            Action::ResetCancel { .. } => {
+                let done = Draft::new()
+                    .content("Reset cancelled.")
+                    .components(Vec::new());
+                i.create_response(ctx, Response::UpdateMessage(done))
+                    .await?;
             }
             Action::PrevPage { card_id }
             | Action::NextPage { card_id }
@@ -256,6 +328,96 @@ impl Feature for Cards {
                             &format!("Only <@{creator_id}> or a bot admin can close this card."),
                         )
                         .await?;
+                    }
+                }
+            }
+            Action::Reopen { card_id } => {
+                let outcome = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::reopen_card(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                            user_id,
+                            is_admin,
+                        )?)
+                    })
+                    .await?;
+                match outcome {
+                    ReopenOutcome::Reopened(view) => {
+                        info!(card_id, user_id, "reopened interactive card via button");
+                        let card = ui::render_card(&view);
+                        i.create_response(ctx, Response::UpdateMessage(card))
+                            .await?;
+                    }
+                    ReopenOutcome::NotFound => {
+                        tell_ephemeral(ctx, i, "This card no longer exists.").await?;
+                    }
+                    ReopenOutcome::AlreadyOpen => {
+                        tell_ephemeral(ctx, i, "This card is already open.").await?;
+                    }
+                    ReopenOutcome::NotAuthorized { creator_id } => {
+                        tell_ephemeral(
+                            ctx,
+                            i,
+                            &format!("Only <@{creator_id}> or a bot admin can reopen this card."),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Action::MyVote { card_id } => {
+                let view = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::get_card_view_in_scope(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                        )?)
+                    })
+                    .await?;
+                match view {
+                    Some(v) => {
+                        i.create_response(
+                            ctx,
+                            Response::Message(ui::render_my_vote_ephemeral(&v, user_id)),
+                        )
+                        .await?;
+                    }
+                    None => {
+                        tell_ephemeral(ctx, i, "This card no longer exists.").await?;
+                    }
+                }
+            }
+            Action::Voters { card_id } => {
+                let view = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::get_card_view_in_scope(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                        )?)
+                    })
+                    .await?;
+                match view {
+                    Some(v) if v.card.anonymous => {
+                        tell_ephemeral(ctx, i, "This poll is anonymous.").await?;
+                    }
+                    Some(v) => {
+                        i.create_response(ctx, Response::Message(ui::render_voters_ephemeral(&v)))
+                            .await?;
+                    }
+                    None => {
+                        tell_ephemeral(ctx, i, "This card no longer exists.").await?;
                     }
                 }
             }

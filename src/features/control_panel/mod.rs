@@ -7,12 +7,22 @@ mod history;
 mod render;
 mod status;
 
-use crate::util::discord::ChannelId;
+use std::sync::{Arc, LazyLock};
+
+use anyhow::bail;
 use async_trait::async_trait;
 use serde::Deserialize;
+use tokio::sync::Notify;
 use tracing::{Instrument as _, info_span};
 
-use crate::core::{BotCtx, Feature, Result};
+use crate::core::logging::error_stats;
+use crate::core::{
+    BotCtx, ComponentInteraction, Feature, Respond as _, Response, Result, user_error,
+};
+use crate::util::discord::{ChannelId, Draft};
+
+/// Shared wakeup trigger between `ControlPanel::on_component` (`🔄 Refresh`) and `status::run`.
+static REFRESH: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::new()));
 
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -54,8 +64,42 @@ impl Feature for ControlPanel {
         // Discord allows about 5 edits per 5 seconds; stay far below that.
         let interval = settings.status_interval_seconds.max(10);
         let span = info_span!("status", feature = "control_panel");
-        let task = status::run(ctx.clone(), ChannelId::new(channel), interval).instrument(span);
+        let task = status::run(
+            ctx.clone(),
+            ChannelId::new(channel),
+            interval,
+            REFRESH.clone(),
+        )
+        .instrument(span);
         ctx.tasks.spawn(task);
         Ok(())
+    }
+
+    async fn on_component(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        action: &str,
+    ) -> Result<()> {
+        if !ctx.is_admin(i.user.id) {
+            return Err(user_error("Only bot admins can use the control panel."));
+        }
+        match action {
+            "refresh" => {
+                REFRESH.notify_one();
+                let draft = Draft::new()
+                    .content("🔄 Refreshing status panel…")
+                    .ephemeral();
+                i.create_response(ctx, Response::Message(draft)).await?;
+                Ok(())
+            }
+            "last_error" => {
+                let stats = error_stats();
+                let draft = status::format_full_last_error(stats.last.as_ref());
+                i.create_response(ctx, Response::Message(draft)).await?;
+                Ok(())
+            }
+            _ => bail!("unknown control_panel action {action:?}"),
+        }
     }
 }

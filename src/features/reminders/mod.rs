@@ -5,7 +5,7 @@
 //! - `store.rs`: the tables and queries
 //! - `scheduler.rs`: the background task that delivers reminders
 //! - `commands.rs`: `/reminders` and `/timezone`
-//! - `ui.rs`: message texts, buttons and the delete menu
+//! - `ui.rs`: message texts, buttons, paginated V2 manager, and timezone quick-pick
 //! - `tools.rs`: create, list and cancel reminders from chat
 //!
 //! Time parsing lives in `crate::util::schedule` (shared with `routines`).
@@ -22,11 +22,12 @@ use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use chrono::Utc;
 use chrono_tz::Tz;
+use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 use twilight_model::guild::PremiumTier;
 
-use self::store::{Image, NewReminder};
+use self::store::{Image, NewReminder, Reschedule, Summary};
 use self::ui::Action;
 use crate::ai::ToolDef;
 use crate::core::{
@@ -203,12 +204,33 @@ impl Feature for Reminders {
         action: &str,
     ) -> Result<()> {
         match Action::parse(action) {
-            Some(Action::Delete) => self.delete(ctx, i).await,
-            Some(Action::Cancel { id }) => self.cancel(ctx, i, id).await,
+            Some(Action::Delete) => self.select_detail(ctx, i, 0).await,
+            Some(Action::Page { page }) => {
+                let draft = render_list(ctx, i.user.id, page, None).await?;
+                i.create_response(ctx, Response::UpdateMessage(draft))
+                    .await?;
+                Ok(())
+            }
+            Some(Action::Select { page }) => self.select_detail(ctx, i, page).await,
+            Some(Action::Detail { id, page }) => {
+                self.show_detail(ctx, i, id, page, None, false).await
+            }
+            Some(Action::DetailEdit { id, page }) => self.open_edit_modal(ctx, i, id, page).await,
+            Some(Action::DetailDelay { id, page }) => self.delay_one_hour(ctx, i, id, page).await,
+            Some(Action::DetailDeleteAsk { id, page }) => {
+                self.show_detail(ctx, i, id, page, None, true).await
+            }
+            Some(Action::DetailDeleteConfirm { id, page }) => {
+                self.confirm_delete(ctx, i, id, page).await
+            }
+            Some(Action::Cancel { id }) => self.cancel(ctx, i, id, false).await,
+            Some(Action::CancelSnooze { id }) => self.cancel(ctx, i, id, true).await,
+            Some(Action::StopRepeat { id, next }) => self.stop_repeat(ctx, i, id, next).await,
+            Some(Action::PickTimezone) => self.pick_timezone(ctx, i).await,
             Some(Action::Snooze { id, minutes }) => {
                 let until = Utc::now().timestamp() + minutes * 60;
                 self.snooze(ctx, i.user.id, id, until).await?;
-                i.create_response(ctx, snoozed_update(&i.message.content, until))
+                i.create_response(ctx, snoozed_update(&i.message.content, id, until))
                     .await?;
                 Ok(())
             }
@@ -219,31 +241,36 @@ impl Feature for Reminders {
                     .await?;
                 Ok(())
             }
-            Some(Action::SnoozeTo { .. }) | None => bail!("unknown action {action:?}"),
+            Some(Action::SnoozeTo { .. }) | Some(Action::EditModal { .. }) | None => {
+                bail!("unknown action {action:?}")
+            }
         }
     }
 
     async fn on_modal(&self, ctx: &BotCtx, i: &ModalInteraction, action: &str) -> Result<()> {
-        let Some(Action::SnoozeTo { id }) = Action::parse(action) else {
-            bail!("unknown modal {action:?}");
-        };
-        // The typed time, read like the time of a reminder, in the user's timezone.
-        let typed = i.first_value().unwrap_or_default();
-        let when = parse::parse_when(typed).map_err(user_error)?;
-        if matches!(when, When::Every(_)) {
-            return Err(user_error(
-                "A snooze happens once. Set a new reminder for something that repeats.",
-            ));
+        match Action::parse(action) {
+            Some(Action::SnoozeTo { id }) => {
+                // The typed time, read like the time of a reminder, in the user's timezone.
+                let typed = i.first_value().unwrap_or_default();
+                let when = parse::parse_when(typed).map_err(user_error)?;
+                if matches!(when, When::Every(_)) {
+                    return Err(user_error(
+                        "A snooze happens once. Set a new reminder for something that repeats.",
+                    ));
+                }
+                let zone = settings::timezone(&ctx.db, i.user.id).await?;
+                let until = parse::resolve(&when, Utc::now(), zone.unwrap_or(Tz::UTC))
+                    .map_err(user_error)?
+                    .timestamp();
+                self.snooze(ctx, i.user.id, id, until).await?;
+                let original = i.message.as_ref().map_or("", |m| m.content.as_str());
+                i.create_response(ctx, snoozed_update(original, id, until))
+                    .await?;
+                Ok(())
+            }
+            Some(Action::EditModal { id, page }) => self.submit_edit_modal(ctx, i, id, page).await,
+            _ => bail!("unknown modal {action:?}"),
         }
-        let zone = settings::timezone(&ctx.db, i.user.id).await?;
-        let until = parse::resolve(&when, Utc::now(), zone.unwrap_or(Tz::UTC))
-            .map_err(user_error)?
-            .timestamp();
-        self.snooze(ctx, i.user.id, id, until).await?;
-        let original = i.message.as_ref().map_or("", |m| m.content.as_str());
-        i.create_response(ctx, snoozed_update(original, until))
-            .await?;
-        Ok(())
     }
 }
 
@@ -260,33 +287,301 @@ impl Reminders {
         Ok(deleted)
     }
 
-    /// The `/reminders` delete menu. The list stays open, reloaded, for the next delete.
-    async fn delete(&self, ctx: &BotCtx, i: &ComponentInteraction) -> Result<()> {
-        let id: i64 = i.values.first().context("no reminder selected")?.parse()?;
-        let deleted = self.remove(ctx, id, i.user.id).await?;
-        let note = if deleted {
-            "✅ Reminder deleted."
-        } else {
-            "That reminder is already gone."
-        };
-        let user = i.user.id.get();
-        let list = ctx
-            .db
-            .call(move |conn| Ok(store::list_pending(conn, user)?))
+    /// Opens the Detail View for the selected reminder from `/reminders`.
+    async fn select_detail(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        page: usize,
+    ) -> Result<()> {
+        let id: i64 = i
+            .values
+            .first()
+            .context("no reminder selected")?
+            .parse()
+            .map_err(|_| user_error("Invalid reminder selection."))?;
+        self.show_detail(ctx, i, id, page, None, false).await
+    }
+
+    async fn show_detail(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        page: usize,
+        note: Option<&str>,
+        confirm_delete: bool,
+    ) -> Result<()> {
+        let Some(summary) = load_pending_summary(ctx, i.user.id, id).await? else {
+            let draft = render_list(
+                ctx,
+                i.user.id,
+                page,
+                Some("That reminder has already fired or been deleted."),
+            )
             .await?;
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+            return Ok(());
+        };
+        let user_zone = settings::timezone(&ctx.db, i.user.id).await?;
+        let tz_unset = user_zone.is_none();
+        let zone = user_zone.unwrap_or(Tz::UTC);
+        let draft = ui::detail_draft(&summary, page, note, zone, tz_unset, confirm_delete);
+        i.create_response(ctx, Response::UpdateMessage(draft))
+            .await?;
+        Ok(())
+    }
+
+    async fn open_edit_modal(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        page: usize,
+    ) -> Result<()> {
+        let Some(summary) = load_pending_summary(ctx, i.user.id, id).await? else {
+            return Err(user_error(
+                "That reminder has already fired or been deleted.",
+            ));
+        };
         let zone = settings::timezone(&ctx.db, i.user.id)
             .await?
             .unwrap_or(Tz::UTC);
-        let (text, menu) = ui::list_message(&list, Some(note), zone);
-        let response = Draft::new().content(text).components(menu);
+        i.create_response(ctx, Response::Modal(ui::edit_modal(&summary, page, zone)))
+            .await?;
+        Ok(())
+    }
+
+    async fn submit_edit_modal(
+        &self,
+        ctx: &BotCtx,
+        m: &ModalInteraction,
+        id: i64,
+        page: usize,
+    ) -> Result<()> {
+        let Some(summary) = load_pending_summary(ctx, m.user.id, id).await? else {
+            let draft = render_list(
+                ctx,
+                m.user.id,
+                page,
+                Some("That reminder has already fired or been deleted."),
+            )
+            .await?;
+            m.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+            return Ok(());
+        };
+
+        let when_raw = modal_field(m, "when").trim();
+        let message_raw = modal_field(m, "message").trim();
+        if message_raw.is_empty() {
+            return Err(user_error("Reminder message cannot be empty."));
+        }
+        if message_raw.chars().count() > ui::MAX_REMINDER_MESSAGE_CHARS {
+            return Err(user_error(format!(
+                "Reminder message is too long (max {} characters).",
+                ui::MAX_REMINDER_MESSAGE_CHARS
+            )));
+        }
+
+        let user_zone = settings::timezone(&ctx.db, m.user.id).await?;
+        let tz_unset = user_zone.is_none();
+        let home = user_zone.unwrap_or(Tz::UTC);
+
+        let previous_when = ui::editable_when(&summary, home);
+        let reschedule = if when_raw.is_empty() || when_raw == previous_when.trim() {
+            None
+        } else {
+            let parsed = parse::parse_when(when_raw).map_err(user_error)?;
+            let fire_at = parse::resolve(&parsed, Utc::now(), home)
+                .map_err(user_error)?
+                .timestamp();
+            let repeat = match &parsed {
+                When::Every(repeat) => Some(parse::describe_repeat(repeat, home)),
+                _ => None,
+            };
+            Some(Reschedule { fire_at, repeat })
+        };
+
+        let user_id = m.user.id.get();
+        let new_message = message_raw.to_string();
+        let updated = ctx
+            .db
+            .call(move |conn| {
+                edit_pending_owned(conn, id, user_id, Some(&new_message), reschedule.as_ref())
+            })
+            .await?;
+
+        if !updated {
+            let draft = render_list(
+                ctx,
+                m.user.id,
+                page,
+                Some("That reminder has already fired or been deleted."),
+            )
+            .await?;
+            m.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+            return Ok(());
+        }
+
+        self.wake.notify_one();
+        let draft = match load_pending_summary(ctx, m.user.id, id).await? {
+            Some(fresh) => ui::detail_draft(
+                &fresh,
+                page,
+                Some("✏️ Reminder updated."),
+                home,
+                tz_unset,
+                false,
+            ),
+            None => render_list(ctx, m.user.id, page, Some("✏️ Reminder updated.")).await?,
+        };
+        m.create_response(ctx, Response::UpdateMessage(draft))
+            .await?;
+        Ok(())
+    }
+
+    async fn delay_one_hour(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        page: usize,
+    ) -> Result<()> {
+        let Some(summary) = load_pending_summary(ctx, i.user.id, id).await? else {
+            let draft = render_list(
+                ctx,
+                i.user.id,
+                page,
+                Some("That reminder has already fired or been deleted."),
+            )
+            .await?;
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+            return Ok(());
+        };
+        let now = Utc::now().timestamp();
+        let new_fire_at = summary.fire_at.max(now) + 3600;
+        let reschedule = Reschedule {
+            fire_at: new_fire_at,
+            repeat: summary.repeat.clone(),
+        };
+        let user_id = i.user.id.get();
+        let updated = ctx
+            .db
+            .call(move |conn| edit_pending_owned(conn, id, user_id, None, Some(&reschedule)))
+            .await?;
+        if !updated {
+            let draft = render_list(
+                ctx,
+                i.user.id,
+                page,
+                Some("That reminder has already fired or been deleted."),
+            )
+            .await?;
+            i.create_response(ctx, Response::UpdateMessage(draft))
+                .await?;
+            return Ok(());
+        }
+        self.wake.notify_one();
+        self.show_detail(
+            ctx,
+            i,
+            id,
+            page,
+            Some(&format!("⏰ Moved forward 1 hour to <t:{new_fire_at}:f>.")),
+            false,
+        )
+        .await
+    }
+
+    async fn confirm_delete(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        page: usize,
+    ) -> Result<()> {
+        let deleted = self.remove(ctx, id, i.user.id).await?;
+        let note = if deleted {
+            "🗑 Reminder deleted."
+        } else {
+            "That reminder is already gone."
+        };
+        let draft = render_list(ctx, i.user.id, page, Some(note)).await?;
+        i.create_response(ctx, Response::UpdateMessage(draft))
+            .await?;
+        Ok(())
+    }
+
+    async fn pick_timezone(&self, ctx: &BotCtx, i: &ComponentInteraction) -> Result<()> {
+        let raw = i
+            .values
+            .first()
+            .ok_or_else(|| user_error("Pick a timezone from the menu."))?;
+        let zone = parse::lookup_zone(raw.trim())
+            .ok_or_else(|| user_error(format!("I don't know the timezone \"{raw}\".")))?;
+        settings::set_timezone(&ctx.db, i.user.id, zone).await?;
+        let response = Draft::new()
+            .content(format!(
+                "✅ Your timezone is now **{zone}**. {}",
+                commands::local_time(zone)
+            ))
+            .components(Vec::new());
         i.create_response(ctx, Response::UpdateMessage(response))
             .await?;
         Ok(())
     }
 
-    /// The Cancel button under "I'll remind you": deletes that reminder, if it's still
-    /// pending and the one pressing it set it.
-    async fn cancel(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
+    /// Stops a delivered recurring reminder from firing again by cancelling its newly queued
+    /// next occurrence.
+    async fn stop_repeat(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        next_fire_at: i64,
+    ) -> Result<()> {
+        let owner = ctx.db.call(move |conn| Ok(store::owner(conn, id)?)).await?;
+        if let Some(owner) = owner
+            && owner != i.user.id.get()
+        {
+            return Err(user_error(format!(
+                "Only <@{owner}> can stop this repeating reminder."
+            )));
+        }
+        let user_id = i.user.id.get();
+        let stopped = ctx
+            .db
+            .call(move |conn| cancel_next_occurrence(conn, id, user_id, next_fire_at))
+            .await?;
+        if !stopped {
+            return Err(user_error(
+                "The next occurrence was already cancelled or updated. Check /reminders.",
+            ));
+        }
+        self.wake.notify_one();
+        info!(reminder = id, "stopped repeating reminder");
+        let response = Draft::new()
+            .content(ui::stopped_repeating(&i.message.content))
+            .components(vec![ui::fired_buttons(id, None)])
+            .allowed_mentions(no_pings());
+        i.create_response(ctx, Response::UpdateMessage(response))
+            .await?;
+        Ok(())
+    }
+
+    /// The Cancel button under "I'll remind you" (or `[Cancel snooze]` after snoozing):
+    /// deletes that reminder, if it's still pending and the one pressing it set it.
+    async fn cancel(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+        is_snooze: bool,
+    ) -> Result<()> {
         let owner = ctx.db.call(move |conn| Ok(store::owner(conn, id)?)).await?;
         if let Some(owner) = owner
             && owner != i.user.id.get()
@@ -300,10 +595,16 @@ impl Reminders {
                 "That reminder has already gone out or been deleted. Anything still pending is in /reminders.",
             ));
         }
-        info!(reminder = id, "reminder cancelled");
+        info!(reminder = id, is_snooze, "reminder cancelled");
+        let content = if is_snooze {
+            ui::snooze_cancelled(&i.message.content)
+        } else {
+            ui::cancelled(&i.message.content)
+        };
         let response = Draft::new()
-            .content(ui::cancelled(&i.message.content))
-            .components(Vec::new());
+            .content(content)
+            .components(Vec::new())
+            .allowed_mentions(no_pings());
         i.create_response(ctx, Response::UpdateMessage(response))
             .await?;
         Ok(())
@@ -325,7 +626,7 @@ impl Reminders {
     }
 
     /// A snooze: the same delivered reminder again at `until`. The caller swaps the
-    /// buttons for a "snoozed until" line.
+    /// buttons for a "snoozed until" line + `[Cancel snooze]`.
     async fn snooze(&self, ctx: &BotCtx, user: UserId, id: i64, until: i64) -> Result<()> {
         self.snoozable(ctx, user, id).await?;
         // Snoozing moves the delivered reminder (images and all) back into the queue. It only
@@ -343,11 +644,106 @@ impl Reminders {
     }
 }
 
-/// The delivered reminder after a snooze: its buttons swapped for a "snoozed until" line.
-fn snoozed_update(original: &str, until: i64) -> Response {
+/// Edits a pending reminder owned by `user_id` (regardless of guild/DM scope, used by the
+/// ephemeral `/reminders` manager which shows all of the caller's own reminders).
+fn edit_pending_owned(
+    conn: &Connection,
+    id: i64,
+    user_id: u64,
+    message: Option<&str>,
+    when: Option<&Reschedule>,
+) -> Result<bool> {
+    let guild_id: Option<Option<u64>> = conn
+        .query_row(
+            "SELECT guild_id FROM reminders WHERE id = ?1 AND user_id = ?2 AND sent_at IS NULL",
+            params![id, user_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(guild_id) = guild_id else {
+        return Ok(false);
+    };
+    Ok(store::edit_pending_in_scope(
+        conn, id, user_id, guild_id, message, when,
+    )?)
+}
+
+/// Cancels the queued next occurrence of a delivered recurring reminder `fired_id`.
+fn cancel_next_occurrence(
+    conn: &Connection,
+    fired_id: i64,
+    user_id: u64,
+    next_fire_at: i64,
+) -> Result<bool> {
+    let meta: Option<(u64, Option<String>)> = conn
+        .query_row(
+            "SELECT channel_id, repeat FROM reminders WHERE id = ?1 AND user_id = ?2",
+            params![fired_id, user_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let next_id: Option<i64> = if let Some((channel_id, Some(repeat))) = meta {
+        conn.query_row(
+            "SELECT id FROM reminders
+             WHERE user_id = ?1 AND channel_id = ?2 AND repeat = ?3
+               AND sent_at IS NULL AND fire_at = ?4
+             ORDER BY id ASC LIMIT 1",
+            params![user_id, channel_id, repeat, next_fire_at],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        conn.query_row(
+            "SELECT id FROM reminders
+             WHERE user_id = ?1 AND repeat IS NOT NULL AND sent_at IS NULL AND fire_at = ?2
+             ORDER BY id ASC LIMIT 1",
+            params![user_id, next_fire_at],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    let Some(next_id) = next_id else {
+        return Ok(false);
+    };
+    Ok(store::delete_pending(conn, next_id, user_id)?)
+}
+
+async fn load_pending_summary(ctx: &BotCtx, user: UserId, id: i64) -> Result<Option<Summary>> {
+    let uid = user.get();
+    let list = ctx
+        .db
+        .call(move |conn| Ok(store::list_pending(conn, uid)?))
+        .await?;
+    Ok(list.into_iter().find(|r| r.id == id))
+}
+
+async fn render_list(ctx: &BotCtx, user: UserId, page: usize, note: Option<&str>) -> Result<Draft> {
+    let uid = user.get();
+    let list = ctx
+        .db
+        .call(move |conn| Ok(store::list_pending(conn, uid)?))
+        .await?;
+    let user_zone = settings::timezone(&ctx.db, user).await?;
+    let tz_unset = user_zone.is_none();
+    let zone = user_zone.unwrap_or(Tz::UTC);
+    Ok(ui::list_draft(&list, page, note, zone, tz_unset))
+}
+
+fn modal_field<'a>(m: &'a ModalInteraction, custom_id: &str) -> &'a str {
+    m.inputs
+        .iter()
+        .find(|(k, _)| k == custom_id)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default()
+}
+
+/// The delivered reminder after a snooze: its buttons swapped for a "snoozed until" line
+/// plus `[Cancel snooze]`.
+fn snoozed_update(original: &str, id: i64, until: i64) -> Response {
     let response = Draft::new()
         .content(ui::snoozed(original, until))
-        .components(Vec::new());
+        .components(vec![ui::cancel_snooze_button(id)])
+        .allowed_mentions(no_pings());
     Response::UpdateMessage(response)
 }
 
@@ -482,5 +878,52 @@ mod tests {
             attachment_fit(22 * mib, 20 * mib, 0, total),
             AttachmentFit::TooBigForServer
         );
+    }
+
+    #[test]
+    fn cancel_next_occurrence_stops_matching_repeat_only() {
+        let mut conn = crate::core::db::test_connection("reminders", store::MIGRATIONS);
+        let first_id = store::add(
+            &mut conn,
+            &NewReminder {
+                user_id: 7,
+                channel_id: 99,
+                guild_id: Some(1),
+                message: "take meds".into(),
+                fire_at: 1000,
+                created_at: 500,
+                source_message_id: None,
+                missing_images: 0,
+                images: Vec::new(),
+                repeat: Some("every day at 9:00 UTC".into()),
+            },
+        )
+        .unwrap();
+        let fired = store::get(&conn, first_id).unwrap().unwrap();
+        assert!(store::mark_sent(&conn, first_id, 1000, 1000).unwrap());
+        let next_fire_at = 1000 + 86_400;
+        let _next_id = store::repeat(&conn, &fired, next_fire_at).unwrap();
+
+        assert!(cancel_next_occurrence(&conn, first_id, 7, next_fire_at).unwrap());
+        assert!(store::list_pending(&conn, 7).unwrap().is_empty());
+        // Calling a second time returns false cleanly.
+        assert!(!cancel_next_occurrence(&conn, first_id, 7, next_fire_at).unwrap());
+    }
+
+    #[test]
+    fn snoozed_update_attaches_cancel_snooze_button() {
+        let Response::UpdateMessage(draft) = snoozed_update("hello", 42, 1_800_000_000) else {
+            panic!("expected UpdateMessage");
+        };
+        let json = serde_json::to_value(&draft).unwrap();
+        assert!(
+            json["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("-# 😴 Snoozed until <t:1800000000:f>")
+        );
+        let btn = &json["components"][0]["components"][0];
+        assert_eq!(btn["label"].as_str(), Some("Cancel snooze"));
+        assert_eq!(btn["custom_id"].as_str(), Some("reminders:cancelsnooze:42"));
     }
 }

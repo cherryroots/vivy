@@ -197,6 +197,16 @@ pub enum CloseOutcome {
     NotAuthorized { creator_id: u64 },
 }
 
+/// Result of attempting to reopen a closed card.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReopenOutcome {
+    Reopened(CardView),
+    NotFound,
+    AlreadyOpen,
+    NotAuthorized { creator_id: u64 },
+}
+
 /// Control-panel statistics for `cards`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stats {
@@ -255,6 +265,34 @@ pub fn get_card_view(conn: &Connection, card_id: i64) -> rusqlite::Result<Option
         return Ok(None);
     };
     let responses = load_responses(conn, card_id)?;
+    Ok(Some(CardView { card, responses }))
+}
+
+/// Loads a card and its responses after verifying `(expected_guild, expected_channel)` and
+/// optional `expected_message` match (returning `None` on mismatch to prevent cross-guild
+/// enumeration).
+pub fn get_card_view_in_scope(
+    conn: &mut Connection,
+    card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
+) -> rusqlite::Result<Option<CardView>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut card) = get_card(&tx, card_id)? else {
+        return Ok(None);
+    };
+    if !verify_and_bind_card(
+        &tx,
+        &mut card,
+        expected_guild,
+        expected_channel,
+        expected_message,
+    )? {
+        return Ok(None);
+    }
+    let responses = load_responses(&tx, card_id)?;
+    tx.commit()?;
     Ok(Some(CardView { card, responses }))
 }
 
@@ -630,6 +668,50 @@ pub fn close_card(
     let responses = load_responses(&tx, card_id)?;
     tx.commit()?;
     Ok(CloseOutcome::Closed(CardView { card, responses }))
+}
+
+/// Atomically reopens a closed card if it belongs to `(expected_guild, expected_channel)`
+/// (and `expected_message` when provided) and `actor_id` is the creator or a bot admin.
+#[allow(clippy::too_many_arguments)]
+pub fn reopen_card(
+    conn: &mut Connection,
+    card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
+    actor_id: u64,
+    is_admin: bool,
+) -> rusqlite::Result<ReopenOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut card) = get_card(&tx, card_id)? else {
+        return Ok(ReopenOutcome::NotFound);
+    };
+    if !verify_and_bind_card(
+        &tx,
+        &mut card,
+        expected_guild,
+        expected_channel,
+        expected_message,
+    )? {
+        return Ok(ReopenOutcome::NotFound);
+    }
+    if !card.closed {
+        return Ok(ReopenOutcome::AlreadyOpen);
+    }
+    if actor_id != card.creator_id && !is_admin {
+        return Ok(ReopenOutcome::NotAuthorized {
+            creator_id: card.creator_id,
+        });
+    }
+    tx.execute(
+        "UPDATE cards_cards SET closed = 0, closed_at = NULL WHERE id = ?1",
+        [card_id],
+    )?;
+    card.closed = false;
+    card.closed_at = None;
+    let responses = load_responses(&tx, card_id)?;
+    tx.commit()?;
+    Ok(ReopenOutcome::Reopened(CardView { card, responses }))
 }
 
 /// Counts open cards and total responses for the control panel.
@@ -1689,5 +1771,64 @@ mod tests {
             .unwrap(),
             ToggleOutcome::NotFound
         );
+    }
+
+    #[test]
+    fn reopen_card_enforces_scope_auth_and_re_enables_voting() {
+        let mut conn = conn();
+        let id = create_card(&conn, &poll_card(false, false)).unwrap();
+        set_message_id(&conn, id, 555).unwrap();
+
+        // Already open
+        assert_eq!(
+            reopen_card(&mut conn, id, Some(100), 200, Some(555), 1, false).unwrap(),
+            ReopenOutcome::AlreadyOpen
+        );
+
+        // Close as creator
+        let CloseOutcome::Closed(_) =
+            close_card(&mut conn, id, Some(100), 200, Some(555), 1, false, 1_100).unwrap()
+        else {
+            panic!("expected Closed");
+        };
+
+        // Random user cannot reopen
+        assert_eq!(
+            reopen_card(&mut conn, id, Some(100), 200, Some(555), 99, false).unwrap(),
+            ReopenOutcome::NotAuthorized { creator_id: 1 }
+        );
+
+        // Wrong guild returns NotFound
+        assert_eq!(
+            reopen_card(&mut conn, id, Some(999), 200, Some(555), 1, true).unwrap(),
+            ReopenOutcome::NotFound
+        );
+
+        // Admin can reopen
+        let ReopenOutcome::Reopened(view) =
+            reopen_card(&mut conn, id, Some(100), 200, Some(555), 99, true).unwrap()
+        else {
+            panic!("expected Reopened");
+        };
+        assert!(!view.card.closed);
+        assert_eq!(view.card.closed_at, None);
+
+        // Voting works again
+        let ToggleOutcome::Updated(after) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            Some(555),
+            0,
+            10,
+            "Alice",
+            false,
+            1_200,
+        )
+        .unwrap() else {
+            panic!("expected Updated after reopen");
+        };
+        assert_eq!(after.responses.len(), 1);
     }
 }

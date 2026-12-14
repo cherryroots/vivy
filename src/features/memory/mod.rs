@@ -46,7 +46,8 @@ use serde_json::Value;
 
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, BotEvent, Command, ComponentInteraction, Feature, Panel, Result, Stat,
+    Asker, BotCtx, BotEvent, Command, ComponentInteraction, Feature, ModalInteraction, Panel,
+    Result, Stat,
 };
 
 pub struct Memory;
@@ -76,6 +77,10 @@ impl Feature for Memory {
         action: &str,
     ) -> Result<()> {
         commands::on_component(ctx, i, action).await
+    }
+
+    async fn on_modal(&self, ctx: &BotCtx, i: &ModalInteraction, action: &str) -> Result<()> {
+        commands::on_modal(ctx, i, action).await
     }
 
     async fn on_bot_event(&self, ctx: &BotCtx, event: &BotEvent) -> Result<()> {

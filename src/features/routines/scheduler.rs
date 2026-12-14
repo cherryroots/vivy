@@ -33,6 +33,8 @@ use crate::util::text::{break_boundary_tags, escape_attr};
 
 /// Auto-pause a routine after this many consecutive failures.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+/// Maximum number of files attached from routine tool calls (Discord's per-message limit).
+pub const MAX_ROUTINE_FILES: usize = 10;
 /// Backoff when every currently due routine is already running in flight (e.g. a manual Run),
 /// avoiding a 1-second tight loop; completion still wakes the loop immediately via `Notify`.
 const IN_FLIGHT_BACKOFF: Duration = Duration::from_secs(30);
@@ -549,7 +551,7 @@ async fn execute_task(
             emit_progress(progress.as_ref(), "📨 Posting to channel…", tool_calls);
             let body = raw_text.trim();
             let zone = task_zone(ctx, &task).await;
-            let mut drafts = ui::fired_messages(&task, body, zone, next_scheduled.is_some());
+            let mut drafts = ui::fired_messages(&task, body, zone, next_scheduled);
             let file_count = reply_files.len();
             if let Some(last) = drafts.last_mut() {
                 for f in reply_files {
@@ -641,6 +643,7 @@ async fn record_task_failure(
     };
     let id = task.id;
     let scope = scope.to_string();
+    let err_for_notice = err_text.clone();
     let auto_paused = ctx
         .db
         .call(move |conn| {
@@ -662,6 +665,16 @@ async fn record_task_failure(
             user = task.user_id,
             "auto-paused routine after {MAX_CONSECUTIVE_FAILURES} consecutive failures: {err:#}"
         );
+        let notice = ui::auto_paused_notice(task, &err_for_notice);
+        if let Err(send_err) = notice
+            .send(&ctx.http, ChannelId::new(task.channel_id))
+            .await
+        {
+            warn!(
+                routine = task.id,
+                "failed to post auto-pause notice to channel {}: {send_err:#}", task.channel_id
+            );
+        }
     } else {
         warn!(
             routine = task.id,
@@ -915,7 +928,7 @@ impl ToolRunner for RoutineToolRunner {
                 if !reply.files.is_empty() {
                     let mut collected = self.files.lock().unwrap_or_else(|e| e.into_inner());
                     for f in std::mem::take(&mut reply.files) {
-                        if collected.len() < 4 {
+                        if collected.len() < MAX_ROUTINE_FILES {
                             collected.push(f);
                         }
                     }
