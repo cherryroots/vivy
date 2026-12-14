@@ -11,8 +11,10 @@ SupplementaryGroups=docker
 ExecStart=/opt/vivy/vivy-sandboxd
 RuntimeDirectory=vivy-sandbox
 RuntimeDirectoryMode=0750
+# Keep state dir 0700 (vivy-sandbox only) so Group=vivy only accesses the
+# /run/vivy-sandbox/sandbox.sock socket and cannot touch /var/lib/vivy-sandbox directly.
 StateDirectory=vivy-sandbox
-StateDirectoryMode=0750
+StateDirectoryMode=0700
 Environment=RUST_LOG=info
 Environment=VIVY_SANDBOX_SOCKET=/run/vivy-sandbox/sandbox.sock
 Environment=VIVY_SANDBOX_STATE_DIR=/var/lib/vivy-sandbox

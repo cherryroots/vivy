@@ -671,22 +671,46 @@ fn shorthand_repeat(input: &mut &str) -> ModalResult<When> {
     .parse_next(input)?;
     let time = day_clock.parse_next(input)?;
     if time.is_some() && !matches!(rule, Rule::Daily | Rule::Monthly(_)) {
-        return refuse(
-            input,
-            "a repeat with a day for that time, like every monday at 10:00",
-        );
+        return refuse(input, interval_clock_hint(rule));
     }
     let zone = opt(preceded(space1, zone)).parse_next(input)?;
     Ok(When::Every(Repeat { rule, time, zone }))
 }
 
+/// Hint shown when a clock time is attached to an interval repeat that has no calendar day.
+fn interval_clock_hint(rule: Rule) -> &'static str {
+    match rule {
+        Rule::Interval(_, Unit::Month) => {
+            "a day of the month for that time, like every month on the 1st at 9:00"
+        }
+        _ => "a repeat with a day for that time, like every monday at 10:00",
+    }
+}
+
 /// "on the 1st", "on 15th", "the 1st"
 fn monthly_day_clause(input: &mut &str) -> ModalResult<u32> {
-    preceded(
+    let day = preceded(
         (opt((word("on"), space1)), opt((word("the"), space1))),
         ordinal_only,
     )
+    .parse_next(input)?;
+    if peek((
+        space1,
+        alt((
+            weekday.void(),
+            any_word(&["weekdays", "weekday", "weekends", "weekend"]).void(),
+            (opt((word("of"), space1)), month_name).void(),
+        )),
+    ))
     .parse_next(input)
+    .is_ok()
+    {
+        return refuse(
+            input,
+            "a day of the month like every month on the 1st at 9:00",
+        );
+    }
+    Ok(day)
 }
 
 /// "tonight": today at 20:00.
@@ -736,12 +760,15 @@ fn every_inner(input: &mut &str, allow_minutes: bool) -> ModalResult<When> {
     };
     let (rule, time) = cut_err(alt((
         (repeat_days, day_clock),
-        interval_parser.map(|rule| (rule, None)),
+        (interval_parser, day_clock),
     )))
     .context(describe(
         "a repeat like every day at 9:00, every monday or every 2 hours",
     ))
     .parse_next(input)?;
+    if time.is_some() && matches!(rule, Rule::Interval(..)) {
+        return refuse(input, interval_clock_hint(rule));
+    }
     // "every monday and wednesday": one weekday per reminder, so say so.
     if peek((space1, word("and"), space1, weekday))
         .parse_next(input)
@@ -763,20 +790,43 @@ fn repeat_days(input: &mut &str) -> ModalResult<Rule> {
         any_word(&["weekdays", "weekday"]).value(Rule::Weekdays),
         any_word(&["weekends", "weekend"]).value(Rule::Weekly(Weekday::Sat)),
         (word("month"), space1, monthly_day_clause).map(|(_, _, day)| Rule::Monthly(day)),
-        (
-            ordinal_only,
-            opt((
-                space1,
-                word("of"),
-                space1,
-                opt((word("the"), space1)),
-                word("month"),
-            )),
-        )
-            .map(|(day, _)| Rule::Monthly(day)),
+        monthly_ordinal,
         weekday.map(Rule::Weekly),
     ))
     .parse_next(input)
+}
+
+/// "1st of the month", "15th of month", or bare "1st" (as long as it isn't followed by a
+/// weekday, time unit, or month name like "every 2nd tuesday", "every 2nd week", or
+/// "every 1st of april").
+fn monthly_ordinal(input: &mut &str) -> ModalResult<Rule> {
+    let day = ordinal_only.parse_next(input)?;
+    let explicit_month = opt((
+        space1,
+        word("of"),
+        space1,
+        opt((word("the"), space1)),
+        word("month"),
+    ))
+    .parse_next(input)?
+    .is_some();
+    if !explicit_month
+        && peek((
+            space1,
+            alt((
+                weekday.void(),
+                any_word(&["weekdays", "weekday", "weekends", "weekend"]).void(),
+                unit.void(),
+                (opt((word("of"), space1)), month_name).void(),
+                (word("of"), space1, opt((word("the"), space1)), unit).void(),
+            )),
+        ))
+        .parse_next(input)
+        .is_ok()
+    {
+        return backtrack();
+    }
+    Ok(Rule::Monthly(day))
 }
 
 /// The optional clock after a day or a repeat: " at 9:30", " 9:30", " morning". A bare
@@ -2154,5 +2204,100 @@ mod tests {
                 ..
             })
         ));
+
+        // Bare ordinal followed by a message or day_part still works as Rule::Monthly.
+        let rem_bare = parse_reminder("every 1st pay rent").unwrap();
+        assert_eq!(rem_bare.message, "pay rent");
+        assert!(matches!(
+            rem_bare.when,
+            When::Every(Repeat {
+                rule: Rule::Monthly(1),
+                ..
+            })
+        ));
+        let rem_morning = parse_reminder("every 1st morning pay rent").unwrap();
+        assert_eq!(rem_morning.message, "pay rent");
+        assert!(matches!(
+            rem_morning.when,
+            When::Every(Repeat {
+                rule: Rule::Monthly(1),
+                time: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn monthly_and_interval_edge_cases_are_rejected() {
+        // Bare ordinals followed by weekdays, time units, or month names must NOT be misparsed
+        // as `Rule::Monthly(day)`.
+        for bad in [
+            "every 2nd tuesday standup",
+            "every 3rd fri deploy",
+            "every 2nd weekday review",
+            "every 2nd weekend clean",
+            "every 2nd week clean",
+            "every 3rd day water plants",
+            "every 2nd month audit",
+            "every 1st of april prank",
+            "every 1st april prank",
+            "every 1st of the year renew",
+            "every month on the 2nd tuesday standup",
+            "monthly on the 2nd tuesday standup",
+        ] {
+            assert!(
+                parse_reminder(bad).is_err(),
+                "{bad:?} must not parse as a reminder"
+            );
+            assert!(
+                parse_when_with_minutes(bad).is_err(),
+                "{bad:?} must not parse as a schedule"
+            );
+        }
+
+        // Also rejected when passed without trailing message to `parse_when` / `parse_when_with_minutes`.
+        for bad_when in [
+            "every 2nd tuesday",
+            "every 2nd week",
+            "every 1st of april",
+            "every month on the 2nd tuesday",
+        ] {
+            assert!(
+                parse_when(bad_when).is_err(),
+                "{bad_when:?} must fail parse_when"
+            );
+            assert!(
+                parse_when_with_minutes(bad_when).is_err(),
+                "{bad_when:?} must fail parse_when_with_minutes"
+            );
+        }
+
+        // Interval repeats with a clock time but no calendar day must be refused with a hint
+        // instead of stuffing "at 9:00" into the reminder message.
+        let err_month = parse_reminder("every month at 9:00 pay rent").unwrap_err();
+        assert!(
+            err_month.contains("every month on the 1st at 9:00"),
+            "{err_month}"
+        );
+        let err_month_when = parse_when_with_minutes("every month at 9:00").unwrap_err();
+        assert!(
+            err_month_when.contains("every month on the 1st at 9:00"),
+            "{err_month_when}"
+        );
+        let err_monthly = parse_reminder("monthly at 9:00 pay rent").unwrap_err();
+        assert!(
+            err_monthly.contains("every month on the 1st at 9:00"),
+            "{err_monthly}"
+        );
+
+        let err_week = parse_reminder("every week at 10:00 report").unwrap_err();
+        assert!(err_week.contains("every monday at 10:00"), "{err_week}");
+        let err_week_when = parse_when_with_minutes("every week at 10:00").unwrap_err();
+        assert!(
+            err_week_when.contains("every monday at 10:00"),
+            "{err_week_when}"
+        );
+        let err_2w = parse_reminder("every 2 weeks at 9:00 standup").unwrap_err();
+        assert!(err_2w.contains("every monday at 10:00"), "{err_2w}");
     }
 }

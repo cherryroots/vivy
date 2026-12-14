@@ -282,13 +282,16 @@ pub fn apply_option_click(
     now: i64,
 ) -> rusqlite::Result<ToggleOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(card) = get_card(&tx, card_id)? else {
+    let Some(mut card) = get_card(&tx, card_id)? else {
         return Ok(ToggleOutcome::NotFound);
     };
-    if card.guild_id != expected_guild
-        || card.channel_id != expected_channel
-        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
-    {
+    if !verify_and_bind_card(
+        &tx,
+        &mut card,
+        expected_guild,
+        expected_channel,
+        expected_message,
+    )? {
         return Ok(ToggleOutcome::NotFound);
     }
     if card.closed {
@@ -445,10 +448,13 @@ pub fn apply_counter_step(
     let Some(mut card) = get_card(&tx, card_id)? else {
         return Ok(ToggleOutcome::NotFound);
     };
-    if card.guild_id != expected_guild
-        || card.channel_id != expected_channel
-        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
-    {
+    if !verify_and_bind_card(
+        &tx,
+        &mut card,
+        expected_guild,
+        expected_channel,
+        expected_message,
+    )? {
         return Ok(ToggleOutcome::NotFound);
     }
     if card.closed {
@@ -491,10 +497,13 @@ pub fn reset_counter(
     let Some(mut card) = get_card(&tx, card_id)? else {
         return Ok(CloseOutcome::NotFound);
     };
-    if card.guild_id != expected_guild
-        || card.channel_id != expected_channel
-        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
-    {
+    if !verify_and_bind_card(
+        &tx,
+        &mut card,
+        expected_guild,
+        expected_channel,
+        expected_message,
+    )? {
         return Ok(CloseOutcome::NotFound);
     }
     if card.closed {
@@ -533,10 +542,13 @@ pub fn apply_reveal_nav(
     let Some(mut card) = get_card(&tx, card_id)? else {
         return Ok(ToggleOutcome::NotFound);
     };
-    if card.guild_id != expected_guild
-        || card.channel_id != expected_channel
-        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
-    {
+    if !verify_and_bind_card(
+        &tx,
+        &mut card,
+        expected_guild,
+        expected_channel,
+        expected_message,
+    )? {
         return Ok(ToggleOutcome::NotFound);
     }
     if card.closed {
@@ -592,10 +604,13 @@ pub fn close_card(
     let Some(mut card) = get_card(&tx, card_id)? else {
         return Ok(CloseOutcome::NotFound);
     };
-    if card.guild_id != expected_guild
-        || card.channel_id != expected_channel
-        || expected_message.is_some_and(|mid| card.message_id != Some(mid))
-    {
+    if !verify_and_bind_card(
+        &tx,
+        &mut card,
+        expected_guild,
+        expected_channel,
+        expected_message,
+    )? {
         return Ok(CloseOutcome::NotFound);
     }
     if card.closed {
@@ -630,6 +645,35 @@ pub fn stats(conn: &Connection) -> rusqlite::Result<Stats> {
         open_cards,
         total_responses,
     })
+}
+
+/// Verifies `(guild_id, channel_id, message_id)` match for `card`. If a user clicks a button
+/// immediately after posting before `set_message_id` runs (`card.message_id.is_none()`), binds
+/// `expected_message` inside the active transaction so the click succeeds cleanly.
+fn verify_and_bind_card(
+    tx: &Connection,
+    card: &mut Card,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
+) -> rusqlite::Result<bool> {
+    if card.guild_id != expected_guild || card.channel_id != expected_channel {
+        return Ok(false);
+    }
+    if let Some(mid) = expected_message {
+        match card.message_id {
+            Some(existing) if existing == mid => {}
+            Some(_) => return Ok(false),
+            None => {
+                tx.execute(
+                    "UPDATE cards_cards SET message_id = ?2 WHERE id = ?1 AND message_id IS NULL",
+                    params![card.id, mid],
+                )?;
+                card.message_id = Some(mid);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn get_card(conn: &Connection, card_id: i64) -> rusqlite::Result<Option<Card>> {
@@ -1599,5 +1643,51 @@ mod tests {
             panic!("expected B to join Alpha");
         };
         assert_eq!(v.responses.len(), 2);
+    }
+
+    #[test]
+    fn immediate_click_before_set_message_id_binds_message_id() {
+        let mut conn = conn();
+        let id = create_card(&conn, &poll_card(false, false)).unwrap();
+
+        // message_id is still NULL right after send(), before set_message_id() runs.
+        let ToggleOutcome::Updated(view) = apply_option_click(
+            &mut conn,
+            id,
+            Some(100),
+            200,
+            Some(777),
+            0,
+            10,
+            "Alice",
+            false,
+            1_001,
+        )
+        .unwrap() else {
+            panic!("expected immediate click to succeed and bind message_id");
+        };
+        assert_eq!(view.card.message_id, Some(777));
+        assert_eq!(
+            get_card_view(&conn, id).unwrap().unwrap().card.message_id,
+            Some(777)
+        );
+
+        // Once bound, a different message_id is rejected as NotFound.
+        assert_eq!(
+            apply_option_click(
+                &mut conn,
+                id,
+                Some(100),
+                200,
+                Some(888),
+                1,
+                11,
+                "Bob",
+                false,
+                1_002,
+            )
+            .unwrap(),
+            ToggleOutcome::NotFound
+        );
     }
 }

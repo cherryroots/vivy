@@ -67,6 +67,7 @@ Name=org.freedesktop.secrets
 Exec=/bin/false
 EOF
   chown -R "${AGY_USER}:${AGY_USER}" "${AGY_HOME}/.config/systemd" "${AGY_HOME}/.local/share/dbus-1"
+  pkill -u "$AGY_USER" gnome-keyring-d 2>/dev/null || true
 }
 
 ensure_user_bus() {
@@ -111,6 +112,7 @@ is_logged_in() {
 
 case "$ACTION" in
   start)
+    disable_headless_keyring
     if ! is_logged_in; then
       echo "Error: '${AGY_USER}' is not signed into Antigravity yet." >&2
       echo "Run: sudo su - ${AGY_USER} -c '~/.local/bin/agy login --no-browser'" >&2
@@ -119,7 +121,7 @@ case "$ACTION" in
     echo "==> Enabling persistent user systemd session (linger) for ${AGY_USER}..."
     ensure_user_bus
     echo "==> Starting Antigravity Remote Control daemon (--name ${INSTANCE_NAME})..."
-    run_agy remote-control start --name "$INSTANCE_NAME"
+    (cd "$AGY_WORKSPACE" && run_agy remote-control start --name "$INSTANCE_NAME")
     echo "==> Verifying status..."
     run_agy remote-control status
     echo
@@ -136,6 +138,7 @@ case "$ACTION" in
     run_agy remote-control stop
     ;;
   session)
+    disable_headless_keyring
     if ! is_logged_in; then
       echo "Error: '${AGY_USER}' is not signed into Antigravity yet." >&2
       echo "Run: sudo su - ${AGY_USER} -c '~/.local/bin/agy login --no-browser'" >&2

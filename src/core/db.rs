@@ -53,13 +53,14 @@ impl Db {
     }
 }
 
-/// Settings for every connection: WAL lets reads run while a write is in progress,
-/// and foreign keys make `ON DELETE CASCADE` work.
+/// Settings for every connection: busy timeout first so setting WAL waits instead of failing
+/// immediately when another process holds a lock, WAL for concurrent reads, and foreign keys
+/// so `ON DELETE CASCADE` works.
 pub fn configure(conn: &mut Connection) -> anyhow::Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(())
 }
 
@@ -204,5 +205,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn configure_sets_busy_timeout_and_foreign_keys() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure(&mut conn).unwrap();
+        let timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        let fk: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+        assert_eq!(fk, 1);
     }
 }

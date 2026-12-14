@@ -325,10 +325,10 @@ impl Chat {
     ) -> Option<Registered<'_>> {
         let cancel = CancellationToken::new();
         let message_ids = Arc::new(Mutex::new(initial_ids.clone()));
-        let mut running = self.running.lock().unwrap();
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let busy = running.iter().any(|r| {
             let same_question = question_id.is_some() && r.question_id == question_id;
-            let ids = r.message_ids.lock().unwrap();
+            let ids = r.message_ids.lock().unwrap_or_else(|e| e.into_inner());
             same_question || initial_ids.iter().any(|id| ids.contains(id))
         });
         if busy {
@@ -455,8 +455,19 @@ impl Chat {
     /// whether there was one to stop.
     fn stop(&self, message: MessageId, user: UserId) -> bool {
         let mut stopped = false;
-        for running in self.running.lock().unwrap().iter() {
-            if running.requester == user && running.message_ids.lock().unwrap().contains(&message) {
+        for running in self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            if running.requester == user
+                && running
+                    .message_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&message)
+            {
                 running.cancel.cancel();
                 stopped = true;
             }
@@ -467,9 +478,14 @@ impl Chat {
     fn is_running(&self, message: MessageId) -> bool {
         self.running
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|r| r.message_ids.lock().unwrap().contains(&message))
+            .any(|r| {
+                r.message_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&message)
+            })
     }
 
     /// 🔁: writes the answer again, in the same messages, if `user` asked the question.
@@ -543,6 +559,17 @@ impl Chat {
     /// ❌ on a finished answer: deletes its messages, if `user` asked the question.
     async fn delete(&self, ctx: &BotCtx, reaction: &GatewayReaction, user: UserId) -> Result<()> {
         let Some(found) = find_answer(ctx, reaction.message_id, user).await? else {
+            return Ok(());
+        };
+        // Claim the question and its messages in `self.running` before deleting so a
+        // concurrent 🔁 cannot start regenerating into messages being deleted. If 🔁 already
+        // registered while `find_answer` was running, stop that regeneration instead.
+        let Some(_registered) =
+            self.try_register(user, Some(found.question_id), found.answer_messages.clone())
+        else {
+            if self.stop(reaction.message_id, user) {
+                let _ = remove_reaction(&ctx.http, reaction).await;
+            }
             return Ok(());
         };
         for message in found.answer_messages {
@@ -681,6 +708,29 @@ mod tests {
         assert!(chat.stop(m1, alice));
         assert!(reg.cancel.is_cancelled());
         drop(reg);
+        assert!(!chat.is_running(m1));
+    }
+
+    #[test]
+    fn delete_and_regenerate_registration_are_mutually_exclusive() {
+        let chat = Chat::default();
+        let alice = UserId::new(1);
+        let m1 = MessageId::new(200);
+        let m2 = MessageId::new(201);
+
+        // When regenerate claims the answer first, a racing delete's try_register fails and
+        // falls back to stopping the in-flight regeneration.
+        let regen = chat.try_register(alice, Some(77), vec![m1, m2]).unwrap();
+        assert!(chat.try_register(alice, Some(77), vec![m1, m2]).is_none());
+        assert!(chat.stop(m2, alice));
+        assert!(regen.cancel.is_cancelled());
+        drop(regen);
+
+        // When delete claims the answer first, a racing regenerate is blocked until delete drops.
+        let deleting = chat.try_register(alice, Some(77), vec![m1, m2]).unwrap();
+        assert!(chat.is_running(m1));
+        assert!(chat.try_register(alice, Some(77), vec![m1, m2]).is_none());
+        drop(deleting);
         assert!(!chat.is_running(m1));
     }
 }

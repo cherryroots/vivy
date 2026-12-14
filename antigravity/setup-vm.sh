@@ -168,21 +168,34 @@ TS_IP=""
 if command -v tailscale >/dev/null 2>&1; then
   TS_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
 fi
-BIND_ADDR="${TS_IP:-0.0.0.0}:8766"
+if [[ -n "$TS_IP" ]]; then
+  BIND_ADDR="${TS_IP}:8766"
+else
+  # Never expose cleartext HTTP on 0.0.0.0 when Tailscale is not yet connected.
+  BIND_ADDR="127.0.0.1:8766"
+  echo "WARNING: Tailscale IPv4 address not detected; binding to ${BIND_ADDR} (loopback only)." >&2
+  echo "         After running 'sudo tailscale up', set VIVY_AGY_HTTP_BIND=<tailscale-ip>:8766" >&2
+  echo "         in /etc/vivy-agy/env and run 'sudo systemctl restart vivy-agyd.service'." >&2
+fi
 
+chown root:root /etc/vivy-agy
+chmod 0700 /etc/vivy-agy
 if [[ ! -f /etc/vivy-agy/env ]]; then
   TOKEN="$(openssl rand -hex 32)"
+  umask 0077
   cat >/etc/vivy-agy/env <<EOF
 VIVY_AGY_SOCKET=off
 VIVY_AGY_HTTP_BIND=${BIND_ADDR}
 VIVY_AGY_TOKEN=${TOKEN}
 EOF
-  chown root:vivy-agy /etc/vivy-agy/env
-  chmod 0640 /etc/vivy-agy/env
 else
   TOKEN="$(grep '^VIVY_AGY_TOKEN=' /etc/vivy-agy/env | cut -d= -f2- || true)"
   BIND_ADDR="$(grep '^VIVY_AGY_HTTP_BIND=' /etc/vivy-agy/env | cut -d= -f2- || echo "$BIND_ADDR")"
 fi
+# systemd reads EnvironmentFile= as root before dropping to User=vivy-agy, and
+# vivy-agyd.service sets InaccessiblePaths=-/etc/vivy-agy so child `agy` runs can never read it.
+chown root:root /etc/vivy-agy/env
+chmod 0600 /etc/vivy-agy/env
 
 install -o root -g root -m 0644 "$SCRIPT_DIR/vivy-agyd.service" /etc/systemd/system/vivy-agyd.service
 systemctl daemon-reload

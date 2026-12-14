@@ -123,6 +123,12 @@ impl Feature for Reminders {
                 return Ok(Mention::PassOn);
             }
         };
+        if parsed.message.chars().count() > ui::MAX_REMINDER_MESSAGE_CHARS {
+            return Err(user_error(format!(
+                "Reminder text is too long (max {} characters).",
+                ui::MAX_REMINDER_MESSAGE_CHARS
+            )));
+        }
         let saved_zone = settings::timezone(&ctx.db, msg.author.id).await?;
         let home = saved_zone.unwrap_or(Tz::UTC);
         let fire_at = match parse::resolve(&parsed.when, Utc::now(), home) {

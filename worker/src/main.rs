@@ -94,14 +94,31 @@ fn main() {
                             upd_state.set(updater::UpdateStatus::Installing(
                                 manifest.short_sha.clone(),
                             ));
-                            upd_worker
-                                .shutdown
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                            upd_worker.shutdown_pool();
-                            match updater::download_and_apply(&manifest) {
-                                Ok(()) => std::process::exit(0),
+                            // Download and SHA-256 verify BEFORE shutting down the HTTP server
+                            // or hot pool so transient download/hash errors never brick the worker.
+                            match updater::download_and_verify(&manifest) {
+                                Ok(staged) => {
+                                    upd_worker
+                                        .shutdown
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    upd_worker.shutdown_pool();
+                                    if !upd_worker
+                                        .wait_server_stopped(std::time::Duration::from_secs(10))
+                                    {
+                                        log::warn(
+                                            "HTTP server did not exit within 10s before relaunch",
+                                        );
+                                    }
+                                    match updater::apply_and_relaunch(staged) {
+                                        Ok(()) => std::process::exit(0),
+                                        Err(e) => {
+                                            log::warn(&format!("Auto-update apply failed: {e}"));
+                                            upd_state.set(updater::UpdateStatus::Failed);
+                                        }
+                                    }
+                                }
                                 Err(e) => {
-                                    log::warn(&format!("Auto-update failed: {e}"));
+                                    log::warn(&format!("Auto-update download/verify failed: {e}"));
                                     upd_state.set(updater::UpdateStatus::Failed);
                                 }
                             }

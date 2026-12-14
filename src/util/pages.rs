@@ -1,13 +1,15 @@
 //! Static interactive web page publishing (`publish_page`) served by Caddy on `pages.kirei.moe`.
 //!
-//! Pages live under `<pages_dir>/p/<slug>-<8hex>/` with metadata stored separately under
+//! Pages live under `<pages_dir>/p/<slug>-<16hex>/` with metadata stored separately under
 //! `<pages_dir>/.meta/<id>.json` so Caddy's `/p/*` handler never serves metadata.
 //! Caddy enforces an opaque-origin CSP (`sandbox allow-scripts`, `connect-src 'none'`,
 //! `noindex`) and serves locally vendored libraries from `/vendor/`.
 
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -23,6 +25,21 @@ pub const DEFAULT_PAGE_TTL_DAYS: u64 = 30;
 pub const DEFAULT_MAX_PAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_FILES_PER_PAGE: usize = 50;
 const MAX_TOTAL_PAGES: usize = 200;
+const MAX_PAGES_PER_GUILD: usize = 60;
+const MAX_PAGES_PER_USER: usize = 25;
+
+/// Process-wide per-root mutexes serializing `PageStore` mutations even across cloned/rebuilt
+/// `PageStore` handles pointing at the same `pages_dir`.
+static STORE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_store(root: &Path) -> Arc<Mutex<()>> {
+    let mut map = STORE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(root.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
 
 /// Static file extensions permitted inside a published page directory.
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -30,18 +47,51 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "woff2",
 ];
 
+/// Caller identity and privileges used to enforce DM isolation and guild modification rules.
+#[derive(Debug, Clone)]
+pub struct PageCaller {
+    pub guild_id: Option<u64>,
+    pub user_id: u64,
+    pub is_admin: bool,
+    pub is_owner: bool,
+    /// Known bot owner user IDs so legacy metadata without `author_is_owner` is still protected.
+    pub owner_ids: Vec<u64>,
+}
+
+impl PageCaller {
+    pub fn new(
+        guild_id: Option<u64>,
+        user_id: u64,
+        is_admin: bool,
+        is_owner: bool,
+        owner_ids: Vec<u64>,
+    ) -> Self {
+        Self {
+            guild_id,
+            user_id,
+            is_admin,
+            is_owner,
+            owner_ids,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageMeta {
     pub id: String,
     pub title: String,
     pub guild_id: Option<u64>,
     pub author_id: u64,
+    #[serde(default)]
+    pub author_is_owner: bool,
     pub created_at: i64,
     pub expires_at: Option<i64>,
     pub pinned: bool,
     pub bytes: usize,
     pub files: Vec<String>,
 }
+
+type ValidatedFile = (PathBuf, Vec<u8>);
 
 #[derive(Debug, Clone)]
 pub struct PageFile {
@@ -55,6 +105,9 @@ pub struct PageStore {
     base_url: String,
     ttl_days: u64,
     max_page_bytes: usize,
+    max_total_pages: usize,
+    max_pages_per_guild: usize,
+    max_pages_per_user: usize,
 }
 
 impl PageStore {
@@ -69,7 +122,18 @@ impl PageStore {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             ttl_days: ttl_days.max(1),
             max_page_bytes: max_page_bytes.clamp(64 * 1024, 25 * 1024 * 1024),
+            max_total_pages: MAX_TOTAL_PAGES,
+            max_pages_per_guild: MAX_PAGES_PER_GUILD,
+            max_pages_per_user: MAX_PAGES_PER_USER,
         }
+    }
+
+    #[cfg(test)]
+    fn with_caps(mut self, total: usize, per_guild: usize, per_user: usize) -> Self {
+        self.max_total_pages = total;
+        self.max_pages_per_guild = per_guild;
+        self.max_pages_per_user = per_user;
+        self
     }
 
     fn pages_root(&self) -> PathBuf {
@@ -89,12 +153,13 @@ impl PageStore {
         &self,
         title: &str,
         slug_hint: Option<&str>,
-        guild_id: Option<u64>,
-        author_id: u64,
+        caller: &PageCaller,
         pinned: bool,
         files: Vec<PageFile>,
     ) -> Result<PageMeta> {
-        let _ = self.sweep_expired();
+        let lock = lock_store(&self.root);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.sweep_expired_locked();
 
         let title = title.trim();
         if title.is_empty() {
@@ -108,65 +173,66 @@ impl PageStore {
         }
 
         let existing = self.list_all()?;
-        if existing.len() >= MAX_TOTAL_PAGES {
-            bail!("published page limit reached ({MAX_TOTAL_PAGES} pages); delete old pages first");
+        if existing.len() >= self.max_total_pages {
+            bail!(
+                "published page limit reached ({} pages); delete old pages first",
+                self.max_total_pages
+            );
         }
-
-        let mut total_bytes: usize = 0;
-        let mut has_index = false;
-        let mut clean_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
-        for f in files {
-            let rel = sanitize_rel_path(&f.path)?;
-            validate_page_extension(&rel)?;
-            if rel == Path::new("index.html") {
-                has_index = true;
-            }
-            total_bytes = total_bytes.saturating_add(f.bytes.len());
-            if total_bytes > self.max_page_bytes {
+        if let Some(gid) = caller.guild_id {
+            let guild_count = existing.iter().filter(|m| m.guild_id == Some(gid)).count();
+            if guild_count >= self.max_pages_per_guild {
                 bail!(
-                    "page exceeds size limit ({} bytes > {} bytes)",
-                    total_bytes,
-                    self.max_page_bytes
+                    "this server has reached the published page limit ({} pages); delete old pages first",
+                    self.max_pages_per_guild
                 );
             }
-            clean_files.push((rel, f.bytes));
         }
-        if !has_index {
-            bail!("published page must include `index.html`");
+        let user_count = existing
+            .iter()
+            .filter(|m| m.author_id == caller.user_id)
+            .count();
+        if user_count >= self.max_pages_per_user {
+            bail!(
+                "you have reached your published page limit ({} pages); delete or update an existing page first",
+                self.max_pages_per_user
+            );
         }
 
-        let slug = sanitize_page_slug(slug_hint.unwrap_or(title));
-        let suffix = format!("{:08x}", fastrand::u32(..));
-        let id = format!("{slug}-{suffix}");
+        let (clean_files, total_bytes) = self.validate_files(files, "published")?;
 
         let pages_root = self.pages_root();
         let meta_root = self.meta_root();
-        std::fs::create_dir_all(&pages_root)
-            .with_context(|| format!("creating {}", pages_root.display()))?;
-        set_public_dir_mode(&pages_root);
+        create_public_dir_all(&pages_root, &self.root)?;
         std::fs::create_dir_all(&meta_root)
             .with_context(|| format!("creating {}", meta_root.display()))?;
 
-        // Stage into a hidden temporary directory under `.meta/` then atomically rename into `p/<id>`.
-        let stage_dir = meta_root.join(format!(".stage-{id}"));
-        if stage_dir.exists() {
-            let _ = std::fs::remove_dir_all(&stage_dir);
+        let slug = sanitize_page_slug(slug_hint.unwrap_or(title));
+        let mut allocated_id = None;
+        for _ in 0..8 {
+            let suffix = format!("{:016x}", random_u64()?);
+            let candidate = format!("{slug}-{suffix}");
+            if !pages_root.join(&candidate).exists() && !self.meta_path(&candidate).exists() {
+                allocated_id = Some(candidate);
+                break;
+            }
         }
+        let id =
+            allocated_id.ok_or_else(|| anyhow::anyhow!("failed to allocate unique page ID"))?;
+
+        // Stage into a hidden temporary directory under `.meta/` then atomically rename into `p/<id>`.
+        let nonce = format!("{:016x}", random_u64()?);
+        let stage_dir = meta_root.join(format!(".stage-{id}-{nonce}"));
         std::fs::create_dir_all(&stage_dir)?;
         set_public_dir_mode(&stage_dir);
 
-        let mut file_names = Vec::with_capacity(clean_files.len());
-        for (rel, data) in clean_files {
-            let dest = stage_dir.join(&rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-                set_public_dir_mode(parent);
+        let file_names = match write_staged_files(&stage_dir, clean_files) {
+            Ok(names) => names,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(err);
             }
-            std::fs::write(&dest, data)?;
-            set_public_file_mode(&dest);
-            file_names.push(rel.to_string_lossy().into_owned());
-        }
-        file_names.sort();
+        };
 
         let final_dir = pages_root.join(&id);
         std::fs::rename(&stage_dir, &final_dir).with_context(|| {
@@ -179,32 +245,41 @@ impl PageStore {
         let meta = PageMeta {
             id: id.clone(),
             title: title.chars().take(120).collect(),
-            guild_id,
-            author_id,
+            guild_id: caller.guild_id,
+            author_id: caller.user_id,
+            author_is_owner: caller.is_owner,
             created_at: now,
             expires_at,
             pinned,
             bytes: total_bytes,
             files: file_names,
         };
-        self.write_meta(&meta)?;
+        if let Err(err) = self.write_meta(&meta) {
+            let _ = std::fs::remove_dir_all(&final_dir);
+            return Err(err);
+        }
         Ok(meta)
     }
 
-    pub fn list(&self, guild_id: Option<u64>) -> Result<Vec<PageMeta>> {
-        let _ = self.sweep_expired();
+    pub fn list(&self, caller: &PageCaller) -> Result<Vec<PageMeta>> {
+        let lock = lock_store(&self.root);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.sweep_expired_locked();
         let mut all = self.list_all()?;
-        all.retain(|m| m.guild_id == guild_id);
+        all.retain(|m| match caller.guild_id {
+            Some(gid) => m.guild_id == Some(gid),
+            None => m.guild_id.is_none() && m.author_id == caller.user_id,
+        });
         all.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(all)
     }
 
-    pub fn delete(&self, id: &str, guild_id: Option<u64>) -> Result<PageMeta> {
+    pub fn delete(&self, id: &str, caller: &PageCaller) -> Result<PageMeta> {
+        let lock = lock_store(&self.root);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let id = validate_page_id(id)?;
         let meta = self.read_meta(&id)?;
-        if meta.guild_id != guild_id {
-            bail!("page '{id}' does not belong to this server");
-        }
+        authorize_mutation(&meta, caller)?;
         let page_dir = self.pages_root().join(&id);
         if page_dir.exists() {
             std::fs::remove_dir_all(&page_dir)?;
@@ -220,16 +295,16 @@ impl PageStore {
     pub fn update(
         &self,
         id: &str,
-        guild_id: Option<u64>,
+        caller: &PageCaller,
         title_override: Option<&str>,
         pinned_override: Option<bool>,
         files: Vec<PageFile>,
     ) -> Result<PageMeta> {
+        let lock = lock_store(&self.root);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let id = validate_page_id(id)?;
         let mut meta = self.read_meta(&id)?;
-        if meta.guild_id != guild_id {
-            bail!("page '{id}' does not belong to this server");
-        }
+        authorize_mutation(&meta, caller)?;
         if files.is_empty() {
             bail!("at least one file (`index.html`) is required");
         }
@@ -237,53 +312,26 @@ impl PageStore {
             bail!("too many files ({}, max {MAX_FILES_PER_PAGE})", files.len());
         }
 
-        let mut total_bytes: usize = 0;
-        let mut has_index = false;
-        let mut clean_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
-        for f in files {
-            let rel = sanitize_rel_path(&f.path)?;
-            validate_page_extension(&rel)?;
-            if rel == Path::new("index.html") {
-                has_index = true;
-            }
-            total_bytes = total_bytes.saturating_add(f.bytes.len());
-            if total_bytes > self.max_page_bytes {
-                bail!(
-                    "page exceeds size limit ({} bytes > {} bytes)",
-                    total_bytes,
-                    self.max_page_bytes
-                );
-            }
-            clean_files.push((rel, f.bytes));
-        }
-        if !has_index {
-            bail!("updated page must include `index.html`");
-        }
+        let (clean_files, total_bytes) = self.validate_files(files, "updated")?;
 
         let pages_root = self.pages_root();
         let meta_root = self.meta_root();
-        std::fs::create_dir_all(&pages_root)?;
-        set_public_dir_mode(&pages_root);
+        create_public_dir_all(&pages_root, &self.root)?;
         std::fs::create_dir_all(&meta_root)?;
 
-        let nonce = format!("{:08x}", fastrand::u32(..));
+        let nonce = format!("{:016x}", random_u64()?);
         let stage_dir = meta_root.join(format!(".stage-{id}-{nonce}"));
         let backup_dir = meta_root.join(format!(".old-{id}-{nonce}"));
         std::fs::create_dir_all(&stage_dir)?;
         set_public_dir_mode(&stage_dir);
 
-        let mut file_names = Vec::with_capacity(clean_files.len());
-        for (rel, data) in clean_files {
-            let dest = stage_dir.join(&rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-                set_public_dir_mode(parent);
+        let file_names = match write_staged_files(&stage_dir, clean_files) {
+            Ok(names) => names,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(err);
             }
-            std::fs::write(&dest, data)?;
-            set_public_file_mode(&dest);
-            file_names.push(rel.to_string_lossy().into_owned());
-        }
-        file_names.sort();
+        };
 
         let final_dir = pages_root.join(&id);
         let had_existing = final_dir.exists();
@@ -319,12 +367,12 @@ impl PageStore {
         Ok(meta)
     }
 
-    pub fn set_pinned(&self, id: &str, guild_id: Option<u64>, pinned: bool) -> Result<PageMeta> {
+    pub fn set_pinned(&self, id: &str, caller: &PageCaller, pinned: bool) -> Result<PageMeta> {
+        let lock = lock_store(&self.root);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let id = validate_page_id(id)?;
         let mut meta = self.read_meta(&id)?;
-        if meta.guild_id != guild_id {
-            bail!("page '{id}' does not belong to this server");
-        }
+        authorize_mutation(&meta, caller)?;
         meta.pinned = pinned;
         meta.expires_at =
             (!pinned).then_some(Utc::now().timestamp() + (self.ttl_days as i64) * 86_400);
@@ -334,6 +382,12 @@ impl PageStore {
 
     /// Removes expired unpinned pages. Returns how many pages were removed.
     pub fn sweep_expired(&self) -> Result<usize> {
+        let lock = lock_store(&self.root);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_expired_locked()
+    }
+
+    fn sweep_expired_locked(&self) -> Result<usize> {
         let now = Utc::now().timestamp();
         let all = self.list_all()?;
         let mut removed = 0usize;
@@ -356,15 +410,51 @@ impl PageStore {
         Ok(removed)
     }
 
+    fn validate_files(
+        &self,
+        files: Vec<PageFile>,
+        verb: &str,
+    ) -> Result<(Vec<ValidatedFile>, usize)> {
+        let mut total_bytes: usize = 0;
+        let mut has_index = false;
+        let mut clean_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
+        for f in files {
+            let rel = sanitize_rel_path(&f.path)?;
+            validate_page_extension(&rel)?;
+            if rel == Path::new("index.html") {
+                has_index = true;
+            }
+            total_bytes = total_bytes.saturating_add(f.bytes.len());
+            if total_bytes > self.max_page_bytes {
+                bail!(
+                    "page exceeds size limit ({} bytes > {} bytes)",
+                    total_bytes,
+                    self.max_page_bytes
+                );
+            }
+            clean_files.push((rel, f.bytes));
+        }
+        if !has_index {
+            bail!("{verb} page must include `index.html`");
+        }
+        Ok((clean_files, total_bytes))
+    }
+
     fn meta_path(&self, id: &str) -> PathBuf {
         self.meta_root().join(format!("{id}.json"))
     }
 
     fn write_meta(&self, meta: &PageMeta) -> Result<()> {
-        let tmp = self.meta_root().join(format!(".{}.json.tmp", meta.id));
+        let nonce = random_u64()?;
+        let tmp = self
+            .meta_root()
+            .join(format!(".{}.{nonce:016x}.json.tmp", meta.id));
         let dest = self.meta_path(&meta.id);
         std::fs::write(&tmp, serde_json::to_vec_pretty(meta)?)?;
-        std::fs::rename(&tmp, &dest)?;
+        if let Err(err) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -393,6 +483,76 @@ impl PageStore {
         }
         Ok(out)
     }
+}
+
+fn authorize_mutation(meta: &PageMeta, caller: &PageCaller) -> Result<()> {
+    if meta.guild_id != caller.guild_id {
+        bail!("page '{}' not found or not accessible", meta.id);
+    }
+    if meta.guild_id.is_none() {
+        if meta.author_id != caller.user_id {
+            bail!("page '{}' not found or not accessible", meta.id);
+        }
+        return Ok(());
+    }
+    if meta.author_id == caller.user_id || caller.is_owner {
+        return Ok(());
+    }
+    let author_is_owner = meta.author_is_owner || caller.owner_ids.contains(&meta.author_id);
+    if caller.is_admin && !author_is_owner {
+        return Ok(());
+    }
+    bail!(
+        "only the page author or an authorized admin can modify or delete page '{}'",
+        meta.id
+    );
+}
+
+fn write_staged_files(stage_dir: &Path, clean_files: Vec<ValidatedFile>) -> Result<Vec<String>> {
+    let mut file_names = Vec::with_capacity(clean_files.len());
+    for (rel, data) in clean_files {
+        let dest = stage_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            create_public_dir_all(parent, stage_dir)?;
+        }
+        std::fs::write(&dest, data)?;
+        set_public_file_mode(&dest);
+        file_names.push(rel.to_string_lossy().into_owned());
+    }
+    file_names.sort();
+    Ok(file_names)
+}
+
+/// Creates `target` and every missing parent, then walks upward from `target` through `stop_at`
+/// applying `chmod 0755` so nested directories are readable by Caddy even under `UMask=0077`.
+fn create_public_dir_all(target: &Path, stop_at: &Path) -> Result<()> {
+    std::fs::create_dir_all(target).with_context(|| format!("creating {}", target.display()))?;
+    let mut cur = Some(target);
+    while let Some(dir) = cur {
+        set_public_dir_mode(dir);
+        if dir == stop_at {
+            break;
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn random_u64() -> Result<u64> {
+    let mut buf = [0u8; 8];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .context("opening /dev/urandom for page ID randomness")?;
+        f.read_exact(&mut buf)
+            .context("reading random bytes from /dev/urandom")?;
+    }
+    #[cfg(not(unix))]
+    {
+        buf = fastrand::u64(..).to_be_bytes();
+    }
+    Ok(u64::from_be_bytes(buf))
 }
 
 /// Spawns an hourly background sweeper to clean up expired unpinned pages until shutdown.
@@ -467,25 +627,37 @@ fn validate_page_extension(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn html_file(body: &str) -> Vec<PageFile> {
+        vec![PageFile {
+            path: "index.html".into(),
+            bytes: body.as_bytes().to_vec(),
+        }]
+    }
+
     #[test]
     fn publish_list_pin_delete_and_expire_pages() {
         let dir = tempfile::tempdir().unwrap();
         let store = PageStore::new(dir.path(), "https://pages.kirei.moe", 30, 1024 * 1024);
+        let author = PageCaller::new(Some(42), 7, false, false, vec![1]);
+        let other_guild = PageCaller::new(Some(99), 7, false, true, vec![7]);
 
         let meta = store
             .publish(
                 "Weekly Movie Ratings",
                 None,
-                Some(42),
-                7,
+                &author,
                 false,
-                vec![PageFile {
-                    path: "index.html".into(),
-                    bytes: b"<!doctype html><h1>Hi</h1>".to_vec(),
-                }],
+                html_file("<!doctype html><h1>Hi</h1>"),
             )
             .unwrap();
         assert!(meta.id.starts_with("weekly-movie-ratings-"));
+        let suffix = meta.id.rsplit('-').next().unwrap();
+        assert_eq!(
+            suffix.len(),
+            16,
+            "expected 64-bit (16 hex char) page suffix"
+        );
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(
             store
                 .url_for(&meta.id)
@@ -510,29 +682,26 @@ mod tests {
         );
 
         // Another server cannot see or delete this server's page.
-        assert!(store.list(Some(99)).unwrap().is_empty());
-        assert!(store.delete(&meta.id, Some(99)).is_err());
+        assert!(store.list(&other_guild).unwrap().is_empty());
+        assert!(store.delete(&meta.id, &other_guild).is_err());
 
         // Pin removes expiry, unpin restores it.
-        let pinned = store.set_pinned(&meta.id, Some(42), true).unwrap();
+        let pinned = store.set_pinned(&meta.id, &author, true).unwrap();
         assert!(pinned.pinned);
         assert!(pinned.expires_at.is_none());
 
         // Unpin restores expiry, update replaces files in-place at the same ID/URL.
-        let unpinned = store.set_pinned(&meta.id, Some(42), false).unwrap();
+        let unpinned = store.set_pinned(&meta.id, &author, false).unwrap();
         assert!(!unpinned.pinned);
         assert!(unpinned.expires_at.is_some());
 
         let updated = store
             .update(
                 &meta.id,
-                Some(42),
+                &author,
                 Some("Updated Movie Ratings"),
                 Some(true),
-                vec![PageFile {
-                    path: "index.html".into(),
-                    bytes: b"<!doctype html><h1>v2</h1>".to_vec(),
-                }],
+                html_file("<!doctype html><h1>v2</h1>"),
             )
             .unwrap();
         assert_eq!(updated.id, meta.id);
@@ -547,35 +716,239 @@ mod tests {
         // Another server cannot overwrite this server's page.
         assert!(
             store
-                .update(
-                    &meta.id,
-                    Some(99),
-                    None,
-                    None,
-                    vec![PageFile {
-                        path: "index.html".into(),
-                        bytes: b"pwn".to_vec(),
-                    }],
-                )
+                .update(&meta.id, &other_guild, None, None, html_file("pwn"))
                 .is_err()
         );
 
         // Deleting removes both files and metadata.
-        store.delete(&meta.id, Some(42)).unwrap();
-        assert!(store.list(Some(42)).unwrap().is_empty());
+        store.delete(&meta.id, &author).unwrap();
+        assert!(store.list(&author).unwrap().is_empty());
         assert!(!dir.path().join("p").join(&meta.id).exists());
+    }
+
+    #[test]
+    fn dm_pages_are_strictly_isolated_per_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::new(dir.path(), "https://pages.kirei.moe", 30, 1024 * 1024);
+
+        let alice = PageCaller::new(None, 100, false, false, vec![999]);
+        let bob_admin = PageCaller::new(None, 200, true, false, vec![999]);
+        let owner_in_dm = PageCaller::new(None, 999, true, true, vec![999]);
+
+        let alice_page = store
+            .publish("Alice Secret", None, &alice, false, html_file("<h1>A</h1>"))
+            .unwrap();
+        let owner_page = store
+            .publish(
+                "Owner Secret",
+                None,
+                &owner_in_dm,
+                false,
+                html_file("<h1>O</h1>"),
+            )
+            .unwrap();
+
+        // Each DM user only sees their own DM pages.
+        let alice_list = store.list(&alice).unwrap();
+        assert_eq!(alice_list.len(), 1);
+        assert_eq!(alice_list[0].id, alice_page.id);
+
+        assert!(store.list(&bob_admin).unwrap().is_empty());
+
+        let owner_list = store.list(&owner_in_dm).unwrap();
+        assert_eq!(owner_list.len(), 1);
+        assert_eq!(owner_list[0].id, owner_page.id);
+
+        // Neither an admin nor another DM user can mutate or delete someone else's DM page.
+        for intruder in [&bob_admin, &owner_in_dm] {
+            assert!(
+                store
+                    .update(&alice_page.id, intruder, None, None, html_file("pwn"))
+                    .is_err()
+            );
+            assert!(store.set_pinned(&alice_page.id, intruder, true).is_err());
+            assert!(store.delete(&alice_page.id, intruder).is_err());
+        }
+        assert!(store.delete(&owner_page.id, &alice).is_err());
+        assert!(store.delete(&owner_page.id, &bob_admin).is_err());
+
+        // Alice can still update and delete her own DM page.
+        store
+            .update(&alice_page.id, &alice, None, Some(true), html_file("v2"))
+            .unwrap();
+        store.delete(&alice_page.id, &alice).unwrap();
+    }
+
+    #[test]
+    fn guild_authorization_protects_member_and_owner_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::new(dir.path(), "https://pages.kirei.moe", 30, 1024 * 1024);
+
+        let owners = vec![1];
+        let owner = PageCaller::new(Some(42), 1, true, true, owners.clone());
+        let admin = PageCaller::new(Some(42), 2, true, false, owners.clone());
+        let alice = PageCaller::new(Some(42), 10, false, false, owners.clone());
+        let bob = PageCaller::new(Some(42), 11, false, false, owners);
+
+        let alice_page = store
+            .publish("Alice Page", None, &alice, false, html_file("alice"))
+            .unwrap();
+        let owner_page = store
+            .publish("Owner Dashboard", None, &owner, true, html_file("owner"))
+            .unwrap();
+
+        // Everyone in the guild can list guild pages.
+        assert_eq!(store.list(&bob).unwrap().len(), 2);
+
+        // Another normal member cannot modify, pin, or delete Alice's or Owner's page.
+        assert!(
+            store
+                .update(&alice_page.id, &bob, None, None, html_file("pwn"))
+                .is_err()
+        );
+        assert!(store.set_pinned(&alice_page.id, &bob, true).is_err());
+        assert!(store.delete(&alice_page.id, &bob).is_err());
+        assert!(store.delete(&owner_page.id, &bob).is_err());
+
+        // Admin cannot deface or delete Owner's page.
+        assert!(
+            store
+                .update(&owner_page.id, &admin, None, None, html_file("pwn"))
+                .is_err()
+        );
+        assert!(store.set_pinned(&owner_page.id, &admin, false).is_err());
+        assert!(store.delete(&owner_page.id, &admin).is_err());
+
+        // Even legacy metadata without `author_is_owner` is protected via `caller.owner_ids`.
+        let legacy_path = store.meta_path(&owner_page.id);
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&legacy_path).unwrap()).unwrap();
+        raw["author_is_owner"] = serde_json::Value::Bool(false);
+        std::fs::write(&legacy_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(store.delete(&owner_page.id, &admin).is_err());
+
+        // Admin CAN moderate a normal member's page; Owner CAN update/delete any guild page.
+        store.set_pinned(&alice_page.id, &admin, true).unwrap();
+        store
+            .update(&alice_page.id, &owner, None, None, html_file("owner-edit"))
+            .unwrap();
+        store.delete(&alice_page.id, &admin).unwrap();
+        store.delete(&owner_page.id, &owner).unwrap();
+    }
+
+    #[test]
+    fn enforces_per_user_per_guild_and_global_page_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::new(dir.path(), "https://pages.kirei.moe", 30, 1024 * 1024)
+            .with_caps(4, 3, 2);
+
+        let u1_g1 = PageCaller::new(Some(1), 10, false, false, vec![]);
+        let u2_g1 = PageCaller::new(Some(1), 20, false, false, vec![]);
+        let u3_g1 = PageCaller::new(Some(1), 30, false, false, vec![]);
+        let u3_g2 = PageCaller::new(Some(2), 30, false, false, vec![]);
+        let u4_g2 = PageCaller::new(Some(2), 40, false, false, vec![]);
+
+        store
+            .publish("P1", None, &u1_g1, false, html_file("1"))
+            .unwrap();
+        store
+            .publish("P2", None, &u1_g1, false, html_file("2"))
+            .unwrap();
+        // Per-user cap (2) blocks u1's 3rd page.
+        assert!(
+            store
+                .publish("P3", None, &u1_g1, false, html_file("3"))
+                .is_err()
+        );
+
+        // u2 can publish the 3rd page in guild 1, hitting the per-guild cap (3).
+        store
+            .publish("P3", None, &u2_g1, false, html_file("3"))
+            .unwrap();
+        assert!(
+            store
+                .publish("P4", None, &u3_g1, false, html_file("4"))
+                .is_err()
+        );
+
+        // Guild 2 can still publish up to the global cap (4), then global cap blocks u4.
+        store
+            .publish("P4", None, &u3_g2, false, html_file("4"))
+            .unwrap();
+        assert!(
+            store
+                .publish("P5", None, &u4_g2, false, html_file("5"))
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_subdirectories_receive_0755_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pages-root");
+        std::fs::create_dir(&root).unwrap();
+        // Simulate restrictive 0700 umask on root before publish.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = PageStore::new(&root, "https://pages.kirei.moe", 30, 1024 * 1024);
+        let caller = PageCaller::new(Some(1), 10, false, false, vec![]);
+        let meta = store
+            .publish(
+                "Nested",
+                None,
+                &caller,
+                false,
+                vec![
+                    PageFile {
+                        path: "index.html".into(),
+                        bytes: b"<h1>Hi</h1>".to_vec(),
+                    },
+                    PageFile {
+                        path: "assets/css/themes/app.css".into(),
+                        bytes: b"body{}".to_vec(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        for rel in [
+            PathBuf::new(),
+            PathBuf::from("p"),
+            PathBuf::from("p").join(&meta.id),
+            PathBuf::from("p").join(&meta.id).join("assets"),
+            PathBuf::from("p").join(&meta.id).join("assets/css"),
+            PathBuf::from("p").join(&meta.id).join("assets/css/themes"),
+        ] {
+            let mode = std::fs::metadata(root.join(&rel))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755, "expected 0755 on {}", rel.display());
+        }
+        let file_mode = std::fs::metadata(
+            root.join("p")
+                .join(&meta.id)
+                .join("assets/css/themes/app.css"),
+        )
+        .unwrap()
+        .permissions()
+        .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o644);
     }
 
     #[test]
     fn publish_rejects_disallowed_extensions_and_traversal() {
         let dir = tempfile::tempdir().unwrap();
         let store = PageStore::new(dir.path(), "https://pages.kirei.moe", 30, 1024 * 1024);
+        let caller = PageCaller::new(Some(1), 1, false, false, vec![]);
 
         let bad_ext = store.publish(
             "Bad",
             None,
-            Some(1),
-            1,
+            &caller,
             false,
             vec![
                 PageFile {
@@ -593,8 +966,7 @@ mod tests {
         let traversal = store.publish(
             "Escape",
             None,
-            Some(1),
-            1,
+            &caller,
             false,
             vec![PageFile {
                 path: "../index.html".into(),

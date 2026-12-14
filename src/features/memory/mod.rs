@@ -201,13 +201,10 @@ impl Feature for Memory {
     }
 
     /// Her mood, what's on her mind and what she wonders about, from the mood file she
-    /// rewrote last (the same one her Discord status comes from), with its face.
+    /// rewrote last in an allowed server (the same one her Discord status comes from), with
+    /// its face.
     async fn panels(&self, ctx: &BotCtx) -> Result<Vec<Panel>> {
-        let newest = ctx
-            .db
-            .call(move |conn| Ok(store::newest_file(conn, reflect::MOOD_FILE)?))
-            .await?;
-        let Some((_, mood)) = newest else {
+        let Some((_, mood)) = reflect::newest_allowed_mood(ctx).await? else {
             return Ok(Vec::new());
         };
         let rows: Vec<Stat> = [

@@ -499,8 +499,9 @@ fn results_table(svg: &mut Svg, view: &View) {
     // Biggest gain first; ties by name.
     let mut rows: Vec<&Standing> = numbers.standings.iter().collect();
     rows.sort_by(|a, b| {
-        (b.after() - b.money)
-            .cmp(&(a.after() - a.money))
+        b.after()
+            .saturating_sub(b.money)
+            .cmp(&a.after().saturating_sub(a.money))
             .then_with(|| view.name(a.user).cmp(view.name(b.user)))
     });
     let picked: Vec<u64> = outcomes(round, numbers)
@@ -517,7 +518,7 @@ fn results_table(svg: &mut Svg, view: &View) {
             let x = name + text_width(&shown, 16.0) + 10.0;
             svg.text(x, y + 21.0, "★", Style::new(15.0, GREEN).weight(700));
         }
-        let delta = s.after() - s.money;
+        let delta = s.after().saturating_sub(s.money);
         svg.text(
             before,
             y + 21.0,
@@ -536,7 +537,7 @@ fn results_table(svg: &mut Svg, view: &View) {
         svg.text(
             tax,
             y + 21.0,
-            &signed(-s.tax),
+            &signed(s.tax.saturating_neg()),
             Style::new(16.0, tax_color).weight(600).end(),
         );
         svg.text(
@@ -664,7 +665,7 @@ fn signed(n: i64) -> String {
     match n {
         0 => "–".to_string(),
         n if n > 0 => format!("+{n}"),
-        n => format!("−{}", -n),
+        n => format!("−{}", n.unsigned_abs()),
     }
 }
 
@@ -1015,5 +1016,6 @@ mod tests {
         assert_eq!(signed(5), "+5");
         assert_eq!(signed(-5), "−5");
         assert_eq!(signed(0), "–");
+        assert_eq!(signed(i64::MIN), format!("−{}", i64::MIN.unsigned_abs()));
     }
 }

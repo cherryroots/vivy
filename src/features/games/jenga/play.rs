@@ -16,8 +16,9 @@ use twilight_model::user::User;
 use super::Settings;
 use super::stats;
 use super::ui::{
-    self, Action, BlockState, GameState, GameStatus, MoveDirection, PullStyle, Slot, collapse_card,
-    parse_action, pull_survived_card, rendering_card, resigned_card, tower_card,
+    self, Action, BlockState, GameState, GameStatus, MoveDirection, PullStyle, Slot,
+    cancelled_card, collapse_card, finished_recovery_card, parse_action, pull_survived_card,
+    rendering_card, resigned_card, tower_card,
 };
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
@@ -43,6 +44,54 @@ impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+/// Removes a reserved channel slot from `GAMES` if game creation fails before the card is posted.
+struct ChannelSlotGuard {
+    channel: ChannelId,
+    game_id: u32,
+    committed: bool,
+}
+
+impl ChannelSlotGuard {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ChannelSlotGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
+            if games
+                .get(&self.channel)
+                .is_some_and(|g| g.state.lock().unwrap().game_id == self.game_id)
+            {
+                games.remove(&self.channel);
+            }
+        }
+    }
+}
+
+fn reserve_channel_slot(
+    channel: ChannelId,
+    active: Arc<ActiveGame>,
+    game_id: u32,
+) -> std::result::Result<ChannelSlotGuard, &'static str> {
+    let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = games.get(&channel)
+        && !existing.state.lock().unwrap().is_finished()
+    {
+        return Err(
+            "A Jenga tower is already standing in this channel. Finish or resign it first!",
+        );
+    }
+    games.insert(channel, active);
+    Ok(ChannelSlotGuard {
+        channel,
+        game_id,
+        committed: false,
+    })
 }
 
 #[derive(Deserialize)]
@@ -93,40 +142,40 @@ pub async fn jenga(ctx: &CommandCtx, args: Jenga) -> Result<()> {
         None => None,
     };
 
-    // Reject starting a second active game in the same channel (finished games can be replaced).
-    {
-        let games = GAMES.lock().unwrap();
-        if let Some(existing) = games.get(&channel)
-            && !existing.state.lock().unwrap().is_finished()
-        {
-            return Err(user_error(
-                "A Jenga tower is already standing in this channel. Finish or resign it first!",
-            ));
-        }
-    }
+    let game_id = fastrand::u32(..);
+    let initial_state = GameState::new(game_id, player1.get(), opponent);
+    let angle_deg = initial_state.angle_deg();
+    let selected_row = initial_state.selected_row;
+    let active = Arc::new(ActiveGame {
+        state: Mutex::new(initial_state),
+        preview_png: Mutex::new(Vec::new()),
+        busy: AtomicBool::new(true),
+    });
+
+    // Reserve the channel slot before deferring/rendering so concurrent `/games jenga`
+    // invocations cannot spawn duplicate towers. Rolled back automatically on any error.
+    let mut slot_guard =
+        reserve_channel_slot(channel, Arc::clone(&active), game_id).map_err(user_error)?;
+    let _busy_guard = BusyGuard(&active.busy);
 
     ctx.defer().await?;
 
-    let settings = Settings::default();
+    let settings = jenga_settings(&ctx.bot);
     let runner = build_runner(&settings);
-    let game_id = fastrand::u32(..);
-    let mut state = GameState::new(game_id, player1.get(), opponent);
 
-    let (blocks, preview_png) =
-        render_preview(&runner, None, state.angle_deg(), Some(state.selected_row))
-            .await
-            .context("rendering initial Jenga tower")?;
-    state.blocks = blocks;
+    let (blocks, preview_png) = render_preview(&runner, None, angle_deg, Some(selected_row))
+        .await
+        .context("rendering initial Jenga tower")?;
 
-    let card = tower_card(&state, preview_png.clone());
-    let active = Arc::new(ActiveGame {
-        state: Mutex::new(state),
-        preview_png: Mutex::new(preview_png),
-        busy: AtomicBool::new(false),
-    });
+    let card = {
+        let mut state = active.state.lock().unwrap();
+        state.blocks = blocks;
+        tower_card(&state, preview_png.clone())
+    };
+    *active.preview_png.lock().unwrap() = preview_png;
 
-    GAMES.lock().unwrap().insert(channel, active);
     ctx.send(card).await?;
+    slot_guard.commit();
     info!("Started 3D Jenga game {game_id} in channel {channel}");
     Ok(())
 }
@@ -249,6 +298,7 @@ async fn handle_select_row(
 
     let selection = {
         let mut state = active.state.lock().unwrap();
+        let prev_row = state.selected_row;
         if state.status != GameStatus::Playing {
             Err("That tower isn't ready for a move right now.".to_string())
         } else if state.current_player() != user_id {
@@ -258,6 +308,7 @@ async fn handle_select_row(
         } else {
             let loading = rendering_card(&state, &format!("Highlighting Row {row}…"));
             Ok((
+                prev_row,
                 state.blocks.clone(),
                 state.angle_deg(),
                 state.selected_row,
@@ -265,7 +316,7 @@ async fn handle_select_row(
             ))
         }
     };
-    let (blocks, angle_deg, selected_row, loading_card) = match selection {
+    let (prev_row, blocks, angle_deg, selected_row, loading_card) = match selection {
         Ok(data) => data,
         Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
@@ -273,9 +324,30 @@ async fn handle_select_row(
     interaction
         .create_response(bot, Response::UpdateMessage(loading_card))
         .await?;
-    let runner = build_runner(&Settings::default());
+    let runner = build_runner(&jenga_settings(bot));
     let (_, preview_png) =
-        render_preview(&runner, Some(&blocks), angle_deg, Some(selected_row)).await?;
+        match render_preview(&runner, Some(&blocks), angle_deg, Some(selected_row)).await {
+            Ok(res) => res,
+            Err(err) => {
+                warn!("Jenga row-select preview failed: {err:#}");
+                let prev_png = active.preview_png.lock().unwrap().clone();
+                let restored = {
+                    let mut state = active.state.lock().unwrap();
+                    state.selected_row = prev_row;
+                    tower_card(&state, prev_png)
+                };
+                let _ = interaction.edit_response(bot, restored).await;
+                interaction
+                    .create_followup(
+                        bot,
+                        Draft::new()
+                            .content(format!("⚠️ Couldn't highlight that row: {err}"))
+                            .ephemeral(),
+                    )
+                    .await?;
+                return Ok(());
+            }
+        };
 
     *active.preview_png.lock().unwrap() = preview_png.clone();
     let card = {
@@ -294,6 +366,7 @@ async fn handle_rotate(
 ) -> Result<()> {
     let rotated = {
         let mut state = active.state.lock().unwrap();
+        let prev_angle = state.angle_index;
         if state.status != GameStatus::Playing {
             Err("That tower isn't ready to rotate right now.".to_string())
         } else if !state.is_player(user_id) {
@@ -302,10 +375,16 @@ async fn handle_rotate(
             state.rotate();
             let angle = state.angle_deg();
             let loading = rendering_card(&state, &format!("Rotating view to {}°…", angle as i32));
-            Ok((state.blocks.clone(), angle, state.selected_row, loading))
+            Ok((
+                prev_angle,
+                state.blocks.clone(),
+                angle,
+                state.selected_row,
+                loading,
+            ))
         }
     };
-    let (blocks, angle_deg, selected_row, loading_card) = match rotated {
+    let (prev_angle, blocks, angle_deg, selected_row, loading_card) = match rotated {
         Ok(data) => data,
         Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
@@ -313,9 +392,30 @@ async fn handle_rotate(
     interaction
         .create_response(bot, Response::UpdateMessage(loading_card))
         .await?;
-    let runner = build_runner(&Settings::default());
+    let runner = build_runner(&jenga_settings(bot));
     let (_, preview_png) =
-        render_preview(&runner, Some(&blocks), angle_deg, Some(selected_row)).await?;
+        match render_preview(&runner, Some(&blocks), angle_deg, Some(selected_row)).await {
+            Ok(res) => res,
+            Err(err) => {
+                warn!("Jenga camera rotate preview failed: {err:#}");
+                let prev_png = active.preview_png.lock().unwrap().clone();
+                let restored = {
+                    let mut state = active.state.lock().unwrap();
+                    state.angle_index = prev_angle;
+                    tower_card(&state, prev_png)
+                };
+                let _ = interaction.edit_response(bot, restored).await;
+                interaction
+                    .create_followup(
+                        bot,
+                        Draft::new()
+                            .content(format!("⚠️ Couldn't rotate the camera: {err}"))
+                            .ephemeral(),
+                    )
+                    .await?;
+                return Ok(());
+            }
+        };
 
     *active.preview_png.lock().unwrap() = preview_png.clone();
     let card = {
@@ -378,7 +478,7 @@ async fn handle_pull(
     interaction
         .create_response(bot, Response::UpdateMessage(loading_card))
         .await?;
-    let runner = build_runner(&Settings::default());
+    let runner = build_runner(&jenga_settings(bot));
     let pull = match render_pull(
         &runner,
         &blocks,
@@ -489,19 +589,20 @@ async fn handle_resign(
 ) -> Result<()> {
     let resigned = {
         let mut state = active.state.lock().unwrap();
+        let is_player = state.is_player(user_id);
         if state.is_finished() {
             Err("This Jenga game has already ended.".to_string())
-        } else if !state.is_player(user_id) && !is_admin {
+        } else if !is_player && !is_admin {
             Err("Only players in this game can resign.".to_string())
+        } else if is_player {
+            state.resign(user_id);
+            let winner = state.opponent_of(user_id);
+            Ok((resigned_card(&state, user_id, winner), Some(state.clone())))
         } else {
-            let loser = if state.is_player(user_id) {
-                user_id
-            } else {
-                state.current_player()
-            };
+            // Non-player admin cancels/voids the match without recording a win or loss.
+            let loser = state.current_player();
             state.resign(loser);
-            let winner = state.opponent_of(loser);
-            Ok((resigned_card(&state, loser, winner), state.clone()))
+            Ok((cancelled_card(&state, user_id), None))
         }
     };
     let (card, finished_state) = match resigned {
@@ -509,7 +610,9 @@ async fn handle_resign(
         Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
     };
 
-    record_finished(bot, interaction, finished_state).await;
+    if let Some(finished) = finished_state {
+        record_finished(bot, interaction, finished).await;
+    }
 
     interaction
         .create_response(bot, Response::UpdateMessage(card))
@@ -544,10 +647,29 @@ async fn handle_new_tower(
     interaction
         .create_response(bot, Response::UpdateMessage(loading_card))
         .await?;
-    let runner = build_runner(&Settings::default());
+    let runner = build_runner(&jenga_settings(bot));
     let new_game_id = fastrand::u32(..);
     let (blocks, preview_png) =
-        render_preview(&runner, None, ui::CAMERA_ANGLES[0], Some(5)).await?;
+        match render_preview(&runner, None, ui::CAMERA_ANGLES[0], Some(5)).await {
+            Ok(res) => res,
+            Err(err) => {
+                warn!("Jenga new tower preview failed: {err:#}");
+                let restored = {
+                    let state = active.state.lock().unwrap();
+                    finished_recovery_card(&state)
+                };
+                let _ = interaction.edit_response(bot, restored).await;
+                interaction
+                    .create_followup(
+                        bot,
+                        Draft::new()
+                            .content(format!("⚠️ Couldn't build a new tower: {err}"))
+                            .ephemeral(),
+                    )
+                    .await?;
+                return Ok(());
+            }
+        };
 
     *active.preview_png.lock().unwrap() = preview_png.clone();
     let card = {
@@ -660,6 +782,19 @@ async fn render_pull(
     })
 }
 
+fn jenga_settings(bot: &BotCtx) -> Settings {
+    match bot
+        .config
+        .feature::<crate::features::games::Settings>("games")
+    {
+        Ok(games) => games.jenga,
+        Err(err) => {
+            warn!("failed to read [features.games.jenga] settings, using defaults: {err:#}");
+            Settings::default()
+        }
+    }
+}
+
 fn build_runner(settings: &Settings) -> Runner {
     Runner::from_config(settings.python.as_deref(), settings.timeout_secs)
 }
@@ -690,4 +825,41 @@ async fn tell_ephemeral(
             Response::Message(Draft::new().content(text).ephemeral()),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_slot_guard_blocks_duplicates_and_releases_on_drop() {
+        let channel = ChannelId::new(9_001_001);
+        let active1 = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(101, 1, None)),
+            preview_png: Mutex::new(Vec::new()),
+            busy: AtomicBool::new(true),
+        });
+        let guard1 = reserve_channel_slot(channel, Arc::clone(&active1), 101).unwrap();
+
+        // A second attempt while the first is reserved/active must be rejected.
+        let active2 = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(102, 2, None)),
+            preview_png: Mutex::new(Vec::new()),
+            busy: AtomicBool::new(true),
+        });
+        assert!(reserve_channel_slot(channel, active2, 102).is_err());
+
+        // Dropping the uncommitted guard releases the channel slot cleanly.
+        drop(guard1);
+        let active3 = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(103, 3, None)),
+            preview_png: Mutex::new(Vec::new()),
+            busy: AtomicBool::new(false),
+        });
+        let mut guard3 = reserve_channel_slot(channel, active3, 103).unwrap();
+        guard3.commit();
+        drop(guard3);
+        assert!(GAMES.lock().unwrap().contains_key(&channel));
+        GAMES.lock().unwrap().remove(&channel);
+    }
 }

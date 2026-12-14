@@ -194,9 +194,11 @@ pub fn mark_sent(conn: &Connection, id: i64, fire_at: i64, now: i64) -> rusqlite
     Ok(changed > 0)
 }
 
-/// Queues the next time of a recurring reminder due at `fire_at` and moves the delivered
-/// occurrence's `reminder_images` rows to the new ID instead of duplicating BLOBs on every
-/// firing. Call inside a transaction, like [`insert`]. Returns the new reminder's ID.
+/// Queues the next time of a recurring reminder due at `fire_at` and copies the delivered
+/// occurrence's `reminder_images` rows to the new ID so snoozing the delivered reminder
+/// within the 7-day retention window keeps its images. `purge_sent` cleans up the delivered
+/// occurrence's copy via `ON DELETE CASCADE`. Call inside a transaction, like [`insert`].
+/// Returns the new reminder's ID.
 pub fn repeat(conn: &Connection, reminder: &Reminder, fire_at: i64) -> rusqlite::Result<i64> {
     let next = NewReminder {
         user_id: reminder.user_id,
@@ -212,10 +214,41 @@ pub fn repeat(conn: &Connection, reminder: &Reminder, fire_at: i64) -> rusqlite:
     };
     let next_id = insert(conn, &next)?;
     conn.execute(
-        "UPDATE reminder_images SET reminder_id = ?2 WHERE reminder_id = ?1",
+        "INSERT INTO reminder_images (reminder_id, position, filename, data)
+         SELECT ?2, position, filename, data FROM reminder_images WHERE reminder_id = ?1",
         params![reminder.id, next_id],
     )?;
     Ok(next_id)
+}
+
+/// Reads a reminder's live `message` and `repeat` without loading images.
+/// Used inside the delivery transaction so an in-flight text edit isn't reverted on repeat.
+pub fn live_message_and_repeat(
+    conn: &Connection,
+    id: i64,
+) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    conn.query_row(
+        "SELECT message, repeat FROM reminders WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+/// Defers a pending reminder's next delivery attempt without counting a failure (used when
+/// reminders are gated off in its guild/channel). Only matches if still pending at `fire_at`.
+pub fn defer_pending(
+    conn: &Connection,
+    id: i64,
+    fire_at: i64,
+    next_try_at: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE reminders SET next_try_at = ?3
+         WHERE id = ?1 AND sent_at IS NULL AND fire_at = ?2",
+        params![id, fire_at, next_try_at],
+    )?;
+    Ok(())
 }
 
 /// Snoozes a delivered reminder of `user_id`: it becomes pending again, due at `fire_at`.
@@ -258,6 +291,22 @@ pub fn delete_pending(conn: &Connection, id: i64, user_id: u64) -> rusqlite::Res
     Ok(deleted > 0)
 }
 
+/// Deletes a pending reminder belonging to `user_id` within `guild_id` (`None` = DMs only).
+/// Returns whether anything was deleted.
+pub fn delete_pending_in_scope(
+    conn: &Connection,
+    id: i64,
+    user_id: u64,
+    guild_id: Option<u64>,
+) -> rusqlite::Result<bool> {
+    let deleted = conn.execute(
+        "DELETE FROM reminders
+         WHERE id = ?1 AND user_id = ?2 AND guild_id IS ?3 AND sent_at IS NULL",
+        params![id, user_id, guild_id],
+    )?;
+    Ok(deleted > 0)
+}
+
 /// A new time for a pending reminder: when it's due, and how it repeats from then on
 /// (`None` makes it a one-off).
 #[derive(Debug, Clone)]
@@ -266,30 +315,31 @@ pub struct Reschedule {
     pub repeat: Option<String>,
 }
 
-/// Changes a pending reminder of `user_id`: its text, its time, or both. `None` keeps
-/// that part as it is; the channel, images and link stay. A new time also starts its
-/// sending over (`next_try_at`, `attempts`), so a reminder that was failing to send is
-/// tried fresh at the new time. One UPDATE that only matches the owner's pending
-/// reminder, like [`delete_pending`]. Returns whether it was changed.
-pub fn edit_pending(
+/// Changes a pending reminder of `user_id` within `guild_id` (`None` = DMs only): its text,
+/// its time, or both. `None` keeps that part as it is; the channel, images and link stay.
+/// A new time also starts its sending over (`next_try_at`, `attempts`), so a reminder that
+/// was failing to send is tried fresh at the new time. One UPDATE that only matches the
+/// owner's pending reminder in that scope. Returns whether it was changed.
+pub fn edit_pending_in_scope(
     conn: &Connection,
     id: i64,
     user_id: u64,
+    guild_id: Option<u64>,
     message: Option<&str>,
     when: Option<&Reschedule>,
 ) -> rusqlite::Result<bool> {
     let changed = match when {
         Some(when) => conn.execute(
             "UPDATE reminders
-             SET message = coalesce(?3, message), fire_at = ?4, next_try_at = ?4,
-                 attempts = 0, repeat = ?5
-             WHERE id = ?1 AND user_id = ?2 AND sent_at IS NULL",
-            params![id, user_id, message, when.fire_at, when.repeat],
+             SET message = coalesce(?4, message), fire_at = ?5, next_try_at = ?5,
+                 attempts = 0, repeat = ?6
+             WHERE id = ?1 AND user_id = ?2 AND guild_id IS ?3 AND sent_at IS NULL",
+            params![id, user_id, guild_id, message, when.fire_at, when.repeat],
         )?,
         None => conn.execute(
-            "UPDATE reminders SET message = coalesce(?3, message)
-             WHERE id = ?1 AND user_id = ?2 AND sent_at IS NULL",
-            params![id, user_id, message],
+            "UPDATE reminders SET message = coalesce(?4, message)
+             WHERE id = ?1 AND user_id = ?2 AND guild_id IS ?3 AND sent_at IS NULL",
+            params![id, user_id, guild_id, message],
         )?,
     };
     Ok(changed > 0)
@@ -326,6 +376,32 @@ pub fn list_pending(conn: &Connection, user_id: u64) -> rusqlite::Result<Vec<Sum
          ORDER BY r.fire_at",
     )?;
     stmt.query_map([user_id], |row| {
+        Ok(Summary {
+            id: row.get(0)?,
+            message: row.get(1)?,
+            fire_at: row.get(2)?,
+            image_count: row.get(3)?,
+            repeat: row.get(4)?,
+        })
+    })?
+    .collect()
+}
+
+/// A user's pending reminders within a single `guild_id` (`None` = DMs only), soonest first.
+/// Prevents private DM or other-server reminders from leaking into guild chat tools.
+pub fn list_pending_in_scope(
+    conn: &Connection,
+    user_id: u64,
+    guild_id: Option<u64>,
+) -> rusqlite::Result<Vec<Summary>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.message, r.fire_at,
+                (SELECT count(*) FROM reminder_images i WHERE i.reminder_id = r.id), r.repeat
+         FROM reminders r
+         WHERE r.user_id = ?1 AND r.guild_id IS ?2 AND r.sent_at IS NULL
+         ORDER BY r.fire_at",
+    )?;
+    stmt.query_map(params![user_id, guild_id], |row| {
         Ok(Summary {
             id: row.get(0)?,
             message: row.get(1)?,
@@ -487,11 +563,14 @@ mod tests {
         let id = add(&mut conn, &weekly).unwrap();
 
         // Someone else's, or one that doesn't exist: nothing changes.
-        assert!(!edit_pending(&conn, id, 2, Some("mine now"), None).unwrap());
-        assert!(!edit_pending(&conn, 999, 1, Some("hello"), None).unwrap());
+        assert!(!edit_pending_in_scope(&conn, id, 2, Some(20), Some("mine now"), None).unwrap());
+        assert!(!edit_pending_in_scope(&conn, 999, 1, Some(20), Some("hello"), None).unwrap());
 
         // Only the text: the time, the repeat and the images stay.
-        assert!(edit_pending(&conn, id, 1, Some("take out the trash"), None).unwrap());
+        assert!(
+            edit_pending_in_scope(&conn, id, 1, Some(20), Some("take out the trash"), None)
+                .unwrap()
+        );
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.message, "take out the trash");
         assert_eq!(got.fire_at, 100);
@@ -504,7 +583,7 @@ mod tests {
             fire_at: 500,
             repeat: Some("every day at 9:00 UTC".into()),
         };
-        assert!(edit_pending(&conn, id, 1, None, Some(&daily)).unwrap());
+        assert!(edit_pending_in_scope(&conn, id, 1, Some(20), None, Some(&daily)).unwrap());
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.message, "take out the trash");
         assert_eq!((got.fire_at, got.attempts), (500, 0));
@@ -516,13 +595,13 @@ mod tests {
             fire_at: 400,
             repeat: None,
         };
-        assert!(edit_pending(&conn, id, 1, None, Some(&once)).unwrap());
+        assert!(edit_pending_in_scope(&conn, id, 1, Some(20), None, Some(&once)).unwrap());
         assert_eq!(get(&conn, id).unwrap().unwrap().repeat, None);
         assert_eq!(next_try_at(&conn).unwrap(), Some(400));
 
         // A delivered reminder can't be edited (snooze it instead).
         assert!(mark_sent(&conn, id, 400, 400).unwrap());
-        assert!(!edit_pending(&conn, id, 1, Some("too late"), None).unwrap());
+        assert!(!edit_pending_in_scope(&conn, id, 1, Some(20), Some("too late"), None).unwrap());
     }
 
     #[test]
@@ -541,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn recurring_reminders_move_images_without_duplicating_blobs() {
+    fn recurring_reminders_keep_images_on_delivered_row_for_snooze() {
         let mut conn = conn();
         let mut weekly = new(1, 100);
         weekly.repeat = Some("every monday at 9:00 UTC".into());
@@ -558,21 +637,94 @@ mod tests {
         assert_eq!(queued.fire_at, 700);
         assert_eq!(queued.images, fired.images);
         assert_eq!(queued.repeat, weekly.repeat);
-        // The BLOB rows moved to the next occurrence instead of being duplicated.
-        assert!(images(&conn, id).unwrap().is_empty());
+        // Both the delivered row (for snoozing) and the next occurrence keep the images.
+        assert_eq!(images(&conn, id).unwrap(), fired.images);
         let total_image_rows: i64 = conn
             .query_row("SELECT count(*) FROM reminder_images", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(total_image_rows, 1);
+        assert_eq!(total_image_rows, 2);
 
         let list = list_pending(&conn, 1).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].repeat, weekly.repeat);
         assert_eq!(list[0].image_count, 1);
 
-        // Snoozing the delivered one brings it back once, as a one-off.
+        // Snoozing the delivered one brings it back once, as a one-off, with its images intact.
         assert!(snooze(&conn, id, 1, 300).unwrap());
-        assert_eq!(get(&conn, id).unwrap().unwrap().repeat, None);
+        let snoozed = get(&conn, id).unwrap().unwrap();
+        assert_eq!(snoozed.repeat, None);
+        assert_eq!(snoozed.images, fired.images);
+
+        // Once the delivered row is sent again and purged, the next occurrence's images survive.
+        assert!(mark_sent(&conn, id, 300, 300).unwrap());
+        assert_eq!(purge_sent(&conn, 400).unwrap(), 1);
+        assert_eq!(images(&conn, next).unwrap(), fired.images);
+    }
+
+    #[test]
+    fn scoped_queries_isolate_guilds_and_dms() {
+        let mut conn = conn();
+        let mut dm = new(1, 100);
+        dm.guild_id = None;
+        dm.message = "private dm".into();
+        let dm_id = add(&mut conn, &dm).unwrap();
+
+        let mut g1 = new(1, 200);
+        g1.guild_id = Some(100);
+        g1.message = "guild one".into();
+        let g1_id = add(&mut conn, &g1).unwrap();
+
+        let mut g2 = new(1, 300);
+        g2.guild_id = Some(200);
+        g2.message = "guild two".into();
+        let g2_id = add(&mut conn, &g2).unwrap();
+
+        assert_eq!(
+            list_pending_in_scope(&conn, 1, None)
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![dm_id]
+        );
+        assert_eq!(
+            list_pending_in_scope(&conn, 1, Some(100))
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![g1_id]
+        );
+
+        // Editing or cancelling across scopes is refused.
+        assert!(!edit_pending_in_scope(&conn, dm_id, 1, Some(100), Some("leaked"), None).unwrap());
+        assert!(!edit_pending_in_scope(&conn, g2_id, 1, Some(100), Some("leaked"), None).unwrap());
+        assert!(!edit_pending_in_scope(&conn, g1_id, 1, None, Some("leaked"), None).unwrap());
+        assert!(!delete_pending_in_scope(&conn, dm_id, 1, Some(100)).unwrap());
+        assert!(!delete_pending_in_scope(&conn, g1_id, 1, None).unwrap());
+
+        // Matching scope succeeds.
+        assert!(edit_pending_in_scope(&conn, g1_id, 1, Some(100), Some("updated"), None).unwrap());
+        assert_eq!(get(&conn, g1_id).unwrap().unwrap().message, "updated");
+        assert!(delete_pending_in_scope(&conn, dm_id, 1, None).unwrap());
+        assert!(get(&conn, dm_id).unwrap().is_none());
+        assert!(get(&conn, g2_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn live_message_and_repeat_sees_in_flight_text_edit() {
+        let mut conn = conn();
+        let mut weekly = new(1, 100);
+        weekly.message = "old text".into();
+        weekly.repeat = Some("every day at 9:00 UTC".into());
+        let id = add(&mut conn, &weekly).unwrap();
+
+        // Simulate an in-flight text-only edit (fire_at unchanged).
+        assert!(edit_pending_in_scope(&conn, id, 1, Some(20), Some("new text"), None).unwrap());
+        assert!(mark_sent(&conn, id, 100, 100).unwrap());
+        let (msg, rep) = live_message_and_repeat(&conn, id).unwrap().unwrap();
+        assert_eq!(msg, "new text");
+        assert_eq!(rep.as_deref(), Some("every day at 9:00 UTC"));
     }
 
     #[test]
@@ -604,7 +756,9 @@ mod tests {
             fire_at: 500,
             repeat: None,
         };
-        assert!(edit_pending(&conn, edited_id, 1, None, Some(&rescheduled)).unwrap());
+        assert!(
+            edit_pending_in_scope(&conn, edited_id, 1, Some(20), None, Some(&rescheduled)).unwrap()
+        );
         assert!(!mark_sent(&conn, edited_id, 100, 100).unwrap());
         assert!(!delete_pending_at(&conn, edited_id, 100).unwrap());
         mark_failed(&conn, edited_id, 100, 200).unwrap();

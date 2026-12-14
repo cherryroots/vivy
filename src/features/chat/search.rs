@@ -188,24 +188,56 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
 }
 
 /// The tool's answer: how many match, which page this is, then the messages.
+/// When any hit on the page comes from a denied channel (`hidden > 0`), exact hidden and
+/// total counts are omitted so search cannot act as a count oracle on `deny_channels`.
 fn answer(found: &search::Found, offset: u32, lines: &[String]) -> String {
-    let mut out = format!("{} messages match.", found.total);
     let shown = found.messages.len() as u64;
+    let hidden = found.messages.len().saturating_sub(lines.len());
+    let has_more = shown > 0 && offset as u64 + shown < found.total;
+
+    if hidden > 0 {
+        if lines.is_empty() && !has_more {
+            let mut out = "No messages found.".to_string();
+            if found.indexing {
+                out.push_str(
+                    " Discord is still indexing this server, so older messages may be missing.",
+                );
+            }
+            return out;
+        }
+        let mut out = if lines.is_empty() {
+            "No readable messages on this page.".to_string()
+        } else if lines.len() == 1 {
+            "Showing 1 readable message.".to_string()
+        } else {
+            format!("Showing {} readable messages.", lines.len())
+        };
+        if has_more {
+            out.push_str(&format!(" Use offset {} for more.", offset as u64 + shown));
+        }
+        out.push_str(" Some results are in channels chat is turned off in and were left out.");
+        if found.indexing {
+            out.push_str(
+                " Discord is still indexing this server, so older messages may be missing.",
+            );
+        }
+        return if lines.is_empty() {
+            out
+        } else {
+            format!("{out}\n{}", lines.join("\n"))
+        };
+    }
+
+    let mut out = format!("{} messages match.", found.total);
     if shown > 0 {
         out.push_str(&format!(
             " These are {} to {}.",
             offset as u64 + 1,
             offset as u64 + shown
         ));
-        if offset as u64 + shown < found.total {
+        if has_more {
             out.push_str(&format!(" Use offset {} for more.", offset as u64 + shown));
         }
-    }
-    let hidden = found.messages.len() - lines.len();
-    if hidden > 0 {
-        out.push_str(&format!(
-            " {hidden} of them are in channels chat is turned off in, so they're left out."
-        ));
     }
     if found.indexing {
         out.push_str(" Discord is still indexing this server, so older messages may be missing.");
@@ -357,6 +389,39 @@ mod tests {
         assert_eq!(answer(&found, 0, &[]), "30 messages match.");
         let empty = search::Found::default();
         assert_eq!(answer(&empty, 0, &[]), "No messages found.");
+    }
+
+    #[test]
+    fn denied_channel_results_do_not_leak_exact_hidden_counts() {
+        let msg = |id: &str| {
+            crate::util::discord::test_message(json!({
+                "id": id,
+                "content": "secret"
+            }))
+        };
+        // All 3 matches are in denied channels on the only page: no count oracle.
+        let all_hidden = search::Found {
+            total: 3,
+            messages: vec![msg("1"), msg("2"), msg("3")],
+            ..Default::default()
+        };
+        assert_eq!(answer(&all_hidden, 0, &[]), "No messages found.");
+
+        // Mixed page with 2 hidden and 1 visible: omits both total (10) and hidden count (2).
+        let mixed = search::Found {
+            total: 10,
+            messages: vec![msg("1"), msg("2"), msg("3")],
+            ..Default::default()
+        };
+        let out = answer(&mixed, 0, &["#general visible".to_string()]);
+        assert!(out.contains("Showing 1 readable message."), "{out}");
+        assert!(out.contains("Use offset 3 for more."), "{out}");
+        assert!(
+            out.contains("Some results are in channels chat is turned off in"),
+            "{out}"
+        );
+        assert!(!out.contains("2 of them"), "{out}");
+        assert!(!out.contains("10 messages match"), "{out}");
     }
 
     #[test]

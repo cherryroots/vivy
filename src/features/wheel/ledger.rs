@@ -114,7 +114,9 @@ impl Standing {
 
     /// Money after the round: tax taken, bets paid out.
     pub fn after(&self) -> i64 {
-        self.money - self.tax + self.payout
+        self.money
+            .saturating_sub(self.tax)
+            .saturating_add(self.payout)
     }
 
     /// The smallest total bet that avoids the tax: [`TAX_THRESHOLD`]% of the money, rounded
@@ -123,7 +125,8 @@ impl Standing {
         if self.money <= 0 {
             return 0;
         }
-        (self.money * TAX_THRESHOLD + 99) / 100
+        let raw = (i128::from(self.money) * i128::from(TAX_THRESHOLD) + 99) / 100;
+        raw.clamp(0, i128::from(i64::MAX)) as i64
     }
 }
 
@@ -154,15 +157,24 @@ impl RoundLedger {
     /// What a bet wins (positive) or loses (negative) if `winner` wins.
     pub fn result(&self, bet: &Bet, winner: u64) -> i64 {
         if bet.on != winner {
-            return -bet.amount;
+            return bet.amount.saturating_neg();
         }
         match self.rules {
-            Rules::Classic => bet.amount * (self.options_left.len() as i64 - 1).max(0),
+            Rules::Classic => {
+                let mult = (self.options_left.len() as i128 - 1).max(0);
+                (i128::from(bet.amount) * mult).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64
+            }
             // In i128 so a big pot times a big bet can't overflow; the share fits back in
             // i64 because it is at most the pot.
             Rules::Pool => {
-                let share = self.pot as i128 * bet.amount as i128 / self.total_on(winner) as i128;
-                share as i64 - bet.amount
+                let total = self.total_on(winner);
+                if total <= 0 {
+                    return 0;
+                }
+                let share = i128::from(self.pot) * i128::from(bet.amount) / i128::from(total);
+                (share - i128::from(bet.amount)).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64
             }
         }
     }
@@ -192,9 +204,16 @@ impl RoundLedger {
         };
         let limit = match self.rules {
             Rules::Classic => s.money,
-            Rules::Pool => (s.money * BET_CAP + 99) / 100,
+            Rules::Pool => {
+                if s.money <= 0 {
+                    0
+                } else {
+                    let raw = (i128::from(s.money) * i128::from(BET_CAP) + 99) / 100;
+                    raw.clamp(0, i128::from(i64::MAX)) as i64
+                }
+            }
         };
-        (limit - s.bet).max(0)
+        limit.saturating_sub(s.bet).max(0)
     }
 
     /// How many options one player may bet on: half of those left, rounded up.
@@ -261,7 +280,8 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
     for (index, round) in season.rounds.iter().enumerate() {
         let mut totals: HashMap<u64, i64> = HashMap::new();
         for bet in &round.bets {
-            *totals.entry(bet.on).or_default() += bet.amount;
+            let entry = totals.entry(bet.on).or_default();
+            *entry = entry.saturating_add(bet.amount);
         }
         let mut numbers = RoundLedger {
             number: round.number,
@@ -276,16 +296,25 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
         // Money, bets and tax first: under pool rules the payouts depend on everyone's tax.
         for &user in &players {
             let claims = round.claims.iter().filter(|&&c| c == user).count() as i64;
-            let money = carried.get(&user).copied().unwrap_or(0) + CLAIM * claims;
+            let money = carried
+                .get(&user)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(CLAIM.saturating_mul(claims));
             let bet: i64 = round
                 .bets
                 .iter()
                 .filter(|b| b.by == user)
-                .map(|b| b.amount)
-                .sum();
-            let bet_percent = if money > 0 { bet * 100 / money } else { 0 };
+                .fold(0i64, |acc, b| acc.saturating_add(b.amount));
+            let bet_percent = if money > 0 {
+                (i128::from(bet) * 100 / i128::from(money))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            } else {
+                0
+            };
             let tax = if money > 0 && bet_percent < TAX_THRESHOLD {
-                money * 3 * (TAX_THRESHOLD - bet_percent) / 100
+                let raw = i128::from(money) * 3 * i128::from(TAX_THRESHOLD - bet_percent) / 100;
+                raw.clamp(0, i128::from(i64::MAX)) as i64
             } else {
                 0
             };
@@ -299,10 +328,16 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
             });
         }
         if season.rules == Rules::Pool {
-            let bets: i64 = numbers.standings.iter().map(|s| s.bet).sum();
-            let taxes: i64 = numbers.standings.iter().map(|s| s.tax).sum();
+            let bets: i64 = numbers
+                .standings
+                .iter()
+                .fold(0i64, |acc, s| acc.saturating_add(s.bet));
+            let taxes: i64 = numbers
+                .standings
+                .iter()
+                .fold(0i64, |acc, s| acc.saturating_add(s.tax));
             numbers.carried = carried_pot;
-            numbers.pot = carried_pot + bets + taxes;
+            numbers.pot = carried_pot.saturating_add(bets).saturating_add(taxes);
         }
 
         if let Some(winner) = round.winner {
@@ -311,7 +346,7 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
                 .iter()
                 .map(|s| {
                     let mine = round.bets.iter().filter(|b| b.by == s.user);
-                    mine.map(|b| numbers.result(b, winner)).sum()
+                    mine.fold(0i64, |acc, b| acc.saturating_add(numbers.result(b, winner)))
                 })
                 .collect();
             for (standing, payout) in numbers.standings.iter_mut().zip(payouts) {
@@ -323,14 +358,20 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
                 // Nobody on the winner, or rounding: the rest stays in the pot.
                 Some(winner) => {
                     let on_winner = round.bets.iter().filter(|b| b.on == winner);
-                    numbers.pot
-                        - on_winner
-                            .map(|b| numbers.result(b, winner) + b.amount)
-                            .sum::<i64>()
+                    let paid_out = on_winner.fold(0i64, |acc, b| {
+                        acc.saturating_add(numbers.result(b, winner).saturating_add(b.amount))
+                    });
+                    numbers.pot.saturating_sub(paid_out)
                 }
                 // A past round without a winner (only in voltgpt's games): the bets stay
                 // with their owners, the taxes in the pot.
-                None => numbers.pot - numbers.standings.iter().map(|s| s.bet).sum::<i64>(),
+                None => {
+                    let total_bets = numbers
+                        .standings
+                        .iter()
+                        .fold(0i64, |acc, s| acc.saturating_add(s.bet));
+                    numbers.pot.saturating_sub(total_bets)
+                }
             };
         }
 
@@ -428,9 +469,9 @@ pub fn outcomes(round: &Round, numbers: &RoundLedger) -> Vec<Outcome> {
         .map(|s| (s.user, s.money))
         .collect();
     let mut lines = Vec::new();
-    let mut push = |kind, user, amount| {
+    let mut push = |kind, user, amount: i64| {
         let before = balance.get(&user).copied().unwrap_or(0);
-        let after = before + amount;
+        let after = before.saturating_add(amount);
         balance.insert(user, after);
         lines.push(Outcome {
             kind,
@@ -449,7 +490,11 @@ pub fn outcomes(round: &Round, numbers: &RoundLedger) -> Vec<Outcome> {
         push(kind, bet.by, numbers.result(bet, winner));
     }
     for standing in numbers.standings.iter().filter(|s| s.tax > 0) {
-        push(OutcomeKind::Taxed, standing.user, -standing.tax);
+        push(
+            OutcomeKind::Taxed,
+            standing.user,
+            standing.tax.saturating_neg(),
+        );
     }
     lines
 }
@@ -486,7 +531,7 @@ pub fn check_bet(season: &Season, by: u64, on: u64, input: &str) -> Result<i64, 
         .find(|b| b.by == by && b.on == on)
         .map_or(0, |b| b.amount);
     // Changing a bet frees its old amount first.
-    let max = numbers.usable(by) + existing;
+    let max = numbers.usable(by).saturating_add(existing);
     // A percentage is of the round's money, so "10%" always avoids the tax.
     let amount = parse_amount(input, numbers.money(by))
         .ok_or("Type a number like 50, or a percentage like 25%.".to_string())?;
@@ -1012,5 +1057,51 @@ mod tests {
             ],
         );
         assert!(is_season_over(&done));
+    }
+
+    #[test]
+    fn huge_balances_and_classic_payouts_never_overflow() {
+        // Huge money in standing: safe_bet and Pool usable cap must not overflow i64.
+        let huge = i64::MAX / 2;
+        let standing = Standing {
+            user: ALICE,
+            money: huge,
+            bet: 0,
+            bet_percent: 0,
+            tax: 0,
+            payout: 0,
+        };
+        assert!(standing.safe_bet() > 0);
+
+        let rl = RoundLedger {
+            number: 1,
+            rules: Rules::Pool,
+            options_left: vec![ALICE, BOB, CHARLIE, DANA],
+            standings: vec![standing],
+            totals: HashMap::new(),
+            carried: 0,
+            pot: 0,
+        };
+        assert!(rl.usable(ALICE) > 0);
+
+        // Classic payout saturates cleanly instead of panicking on overflow.
+        let classic_rl = RoundLedger {
+            rules: Rules::Classic,
+            ..rl
+        };
+        assert_eq!(classic_rl.result(&bet(ALICE, BOB, i64::MAX), BOB), i64::MAX);
+
+        // Ledger with extreme admin-inserted bet + repeated classic wins stays saturating.
+        let extreme = season(
+            &[ALICE, BOB, CHARLIE, DANA],
+            vec![
+                round(1, Some(BOB), &[ALICE], vec![bet(ALICE, BOB, i64::MAX / 2)]),
+                round(2, None, &[ALICE], vec![]),
+            ],
+        );
+        let rounds = ledger(&extreme);
+        assert_eq!(rounds[0].standing(ALICE).unwrap().payout, i64::MAX);
+        assert_eq!(rounds[1].money(ALICE), i64::MAX);
+        assert!(rounds[1].standing(ALICE).unwrap().tax > 0);
     }
 }

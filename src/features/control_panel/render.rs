@@ -130,6 +130,9 @@ pub fn online_svg(d: &Dashboard) -> String {
     tiles(&mut svg, d);
     ai(&mut svg, d);
     for panel in &d.panels {
+        if panel.rows.is_empty() && panel.picture.is_none() {
+            continue;
+        }
         text_panel(&mut svg, d, panel);
     }
     spend(&mut svg, d);
@@ -226,14 +229,19 @@ fn tiles(svg: &mut Svg, d: &Dashboard) {
         (
             "LATENCY",
             history::LATENCY,
-            d.latency_ms,
+            d.latency_ms.filter(|v| v.is_finite()),
             format_ms as fn(f64) -> String,
         ),
-        ("MEMORY", history::MEMORY, d.memory_mb, format_mb),
+        (
+            "MEMORY",
+            history::MEMORY,
+            d.memory_mb.filter(|v| v.is_finite()),
+            format_mb,
+        ),
         (
             "DATABASE",
             history::DATABASE,
-            Some(d.database_mb),
+            d.database_mb.is_finite().then_some(d.database_mb),
             format_mb,
         ),
     ];
@@ -462,13 +470,13 @@ fn feature_card(svg: &mut Svg, d: &Dashboard, f: &FeatureView, card: [f32; 4], w
         let row_y = y + 50.0 + STAT_LINE * n as f32;
         let value = plain(&stat.value, d.now);
         let points = match value.parse::<f64>() {
-            Ok(number) => series(
+            Ok(number) if number.is_finite() => series(
                 &d.history,
                 &history::stat_key(f.name, &stat.name),
                 week_ago,
                 Some((d.now.timestamp(), number)),
             ),
-            Err(_) => Vec::new(),
+            _ => Vec::new(),
         };
         if points.len() < 2 {
             // The value gets what it needs, up to half the card; the name gets the rest.

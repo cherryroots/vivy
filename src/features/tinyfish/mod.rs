@@ -56,39 +56,6 @@ fn key() -> Option<String> {
     env_key(KEY_VAR)
 }
 
-/// Fails when a response advertises more bytes than `max_bytes`.
-fn check_content_length(len: Option<u64>, max_bytes: usize) -> Result<()> {
-    if let Some(len) = len
-        && len > max_bytes as u64
-    {
-        anyhow::bail!("TinyFish response is too large ({len} bytes, limit is {max_bytes})");
-    }
-    Ok(())
-}
-
-/// Appends `chunk` to `body`, failing if that would exceed `max_bytes`.
-fn append_bounded(body: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<()> {
-    if body.len().saturating_add(chunk.len()) > max_bytes {
-        anyhow::bail!("TinyFish response exceeded {max_bytes} bytes");
-    }
-    body.extend_from_slice(chunk);
-    Ok(())
-}
-
-/// Reads a response body up to `max_bytes`, propagating any transport or UTF-8 errors.
-async fn read_bounded(mut response: reqwest::Response, max_bytes: usize) -> Result<String> {
-    check_content_length(response.content_length(), max_bytes)?;
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("reading TinyFish response")?
-    {
-        append_bounded(&mut body, &chunk, max_bytes)?;
-    }
-    String::from_utf8(body).context("TinyFish response was not valid UTF-8")
-}
-
 /// Sends a request to a TinyFish API and reads its JSON answer. An error answer becomes a
 /// message for the model: 400 is a bad argument she can fix; 402 and 429 mean the day's or
 /// minute's requests are used up. Either way she reads why and can answer without it.
@@ -98,7 +65,10 @@ async fn read_answer(request: reqwest::RequestBuilder) -> Result<Value> {
         .await
         .context("sending request to TinyFish")?;
     let status = response.status();
-    let text = read_bounded(response, MAX_RESPONSE_BYTES).await?;
+    let bytes = crate::util::http::read_bounded(response, MAX_RESPONSE_BYTES)
+        .await
+        .context("reading TinyFish response")?;
+    let text = String::from_utf8(bytes).context("TinyFish response was not valid UTF-8")?;
     if !status.is_success() {
         return Err(user_error(format!(
             "TinyFish answered {status}: {}",
@@ -150,24 +120,30 @@ impl Feature for TinyFish {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
 
-    #[test]
-    fn content_length_cap_rejects_oversized_responses() {
-        assert!(check_content_length(None, 16).is_ok());
-        assert!(check_content_length(Some(16), 16).is_ok());
-        let err = check_content_length(Some(17), 16).unwrap_err();
-        assert!(err.to_string().contains("too large"));
-    }
+    #[tokio::test]
+    async fn read_answer_rejects_oversized_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_RESPONSE_BYTES + 1
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+            }
+        });
 
-    #[test]
-    fn append_bounded_caps_streamed_response_size() {
-        let mut body = Vec::new();
-        append_bounded(&mut body, b"hello ", 11).unwrap();
-        append_bounded(&mut body, b"world", 11).unwrap();
-        assert_eq!(body, b"hello world");
-
-        let err = append_bounded(&mut body, b"!", 11).unwrap_err();
-        assert!(err.to_string().contains("exceeded 11 bytes"));
-        assert_eq!(body, b"hello world");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = read_answer(client.get(format!("http://{addr}/")))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("limit"), "{err:#}");
+        let _ = server.await;
     }
 }

@@ -10,7 +10,7 @@
 //! Tailscale GPU worker with VPS fallback) at $0 AI cost. `Transcribe` uses the configured
 //! audio-capable AI provider (job `"transcribe"`) and includes a one-click `Share to Channel` button.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use anyhow::Context as _;
@@ -32,7 +32,7 @@ use crate::core::{
 };
 use crate::util::count;
 use crate::util::discord::{
-    ChannelId, Draft, Message, MessageId, Modal, TextBox, UserId, button, buttons, emoji,
+    ChannelId, Draft, GuildId, Message, MessageId, Modal, TextBox, UserId, button, buttons, emoji,
     get_message, message_link, no_pings, v2_container, v2_separator, v2_text,
 };
 use crate::util::mujoco::Runner;
@@ -56,10 +56,59 @@ struct CachedTranscript {
     target_message: MessageId,
     text: String,
     shared: bool,
+    seq: u64,
 }
 
-static TRANSCRIPTS: LazyLock<Mutex<HashMap<u32, CachedTranscript>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct TranscriptCache {
+    entries: HashMap<u32, CachedTranscript>,
+    next_seq: u64,
+}
+
+impl TranscriptCache {
+    fn insert(
+        &mut self,
+        user_id: UserId,
+        channel_id: ChannelId,
+        target_message: MessageId,
+        text: String,
+    ) -> u32 {
+        while self.entries.len() >= MAX_CACHED_TRANSCRIPTS {
+            let Some(&oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        let token = loop {
+            let candidate = fastrand::u32(1..=u32::MAX);
+            if !self.entries.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            token,
+            CachedTranscript {
+                user_id,
+                channel_id,
+                target_message,
+                text,
+                shared: false,
+                seq,
+            },
+        );
+        token
+    }
+}
+
+static TRANSCRIPTS: LazyLock<Mutex<TranscriptCache>> =
+    LazyLock::new(|| Mutex::new(TranscriptCache::default()));
 
 /// "Media Studio" right-click Apps command on a message.
 pub fn media_studio_app() -> Command {
@@ -133,17 +182,26 @@ impl AppAction {
 struct DetectedMedia {
     videos: usize,
     audio: usize,
+    can_transcribe: bool,
     images: usize,
 }
 
 impl DetectedMedia {
     fn from_message(msg: &Message) -> Self {
-        let videos = message_media_urls(msg, MediaOp::VideoToGif).len();
-        let audio = message_media_urls(msg, MediaOp::EditAudio).len();
+        let video_urls = message_media_urls(msg, MediaOp::VideoToGif);
+        let audio_urls = message_media_urls(msg, MediaOp::EditAudio);
+        let video_set: HashSet<&str> = video_urls.iter().map(|(u, _)| u.as_str()).collect();
+        // Count audio-only clips separately from videos (since EditAudio also accepts videos for
+        // track extraction), while tracking whether any transcribable audio/video source exists.
+        let dedicated_audio = audio_urls
+            .iter()
+            .filter(|(u, _)| !video_set.contains(u.as_str()))
+            .count();
         let images = message_media_urls(msg, MediaOp::EditImage).len();
         Self {
-            videos,
-            audio,
+            videos: video_urls.len(),
+            audio: dedicated_audio,
+            can_transcribe: !audio_urls.is_empty(),
             images,
         }
     }
@@ -174,7 +232,8 @@ fn build_menu_card(msg_id: u64, detected: DetectedMedia) -> Draft {
     let mut kinds = Vec::new();
     if detected.videos > 0 {
         kinds.push(format!("🎬 {}", count(detected.videos, "video/GIF")));
-    } else if detected.audio > 0 {
+    }
+    if detected.audio > 0 {
         kinds.push(format!("🎵 {}", count(detected.audio, "audio clip")));
     }
     if detected.images > 0 {
@@ -190,8 +249,11 @@ fn build_menu_card(msg_id: u64, detected: DetectedMedia) -> Draft {
 
     let mut children = vec![v2_text(header), v2_separator()];
 
+    // At most 3 action rows (video, audio, image), well within Discord's 5-row limit.
+    // Put Transcribe on the audio row whenever audio controls are shown so custom_ids never collide;
+    // otherwise put Transcribe on the video row only when a transcribable source exists (not .gif).
     if detected.videos > 0 {
-        children.push(buttons([
+        let mut video_row = vec![
             button(
                 AppAction::MakeGif(msg_id).custom_id(),
                 "Make GIF",
@@ -216,21 +278,33 @@ fn build_menu_card(msg_id: u64, detected: DetectedMedia) -> Draft {
                 ButtonStyle::Secondary,
             )
             .emoji(emoji("🔇")),
-            button(
-                AppAction::Transcribe(msg_id).custom_id(),
-                "Transcribe",
-                ButtonStyle::Success,
-            )
-            .emoji(emoji("📝")),
-        ]));
-    } else if detected.audio > 0 {
-        children.push(buttons([
-            button(
-                AppAction::Transcribe(msg_id).custom_id(),
-                "Transcribe",
-                ButtonStyle::Primary,
-            )
-            .emoji(emoji("📝")),
+        ];
+        if detected.can_transcribe && detected.audio == 0 {
+            video_row.push(
+                button(
+                    AppAction::Transcribe(msg_id).custom_id(),
+                    "Transcribe",
+                    ButtonStyle::Success,
+                )
+                .emoji(emoji("📝")),
+            );
+        }
+        children.push(buttons(video_row));
+    }
+
+    if detected.audio > 0 {
+        let mut audio_row = Vec::new();
+        if detected.can_transcribe {
+            audio_row.push(
+                button(
+                    AppAction::Transcribe(msg_id).custom_id(),
+                    "Transcribe",
+                    ButtonStyle::Primary,
+                )
+                .emoji(emoji("📝")),
+            );
+        }
+        audio_row.extend([
             button(
                 AppAction::AudioSpeed15(msg_id).custom_id(),
                 "1.5× Speed",
@@ -249,7 +323,8 @@ fn build_menu_card(msg_id: u64, detected: DetectedMedia) -> Draft {
                 ButtonStyle::Secondary,
             )
             .emoji(emoji("🎚️")),
-        ]));
+        ]);
+        children.push(buttons(audio_row));
     }
 
     if detected.images > 0 {
@@ -659,6 +734,7 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
 
     match run_edit_and_post(
         ctx,
+        i.guild_id,
         i.channel_id,
         MessageId::new(msg_id),
         i.user.id,
@@ -709,6 +785,7 @@ async fn run_quick_edit_component(
 
     match run_edit_and_post(
         ctx,
+        i.guild_id,
         i.channel_id,
         MessageId::new(msg_id),
         i.user.id,
@@ -744,6 +821,7 @@ async fn run_quick_edit_component(
 #[allow(clippy::too_many_arguments)]
 async fn run_edit_and_post(
     ctx: &BotCtx,
+    guild_id: Option<GuildId>,
     channel: ChannelId,
     target_msg_id: MessageId,
     requester: UserId,
@@ -771,7 +849,7 @@ async fn run_edit_and_post(
         )));
     }
 
-    let guild = ctx.cache.channel(channel).and_then(|c| c.guild_id);
+    let guild = guild_id.or_else(|| ctx.cache.channel(channel).and_then(|c| c.guild_id));
     let max_output_bytes = ctx.upload_limit(guild);
     let processed = execute_edit_media_for_sources(
         &settings,
@@ -824,7 +902,7 @@ async fn run_transcribe(
         ));
     };
 
-    let is_video = matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v");
+    let is_video = is_video_source(&msg, &url, &ext);
 
     // For videos, extract a compact MP3 audio track via media_studio.py first so even large
     // videos transcribe quickly without uploading tens of MB of video pixels.
@@ -898,7 +976,7 @@ async fn run_transcribe(
 async fn handle_share_transcript(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -> Result<()> {
     let entry = {
         let mut cache = TRANSCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(item) = cache.get_mut(&token) else {
+        let Some(item) = cache.entries.get_mut(&token) else {
             return Err(user_error(
                 "That transcript expired — run `Apps → Media Studio → Transcribe` again.",
             ));
@@ -912,6 +990,11 @@ async fn handle_share_transcript(ctx: &BotCtx, i: &ComponentInteraction, token: 
         item.shared = true;
         (item.target_message, item.text.clone())
     };
+
+    if let Err(err) = i.defer(ctx).await {
+        rollback_shared(token);
+        return Err(err);
+    }
 
     let (target_msg, text) = entry;
     let link = message_link(i.guild_id, i.channel_id, target_msg);
@@ -927,16 +1010,29 @@ async fn handle_share_transcript(ctx: &BotCtx, i: &ComponentInteraction, token: 
         }
         if let Err(err) = draft.send(&ctx.http, i.channel_id).await {
             warn!("failed sharing transcript: {err:#}");
-            return Err(err);
+            rollback_shared(token);
+            let _ = i
+                .create_followup(
+                    ctx,
+                    Draft::new()
+                        .content(format!("⚠️ Couldn't share transcript to channel: {err:#}"))
+                        .ephemeral(),
+                )
+                .await;
+            return Ok(());
         }
     }
 
-    i.create_response(
-        ctx,
-        Response::UpdateMessage(transcript_card(&text, Some(token), true)),
-    )
-    .await?;
+    i.edit_response(ctx, transcript_card(&text, Some(token), true))
+        .await?;
     Ok(())
+}
+
+fn rollback_shared(token: u32) {
+    let mut cache = TRANSCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = cache.entries.get_mut(&token) {
+        item.shared = false;
+    }
 }
 
 fn store_transcript(
@@ -946,23 +1042,35 @@ fn store_transcript(
     text: String,
 ) -> u32 {
     let mut cache = TRANSCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= MAX_CACHED_TRANSCRIPTS
-        && let Some(&oldest_key) = cache.keys().next()
-    {
-        cache.remove(&oldest_key);
+    cache.insert(user_id, channel_id, target_message, text)
+}
+
+/// Checks whether a matched media source is a video (by file extension, attachment
+/// `content_type` like `video/mp4`, or embed video URL) so extensionless videos still
+/// extract an audio track before transcription.
+fn is_video_source(msg: &Message, url: &str, ext: &str) -> bool {
+    if matches!(ext, "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v") {
+        return true;
     }
-    let token = fastrand::u32(1..=u32::MAX);
-    cache.insert(
-        token,
-        CachedTranscript {
-            user_id,
-            channel_id,
-            target_message,
-            text,
-            shared: false,
-        },
-    );
-    token
+    if msg.attachments.iter().any(|att| {
+        att.url == url
+            && att.content_type.as_deref().is_some_and(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("video/")
+            })
+    }) {
+        return true;
+    }
+    msg.embeds.iter().any(|embed| {
+        embed
+            .video
+            .as_ref()
+            .is_some_and(|v| v.proxy_url.as_deref() == Some(url) || v.url.as_deref() == Some(url))
+    })
 }
 
 fn audio_mime_for_ext(ext: &str) -> &'static str {
@@ -994,6 +1102,11 @@ fn insert_opt_f64(
         let num: f64 = raw
             .parse()
             .map_err(|_| user_error(format!("`{key}` must be a number (got '{raw}').")))?;
+        if !num.is_finite() {
+            return Err(user_error(format!(
+                "`{key}` must be a finite number (got '{raw}')."
+            )));
+        }
         obj.insert(key.to_string(), json!(num));
     }
     Ok(())
@@ -1054,11 +1167,13 @@ mod tests {
 
     #[test]
     fn menu_card_adapts_rows_to_detected_media_and_satisfies_v2() {
+        // Pure video (can transcribe, no separate audio clip): 1 video row with 5 buttons.
         let video_card = build_menu_card(
             555,
             DetectedMedia {
                 videos: 1,
-                audio: 1,
+                audio: 0,
+                can_transcribe: true,
                 images: 0,
             },
         );
@@ -1070,12 +1185,64 @@ mod tests {
         let Component::Container(c) = &video_card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 Container");
         };
-        // Header + separator + 1 video action row (5 buttons).
         assert_eq!(c.components.len(), 3);
         let Component::ActionRow(row) = &c.components[2] else {
             panic!("expected ActionRow");
         };
         assert_eq!(row.components.len(), 5);
+
+        // Pure GIF (cannot transcribe): 4 video buttons (no Transcribe) + image row.
+        let gif_card = build_menu_card(
+            555,
+            DetectedMedia {
+                videos: 1,
+                audio: 0,
+                can_transcribe: false,
+                images: 1,
+            },
+        );
+        let Component::Container(gc) = &gif_card.components.as_ref().unwrap()[0] else {
+            panic!("expected V2 Container");
+        };
+        assert_eq!(gc.components.len(), 4);
+        let Component::ActionRow(grow) = &gc.components[2] else {
+            panic!("expected video ActionRow");
+        };
+        assert_eq!(grow.components.len(), 4);
+        for btn in &grow.components {
+            if let Component::Button(b) = btn {
+                assert_ne!(b.custom_id.as_deref(), Some("media_studio:tx:555"));
+            }
+        }
+
+        // Mixed video + audio + image: 3 action rows with no duplicate custom_ids.
+        let mixed_card = build_menu_card(
+            555,
+            DetectedMedia {
+                videos: 1,
+                audio: 1,
+                can_transcribe: true,
+                images: 2,
+            },
+        );
+        let Component::Container(mc) = &mixed_card.components.as_ref().unwrap()[0] else {
+            panic!("expected V2 Container");
+        };
+        // Header + separator + video row + audio row + image row = 5 children (3 action rows).
+        assert_eq!(mc.components.len(), 5);
+        let mut seen_ids = HashSet::new();
+        for comp in &mc.components {
+            if let Component::ActionRow(ar) = comp {
+                for b in &ar.components {
+                    if let Component::Button(btn) = b {
+                        let cid = btn.custom_id.as_deref().unwrap();
+                        assert!(seen_ids.insert(cid), "duplicate custom_id {cid}");
+                    }
+                }
+            }
+        }
+        assert!(seen_ids.contains("media_studio:tx:555"));
+        assert!(seen_ids.contains("media_studio:aud15:555"));
 
         // Multi-image message includes Collage button (5 buttons).
         let collage_card = build_menu_card(
@@ -1083,6 +1250,7 @@ mod tests {
             DetectedMedia {
                 videos: 0,
                 audio: 0,
+                can_transcribe: false,
                 images: 3,
             },
         );
@@ -1093,6 +1261,43 @@ mod tests {
             panic!("expected image row");
         };
         assert_eq!(irow.components.len(), 5);
+    }
+
+    #[test]
+    fn insert_opt_f64_rejects_non_finite_values() {
+        for bad in ["NaN", "nan", "inf", "-inf", "Infinity"] {
+            let inputs = HashMap::from([("speed", bad)]);
+            let mut obj = serde_json::Map::new();
+            assert!(
+                insert_opt_f64(&inputs, "speed", &mut obj).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        let inputs = HashMap::from([("speed", "1.5")]);
+        let mut obj = serde_json::Map::new();
+        insert_opt_f64(&inputs, "speed", &mut obj).unwrap();
+        assert_eq!(obj["speed"], json!(1.5));
+    }
+
+    #[test]
+    fn transcript_cache_evicts_oldest_fifo() {
+        let mut cache = TranscriptCache::default();
+        let u = UserId::new(1);
+        let c = ChannelId::new(2);
+        let m = MessageId::new(3);
+
+        let mut tokens = Vec::new();
+        for i in 0..MAX_CACHED_TRANSCRIPTS {
+            tokens.push(cache.insert(u, c, m, format!("tx-{i}")));
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_TRANSCRIPTS);
+
+        // Inserting one more evicts strictly the first (oldest) token, keeping all newer ones.
+        let newest = cache.insert(u, c, m, "newest".into());
+        assert_eq!(cache.entries.len(), MAX_CACHED_TRANSCRIPTS);
+        assert!(!cache.entries.contains_key(&tokens[0]));
+        assert!(cache.entries.contains_key(&tokens[1]));
+        assert!(cache.entries.contains_key(&newest));
     }
 
     #[test]

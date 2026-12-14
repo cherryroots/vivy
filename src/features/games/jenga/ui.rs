@@ -341,9 +341,11 @@ impl GameState {
         self.turn_index = 0;
         self.turn_number = 1;
         self.pulls_completed = 0;
+        self.pulls_by_player = [0, 0];
         self.selected_row = 5;
         self.angle_index = 0;
         self.pull_style = PullStyle::Steady;
+        self.move_direction = MoveDirection::default();
         self.blocks = fresh_blocks;
         self.status = GameStatus::Playing;
     }
@@ -722,6 +724,73 @@ pub fn resigned_card(game: &GameState, loser: u64, winner: Option<u64>) -> Draft
     Draft::new().v2().components(vec![card]).remove_all_files()
 }
 
+/// Renders the Components V2 card when a non-player admin cancels/voids a Jenga match.
+pub fn cancelled_card(game: &GameState, admin_id: u64) -> Draft {
+    let header = format!(
+        "## 🛑 3D Physics Jenga — Cancelled\n\
+         <@{admin_id}> ended this match on Turn {} *(voided — not counted on the leaderboard)*.",
+        game.turn_number,
+    );
+
+    let controls = buttons([button(
+        action_id(game.game_id, Action::NewTower),
+        "New Tower",
+        ButtonStyle::Success,
+    )
+    .emoji(emoji("🧱"))]);
+
+    let card = v2_container(
+        Some(ACCENT_COLLAPSED),
+        vec![v2_text(header), v2_separator(), controls],
+    );
+
+    Draft::new().v2().components(vec![card]).remove_all_files()
+}
+
+/// Renders a finished card without re-attaching a video, used to restore the `New Tower`
+/// button if rendering a rematch fails.
+pub fn finished_recovery_card(game: &GameState) -> Draft {
+    match game.status {
+        GameStatus::Collapsed {
+            loser,
+            winner,
+            fell_count,
+            row,
+            slot,
+        } => {
+            let outcome = match winner {
+                Some(win_id) => format!("🏆 **Winner:** <@{win_id}>"),
+                None => format!(
+                    "📊 Survived **{}** successful pull{}!",
+                    game.pulls_completed,
+                    if game.pulls_completed == 1 { "" } else { "s" }
+                ),
+            };
+            let header = format!(
+                "## 💥 TIMBER! Tower Collapsed!\n\
+                 <@{loser}> pulled **Row {row} {}** on Turn {} and toppled **{fell_count} block{}**!\n\
+                 {outcome}",
+                slot.label(),
+                game.turn_number,
+                if fell_count == 1 { "" } else { "s" },
+            );
+            let controls = buttons([button(
+                action_id(game.game_id, Action::NewTower),
+                "New Tower",
+                ButtonStyle::Success,
+            )
+            .emoji(emoji("🧱"))]);
+            let card = v2_container(
+                Some(ACCENT_COLLAPSED),
+                vec![v2_text(header), v2_separator(), controls],
+            );
+            Draft::new().v2().components(vec![card]).remove_all_files()
+        }
+        GameStatus::Resigned { loser, winner } => resigned_card(game, loser, winner),
+        GameStatus::Playing | GameStatus::ShowingPull { .. } => rendering_card(game, "Tower ready"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use twilight_model::channel::message::MessageFlags;
@@ -979,5 +1048,29 @@ mod tests {
                 .flags
                 .is_some_and(|f| f.contains(MessageFlags::IS_COMPONENTS_V2))
         );
+    }
+
+    #[test]
+    fn reset_for_rematch_clears_pulls_by_player_and_move_direction() {
+        let mut game = GameState::new(10, 111, Some(222));
+        game.blocks = sample_blocks();
+        game.toggle_pull_style();
+        game.toggle_move_direction();
+        assert_eq!(game.move_direction, MoveDirection::Push);
+
+        let after = game.blocks.clone();
+        game.apply_pull_result(111, 5, Slot::Center, after.clone(), false, 0);
+        game.begin_next_turn();
+        game.apply_pull_result(222, 5, Slot::Left, after, false, 0);
+        assert_eq!(game.pulls_by_player, [1, 1]);
+
+        game.reset_for_rematch(11, sample_blocks());
+        assert_eq!(game.game_id, 11);
+        assert_eq!(game.players, vec![222, 111]);
+        assert_eq!(game.pulls_completed, 0);
+        assert_eq!(game.pulls_by_player, [0, 0]);
+        assert_eq!(game.pull_style, PullStyle::Steady);
+        assert_eq!(game.move_direction, MoveDirection::Pull);
+        assert_eq!(game.status, GameStatus::Playing);
     }
 }

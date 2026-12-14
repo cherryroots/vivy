@@ -37,6 +37,55 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Servers with a crawl running in this process, so a second start doesn't run two.
 static WORKERS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
 
+/// RAII guard for [`WORKERS`] membership so a panic, cancellation, or error never leaks a
+/// guild lock and blocks future backfills until restart.
+struct WorkerGuard {
+    guild: u64,
+    held: bool,
+}
+
+impl WorkerGuard {
+    fn acquire(guild: u64) -> Option<Self> {
+        let inserted = WORKERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(guild);
+        inserted.then(|| Self { guild, held: true })
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            WORKERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.guild);
+            self.held = false;
+        }
+    }
+
+    fn try_reacquire(&mut self) -> bool {
+        if self.held {
+            return true;
+        }
+        if WORKERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.guild)
+        {
+            self.held = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[derive(Debug, CommandOption, CreateOption)]
 pub enum Action {
     #[option(name = "start", value = "start")]
@@ -309,7 +358,7 @@ async fn archived_threads(
         let more = page.has_more.unwrap_or(false);
         threads.extend(page.threads);
         match oldest {
-            Some(time) if more => before = Some(time),
+            Some(time) if more && before.as_deref() != Some(time.as_str()) => before = Some(time),
             _ => return Ok(threads),
         }
     }
@@ -317,14 +366,13 @@ async fn archived_threads(
 
 /// Starts the crawl for a server unless it's already running here.
 pub fn spawn_worker(ctx: &BotCtx, guild: GuildId) {
-    if !WORKERS.lock().unwrap().insert(guild.get()) {
+    let Some(mut guard) = WorkerGuard::acquire(guild.get()) else {
         return;
-    }
+    };
     let ctx = ctx.clone();
     ctx.tasks.clone().spawn(async move {
-        if let Err(err) = crawl(&ctx, guild).await {
+        if let Err(err) = crawl(&ctx, guild, &mut guard).await {
             warn!(guild = guild.get(), "snail backfill stopped: {err:#}");
-            WORKERS.lock().unwrap().remove(&guild.get());
         }
     });
 }
@@ -337,11 +385,10 @@ enum PageError {
     Retry(anyhow::Error),
 }
 
-async fn crawl(ctx: &BotCtx, guild: GuildId) -> Result<()> {
+async fn crawl(ctx: &BotCtx, guild: GuildId, guard: &mut WorkerGuard) -> Result<()> {
     let g = guild.get();
     loop {
         if ctx.shutdown.is_cancelled() {
-            WORKERS.lock().unwrap().remove(&g);
             return Ok(());
         }
         let (running, unfinished) = ctx
@@ -365,13 +412,13 @@ async fn crawl(ctx: &BotCtx, guild: GuildId) -> Result<()> {
                     .await?;
                 info!(guild = g, "snail backfill finished");
             }
-            WORKERS.lock().unwrap().remove(&g);
+            guard.release();
             // An admin may have pressed start again just before this; then keep going.
             let again = ctx
                 .db
                 .call(move |conn| Ok(store::is_running(conn, g)?))
                 .await?;
-            if again && WORKERS.lock().unwrap().insert(g) {
+            if again && guard.try_reacquire() {
                 continue;
             }
             return Ok(());
@@ -625,5 +672,22 @@ mod tests {
             gate.allows(guild, ch, parent)
         });
         assert_eq!(next, Some((30, None)));
+    }
+
+    #[test]
+    fn worker_guard_releases_on_drop_and_prevents_duplicates() {
+        let g = 9_888_777;
+        let guard = WorkerGuard::acquire(g).expect("first acquire succeeds");
+        assert!(WorkerGuard::acquire(g).is_none());
+        drop(guard);
+
+        let mut guard2 = WorkerGuard::acquire(g).expect("re-acquire after drop succeeds");
+        guard2.release();
+        let guard3 = WorkerGuard::acquire(g).expect("acquire after explicit release succeeds");
+        // Dropping an already-released guard must not remove another worker's lock.
+        drop(guard2);
+        assert!(WorkerGuard::acquire(g).is_none());
+        drop(guard3);
+        assert!(WorkerGuard::acquire(g).is_some());
     }
 }

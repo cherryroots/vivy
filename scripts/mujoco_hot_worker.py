@@ -90,10 +90,13 @@ def main() -> int:
                 continue
             result = loaded[script].run_request(payload)
             _send(result)
+        except ValueError as exc:
+            _send({"ok": False, "error": str(exc)})
         except Exception as exc:
             sys.stderr.write(traceback.format_exc())
             sys.stderr.flush()
-            _send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            _send({"ok": False, "error": f"{type(exc).__name__}: {exc}", "fatal": True})
+            return 1
 
     return 0
 

@@ -160,7 +160,8 @@ pub struct Switched {
 pub struct State {
     main: &'static str,
     backup: &'static str,
-    switched: Mutex<Option<Switched>>,
+    /// Active switch and the timestamp of the most recent failure that established/extended it.
+    switched: Mutex<Option<(Switched, DateTime<Utc>)>>,
 }
 
 impl State {
@@ -173,7 +174,7 @@ impl State {
     }
 
     pub fn switched(&self) -> Option<Switched> {
-        *self.switched.lock().unwrap()
+        self.switched.lock().unwrap().map(|(s, _)| s)
     }
 
     /// Whether a new answer should go to the backup: switched, and not yet time to retry.
@@ -191,7 +192,7 @@ impl State {
         let mut switched = self.switched.lock().unwrap();
         // Don't let a shorter backoff (e.g. a concurrent 1 h Down error) shorten or
         // overwrite an active 24 h OutOfCredit backoff.
-        if let Some(current) = *switched
+        if let Some((current, _)) = *switched
             && (retry_at <= current.retry_at
                 || (current.outage == Outage::OutOfCredit
                     && outage == Outage::Down
@@ -210,17 +211,27 @@ impl State {
                 outage.describe()
             ),
         }
-        let since = switched.map_or(now, |s| s.since);
-        *switched = Some(Switched {
-            outage,
-            since,
-            retry_at,
-        });
+        let since = switched.map_or(now, |(s, _)| s.since);
+        *switched = Some((
+            Switched {
+                outage,
+                since,
+                retry_at,
+            },
+            now,
+        ));
     }
 
-    /// The main provider answered, so chat is back on it.
-    pub fn worked(&self) {
-        if self.switched.lock().unwrap().take().is_some() {
+    /// The main provider answered, so chat is back on it — unless this request started
+    /// before a newer outage switch (so an already-in-flight stream finishing cannot wipe
+    /// out a newer 24 h `OutOfCredit` or `Down` backoff).
+    pub fn worked(&self, started: DateTime<Utc>) {
+        let mut switched = self.switched.lock().unwrap();
+        if let Some((_, last_failed)) = *switched {
+            if started < last_failed {
+                return;
+            }
+            *switched = None;
             let (main, backup) = (display_name(self.main), display_name(self.backup));
             warn!("{main} works again; chat is back on it instead of {backup}");
         }
@@ -263,6 +274,7 @@ impl ChatProvider for Watched {
         &self,
         request: ChatRequest,
     ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<ChatEvent>>> {
+        let started = Utc::now();
         let mut events = match self.inner.stream(request).await {
             Ok(events) => events,
             Err(err) => {
@@ -277,7 +289,7 @@ impl ChatProvider for Watched {
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 match &event {
-                    Ok(ChatEvent::Done(_)) => state.worked(),
+                    Ok(ChatEvent::Done(_)) => state.worked(started),
                     Err(err) => state.failed(err, Utc::now()),
                     Ok(_) => {}
                 }
@@ -402,7 +414,32 @@ mod tests {
         assert_eq!(switched.since, now);
         assert_eq!(switched.retry_at, later + TimeDelta::hours(1));
 
-        state.worked();
+        // A stale request that started before the latest failure doesn't clear the switch.
+        state.worked(now);
+        assert_eq!(state.switched(), Some(switched));
+
+        // A request started after the failure clears it.
+        state.worked(later + TimeDelta::hours(1));
+        assert_eq!(state.switched(), None);
+    }
+
+    #[test]
+    fn in_flight_stream_does_not_clear_newer_out_of_credit_switch() {
+        let state = State::new("claude", "openai");
+        let stream_started = Utc::now();
+        let failed_at = stream_started + TimeDelta::seconds(5);
+
+        state.failed(&api_error(400, "credit balance is too low"), failed_at);
+        let switched = state.switched().unwrap();
+        assert_eq!(switched.outage, Outage::OutOfCredit);
+
+        // The earlier in-flight stream finishes and calls worked(stream_started).
+        state.worked(stream_started);
+        assert_eq!(state.switched(), Some(switched));
+        assert!(state.use_backup(failed_at + TimeDelta::hours(12)));
+
+        // A fresh retry after retry_at succeeds and clears the switch.
+        state.worked(failed_at + TimeDelta::days(1));
         assert_eq!(state.switched(), None);
     }
 

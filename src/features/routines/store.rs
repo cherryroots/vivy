@@ -77,21 +77,47 @@ pub struct NewTask {
     pub watch_snippet: Option<String>,
 }
 
-/// Editable fields of an existing routine, applied in place without changing its ID.
+/// Partial edit patch applied atomically inside a SQLite write transaction.
+#[derive(Debug, Clone, Default)]
+pub struct TaskPatch {
+    pub prompt: Option<String>,
+    pub only_if_triggered: Option<bool>,
+    pub schedule: Option<SchedulePatch>,
+    /// `None` keeps existing `max_runs`; `Some(None)` clears the limit; `Some(Some(n))` sets it.
+    pub max_runs: Option<Option<u32>>,
+    pub watch: WatchPatch,
+}
+
+/// Schedule fields updated together when `when` is provided to `edit_routine`.
 #[derive(Debug, Clone)]
-pub struct EditTask {
-    pub prompt: String,
-    pub only_if_triggered: bool,
+pub struct SchedulePatch {
     pub schedule_text: String,
     pub repeat_rule: Option<String>,
     pub tz: String,
     pub next_run_at: i64,
-    pub max_runs: Option<u32>,
-    pub watch_url: Option<String>,
-    pub watch_etag: Option<String>,
-    pub watch_last_modified: Option<String>,
-    pub watch_hash: Option<String>,
-    pub watch_snippet: Option<String>,
+}
+
+/// Watcher fields updated when `watch_url` is provided to `edit_routine`.
+#[derive(Debug, Clone, Default)]
+pub enum WatchPatch {
+    #[default]
+    Unchanged,
+    Clear,
+    Set {
+        url: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        hash: Option<String>,
+        snippet: Option<String>,
+    },
+}
+
+/// Outcome of atomically applying a [`TaskPatch`] to an existing routine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatchOutcome {
+    Updated(Box<RoutineTask>),
+    NotFound,
+    MaxRunsTooLow { max: u32, run_count: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,10 +183,42 @@ pub fn scope_key(guild_id: Option<u64>, user_id: u64) -> String {
     }
 }
 
-/// Whether `user_id` (with `is_admin` from `config.toml`) may pause, resume, run, or cancel
-/// `task`. Only the creator or a bot admin is allowed.
+/// Whether `user_id` (with `is_admin` from `config.toml`) may pause or cancel `task`.
+/// In DMs (`guild_id == None`), only the creator is allowed (no admin override).
+/// In servers, the creator or a bot admin is allowed.
 pub fn can_manage(task: &RoutineTask, user_id: u64, is_admin: bool) -> bool {
-    task.user_id == user_id || is_admin
+    task.user_id == user_id || (task.guild_id.is_some() && is_admin)
+}
+
+/// Whether `user_id` may edit `task`'s prompt, schedule, or watcher (`edit_routine`).
+/// In DMs, only the creator is allowed. In servers, only the creator or a bot owner is
+/// allowed so a non-owner admin cannot edit a routine that executes as another user/owner.
+pub fn can_edit(task: &RoutineTask, user_id: u64, is_owner: bool) -> bool {
+    task.user_id == user_id || (task.guild_id.is_some() && is_owner)
+}
+
+/// Whether `user_id` may manually run or resume `task`.
+/// In DMs, only the creator is allowed. In servers, a bot admin may trigger non-owner
+/// routines, while owner-authored routines require a bot owner so a non-owner admin cannot
+/// trigger owner-privileged execution.
+pub fn can_trigger(
+    task: &RoutineTask,
+    user_id: u64,
+    is_admin: bool,
+    is_owner: bool,
+    author_is_owner: bool,
+) -> bool {
+    if task.user_id == user_id {
+        return true;
+    }
+    if task.guild_id.is_none() {
+        return false;
+    }
+    if author_is_owner {
+        is_owner
+    } else {
+        is_admin || is_owner
+    }
 }
 
 /// Inserts a new routine and returns its ID.
@@ -359,10 +417,77 @@ pub fn resume(conn: &Connection, id: i64, next_run_at: Option<i64>) -> rusqlite:
     Ok(changed > 0)
 }
 
-/// Updates an existing routine in place without changing its ID, run count, or pause state.
-/// Resets `consecutive_failures` so an edited routine starts fresh. Returns whether the row existed.
-pub fn update(conn: &Connection, id: i64, edit: &EditTask) -> rusqlite::Result<bool> {
-    let changed = conn.execute(
+/// Atomically reads, validates, merges, and updates an existing routine in place without
+/// changing its ID, run count, or pause state. Resets `consecutive_failures` so an edited
+/// routine starts fresh. Uses an `IMMEDIATE` transaction so concurrent updates cannot clobber
+/// untouched fields.
+pub fn apply_patch(
+    conn: &mut Connection,
+    id: i64,
+    patch: &TaskPatch,
+) -> rusqlite::Result<PatchOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut task) = tx
+        .query_row(
+            &format!("SELECT {SELECT_TASK_COLS} FROM routines_tasks WHERE id = ?1"),
+            [id],
+            task_from_row,
+        )
+        .optional()?
+    else {
+        return Ok(PatchOutcome::NotFound);
+    };
+
+    if let Some(Some(max)) = patch.max_runs
+        && max <= task.run_count
+    {
+        return Ok(PatchOutcome::MaxRunsTooLow {
+            max,
+            run_count: task.run_count,
+        });
+    }
+
+    if let Some(prompt) = &patch.prompt {
+        task.prompt = prompt.clone();
+    }
+    if let Some(only_if_triggered) = patch.only_if_triggered {
+        task.only_if_triggered = only_if_triggered;
+    }
+    if let Some(schedule) = &patch.schedule {
+        task.schedule_text = schedule.schedule_text.clone();
+        task.repeat_rule = schedule.repeat_rule.clone();
+        task.tz = schedule.tz.clone();
+        task.next_run_at = schedule.next_run_at;
+    }
+    if let Some(max_runs) = patch.max_runs {
+        task.max_runs = max_runs;
+    }
+    match &patch.watch {
+        WatchPatch::Unchanged => {}
+        WatchPatch::Clear => {
+            task.watch_url = None;
+            task.watch_etag = None;
+            task.watch_last_modified = None;
+            task.watch_hash = None;
+            task.watch_snippet = None;
+        }
+        WatchPatch::Set {
+            url,
+            etag,
+            last_modified,
+            hash,
+            snippet,
+        } => {
+            task.watch_url = Some(url.clone());
+            task.watch_etag = etag.clone();
+            task.watch_last_modified = last_modified.clone();
+            task.watch_hash = hash.clone();
+            task.watch_snippet = snippet.clone();
+        }
+    }
+    task.consecutive_failures = 0;
+
+    tx.execute(
         "UPDATE routines_tasks
          SET prompt = ?2,
              only_if_triggered = ?3,
@@ -380,21 +505,22 @@ pub fn update(conn: &Connection, id: i64, edit: &EditTask) -> rusqlite::Result<b
          WHERE id = ?1",
         params![
             id,
-            edit.prompt,
-            i64::from(edit.only_if_triggered),
-            edit.schedule_text,
-            edit.repeat_rule,
-            edit.tz,
-            edit.next_run_at,
-            edit.max_runs,
-            edit.watch_url,
-            edit.watch_etag,
-            edit.watch_last_modified,
-            edit.watch_hash,
-            edit.watch_snippet,
+            task.prompt,
+            i64::from(task.only_if_triggered),
+            task.schedule_text,
+            task.repeat_rule,
+            task.tz,
+            task.next_run_at,
+            task.max_runs,
+            task.watch_url,
+            task.watch_etag,
+            task.watch_last_modified,
+            task.watch_hash,
+            task.watch_snippet,
         ],
     )?;
-    Ok(changed > 0)
+    tx.commit()?;
+    Ok(PatchOutcome::Updated(Box::new(task)))
 }
 
 /// Deletes a routine by ID. Returns whether a row was deleted.
@@ -724,10 +850,30 @@ mod tests {
         assert!(!task1.paused);
         assert_eq!(task1.consecutive_failures, 0);
 
-        // Auth checks: creator or bot admin only.
+        // Auth checks: creator or bot admin in guilds; strictly creator in DMs.
         assert!(can_manage(&task1, 1, false));
         assert!(!can_manage(&task1, 2, false));
         assert!(can_manage(&task1, 2, true));
+
+        let task_dm = get(&conn, id_dm).unwrap().unwrap();
+        assert!(can_manage(&task_dm, 1, false));
+        assert!(!can_manage(&task_dm, 2, false));
+        assert!(!can_manage(&task_dm, 2, true));
+
+        // Edit auth: creator or bot owner in guilds; never non-owner admin; strictly creator in DMs.
+        assert!(can_edit(&task1, 1, false));
+        assert!(!can_edit(&task1, 2, false));
+        assert!(can_edit(&task1, 2, true));
+        assert!(can_edit(&task_dm, 1, false));
+        assert!(!can_edit(&task_dm, 2, true));
+
+        // Trigger (run/resume) auth: non-owner admin can trigger non-owner guild routines,
+        // but cannot trigger owner-authored routines or any other user's DM routines.
+        assert!(can_trigger(&task1, 1, false, false, true));
+        assert!(can_trigger(&task1, 2, true, false, false));
+        assert!(!can_trigger(&task1, 2, true, false, true));
+        assert!(can_trigger(&task1, 2, false, true, true));
+        assert!(!can_trigger(&task_dm, 2, true, true, false));
 
         // Scoped listing: user's server tasks vs user's DM tasks vs admin guild list.
         let user_guild: Vec<i64> = list_for_user(&conn, 1, Some(10))
@@ -1091,24 +1237,32 @@ mod tests {
         record_failure(&mut conn, id, None, &scope, 3_000, "blip", 3_300, 5).unwrap();
         assert_eq!(get(&conn, id).unwrap().unwrap().consecutive_failures, 1);
 
-        let edit = EditTask {
-            prompt: "Updated Antigravity routine prompt".into(),
-            only_if_triggered: false,
-            schedule_text: "every month on the 1st at 9:00".into(),
-            repeat_rule: Some("every month on the 1st at 9:00 Europe/Oslo".into()),
-            tz: "Europe/Oslo".into(),
-            next_run_at: 9_000,
-            max_runs: Some(12),
-            watch_url: Some("https://example.com/status".into()),
-            watch_etag: Some("\"v1\"".into()),
-            watch_last_modified: None,
-            watch_hash: Some("hash1".into()),
-            watch_snippet: Some("ok".into()),
+        let patch = TaskPatch {
+            prompt: Some("Updated Antigravity routine prompt".into()),
+            only_if_triggered: Some(false),
+            schedule: Some(SchedulePatch {
+                schedule_text: "every month on the 1st at 9:00".into(),
+                repeat_rule: Some("every month on the 1st at 9:00 Europe/Oslo".into()),
+                tz: "Europe/Oslo".into(),
+                next_run_at: 9_000,
+            }),
+            max_runs: Some(Some(12)),
+            watch: WatchPatch::Set {
+                url: "https://example.com/status".into(),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                hash: Some("hash1".into()),
+                snippet: Some("ok".into()),
+            },
         };
-        assert!(update(&conn, id, &edit).unwrap());
-        assert!(!update(&conn, 999_999, &edit).unwrap());
+        let PatchOutcome::Updated(updated) = apply_patch(&mut conn, id, &patch).unwrap() else {
+            panic!("expected Updated");
+        };
+        assert_eq!(
+            apply_patch(&mut conn, 999_999, &patch).unwrap(),
+            PatchOutcome::NotFound
+        );
 
-        let updated = get(&conn, id).unwrap().unwrap();
         assert_eq!(updated.id, id);
         assert_eq!(updated.prompt, "Updated Antigravity routine prompt");
         assert!(!updated.only_if_triggered);
@@ -1132,5 +1286,50 @@ mod tests {
         assert_eq!(updated.created_at, 1_000);
         assert!(!updated.paused);
         assert_eq!(updated.consecutive_failures, 0);
+
+        // Partial patch preserves untouched fields (including concurrent pause and existing watch).
+        assert!(pause(&conn, id).unwrap());
+        let partial = TaskPatch {
+            prompt: Some("Only prompt changed".into()),
+            ..TaskPatch::default()
+        };
+        let PatchOutcome::Updated(after_partial) = apply_patch(&mut conn, id, &partial).unwrap()
+        else {
+            panic!("expected Updated");
+        };
+        assert_eq!(after_partial.prompt, "Only prompt changed");
+        assert!(after_partial.paused);
+        assert_eq!(after_partial.next_run_at, 9_000);
+        assert_eq!(
+            after_partial.watch_url.as_deref(),
+            Some("https://example.com/status")
+        );
+        assert_eq!(after_partial.watch_hash.as_deref(), Some("hash1"));
+
+        // Clearing watch_url and validating live run_count against max_runs atomically.
+        let clear_watch = TaskPatch {
+            watch: WatchPatch::Clear,
+            max_runs: Some(None),
+            ..TaskPatch::default()
+        };
+        let PatchOutcome::Updated(after_clear) = apply_patch(&mut conn, id, &clear_watch).unwrap()
+        else {
+            panic!("expected Updated");
+        };
+        assert_eq!(after_clear.watch_url, None);
+        assert_eq!(after_clear.watch_hash, None);
+        assert_eq!(after_clear.max_runs, None);
+
+        let bad_max = TaskPatch {
+            max_runs: Some(Some(1)), // live run_count is already 1
+            ..TaskPatch::default()
+        };
+        assert_eq!(
+            apply_patch(&mut conn, id, &bad_max).unwrap(),
+            PatchOutcome::MaxRunsTooLow {
+                max: 1,
+                run_count: 1
+            }
+        );
     }
 }

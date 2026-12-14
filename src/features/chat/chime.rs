@@ -241,7 +241,7 @@ async fn read_and_react(
     parts.push(Part::System(instructions.clone()));
     stored.push(StoredPart::Text { text: instructions });
     // Only send the tools chime-ins may use (`UNPROMPTED_TOOLS`), keeping the request lean.
-    let (all_tools, owners) = answer::tools_for(ctx, asker);
+    let (all_tools, owners) = answer::tools_for(ctx, asker, provider.opens_files());
     let tools = chime_tools(all_tools);
     let request = ChatRequest {
         system,

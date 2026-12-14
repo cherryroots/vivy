@@ -8,16 +8,14 @@
 //! All requests enforce strict SSRF protection: only public `http://` and `https://` hosts,
 //! `PublicOnlyDns`, per-hop redirect validation, `no_proxy()`, 15 s timeout, and a 2 MiB cap.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use reqwest::Url;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, USER_AGENT};
 
-use crate::util::media;
+use crate::util::http;
 use crate::util::shorten;
 
 /// Maximum bytes downloaded from a watched URL (2 MiB).
@@ -81,25 +79,7 @@ pub fn validate_watch_url(raw_url: &str) -> std::result::Result<Url, String> {
     if trimmed.is_empty() {
         return Err("`watch_url` is empty.".to_string());
     }
-    let parsed = Url::parse(trimmed).map_err(|err| format!("invalid `watch_url`: {err}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("`watch_url` must start with http:// or https://.".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("`watch_url` must not contain credentials.".to_string());
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "`watch_url` is missing a host.".to_string())?;
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-        && !is_public_ip(ip)
-    {
-        return Err(format!(
-            "`watch_url` host '{host}' is not a public address."
-        ));
-    }
-    media::check_url(trimmed)?;
-    Ok(parsed)
+    http::check_public_url(trimmed).map_err(|err| format!("invalid `watch_url`: {err}"))
 }
 
 /// Extracts a short display host from a watch URL (e.g. `github.com`).
@@ -108,68 +88,6 @@ pub fn display_host(raw_url: &str) -> String {
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| shorten(raw_url, 30))
-}
-
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_documentation()
-                || ip.is_multicast()
-                || a == 0
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && ip.octets()[2] == 0)
-                || (a == 198 && (b == 18 || b == 19))
-                || a >= 240)
-        }
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            let o = ip.octets();
-            let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            if s[..6] == [0; 6] && !(ip.is_unspecified() || ip.is_loopback()) {
-                return is_public_ip(IpAddr::V4(tail));
-            }
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return is_public_ip(IpAddr::V4(tail));
-            }
-            if s[0] == 0x2002 {
-                return is_public_ip(IpAddr::V4(Ipv4Addr::new(o[2], o[3], o[4], o[5])));
-            }
-            let first = s[0];
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
-        }
-    }
-}
-
-struct PublicOnlyDns;
-
-impl Resolve for PublicOnlyDns {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|addr| is_public_ip(addr.ip()))
-                .collect();
-            if found.is_empty() {
-                return Err(format!("{host} only resolves to private or local addresses").into());
-            }
-            let addrs: Addrs = Box::new(found.into_iter());
-            Ok(addrs)
-        })
-    }
 }
 
 fn watch_redirect_policy() -> reqwest::redirect::Policy {
@@ -185,10 +103,7 @@ fn watch_redirect_policy() -> reqwest::redirect::Policy {
 }
 
 static WATCH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    crate::util::http::client_builder()
-        .dns_resolver(Arc::new(PublicOnlyDns))
-        .redirect(watch_redirect_policy())
-        .no_proxy()
+    http::safe_client_builder(watch_redirect_policy())
         .build()
         .expect("building routines watch HTTP client")
 });
@@ -218,7 +133,7 @@ pub async fn check_url(
         req = req.header(IF_MODIFIED_SINCE, lm);
     }
 
-    let mut resp = req.send().await.context("fetching watched URL")?;
+    let resp = req.send().await.context("fetching watched URL")?;
 
     let etag = resp
         .headers()
@@ -249,18 +164,9 @@ pub async fn check_url(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.context("reading watched URL body")? {
-        let remaining = MAX_BODY_BYTES.saturating_sub(body.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
-        body.extend_from_slice(&chunk[..take]);
-        if body.len() >= MAX_BODY_BYTES {
-            break;
-        }
-    }
+    let body = http::read_bounded_prefix(resp, MAX_BODY_BYTES)
+        .await
+        .context("reading watched URL body")?;
 
     let text = String::from_utf8_lossy(&body);
     let snap = normalize_body(&text, &content_type, etag, last_modified);

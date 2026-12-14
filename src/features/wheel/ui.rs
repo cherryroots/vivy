@@ -194,34 +194,34 @@ impl Action {
             ["pick", kind, round, message, part] => Action::Pick {
                 kind: PickKind::parse(kind)?,
                 round: round.parse().ok()?,
-                message: message.parse().ok()?,
+                message: parse_nonzero_u64(message)?,
                 part: part.parse().ok()?,
             },
             // Menus from before there could be several.
             ["pick", kind, round, message] => Action::Pick {
                 kind: PickKind::parse(kind)?,
                 round: round.parse().ok()?,
-                message: message.parse().ok()?,
+                message: parse_nonzero_u64(message)?,
                 part: 0,
             },
             ["refresh", message] => Action::Refresh {
-                message: message.parse().ok()?,
+                message: parse_nonzero_u64(message)?,
             },
             ["stake", round, on, message, percent] => Action::Stake {
                 round: round.parse().ok()?,
-                on: on.parse().ok()?,
-                message: message.parse().ok()?,
+                on: parse_nonzero_u64(on)?,
+                message: parse_nonzero_u64(message)?,
                 percent: percent.parse().ok()?,
             },
             ["other", round, on, message] => Action::Other {
                 round: round.parse().ok()?,
-                on: on.parse().ok()?,
-                message: message.parse().ok()?,
+                on: parse_nonzero_u64(on)?,
+                message: parse_nonzero_u64(message)?,
             },
             ["amount", round, on, message] => Action::Amount {
                 round: round.parse().ok()?,
-                on: on.parse().ok()?,
-                message: message.parse().ok()?,
+                on: parse_nonzero_u64(on)?,
+                message: parse_nonzero_u64(message)?,
             },
             ["reset", keep, season] => Action::Reset {
                 keep_options: parse_flag(keep)?,
@@ -252,6 +252,12 @@ fn parse_flag(text: &str) -> Option<bool> {
         "1" => Some(true),
         _ => None,
     }
+}
+
+/// A Discord snowflake ID (must be non-zero so `Id::new` can never panic).
+fn parse_nonzero_u64(text: &str) -> Option<u64> {
+    let id = text.parse::<u64>().ok()?;
+    (id != 0).then_some(id)
 }
 
 /// One round of a season, ready to show.
@@ -484,12 +490,14 @@ pub fn bet_slip(
     });
     // Changing a bet frees its old amount, so the cap counts the existing bet too (like the
     // buttons below do).
-    let cap = numbers.usable(user) + mine.map_or(0, |b| b.amount);
+    let cap = numbers
+        .usable(user)
+        .saturating_add(mine.map_or(0, |b| b.amount));
     lines.push(format!(
         "You have {money} this round and have bet {bet} of it. You can put up to {cap} on {on_name}."
     ));
     if let Some(mine) = mine {
-        let back = numbers.result(mine, on) + mine.amount;
+        let back = numbers.result(mine, on).saturating_add(mine.amount);
         lines.push(format!(
             "Your bet on {on_name}: **{}**. If {on_name} won now, you'd get {back} back.",
             mine.amount
@@ -512,7 +520,8 @@ pub fn bet_slip(
     let mut row: Vec<_> = percents
         .iter()
         .map(|&percent| {
-            let amount = (money * percent + 99) / 100;
+            let amount = ((i128::from(money) * i128::from(percent) + 99) / 100)
+                .clamp(0, i128::from(i64::MAX)) as i64;
             let current = mine.is_some_and(|b| b.amount == amount);
             let allowed = check_bet(season, user, on, &amount.to_string()).is_ok();
             let style = if current {
@@ -854,6 +863,16 @@ mod tests {
         assert_eq!(Action::parse("claim"), None);
         // Reset buttons from before the confirm modal carry no season.
         assert_eq!(Action::parse("reset:1"), None);
+        // Zero Discord snowflake IDs must be rejected before Id::new().
+        assert_eq!(Action::parse("refresh:0"), None);
+        assert_eq!(Action::parse("pick:place:1:0:0"), None);
+        assert_eq!(Action::parse("pick:place:1:0"), None);
+        assert_eq!(Action::parse("stake:1:0:99:25"), None);
+        assert_eq!(Action::parse("stake:1:7:0:25"), None);
+        assert_eq!(Action::parse("other:1:0:99"), None);
+        assert_eq!(Action::parse("other:1:7:0"), None);
+        assert_eq!(Action::parse("amount:1:0:99"), None);
+        assert_eq!(Action::parse("amount:1:7:0"), None);
     }
 
     #[test]

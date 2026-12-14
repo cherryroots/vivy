@@ -9,15 +9,13 @@
 mod apps;
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use reqwest::Url;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -142,68 +140,6 @@ pub fn validate_discord_cdn_url(raw_url: &str) -> std::result::Result<Url, Strin
     Ok(parsed)
 }
 
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_documentation()
-                || ip.is_multicast()
-                || a == 0
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && ip.octets()[2] == 0)
-                || (a == 198 && (b == 18 || b == 19))
-                || a >= 240)
-        }
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            let o = ip.octets();
-            let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            if s[..6] == [0; 6] && !(ip.is_unspecified() || ip.is_loopback()) {
-                return is_public_ip(IpAddr::V4(tail));
-            }
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return is_public_ip(IpAddr::V4(tail));
-            }
-            if s[0] == 0x2002 {
-                return is_public_ip(IpAddr::V4(Ipv4Addr::new(o[2], o[3], o[4], o[5])));
-            }
-            let first = s[0];
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
-        }
-    }
-}
-
-struct PublicOnlyDns;
-
-impl Resolve for PublicOnlyDns {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|address| is_public_ip(address.ip()))
-                .collect();
-            if found.is_empty() {
-                return Err(format!("{host} only leads to local or private addresses").into());
-            }
-            let addrs: Addrs = Box::new(found.into_iter());
-            Ok(addrs)
-        })
-    }
-}
-
 /// Redirect policy that re-validates every redirect hop against [`validate_discord_cdn_url`],
 /// preventing off-domain redirects or HTTPS-to-HTTP downgrades.
 fn cdn_redirect_policy() -> reqwest::redirect::Policy {
@@ -219,10 +155,7 @@ fn cdn_redirect_policy() -> reqwest::redirect::Policy {
 }
 
 static DISCORD_CDN_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    crate::util::http::client_builder()
-        .dns_resolver(Arc::new(PublicOnlyDns))
-        .redirect(cdn_redirect_policy())
-        .no_proxy()
+    crate::util::http::safe_client_builder(cdn_redirect_policy())
         .build()
         .expect("building Discord CDN download client")
 });
@@ -232,32 +165,13 @@ async fn fetch_with_cap(
     url: &str,
     max_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut response = client
+    let response = client
         .get(url)
         .timeout(DOWNLOAD_TIMEOUT)
         .send()
         .await?
         .error_for_status()?;
-    if let Some(length) = response.content_length()
-        && length > max_bytes as u64
-    {
-        bail!(
-            "the file is {:.1} MB, over the {:.1} MB remaining limit",
-            length as f64 / (1024.0 * 1024.0),
-            max_bytes as f64 / (1024.0 * 1024.0)
-        );
-    }
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        data.extend_from_slice(&chunk);
-        if data.len() > max_bytes {
-            bail!(
-                "the file exceeds the {:.1} MB remaining limit",
-                max_bytes as f64 / (1024.0 * 1024.0)
-            );
-        }
-    }
-    Ok(data)
+    crate::util::http::read_bounded(response, max_bytes).await
 }
 
 /// Downloads a Discord CDN URL using the dedicated redirect-safe, `no_proxy()` client.

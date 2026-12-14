@@ -51,13 +51,16 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
         } else {
             chunk = chunk.trim_start();
         }
-        open = fence_state_after(chunk, open);
-        let mut close = open.is_some();
-        // A chunk that ends right after an opening fence: leave the fence to the next part,
-        // which opens the block anyway, instead of sending an empty block.
         let last_line = chunk.lines().last().unwrap_or("");
-        if close && opening_fence_language(last_line).is_some() {
-            chunk = chunk[..chunk.len() - last_line.len()].trim_end();
+        let before_last = &chunk[..chunk.len() - last_line.len()];
+        let open_before_last = fence_state_after(before_last, open);
+        open = fence_state_after(last_line, open_before_last.clone());
+        let mut close = open.is_some();
+        // A chunk that ends right after an opening fence (not a fence-like line inside an
+        // already-open code block): leave the fence to the next part, which opens the block
+        // anyway, instead of sending an empty block.
+        if open_before_last.is_none() && close && opening_fence_language(last_line).is_some() {
+            chunk = before_last.trim_end();
             close = false;
         }
         part.push_str(chunk);
@@ -235,5 +238,32 @@ mod tests {
             "should not reopen an inline code span:\n{}",
             parts[1]
         );
+    }
+
+    #[test]
+    fn fence_like_line_inside_open_code_block_is_kept_and_closed() {
+        // Inside an already-open ```markdown block, a chunk ending on a literal ```rust line
+        // must NOT strip that line or omit the closing fence.
+        let body = format!(
+            "```markdown\n{}\n```rust\nlet x = 1;\n{}\n```",
+            "line aaaaaaaaaaaaa\n".repeat(4).trim_end(),
+            "line bbbbbbbbbbbbb\n".repeat(4).trim_end(),
+        );
+        // Try a sweep of split widths so at least one chunk ends right on ```rust.
+        for max in 70..140 {
+            let parts = split_message(&body, max);
+            lengths_ok(&parts, max);
+            let joined = parts.join("\n");
+            assert!(
+                joined.contains("```rust"),
+                "lost ```rust line at max={max}:\n{parts:#?}"
+            );
+            for part in &parts {
+                assert!(
+                    fence_state_after(part, None).is_none(),
+                    "unclosed code fence at max={max}:\n{part}"
+                );
+            }
+        }
     }
 }

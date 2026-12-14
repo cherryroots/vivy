@@ -35,7 +35,7 @@ use crate::core::{
     Asker, BotCtx, Command, ComponentInteraction, Feature, Respond as _, Response, Result, Stat,
     settings as user_settings, user_error,
 };
-use crate::util::discord::{Draft, no_pings};
+use crate::util::discord::{Draft, UserId, no_pings};
 use crate::util::shorten;
 
 /// `[features.routines]` settings.
@@ -146,7 +146,7 @@ impl Feature for Routines {
         name: &str,
         args: &serde_json::Value,
     ) -> Result<String> {
-        let (changed, text) = tools::run(ctx, asker, name, args).await?;
+        let (changed, text) = tools::run(ctx, asker, &self.in_flight, name, args).await?;
         if changed {
             self.wake.notify_one();
         }
@@ -193,7 +193,7 @@ impl Feature for Routines {
 
 impl Routines {
     async fn pause_button(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
-        let task = load_managed_task(ctx, i, id).await?;
+        let task = load_managed_task(ctx, i, id, ManageAction::Control).await?;
         if task.paused {
             return Err(user_error(format!("Routine #{id} is already paused.")));
         }
@@ -225,7 +225,7 @@ impl Routines {
     }
 
     async fn resume_button(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
-        let task = load_managed_task(ctx, i, id).await?;
+        let task = load_managed_task(ctx, i, id, ManageAction::Trigger).await?;
         if !task.paused {
             return Err(user_error(format!("Routine #{id} is already active.")));
         }
@@ -261,7 +261,7 @@ impl Routines {
     }
 
     async fn cancel_button(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
-        let _task = load_managed_task(ctx, i, id).await?;
+        let _task = load_managed_task(ctx, i, id, ManageAction::Control).await?;
         ctx.db
             .call(move |conn| Ok(store::delete(conn, id)?))
             .await?;
@@ -292,7 +292,7 @@ impl Routines {
     }
 
     async fn run_button(&self, ctx: &BotCtx, i: &ComponentInteraction, id: i64) -> Result<()> {
-        let task = load_managed_task(ctx, i, id).await?;
+        let task = load_managed_task(ctx, i, id, ManageAction::Trigger).await?;
         if ctx.ai.chat().is_none() {
             return Err(user_error("No AI model is configured right now."));
         }
@@ -460,28 +460,56 @@ async fn forward_progress(
     }
 }
 
-/// Loads routine `id` and enforces guild-scope match and creator-or-admin authorization.
+#[derive(Clone, Copy)]
+enum ManageAction {
+    /// Pause or cancel: creator, or a bot admin/owner in a server.
+    Control,
+    /// Manual run or resume: creator, or a bot admin/owner in a server (owner-authored
+    /// routines require a bot owner).
+    Trigger,
+}
+
+/// Loads routine `id` and enforces guild/DM scope match and action-appropriate authorization.
 async fn load_managed_task(
     ctx: &BotCtx,
     i: &ComponentInteraction,
     id: i64,
+    action: ManageAction,
 ) -> Result<store::RoutineTask> {
     let task = ctx
         .db
         .call(move |conn| Ok(store::get(conn, id)?))
         .await?
         .ok_or_else(|| user_error("That routine has already finished or been cancelled."))?;
-    if task.guild_id != i.guild_id.map(|g| g.get()) {
+    let caller = i.user.id;
+    if task.guild_id != i.guild_id.map(|g| g.get())
+        || (task.guild_id.is_none() && task.user_id != caller.get())
+    {
         return Err(user_error(
             "That routine has already finished or been cancelled.",
         ));
     }
-    let is_admin = ctx.is_admin(i.user.id);
-    if !store::can_manage(&task, i.user.id.get(), is_admin) {
-        return Err(user_error(format!(
-            "Only <@{}> or a bot admin can manage routine #{id}.",
-            task.user_id
-        )));
+    let is_admin = ctx.is_admin(caller);
+    let is_owner = ctx.is_owner(caller);
+    let author_is_owner = ctx.is_owner(UserId::new(task.user_id));
+    let allowed = match action {
+        ManageAction::Control => store::can_manage(&task, caller.get(), is_admin || is_owner),
+        ManageAction::Trigger => {
+            store::can_trigger(&task, caller.get(), is_admin, is_owner, author_is_owner)
+        }
+    };
+    if !allowed {
+        let msg = match action {
+            ManageAction::Trigger if author_is_owner => format!(
+                "Only <@{}> (the bot owner) can run or resume routine #{id}.",
+                task.user_id
+            ),
+            _ => format!(
+                "Only <@{}> or a bot admin can manage routine #{id}.",
+                task.user_id
+            ),
+        };
+        return Err(user_error(msg));
     }
     Ok(task)
 }

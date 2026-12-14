@@ -2,15 +2,18 @@
 //!
 //! Security model:
 //! - Hardcoded HTTPS origin (`https://github.com/cherryroots/vivy/releases/download/worker-latest/`).
+//! - Release download URL suffix must be a single safe filename (no path separators, traversal,
+//!   query strings, or fragments).
 //! - Completely independent of the VPS (the VPS can never trigger or supply an update).
-//! - Verifies the downloaded `.exe` against the SHA-256 digest in `worker-manifest.json`
-//!   before replacing the current binary.
+//! - Downloads with strict HTTP timeouts and byte caps, and verifies the SHA-256 digest in
+//!   `worker-manifest.json` *before* shutting down the worker or swapping the running binary.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::time::Duration;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -20,6 +23,12 @@ use crate::log;
 const RELEASE_BASE: &str = "https://github.com/cherryroots/vivy/releases/download/worker-latest/";
 const MANIFEST_URL: &str =
     "https://github.com/cherryroots/vivy/releases/download/worker-latest/worker-manifest.json";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_MANIFEST_BYTES: usize = 32 * 1024;
+const MAX_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Git commit SHA baked in at build time by `.github/workflows/worker-windows.yml`.
 pub const CURRENT_COMMIT: &str = match option_env!("VIVY_WORKER_COMMIT") {
@@ -43,6 +52,7 @@ pub struct ReleaseManifest {
     pub url: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum UpdateStatus {
     Unknown,
@@ -63,6 +73,7 @@ impl UpdateState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn get(&self) -> UpdateStatus {
         self.status
             .read()
@@ -77,6 +88,62 @@ impl UpdateState {
     }
 }
 
+/// A downloaded, SHA-256-verified update binary ready to be swapped into place once the
+/// worker's HTTP server and hot pool have stopped.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    pub current_exe: PathBuf,
+    pub new_exe: PathBuf,
+    pub old_exe: PathBuf,
+    pub short_sha: String,
+    pub sha256: String,
+}
+
+fn http_agent(global_timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(global_timeout))
+        .build();
+    config.new_agent()
+}
+
+/// Validates that `url` starts with [`RELEASE_BASE`] and ends in a single safe filename
+/// (no `/`, `\`, `..`, `?`, `#`, whitespace, or control characters).
+pub fn validate_release_url(url: &str) -> Result<&str, String> {
+    let Some(suffix) = url.strip_prefix(RELEASE_BASE) else {
+        return Err(format!("rejected untrusted update URL '{url}'"));
+    };
+    if suffix.is_empty()
+        || suffix.len() > 128
+        || suffix == "."
+        || suffix == ".."
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(format!("rejected unsafe update filename in URL '{url}'"));
+    }
+    Ok(suffix)
+}
+
+fn copy_bounded<R: Read, W: io::Write>(
+    mut reader: R,
+    writer: &mut W,
+    max_bytes: u64,
+    label: &str,
+) -> Result<u64, String> {
+    let mut limited = (&mut reader).take(max_bytes.saturating_add(1));
+    let written = io::copy(&mut limited, writer).map_err(|e| format!("save {label}: {e}"))?;
+    if written > max_bytes {
+        return Err(format!(
+            "{label} exceeded maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(written)
+}
+
 /// Remove any leftover `vivy-worker.exe.old` from a previous self-update.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
@@ -89,24 +156,27 @@ pub fn cleanup_old_binary() {
 
 /// Check GitHub Releases for a newer `vivy-worker.exe` build.
 pub fn check_for_update() -> Result<Option<ReleaseManifest>, String> {
-    let resp = ureq::get(MANIFEST_URL)
+    let agent = http_agent(MANIFEST_TIMEOUT);
+    let resp = agent
+        .get(MANIFEST_URL)
         .header("User-Agent", "vivy-worker-updater")
         .call()
         .map_err(|e| format!("fetch release manifest: {e}"))?;
 
-    let mut body = String::new();
-    resp.into_body()
-        .into_reader()
-        .take(32 * 1024)
-        .read_to_string(&mut body)
-        .map_err(|e| format!("read release manifest: {e}"))?;
+    let mut body = Vec::new();
+    copy_bounded(
+        resp.into_body().into_reader(),
+        &mut body,
+        MAX_MANIFEST_BYTES as u64,
+        "release manifest",
+    )?;
+    let body_str =
+        String::from_utf8(body).map_err(|e| format!("release manifest is not UTF-8: {e}"))?;
 
     let manifest: ReleaseManifest =
-        serde_json::from_str(&body).map_err(|e| format!("parse release manifest: {e}"))?;
+        serde_json::from_str(&body_str).map_err(|e| format!("parse release manifest: {e}"))?;
 
-    if !manifest.url.starts_with(RELEASE_BASE) {
-        return Err(format!("rejected untrusted update URL '{}'", manifest.url));
-    }
+    validate_release_url(&manifest.url)?;
     if manifest.sha256.len() != 64 || !manifest.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("invalid sha256 in release manifest".into());
     }
@@ -118,13 +188,14 @@ pub fn check_for_update() -> Result<Option<ReleaseManifest>, String> {
     Ok(Some(manifest))
 }
 
-/// Download, SHA-256 verify, swap the running Windows `.exe` in place, and launch
-/// the new version. Returns `Ok(())` once the new process has been spawned so the
-/// caller can exit cleanly.
-#[cfg(target_os = "windows")]
-pub fn download_and_apply(manifest: &ReleaseManifest) -> Result<(), String> {
-    if !manifest.url.starts_with(RELEASE_BASE) {
-        return Err("refusing untrusted update URL".into());
+/// Download and SHA-256 verify the update binary while the worker continues serving normally.
+/// Only after this returns `Ok(StagedUpdate)` should the caller shut down the HTTP server
+/// and hot pool and call [`apply_and_relaunch`].
+#[allow(dead_code)]
+pub fn download_and_verify(manifest: &ReleaseManifest) -> Result<StagedUpdate, String> {
+    validate_release_url(&manifest.url)?;
+    if manifest.sha256.len() != 64 || !manifest.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid sha256 in release manifest".into());
     }
 
     let current_exe =
@@ -137,18 +208,34 @@ pub fn download_and_apply(manifest: &ReleaseManifest) -> Result<(), String> {
         manifest.short_sha, manifest.url
     ));
 
-    let resp = ureq::get(&manifest.url)
+    let agent = http_agent(DOWNLOAD_TIMEOUT);
+    let resp = agent
+        .get(&manifest.url)
         .header("User-Agent", "vivy-worker-updater")
         .call()
         .map_err(|e| format!("download update: {e}"))?;
 
     let mut out =
         File::create(&new_exe).map_err(|e| format!("create {}: {e}", new_exe.display()))?;
-    let mut reader = resp.into_body().into_reader();
-    io::copy(&mut reader, &mut out).map_err(|e| format!("save update: {e}"))?;
+    let copy_res = copy_bounded(
+        resp.into_body().into_reader(),
+        &mut out,
+        MAX_UPDATE_BYTES,
+        "update binary",
+    );
     drop(out);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&new_exe);
+        return Err(err);
+    }
 
-    let actual_sha = sha256_file(&new_exe)?;
+    let actual_sha = match sha256_file(&new_exe) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&new_exe);
+            return Err(e);
+        }
+    };
     if !actual_sha.eq_ignore_ascii_case(&manifest.sha256) {
         let _ = fs::remove_file(&new_exe);
         return Err(format!(
@@ -158,22 +245,41 @@ pub fn download_and_apply(manifest: &ReleaseManifest) -> Result<(), String> {
     }
 
     log::info(&format!(
-        "Verified update {} SHA-256 ({}); swapping binary…",
-        manifest.short_sha, actual_sha
+        "Verified update {} SHA-256 ({actual_sha})",
+        manifest.short_sha
+    ));
+
+    Ok(StagedUpdate {
+        current_exe,
+        new_exe,
+        old_exe,
+        short_sha: manifest.short_sha.clone(),
+        sha256: actual_sha,
+    })
+}
+
+/// Swap the already-verified update binary into place and launch the new Windows executable.
+/// Callers must have already shut down the HTTP server and waited for its port to close.
+#[cfg(target_os = "windows")]
+pub fn apply_and_relaunch(staged: StagedUpdate) -> Result<(), String> {
+    log::info(&format!(
+        "Swapping binary for verified update {} ({})…",
+        staged.short_sha, staged.sha256
     ));
 
     // Windows allows renaming a running executable while it is open.
-    if old_exe.exists() {
-        let _ = fs::remove_file(&old_exe);
+    if staged.old_exe.exists() {
+        let _ = fs::remove_file(&staged.old_exe);
     }
-    fs::rename(&current_exe, &old_exe).map_err(|e| format!("move current exe aside: {e}"))?;
-    if let Err(e) = fs::rename(&new_exe, &current_exe) {
+    fs::rename(&staged.current_exe, &staged.old_exe)
+        .map_err(|e| format!("move current exe aside: {e}"))?;
+    if let Err(e) = fs::rename(&staged.new_exe, &staged.current_exe) {
         // Roll back if moving the new binary into place fails.
-        let _ = fs::rename(&old_exe, &current_exe);
+        let _ = fs::rename(&staged.old_exe, &staged.current_exe);
         return Err(format!("activate new exe: {e}"));
     }
 
-    std::process::Command::new(&current_exe)
+    std::process::Command::new(&staged.current_exe)
         .spawn()
         .map_err(|e| format!("relaunch updated worker: {e}"))?;
 
@@ -213,5 +319,51 @@ mod tests {
         let h = sha256_file(tmp.path()).unwrap();
         assert_eq!(h.len(), 64);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn validate_release_url_accepts_only_single_safe_filename() {
+        assert_eq!(
+            validate_release_url(&format!("{RELEASE_BASE}vivy-worker.exe")).unwrap(),
+            "vivy-worker.exe"
+        );
+        assert_eq!(
+            validate_release_url(&format!("{RELEASE_BASE}vivy_worker-0.1.0.exe")).unwrap(),
+            "vivy_worker-0.1.0.exe"
+        );
+
+        for bad in [
+            "https://evil.example/vivy-worker.exe",
+            RELEASE_BASE,
+            &format!("{RELEASE_BASE}."),
+            &format!("{RELEASE_BASE}.."),
+            &format!("{RELEASE_BASE}../other-tag/evil.exe"),
+            &format!("{RELEASE_BASE}sub/dir.exe"),
+            &format!("{RELEASE_BASE}sub\\dir.exe"),
+            &format!("{RELEASE_BASE}vivy-worker.exe?redirect=https://evil.example"),
+            &format!("{RELEASE_BASE}vivy-worker.exe#frag"),
+            &format!("{RELEASE_BASE}bad name.exe"),
+        ] {
+            assert!(
+                validate_release_url(bad).is_err(),
+                "expected untrusted/unsafe URL to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_bounded_enforces_max_bytes() {
+        let src = vec![b'a'; 100];
+        let mut dst = Vec::new();
+        assert_eq!(
+            copy_bounded(src.as_slice(), &mut dst, 100, "test").unwrap(),
+            100
+        );
+        assert_eq!(dst.len(), 100);
+
+        let big = vec![b'b'; 101];
+        let mut dst2 = Vec::new();
+        let err = copy_bounded(big.as_slice(), &mut dst2, 100, "test").unwrap_err();
+        assert!(err.contains("exceeded maximum"), "{err}");
     }
 }

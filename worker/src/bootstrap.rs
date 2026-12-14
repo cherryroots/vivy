@@ -4,9 +4,10 @@
 //! never needs to install Python, pip packages, or ffmpeg manually.
 
 use std::fs::{self, File};
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::log;
@@ -14,6 +15,11 @@ use crate::log;
 const UV_WIN_ZIP_URL: &str =
     "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
 const FFMPEG_WIN_ZIP_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+
+const BOOTSTRAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const BOOTSTRAP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_BOOTSTRAP_ZIP_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Resolved runtime paths used to execute MuJoCo render scripts.
 #[derive(Debug, Clone)]
@@ -237,13 +243,34 @@ fn download_and_extract_binary(
 }
 
 fn download_and_extract_binaries(url: &str, targets: &[(&str, &Path)]) -> Result<(), String> {
-    let response = ureq::get(url)
+    if !url.starts_with("https://") {
+        return Err(format!("refusing non-HTTPS bootstrap URL '{url}'"));
+    }
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(BOOTSTRAP_CONNECT_TIMEOUT))
+        .timeout_global(Some(BOOTSTRAP_DOWNLOAD_TIMEOUT))
+        .build()
+        .new_agent();
+
+    let response = agent
+        .get(url)
+        .header("User-Agent", "vivy-worker-bootstrap")
         .call()
         .map_err(|e| format!("download {url} failed: {e}"))?;
 
     let mut tmp = tempfile::tempfile().map_err(|e| format!("create temp file: {e}"))?;
-    let mut reader = response.into_body().into_reader();
-    io::copy(&mut reader, &mut tmp).map_err(|e| format!("save download {url}: {e}"))?;
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take(MAX_BOOTSTRAP_ZIP_BYTES + 1);
+    let written =
+        io::copy(&mut reader, &mut tmp).map_err(|e| format!("save download {url}: {e}"))?;
+    if written > MAX_BOOTSTRAP_ZIP_BYTES {
+        return Err(format!(
+            "download {url} exceeded {} MiB size cap",
+            MAX_BOOTSTRAP_ZIP_BYTES / (1024 * 1024)
+        ));
+    }
     tmp.rewind()
         .map_err(|e| format!("rewind temp zip {url}: {e}"))?;
 
@@ -276,12 +303,32 @@ fn extract_binaries_from_zip<R: io::Read + Seek>(
             if name.eq_ignore_ascii_case(wanted_filename)
                 || base.eq_ignore_ascii_case(wanted_filename)
             {
+                if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+                    return Err(format!(
+                        "{wanted_filename} exceeds {} MiB extraction cap",
+                        MAX_EXTRACTED_BINARY_BYTES / (1024 * 1024)
+                    ));
+                }
                 let tmp_dest = dest.with_extension("tmp");
                 let mut out = File::create(&tmp_dest)
                     .map_err(|e| format!("create {}: {e}", dest.display()))?;
-                io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("extract {wanted_filename}: {e}"))?;
+                let mut limited = (&mut entry).take(MAX_EXTRACTED_BINARY_BYTES + 1);
+                let copy_res = io::copy(&mut limited, &mut out);
                 drop(out);
+                match copy_res {
+                    Ok(n) if n <= MAX_EXTRACTED_BINARY_BYTES => {}
+                    Ok(_) => {
+                        let _ = fs::remove_file(&tmp_dest);
+                        return Err(format!(
+                            "{wanted_filename} exceeded {} MiB extraction cap",
+                            MAX_EXTRACTED_BINARY_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_dest);
+                        return Err(format!("extract {wanted_filename}: {e}"));
+                    }
+                }
                 fs::rename(&tmp_dest, dest)
                     .map_err(|e| format!("move {} into place: {e}", dest.display()))?;
                 extracted[idx] = true;
@@ -320,6 +367,7 @@ fn probe_mujoco_version(python_exe: &Path) -> Result<String, String> {
 }
 
 pub fn hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(target_os = "windows")]
     {
@@ -328,4 +376,18 @@ pub fn hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_https_bootstrap_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("uv.exe");
+        let err = download_and_extract_binaries("http://example.com/uv.zip", &[("uv.exe", &dest)])
+            .unwrap_err();
+        assert!(err.contains("non-HTTPS"), "{err}");
+    }
 }

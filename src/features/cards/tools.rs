@@ -190,6 +190,9 @@ async fn run_close(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> 
     let is_admin = ctx.is_admin(asker.user);
     let now = Utc::now().timestamp();
 
+    let lock = super::card_lock(card_id);
+    let _card_guard = lock.lock().await;
+
     let outcome = ctx
         .db
         .call(move |conn| {

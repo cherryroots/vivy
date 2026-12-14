@@ -301,20 +301,30 @@ fn merge_panels(panels: &mut Vec<Panel>, new: Vec<Panel>) {
 }
 
 /// Saves this minute's numbers for the graphs: the system's, each provider's spend, and every
-/// feature stat that is a plain number.
+/// feature stat that is a plain finite number.
 async fn save_samples(ctx: &BotCtx, d: &Dashboard) -> Result<()> {
-    let mut values = vec![(history::DATABASE.to_string(), d.database_mb)];
-    values.extend(d.latency_ms.map(|v| (history::LATENCY.to_string(), v)));
-    values.extend(d.memory_mb.map(|v| (history::MEMORY.to_string(), v)));
+    let mut values = Vec::new();
+    let mut push = |key: String, value: f64| {
+        if value.is_finite() {
+            values.push((key, value));
+        }
+    };
+    push(history::DATABASE.to_string(), d.database_mb);
+    if let Some(v) = d.latency_ms {
+        push(history::LATENCY.to_string(), v);
+    }
+    if let Some(v) = d.memory_mb {
+        push(history::MEMORY.to_string(), v);
+    }
     for spend in &d.spends {
         if let Ok(view) = &spend.view {
-            values.push((history::spend_key(spend.provider), view.usd));
+            push(history::spend_key(spend.provider), view.usd);
         }
     }
     for feature in &d.features {
         for stat in feature.stats.iter().flatten() {
             if let Ok(number) = stat.value.parse::<f64>() {
-                values.push((history::stat_key(feature.name, &stat.name), number));
+                push(history::stat_key(feature.name, &stat.name), number);
             }
         }
     }
@@ -428,61 +438,91 @@ async fn warm_cache(ctx: &BotCtx, spend: &Spend) -> Option<f64> {
     }
 }
 
+/// Discord embed limits enforced on the fallback embed.
+const MAX_EMBED_FIELDS: usize = 25;
+const MAX_FIELD_NAME_CHARS: usize = 256;
+const MAX_FIELD_VALUE_CHARS: usize = 1000;
+const MAX_EMBED_TOTAL_CHARS: usize = 6000;
+
 /// The same as the picture, as an embed: shown when the picture can't be drawn.
 fn online_embed(d: &Dashboard) -> Embed {
     let errors = &d.errors;
-    let mut embed = EmbedBuilder::new()
-        .title("🟢 Online")
-        .color(GREEN)
-        .field(field("Uptime", human_duration(d.uptime), true))
-        .field(field(
-            "Version",
-            format!("{VERSION} (`{GIT_COMMIT}`)"),
-            true,
-        ))
-        .field(field(
-            "Latency",
-            d.latency_ms
-                .map_or("–".to_string(), |ms| format!("{ms:.0} ms")),
-            true,
-        ))
-        .field(field("Servers", d.servers.to_string(), true))
-        .field(field(
-            "Memory",
-            d.memory_mb
-                .map_or("–".to_string(), |mb| format!("{mb:.1} MB")),
-            true,
-        ))
-        .field(field("Database", format!("{:.1} MB", d.database_mb), true))
-        .field(field("AI", ai_text(d.ai.as_ref()), true))
-        .field(field(
-            "Errors",
-            format!(
-                "{} in the last hour\n{} today",
-                errors.last_hour, errors.last_day
-            ),
-            true,
-        ));
+    let title = "🟢 Online";
+    let mut fields = Vec::new();
+    let mut total_chars = title.chars().count();
+
+    let mut push_field = |name: &str, value: String, inline: bool| {
+        if fields.len() >= MAX_EMBED_FIELDS {
+            return;
+        }
+        let name = shorten(name.trim(), MAX_FIELD_NAME_CHARS);
+        if name.is_empty() || value.trim().is_empty() {
+            return;
+        }
+        let name_len = name.chars().count();
+        let remaining = MAX_EMBED_TOTAL_CHARS.saturating_sub(total_chars);
+        if remaining <= name_len {
+            return;
+        }
+        let max_val = MAX_FIELD_VALUE_CHARS.min(remaining - name_len);
+        let value = shorten(&value, max_val);
+        if value.trim().is_empty() {
+            return;
+        }
+        total_chars += name_len + value.chars().count();
+        fields.push(field(name, value, inline));
+    };
+
+    push_field("Uptime", human_duration(d.uptime), true);
+    push_field("Version", format!("{VERSION} (`{GIT_COMMIT}`)"), true);
+    push_field(
+        "Latency",
+        d.latency_ms
+            .filter(|ms| ms.is_finite())
+            .map_or("–".to_string(), |ms| format!("{ms:.0} ms")),
+        true,
+    );
+    push_field("Servers", d.servers.to_string(), true);
+    push_field(
+        "Memory",
+        d.memory_mb
+            .filter(|mb| mb.is_finite())
+            .map_or("–".to_string(), |mb| format!("{mb:.1} MB")),
+        true,
+    );
+    push_field("Database", format!("{:.1} MB", d.database_mb), true);
+    push_field("AI", ai_text(d.ai.as_ref()), true);
+    push_field(
+        "Errors",
+        format!(
+            "{} in the last hour\n{} today",
+            errors.last_hour, errors.last_day
+        ),
+        true,
+    );
     for spend in &d.spends {
         let title = format!("{} spend", display_name(spend.provider));
-        embed = embed.field(field(title, spend_text(&spend.view), true));
+        push_field(&title, spend_text(&spend.view), true);
     }
     if let Some((at, text)) = &errors.last {
-        embed = embed.field(field(
+        push_field(
             "Last error",
             format!("<t:{}:R>\n{}", at.timestamp(), shorten(text, 900)),
             false,
-        ));
+        );
     }
 
     for panel in &d.panels {
+        if panel.rows.is_empty() {
+            continue;
+        }
         let text = panel
             .rows
             .iter()
             .map(|row| format!("**{}:** {}", row.name, row.value))
             .collect::<Vec<_>>()
             .join("\n");
-        embed = embed.field(field(panel.title.as_str(), shorten(&text, 1000), false));
+        push_field(panel.title.as_str(), text, false);
     }
 
     if !d.timers.is_empty() {
@@ -502,7 +542,7 @@ fn online_embed(d: &Dashboard) -> Embed {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        embed = embed.field(field("Timers", shorten(&text, 1000), false));
+        push_field("Timers", text, false);
     }
 
     // One block per feature, from its `stats()`.
@@ -516,7 +556,11 @@ fn online_embed(d: &Dashboard) -> Embed {
                 .join("\n"),
             Err(err) => format!("couldn't load stats: {err}"),
         };
-        embed = embed.field(field(feature.name, shorten(&value, 1000), true));
+        push_field(feature.name, value, true);
+    }
+    let mut embed = EmbedBuilder::new().title(title).color(GREEN);
+    for f in fields {
+        embed = embed.field(f);
     }
     embed.build()
 }
@@ -640,7 +684,7 @@ fn parse_location(value: &str, channel: ChannelId) -> Option<MessageId> {
     if saved_channel != channel.to_string() {
         return None;
     }
-    Some(MessageId::new(message.parse().ok()?))
+    MessageId::new_checked(message.parse().ok()?)
 }
 
 #[cfg(test)]
@@ -671,7 +715,63 @@ mod tests {
     fn saved_location() {
         let channel = ChannelId::new(5);
         assert_eq!(parse_location("5/9", channel), Some(MessageId::new(9)));
+        assert_eq!(parse_location("5/0", channel), None);
         assert_eq!(parse_location("6/9", channel), None);
         assert_eq!(parse_location("junk", channel), None);
+    }
+
+    #[test]
+    fn online_embed_caps_fields_lengths_and_skips_empty_panels() {
+        use crate::core::logging::ErrorStats;
+        use chrono::TimeDelta;
+
+        let now = Utc::now();
+        let big_features: Vec<FeatureView> = (0..30)
+            .map(|_| FeatureView {
+                name: "feature",
+                stats: Ok(vec![Stat::new("info", "x".repeat(1200))]),
+            })
+            .collect();
+        let dashboard = Dashboard {
+            now,
+            bot_name: "Vivy".into(),
+            version: "0.1.0".into(),
+            uptime: TimeDelta::hours(1),
+            servers: 1,
+            latency_ms: Some(f64::NAN),
+            memory_mb: Some(f64::INFINITY),
+            database_mb: 1.0,
+            errors: ErrorStats {
+                last_hour: 0,
+                last_day: 0,
+                per_hour: [0; 24],
+                last: None,
+            },
+            ai: None,
+            spends: Vec::new(),
+            features: big_features,
+            panels: vec![Panel {
+                title: "Empty panel".into(),
+                rows: Vec::new(),
+                picture: None,
+            }],
+            timers: Vec::new(),
+            history: History::new(),
+        };
+        let embed = online_embed(&dashboard);
+        assert!(embed.fields.len() <= MAX_EMBED_FIELDS);
+        assert!(
+            embed.fields.iter().all(|f| f.name != "Empty panel"),
+            "empty panel should be skipped"
+        );
+        let mut total = embed.title.as_deref().map_or(0, |t| t.chars().count());
+        for f in &embed.fields {
+            assert!(f.value.chars().count() <= MAX_FIELD_VALUE_CHARS);
+            total += f.name.chars().count() + f.value.chars().count();
+        }
+        assert!(
+            total <= MAX_EMBED_TOTAL_CHARS,
+            "total chars {total} exceeded {MAX_EMBED_TOTAL_CHARS}"
+        );
     }
 }

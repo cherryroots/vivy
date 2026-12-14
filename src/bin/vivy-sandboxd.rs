@@ -16,9 +16,12 @@
 mod proto;
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,8 +48,13 @@ use proto::{
 
 const CONTAINER_UID_GID: &str = "65532:65532";
 const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
+const MAX_PROXY_CONNECTIONS_GLOBAL: usize = 128;
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const INPUT_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+const DOCKER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DOCKER_CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RECORDED_HOSTS: usize = 50;
 const MAX_WORKSPACE_LIST_ENTRIES: usize = 500;
 const DEFAULT_WORKSPACE_READ_BYTES: usize = 64 * 1024;
@@ -200,12 +208,25 @@ impl ProxyJobState {
 struct DaemonState {
     config: DaemonConfig,
     global_slots: Arc<Semaphore>,
+    proxy_conns: Arc<Semaphore>,
     active_jobs: AtomicUsize,
     per_user: Mutex<HashMap<String, usize>>,
     proxy_tokens: Mutex<HashMap<String, Arc<ProxyJobState>>>,
+    workspace_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DaemonState {
+    fn workspace_lock(&self, ws_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .workspace_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(ws_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     fn acquire_user_slot(self: &Arc<Self>, user_id: &str) -> Result<UserSlotGuard> {
         let mut map = self.per_user.lock().unwrap_or_else(|e| e.into_inner());
         let count = map.entry(user_id.to_string()).or_insert(0);
@@ -222,8 +243,10 @@ impl DaemonState {
         })
     }
 
-    fn register_proxy_token(self: &Arc<Self>) -> (String, Arc<ProxyJobState>, ProxyTokenGuard) {
-        let token = format!("{:016x}{:016x}", fastrand::u64(..), fastrand::u64(..));
+    fn register_proxy_token(
+        self: &Arc<Self>,
+    ) -> Result<(String, Arc<ProxyJobState>, ProxyTokenGuard)> {
+        let token = random_hex::<16>()?;
         let job = Arc::new(ProxyJobState::new(
             self.config.proxy_max_conns,
             self.config.proxy_max_bytes,
@@ -236,16 +259,46 @@ impl DaemonState {
             state: Arc::clone(self),
             token: token.clone(),
         };
-        (token, job, guard)
+        Ok((token, job, guard))
     }
 
-    fn lookup_proxy_token(&self, token: &str) -> Option<Arc<ProxyJobState>> {
-        self.proxy_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(token)
-            .cloned()
+    fn lookup_proxy_token(&self, provided: &str) -> Option<Arc<ProxyJobState>> {
+        let map = self.proxy_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let mut matched = None;
+        for (expected, job) in map.iter() {
+            if constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+                matched = Some(Arc::clone(job));
+            }
+        }
+        matched
     }
+}
+
+fn random_hex<const N: usize>() -> Result<String> {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    let mut buf = [0u8; N];
+    let mut f = std::fs::File::open("/dev/urandom")
+        .context("opening /dev/urandom for cryptographic randomness")?;
+    f.read_exact(&mut buf)
+        .context("reading random bytes from /dev/urandom")?;
+    let mut out = String::with_capacity(N * 2);
+    for b in buf {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
+    let len_diff = expected.len() ^ provided.len();
+    let max_len = expected.len().max(provided.len());
+    let mut diff = 0u8;
+    for i in 0..max_len {
+        let x = if i < expected.len() { expected[i] } else { 0 };
+        let y = if i < provided.len() { provided[i] } else { 0 };
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0 && std::hint::black_box(len_diff) == 0
 }
 
 struct UserSlotGuard {
@@ -312,12 +365,17 @@ async fn main() -> Result<()> {
         .context("creating workspaces directory")?;
 
     sweep_orphans(&config).await;
+    if config.proxy_bind.is_some() {
+        verify_internal_network(&config).await;
+    }
 
     let state = Arc::new(DaemonState {
         global_slots: Arc::new(Semaphore::new(config.max_concurrent)),
+        proxy_conns: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS_GLOBAL)),
         active_jobs: AtomicUsize::new(0),
         per_user: Mutex::new(HashMap::new()),
         proxy_tokens: Mutex::new(HashMap::new()),
+        workspace_locks: Mutex::new(HashMap::new()),
         config: config.clone(),
     });
 
@@ -331,8 +389,15 @@ async fn main() -> Result<()> {
             loop {
                 match proxy_listener.accept().await {
                     Ok((stream, peer)) => {
+                        let Ok(conn_permit) = proxy_state.proxy_conns.clone().try_acquire_owned()
+                        else {
+                            warn!(%peer, "proxy global connection limit reached; dropping client");
+                            drop(stream);
+                            continue;
+                        };
                         let st = Arc::clone(&proxy_state);
                         tokio::spawn(async move {
+                            let _permit = conn_permit;
                             if let Err(err) = handle_proxy_conn(st, stream, peer).await {
                                 warn!(%peer, "proxy connection error: {err:#}");
                             }
@@ -413,23 +478,30 @@ async fn main() -> Result<()> {
 
 /// Cleans up any containers or ephemeral run dirs left behind by a previous daemon crash.
 async fn sweep_orphans(config: &DaemonConfig) {
-    if let Ok(out) = Command::new("docker")
+    let mut ps_cmd = Command::new("docker");
+    ps_cmd
+        .env("DOCKER_CONFIG", "/tmp")
         .args(["ps", "-aq", "--filter", "name=^vivy-sbx-"])
-        .output()
-        .await
-    {
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if let Ok(Ok(out)) = tokio::time::timeout(DOCKER_CLEANUP_TIMEOUT, ps_cmd.output()).await {
         let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
             .split_whitespace()
             .map(str::to_string)
             .collect();
         if !ids.is_empty() {
             warn!(count = ids.len(), "removing orphaned sandbox containers");
-            let _ = Command::new("docker")
+            let mut rm_cmd = Command::new("docker");
+            rm_cmd
+                .env("DOCKER_CONFIG", "/tmp")
                 .arg("rm")
                 .arg("-f")
                 .args(&ids)
-                .status()
-                .await;
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let _ = tokio::time::timeout(DOCKER_CLEANUP_TIMEOUT, rm_cmd.status()).await;
         }
     }
     if let Ok(mut rd) = tokio::fs::read_dir(config.runs_dir()).await {
@@ -439,20 +511,81 @@ async fn sweep_orphans(config: &DaemonConfig) {
     }
 }
 
-async fn handle_client(state: Arc<DaemonState>, mut stream: UnixStream) -> Result<()> {
-    let req: DaemonRequest = match read_frame(&mut stream).await {
-        Ok(r) => r,
-        Err(err) => {
-            let _ = write_frame(
-                &mut stream,
-                &DaemonResponse::Error {
-                    message: format!("invalid request: {err:#}"),
-                },
-            )
-            .await;
-            return Ok(());
-        }
+/// Checks at startup that the configured Docker internal network is actually `--internal`
+/// and disables inter-container communication (`enable_icc=false`), warning loudly otherwise.
+async fn verify_internal_network(config: &DaemonConfig) {
+    let mut cmd = Command::new("docker");
+    cmd.env("DOCKER_CONFIG", "/tmp")
+        .args(["network", "inspect", &config.internal_network])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+        warn!(
+            network = %config.internal_network,
+            "could not inspect Docker internal network at startup"
+        );
+        return;
     };
+    if !out.status.success() {
+        warn!(
+            network = %config.internal_network,
+            "Docker internal network not found; network-enabled sandbox jobs will fail until it is created"
+        );
+        return;
+    }
+    if let Ok(arr) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(net) = arr.as_array().and_then(|a| a.first())
+    {
+        let is_internal = net
+            .get("Internal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let icc = net
+            .get("Options")
+            .and_then(|o| o.get("com.docker.network.bridge.enable_icc"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("true");
+        if !is_internal {
+            warn!(
+                network = %config.internal_network,
+                "SECURITY WARNING: Docker sandbox network is NOT marked Internal=true; containers could bypass HTTP_PROXY!"
+            );
+        }
+        if icc != "false" {
+            warn!(
+                network = %config.internal_network,
+                enable_icc = icc,
+                "SECURITY WARNING: Docker sandbox network does not disable inter-container communication (enable_icc=false)"
+            );
+        }
+    }
+}
+
+async fn handle_client(state: Arc<DaemonState>, mut stream: UnixStream) -> Result<()> {
+    let req: DaemonRequest =
+        match tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame(&mut stream)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: format!("invalid request: {err:#}"),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+            Err(_) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: "timed out reading request frame".to_string(),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+        };
 
     match req {
         DaemonRequest::Health => {
@@ -468,7 +601,7 @@ async fn handle_client(state: Arc<DaemonState>, mut stream: UnixStream) -> Resul
             stream.flush().await?;
         }
         DaemonRequest::Workspace(wreq) => {
-            let resp = match handle_workspace(&state.config, wreq).await {
+            let resp = match handle_workspace(&state, wreq).await {
                 Ok(w) => DaemonResponse::Workspace(w),
                 Err(err) => DaemonResponse::Error {
                     message: format!("{err:#}"),
@@ -493,14 +626,18 @@ async fn handle_client(state: Arc<DaemonState>, mut stream: UnixStream) -> Resul
     Ok(())
 }
 
-async fn handle_workspace(
-    config: &DaemonConfig,
-    req: WorkspaceRequest,
-) -> Result<WorkspaceResponse> {
+async fn handle_workspace(state: &DaemonState, req: WorkspaceRequest) -> Result<WorkspaceResponse> {
     validate_workspace_id(&req.workspace_id)?;
-    let ws_root = config.workspaces_dir().join(&req.workspace_id);
+    let _ws_guard = tokio::time::timeout(
+        Duration::from_secs(15),
+        state.workspace_lock(&req.workspace_id).lock_owned(),
+    )
+    .await
+    .context("workspace is currently busy with an active sandbox job; try again shortly")?;
+
+    let ws_root = state.config.workspaces_dir().join(&req.workspace_id);
     ensure_dir_world_rw(&ws_root).await?;
-    let quota = config.workspace_quota_bytes;
+    let quota = state.config.workspace_quota_bytes;
 
     match req.action {
         WorkspaceAction::Usage => {
@@ -536,25 +673,23 @@ async fn handle_workspace(
         }
         WorkspaceAction::Read { path, max_bytes } => {
             let rel = sanitize_rel_path(&path)?;
-            let target = resolve_no_symlinks(&ws_root, &rel)?;
-            let meta = std::fs::symlink_metadata(&target)
-                .with_context(|| format!("file '{}' not found in /workspace", rel.display()))?;
-            if !meta.is_file() {
-                bail!("'{}' is not a regular file", rel.display());
-            }
             let cap = max_bytes
                 .unwrap_or(DEFAULT_WORKSPACE_READ_BYTES)
                 .clamp(1024, MAX_WORKSPACE_READ_BYTES);
-            let mut file = tokio::fs::File::open(&target).await?;
-            let mut buf = vec![0u8; cap.min(meta.len() as usize)];
-            let read_n = file.read(&mut buf).await?;
-            buf.truncate(read_n);
-            let truncated = meta.len() > read_n as u64;
+            let (std_file, file_len) = open_file_no_follow_at(&ws_root, &rel)?;
+            let file = tokio::fs::File::from_std(std_file);
+            // Read up to `cap + 1` bytes directly from the verified fd to detect truncation
+            // without trusting a separate stat.
+            let mut buf = Vec::with_capacity((cap + 1).min(file_len as usize + 1));
+            file.take((cap + 1) as u64).read_to_end(&mut buf).await?;
+            let truncated = buf.len() > cap;
+            if truncated {
+                buf.truncate(cap);
+            }
             let content = String::from_utf8(buf).map_err(|_| {
                 anyhow::anyhow!(
-                    "'{}' is a binary file ({} bytes); inspect or process it via sandbox_run",
+                    "'{}' is a binary file ({file_len} bytes); inspect or process it via sandbox_run",
                     rel.display(),
-                    meta.len()
                 )
             })?;
             let used = dir_size_no_symlinks(&ws_root)?;
@@ -569,16 +704,7 @@ async fn handle_workspace(
         }
         WorkspaceAction::Delete { path } => {
             let rel = sanitize_rel_path(&path)?;
-            let target = resolve_no_symlinks(&ws_root, &rel)?;
-            let meta = std::fs::symlink_metadata(&target)
-                .with_context(|| format!("'{}' not found in /workspace", rel.display()))?;
-            if meta.file_type().is_symlink() {
-                std::fs::remove_file(&target)?;
-            } else if meta.is_dir() {
-                tokio::fs::remove_dir_all(&target).await?;
-            } else {
-                tokio::fs::remove_file(&target).await?;
-            }
+            delete_no_follow_at(&ws_root, &rel)?;
             let used = dir_size_no_symlinks(&ws_root)?;
             Ok(WorkspaceResponse {
                 used_bytes: used,
@@ -629,7 +755,7 @@ async fn handle_run(
     }
 
     // Create ephemeral run dir and stream inputs immediately so client doesn't stall.
-    let job_id = format!("{:016x}", fastrand::u64(..));
+    let job_id = random_hex::<8>()?;
     let run_dir = state.config.runs_dir().join(&job_id);
     let _run_cleanup = TempDirGuard(run_dir.clone());
     let inputs_dir = run_dir.join("inputs");
@@ -645,7 +771,12 @@ async fn handle_run(
         }
         let mut file = tokio::fs::File::create(&dest).await?;
         let mut limited = stream.take(size);
-        let copied = tokio::io::copy(&mut limited, &mut file).await?;
+        let copied = tokio::time::timeout(
+            INPUT_STREAM_TIMEOUT,
+            tokio::io::copy(&mut limited, &mut file),
+        )
+        .await
+        .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
         if copied != size {
             bail!(
                 "unexpected EOF while streaming input '{}' ({copied}/{size} bytes)",
@@ -667,6 +798,20 @@ async fn handle_run(
     state.active_jobs.fetch_add(1, Ordering::Relaxed);
     let _active_guard = ActiveJobGuard {
         state: Arc::clone(&state),
+    };
+
+    // Serialize persistent workspace access against host-side `sandbox_workspace` ops.
+    let _ws_guard = if let Some(ws_id) = &req.workspace_id {
+        Some(
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                state.workspace_lock(ws_id).lock_owned(),
+            )
+            .await
+            .context("workspace is busy with another operation; try again shortly")?,
+        )
+    } else {
+        None
     };
 
     // Prepare persistent workspace (if requested), enforcing quota.
@@ -701,7 +846,7 @@ async fn handle_run(
 
     // Register per-job proxy credentials if network access was requested.
     let proxy_session = if req.network {
-        Some(state.register_proxy_token())
+        Some(state.register_proxy_token()?)
     } else {
         None
     };
@@ -818,12 +963,27 @@ async fn handle_run(
                     timeout_secs,
                     "sandbox job timed out; force-removing container"
                 );
-                let _ = Command::new("docker")
+                let mut rm_cmd = Command::new("docker");
+                rm_cmd
+                    .env("DOCKER_CONFIG", "/tmp")
                     .args(["rm", "-f", &container_name])
-                    .status()
-                    .await;
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                if tokio::time::timeout(DOCKER_CLEANUP_TIMEOUT, rm_cmd.status())
+                    .await
+                    .is_err()
+                {
+                    warn!(container = %container_name, "timed out running `docker rm -f`");
+                }
                 let _ = child.kill().await;
-                let _ = child.wait().await;
+                if tokio::time::timeout(DOCKER_CHILD_REAP_TIMEOUT, child.wait())
+                    .await
+                    .is_err()
+                {
+                    warn!(container = %container_name, "timed out reaping docker CLI child");
+                }
                 (-1, true)
             }
         };
@@ -837,17 +997,13 @@ async fn handle_run(
     // Collect metadata of all regular non-symlink files in `/work/out`.
     let output_files = list_regular_files_no_symlinks(&out_dir)?;
 
-    // Resolve and stat requested fetch_outputs safely (never following symlinks!).
-    let mut fetched_paths: Vec<(OutputFileMeta, PathBuf)> = Vec::new();
+    // Open requested fetch_outputs safely via `openat` + `O_NOFOLLOW | O_NONBLOCK` + `fstat`
+    // (blocks symlink escapes and FIFO hangs without TOCTOU).
+    let mut fetched_files: Vec<(OutputFileMeta, std::fs::File)> = Vec::new();
     let mut total_out: u64 = 0;
     for rel in clean_fetch {
-        let target = resolve_no_symlinks(&out_dir, &rel)?;
-        let meta = std::fs::symlink_metadata(&target)
-            .with_context(|| format!("output file '/work/out/{}' not found", rel.display()))?;
-        if !meta.is_file() {
-            bail!("output '{}' is not a regular file", rel.display());
-        }
-        let size = meta.len();
+        let (file, size) = open_file_no_follow_at(&out_dir, &rel)
+            .with_context(|| format!("output file '/work/out/{}' not accessible", rel.display()))?;
         if size > MAX_OUTPUT_FILE_BYTES {
             bail!(
                 "output '{}' is too large ({size} bytes, max {MAX_OUTPUT_FILE_BYTES})",
@@ -858,12 +1014,12 @@ async fn handle_run(
         if total_out > MAX_TOTAL_OUTPUT_BYTES {
             bail!("total fetched outputs exceed {MAX_TOTAL_OUTPUT_BYTES} bytes");
         }
-        fetched_paths.push((
+        fetched_files.push((
             OutputFileMeta {
                 path: rel.to_string_lossy().into_owned(),
                 size,
             },
-            target,
+            file,
         ));
     }
 
@@ -881,7 +1037,7 @@ async fn handle_run(
         timed_out,
         duration_ms,
         outputs = output_files.len(),
-        fetched = fetched_paths.len(),
+        fetched = fetched_files.len(),
         net_hosts = network_hosts.len(),
         net_blocked = blocked_requests,
         net_bytes = network_bytes,
@@ -897,15 +1053,15 @@ async fn handle_run(
         stdout_truncated,
         stderr_truncated,
         output_files,
-        fetched_files: fetched_paths.iter().map(|(m, _)| m.clone()).collect(),
+        fetched_files: fetched_files.iter().map(|(m, _)| m.clone()).collect(),
         network_hosts,
         blocked_requests,
         network_bytes,
     };
 
     write_frame(stream, &DaemonResponse::Run(resp)).await?;
-    for (meta, host_path) in fetched_paths {
-        let file = tokio::fs::File::open(&host_path).await?;
+    for (meta, std_file) in fetched_files {
+        let file = tokio::fs::File::from_std(std_file);
         let mut limited = file.take(meta.size);
         let copied = tokio::io::copy(&mut limited, stream).await?;
         if copied != meta.size {
@@ -956,6 +1112,197 @@ impl Drop for TempDirGuard {
 async fn ensure_dir_world_rw(path: &Path) -> Result<()> {
     tokio::fs::create_dir_all(path).await?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod sys_flags {
+    pub const O_RDONLY: i32 = 0x0000_0000;
+    pub const O_NONBLOCK: i32 = 0x0000_0004;
+    pub const O_NOFOLLOW: i32 = 0x0000_0100;
+    pub const O_DIRECTORY: i32 = 0x0010_0000;
+    pub const O_CLOEXEC: i32 = 0x0100_0000;
+    pub const AT_REMOVEDIR: i32 = 0x0080;
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+mod sys_flags {
+    pub const O_RDONLY: i32 = 0x0000_0000;
+    pub const O_NONBLOCK: i32 = 0o0004000;
+    pub const O_DIRECTORY: i32 = 0o0200000;
+    pub const O_NOFOLLOW: i32 = 0o0400000;
+    pub const O_CLOEXEC: i32 = 0o2000000;
+    pub const AT_REMOVEDIR: i32 = 0x0200;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod sys_flags {
+    pub const O_RDONLY: i32 = 0x0000_0000;
+    pub const O_NONBLOCK: i32 = 0o0004000;
+    pub const O_DIRECTORY: i32 = 0o0040000;
+    pub const O_NOFOLLOW: i32 = 0o0100000;
+    pub const O_CLOEXEC: i32 = 0o2000000;
+    pub const AT_REMOVEDIR: i32 = 0x0200;
+}
+
+unsafe extern "C" {
+    fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+    fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
+}
+
+fn rel_c_components(rel: &Path) -> Result<Vec<CString>> {
+    let mut out = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                let c = CString::new(part.as_bytes())
+                    .with_context(|| format!("invalid NUL byte in '{}'", rel.display()))?;
+                out.push(c);
+            }
+            _ => bail!("invalid relative path component in '{}'", rel.display()),
+        }
+    }
+    if out.is_empty() {
+        bail!("relative path cannot be empty");
+    }
+    Ok(out)
+}
+
+/// Opens the parent directory of `rel` inside `root` by traversing every directory component
+/// strictly with `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+fn open_parent_dir_no_follow(root: &Path, rel: &Path) -> Result<(std::fs::File, CString)> {
+    let mut comps = rel_c_components(rel)?;
+    let leaf = comps.pop().context("empty relative path")?;
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(sys_flags::O_DIRECTORY | sys_flags::O_NOFOLLOW | sys_flags::O_CLOEXEC)
+        .open(root)
+        .with_context(|| format!("opening root directory {}", root.display()))?;
+
+    for comp in comps {
+        // SAFETY: `dir.as_raw_fd()` is a valid open directory fd and `comp` is NUL-terminated.
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                comp.as_ptr(),
+                sys_flags::O_RDONLY
+                    | sys_flags::O_DIRECTORY
+                    | sys_flags::O_NOFOLLOW
+                    | sys_flags::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("cannot traverse '{}': {err}", rel.display());
+        }
+        // SAFETY: `fd` is a newly created valid file descriptor owned solely by this `File`.
+        dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok((dir, leaf))
+}
+
+/// Opens a regular file under `root` via `openat` + `O_NOFOLLOW | O_NONBLOCK` + `fstat`
+/// (`S_ISREG`), eliminating TOCTOU symlink escapes and FIFO open hangs.
+fn open_file_no_follow_at(root: &Path, rel: &Path) -> Result<(std::fs::File, u64)> {
+    let (parent_dir, leaf) = open_parent_dir_no_follow(root, rel)?;
+    // SAFETY: `parent_dir` is a valid directory fd and `leaf` is NUL-terminated.
+    let fd = unsafe {
+        openat(
+            parent_dir.as_raw_fd(),
+            leaf.as_ptr(),
+            sys_flags::O_RDONLY
+                | sys_flags::O_NOFOLLOW
+                | sys_flags::O_NONBLOCK
+                | sys_flags::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        bail!("cannot open '{}': {err}", rel.display());
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned by `file`.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat failed on '{}'", rel.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("'{}' is not a regular file", rel.display());
+    }
+    Ok((file, meta.len()))
+}
+
+/// Safely deletes a file, symlink (without following it), or directory under `root` using
+/// `openat` component traversal and `unlinkat`, preventing TOCTOU symlink escapes.
+fn delete_no_follow_at(root: &Path, rel: &Path) -> Result<()> {
+    let (parent_dir, leaf) = open_parent_dir_no_follow(root, rel)?;
+    // SAFETY: `parent_dir` is a valid open directory fd and `leaf` is NUL-terminated.
+    let rc = unsafe { unlinkat(parent_dir.as_raw_fd(), leaf.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let unlink_err = std::io::Error::last_os_error();
+    if !matches!(
+        unlink_err.kind(),
+        std::io::ErrorKind::IsADirectory | std::io::ErrorKind::PermissionDenied
+    ) {
+        bail!("failed to delete '{}': {unlink_err}", rel.display());
+    }
+
+    // Verify `leaf` is actually a real directory (not a symlink or unreadable file).
+    // SAFETY: `parent_dir` is a valid directory fd and `leaf` is NUL-terminated.
+    let dir_fd = unsafe {
+        openat(
+            parent_dir.as_raw_fd(),
+            leaf.as_ptr(),
+            sys_flags::O_RDONLY
+                | sys_flags::O_DIRECTORY
+                | sys_flags::O_NOFOLLOW
+                | sys_flags::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        bail!("failed to delete '{}': {unlink_err}", rel.display());
+    }
+    // SAFETY: `dir_fd` is newly opened and owned by `dir_file`.
+    let dir_file = unsafe { std::fs::File::from_raw_fd(dir_fd) };
+    let dir_meta = dir_file.metadata()?;
+
+    // Fast path for empty directories via `unlinkat(..., AT_REMOVEDIR)`.
+    // SAFETY: `parent_dir` is a valid directory fd and `leaf` is NUL-terminated.
+    if unsafe {
+        unlinkat(
+            parent_dir.as_raw_fd(),
+            leaf.as_ptr(),
+            sys_flags::AT_REMOVEDIR,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    let rmdir_err = std::io::Error::last_os_error();
+    if !matches!(
+        rmdir_err.kind(),
+        std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::AlreadyExists
+    ) {
+        bail!(
+            "failed to remove directory '{}': {rmdir_err}",
+            rel.display()
+        );
+    }
+
+    // Non-empty directory: verify path still points to the exact verified directory inode
+    // before invoking Rust's symlink-safe `remove_dir_all`.
+    let target = resolve_no_symlinks(root, rel)?;
+    let path_meta = std::fs::symlink_metadata(&target)?;
+    if path_meta.dev() != dir_meta.dev() || path_meta.ino() != dir_meta.ino() {
+        bail!(
+            "directory '{}' changed concurrently during delete",
+            rel.display()
+        );
+    }
+    drop(dir_file);
+    std::fs::remove_dir_all(&target)
+        .with_context(|| format!("removing directory '{}'", rel.display()))?;
     Ok(())
 }
 
@@ -1087,33 +1434,81 @@ fn collect_workspace_entries(root: &Path, dir: &Path, out: &mut Vec<WorkspaceEnt
 // Built-in SSRF-blocking HTTP/HTTPS proxy (bound strictly to Docker internal IP)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, PartialEq, Eq)]
+enum HeaderReadOutcome {
+    Eof,
+    TooLarge,
+    Lines(Vec<String>),
+}
+
+/// Reads HTTP/proxy headers strictly bounded to `max_bytes` before splitting lines so a client
+/// streaming bytes without `\n` cannot OOM-kill the daemon.
+async fn read_http_headers_bounded<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<HeaderReadOutcome> {
+    let mut raw = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let buf = tokio::time::timeout_at(deadline, reader.fill_buf())
+            .await
+            .context("proxy header read timed out")??;
+        if buf.is_empty() {
+            if raw.is_empty() {
+                return Ok(HeaderReadOutcome::Eof);
+            }
+            break;
+        }
+        let mut consumed = 0usize;
+        let mut done = false;
+        for &b in buf {
+            consumed += 1;
+            raw.push(b);
+            if raw.len() > max_bytes {
+                reader.consume(consumed);
+                return Ok(HeaderReadOutcome::TooLarge);
+            }
+            if raw.ends_with(b"\r\n\r\n")
+                || raw.ends_with(b"\n\n")
+                || raw.ends_with(b"\r\n\n")
+                || raw.ends_with(b"\n\r\n")
+            {
+                done = true;
+                break;
+            }
+        }
+        reader.consume(consumed);
+        if done {
+            break;
+        }
+    }
+    let text = std::str::from_utf8(&raw).context("proxy headers are not valid UTF-8")?;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .take_while(|l| !l.is_empty())
+        .collect();
+    Ok(HeaderReadOutcome::Lines(lines))
+}
+
 async fn handle_proxy_conn(
     state: Arc<DaemonState>,
     stream: TcpStream,
     peer: SocketAddr,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut header_lines = Vec::new();
-    let mut total_hdr = 0usize;
-    loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(PROXY_CONNECT_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .context("proxy header read timed out")??;
-        if n == 0 {
-            return Ok(());
-        }
-        total_hdr += n;
-        if total_hdr > MAX_PROXY_HEADER_BYTES {
-            write_http_error(reader.get_mut(), 431, "Request Header Fields Too Large").await;
-            return Ok(());
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-        if trimmed.is_empty() {
-            break;
-        }
-        header_lines.push(trimmed);
-    }
+    let header_lines =
+        match read_http_headers_bounded(&mut reader, MAX_PROXY_HEADER_BYTES, PROXY_CONNECT_TIMEOUT)
+            .await?
+        {
+            HeaderReadOutcome::Eof => return Ok(()),
+            HeaderReadOutcome::TooLarge => {
+                write_http_error(reader.get_mut(), 431, "Request Header Fields Too Large").await;
+                return Ok(());
+            }
+            HeaderReadOutcome::Lines(lines) => lines,
+        };
 
     let Some(req_line) = header_lines.first() else {
         return Ok(());
@@ -1504,5 +1899,115 @@ mod tests {
         let listed = list_regular_files_no_symlinks(&root).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path, "chart.png");
+    }
+
+    #[test]
+    fn open_file_no_follow_at_blocks_symlinks_dirs_and_fifos() {
+        use std::io::Read as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        std::fs::write(ws.join("sub/hello.txt"), "hello world").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("leaf_link.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), ws.join("dir_link")).unwrap();
+
+        // Create a FIFO inside the workspace to ensure O_NONBLOCK + fstat rejects it without hanging.
+        let fifo_path = ws.join("hang.fifo");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        assert_eq!(unsafe { mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+
+        // Regular file opens and reads cleanly.
+        let (mut f, len) = open_file_no_follow_at(&ws, Path::new("sub/hello.txt")).unwrap();
+        assert_eq!(len, 11);
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "hello world");
+
+        // Leaf symlink, intermediate symlink directory, real directory, and FIFO are all rejected.
+        assert!(open_file_no_follow_at(&ws, Path::new("leaf_link.txt")).is_err());
+        assert!(open_file_no_follow_at(&ws, Path::new("dir_link/outside.txt")).is_err());
+        assert!(open_file_no_follow_at(&ws, Path::new("sub")).is_err());
+        assert!(open_file_no_follow_at(&ws, Path::new("hang.fifo")).is_err());
+    }
+
+    #[test]
+    fn delete_no_follow_at_handles_files_symlinks_dirs_and_blocks_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("empty_dir")).unwrap();
+        std::fs::create_dir_all(ws.join("full_dir/nested")).unwrap();
+        std::fs::write(ws.join("full_dir/nested/a.txt"), "a").unwrap();
+        std::fs::write(ws.join("plain.txt"), "ok").unwrap();
+
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("keep.txt");
+        std::fs::write(&outside_file, "must-survive").unwrap();
+
+        std::os::unix::fs::symlink(&outside_file, ws.join("link_to_file")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, ws.join("link_to_dir")).unwrap();
+
+        // Deleting a path THROUGH a symlinked parent directory must fail and leave target intact.
+        assert!(delete_no_follow_at(&ws, Path::new("link_to_dir/keep.txt")).is_err());
+        assert!(outside_file.exists());
+
+        // Deleting a symlink itself removes only the symlink, never the target.
+        delete_no_follow_at(&ws, Path::new("link_to_file")).unwrap();
+        assert!(!ws.join("link_to_file").exists());
+        assert!(outside_file.exists());
+
+        delete_no_follow_at(&ws, Path::new("link_to_dir")).unwrap();
+        assert!(!ws.join("link_to_dir").exists());
+        assert!(outside_file.exists());
+
+        // Regular file, empty dir, and non-empty dir all delete cleanly.
+        delete_no_follow_at(&ws, Path::new("plain.txt")).unwrap();
+        assert!(!ws.join("plain.txt").exists());
+        delete_no_follow_at(&ws, Path::new("empty_dir")).unwrap();
+        assert!(!ws.join("empty_dir").exists());
+        delete_no_follow_at(&ws, Path::new("full_dir")).unwrap();
+        assert!(!ws.join("full_dir").exists());
+    }
+
+    #[test]
+    fn random_hex_generates_unique_crypto_tokens() {
+        let a = random_hex::<16>().unwrap();
+        let b = random_hex::<16>().unwrap();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn read_http_headers_bounded_blocks_newline_free_flood() {
+        let req = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nTAIL";
+        let mut reader = BufReader::new(&req[..]);
+        let res = read_http_headers_bounded(&mut reader, 1024, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            HeaderReadOutcome::Lines(vec![
+                "CONNECT example.com:443 HTTP/1.1".to_string(),
+                "Host: example.com:443".to_string(),
+            ])
+        );
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"TAIL");
+
+        let flood = vec![b'X'; 4096];
+        let mut flood_reader = BufReader::new(&flood[..]);
+        let res = read_http_headers_bounded(&mut flood_reader, 512, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(res, HeaderReadOutcome::TooLarge);
     }
 }

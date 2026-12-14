@@ -170,6 +170,47 @@ pub fn board_card(game: &GameState, board_png: Vec<u8>) -> Draft {
         .file("connect4.png", board_png)
 }
 
+/// Renders the Components V2 card when a non-player admin cancels/voids a Connect 4 match.
+pub fn cancelled_card(game: &GameState, board_png: Vec<u8>, admin_id: u64) -> Draft {
+    let mode_tag = if game.is_vs_ai() {
+        format!("vs Vivy ({})", game.difficulty.label())
+    } else {
+        "1v1 Duel".to_string()
+    };
+
+    let header = format!(
+        "## 🔴🟡 Connect 4\n\
+         🛑 Cancelled by <@{admin_id}> *(voided — not counted on the leaderboard)*.\n\
+         *{mode_tag} · Move {}*",
+        game.board.move_count(),
+    );
+
+    let children = vec![
+        v2_text(header),
+        v2_media(
+            "connect4.png",
+            Some(format!(
+                "Connect 4 board after {} moves (cancelled)",
+                game.board.move_count()
+            )),
+        ),
+        v2_separator(),
+        buttons([button(
+            action_id(game.game_id, Action::Rematch),
+            "Rematch (Swap First)",
+            ButtonStyle::Success,
+        )
+        .emoji(emoji("🔄"))]),
+    ];
+
+    Draft::new()
+        .v2()
+        .components(vec![v2_container(Some(ACCENT_RESIGNED), children)])
+        .allowed_mentions(no_pings())
+        .remove_all_files()
+        .file("connect4.png", board_png)
+}
+
 #[cfg(test)]
 mod tests {
     use twilight_model::channel::message::MessageFlags;

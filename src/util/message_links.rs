@@ -15,7 +15,8 @@ use tracing::{info, warn};
 use crate::core::config::Gate;
 use crate::core::{Asker, BotCtx, Result, user_error};
 use crate::util::discord::{
-    ChannelId, GuildId, Message, MessageId, get_channel, get_message, message_link,
+    ChannelId, GuildId, Message, MessageId, error_code, error_status, get_channel, get_message,
+    message_link,
 };
 
 /// The (server, channel, message) of a message link. The server is `None` for DMs.
@@ -115,7 +116,17 @@ pub async fn why_not_readable(
         Ok(Some(guild_id)) => guild_id,
         Err(why) => return Ok(Some(why)),
     };
-    let target = get_channel(&ctx.http, channel).await?;
+    let target = match get_channel(&ctx.http, channel).await {
+        Ok(target) => target,
+        Err(err) => {
+            if let Some(reason) =
+                channel_fetch_refusal(error_status(&err), error_code(&err), channel)
+            {
+                return Ok(Some(reason));
+            }
+            return Err(err);
+        }
+    };
     // A thread also counts as its parent channel; the parent comes from Discord, since
     // archived threads aren't in the cache. Any other channel's parent is its category,
     // which the config's channel lists don't mean.
@@ -127,6 +138,25 @@ pub async fn why_not_readable(
         target.guild_id,
         parent,
     ))
+}
+
+/// Maps Discord 403/404 responses (or their API error codes) from `get_channel` into a clean
+/// refusal reason so `why_not_readable` / `linked_message` return a user-facing explanation
+/// instead of an internal error.
+fn channel_fetch_refusal(
+    status: Option<u16>,
+    code: Option<u64>,
+    channel: ChannelId,
+) -> Option<String> {
+    if status == Some(403) || matches!(code, Some(50001 | 50013)) {
+        return Some(format!("I don't have access to channel {channel}."));
+    }
+    if status == Some(404) || code == Some(10003) {
+        return Some(format!(
+            "Channel {channel} wasn't found (it may have been deleted)."
+        ));
+    }
+    None
 }
 
 /// Checks a link before asking Discord about the channel:
@@ -276,5 +306,32 @@ mod tests {
         assert!(check_channel_access(&gate, g1, denied, Some(g1), None).is_some());
         // Thread under a denied parent channel is also refused.
         assert!(check_channel_access(&gate, g1, thread, Some(g1), Some(denied)).is_some());
+    }
+
+    #[test]
+    fn channel_fetch_refusal_maps_403_and_404() {
+        let ch = ChannelId::new(42);
+        assert!(
+            channel_fetch_refusal(Some(403), None, ch)
+                .unwrap()
+                .contains("don't have access")
+        );
+        assert!(
+            channel_fetch_refusal(None, Some(50001), ch)
+                .unwrap()
+                .contains("don't have access")
+        );
+        assert!(
+            channel_fetch_refusal(Some(404), None, ch)
+                .unwrap()
+                .contains("wasn't found")
+        );
+        assert!(
+            channel_fetch_refusal(None, Some(10003), ch)
+                .unwrap()
+                .contains("wasn't found")
+        );
+        assert_eq!(channel_fetch_refusal(Some(500), None, ch), None);
+        assert_eq!(channel_fetch_refusal(None, None, ch), None);
     }
 }

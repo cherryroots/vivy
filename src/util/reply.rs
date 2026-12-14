@@ -6,7 +6,7 @@
 //! parts whose text changed, sends the new ones, and deletes the ones that are no longer
 //! needed. Parts that didn't change cost no API call.
 
-use super::discord::{ChannelId, Draft, Http, Message, MessageId, ping_replied};
+use super::discord::{ChannelId, Draft, Http, Message, MessageId, error_code, ping_replied};
 
 /// What has to happen to Discord message `n` to show the new parts.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,7 +98,12 @@ impl LiveReply {
                     self.sent.push((sent.id, parts[n].clone()));
                 }
                 Change::Delete(n) => {
-                    http.delete_message(self.channel, self.sent[n].0).await?;
+                    if let Err(err) = http.delete_message(self.channel, self.sent[n].0).await {
+                        let err: anyhow::Error = err.into();
+                        if !is_already_deleted(&err) {
+                            return Err(err);
+                        }
+                    }
                     self.sent.pop();
                 }
             }
@@ -131,6 +136,11 @@ impl LiveReply {
     }
 }
 
+/// Discord `10008 Unknown Message`: the message was already deleted by someone else.
+fn is_already_deleted(err: &anyhow::Error) -> bool {
+    error_code(err) == Some(10008)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +167,10 @@ mod tests {
             changes(&shown, &texts(&["a2"])),
             [Change::Edit(0), Change::Delete(2), Change::Delete(1)]
         );
+    }
+
+    #[test]
+    fn unknown_message_code_is_treated_as_already_deleted() {
+        assert!(!is_already_deleted(&anyhow::anyhow!("network timeout")));
     }
 }

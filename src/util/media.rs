@@ -7,14 +7,12 @@
 //! and videos as grids of frames (see [`frames`](super::frames)).
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use base64::Engine as _;
 use reqwest::Url;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use twilight_model::channel::message::MessageFlags;
 
 use super::discord::{Http, Message, get_message};
@@ -312,20 +310,17 @@ pub async fn with_previews(http: &Http, msg: &Message) -> Message {
 /// The client every download uses, with the checks above. It skips the system proxy: through
 /// a proxy, the bot can't see which address a name really leads to.
 static SAFE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    super::http::client_builder()
-        .dns_resolver(Arc::new(PublicOnly))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 {
-                attempt.error("too many redirects")
-            } else if let Err(err) = check_url(attempt.url().as_str()) {
-                attempt.error(err)
-            } else {
-                attempt.follow()
-            }
-        }))
-        .no_proxy()
-        .build()
-        .expect("building the download client")
+    super::http::safe_client_builder(reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if let Err(err) = check_url(attempt.url().as_str()) {
+            attempt.error(err)
+        } else {
+            attempt.follow()
+        }
+    }))
+    .build()
+    .expect("building the download client")
 });
 
 /// The HTTP client for fetching links from messages: refuses local and private addresses,
@@ -334,105 +329,10 @@ pub fn safe_client() -> &'static reqwest::Client {
     &SAFE_CLIENT
 }
 
-/// Refuses links that aren't http(s), or that name a local host or a private address.
-/// Names are checked again when they're looked up (see `PublicOnly`).
+/// Refuses links that aren't http(s), contain credentials, or name a local host or private
+/// address. Names are checked again when looked up (see [`super::http::PublicOnlyDns`]).
 pub fn check_url(url: &str) -> Result<(), String> {
-    let url = Url::parse(url).map_err(|err| format!("not a link: {err}"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!("{} links aren't downloaded", url.scheme()));
-    }
-    let host = url.host_str().unwrap_or("");
-    // IPv6 addresses come in brackets. Odd ways of writing an IPv4 address (2130706433,
-    // 0x7f.1) are already turned into the normal form by the parser.
-    let refused = match host.trim_start_matches('[').trim_end_matches(']').parse() {
-        Ok(ip) => !is_public(ip),
-        Err(_) => {
-            let name = host.trim_end_matches('.').to_ascii_lowercase();
-            name.is_empty() || name == "localhost" || name.ends_with(".localhost")
-        }
-    };
-    if refused {
-        return Err(format!("{host} is a local or private address"));
-    }
-    Ok(())
-}
-
-/// Whether an address is on the public internet: not this machine, a home or company
-/// network, link-local, multicast or otherwise reserved.
-fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_documentation()
-                || ip.is_multicast()
-                || a == 0
-                // Carrier-grade NAT, 100.64.0.0/10.
-                || (a == 100 && (64..128).contains(&b))
-                // IETF protocol assignments, 192.0.0.0/24.
-                || (a == 192 && b == 0 && ip.octets()[2] == 0)
-                // Benchmarking, 198.18.0.0/15.
-                || (a == 198 && (b == 18 || b == 19))
-                // Reserved, 240.0.0.0/4.
-                || a >= 240)
-        }
-        IpAddr::V6(ip) => {
-            // An IPv4 address inside an IPv6 one is checked as IPv4, since it can lead to
-            // it: mapped (::ffff:127.0.0.1), IPv4-compatible (::127.0.0.1), NAT64
-            // (64:ff9b::127.0.0.1) and 6to4 (2002:7f00:1::, the IPv4 in segments 1-2).
-            let s = ip.segments();
-            let o = ip.octets();
-            let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return is_public(IpAddr::V4(v4));
-            }
-            // IPv4-compatible: the first 96 bits are zero (:: and ::1 are checked below).
-            if s[..6] == [0; 6] && !(ip.is_unspecified() || ip.is_loopback()) {
-                return is_public(IpAddr::V4(tail));
-            }
-            // NAT64, 64:ff9b::/96. Translated to the IPv4 it holds, so check that.
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return is_public(IpAddr::V4(tail));
-            }
-            // 6to4, 2002::/16.
-            if s[0] == 0x2002 {
-                return is_public(IpAddr::V4(Ipv4Addr::new(o[2], o[3], o[4], o[5])));
-            }
-            let first = s[0];
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                // Unique local, fc00::/7.
-                || (first & 0xfe00) == 0xfc00
-                // Link-local, fe80::/10.
-                || (first & 0xffc0) == 0xfe80)
-        }
-    }
-}
-
-/// Looks names up like normal, but keeps only public addresses.
-struct PublicOnly;
-
-impl Resolve for PublicOnly {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            // The port is replaced by the link's own; lookup_host just needs one.
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|address| is_public(address.ip()))
-                .collect();
-            if found.is_empty() {
-                return Err(format!("{host} only leads to local or private addresses").into());
-            }
-            let addrs: Addrs = Box::new(found.into_iter());
-            Ok(addrs)
-        })
-    }
+    super::http::check_public_url(url).map(|_| ())
 }
 
 /// Downloads `url`, giving up once it is bigger than `max_bytes`. Local and private
@@ -444,30 +344,13 @@ pub async fn download(url: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
 
 /// The download itself, without the address checks (tests serve files from 127.0.0.1).
 async fn fetch(client: &reqwest::Client, url: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
-    let mut response = client
+    let response = client
         .get(url)
         .timeout(DOWNLOAD_TIMEOUT)
         .send()
         .await?
         .error_for_status()?;
-    if let Some(length) = response.content_length()
-        && length > max_bytes as u64
-    {
-        bail!(
-            "the file is {} MB, over the {} MB limit",
-            length >> 20,
-            max_bytes >> 20
-        );
-    }
-    // The reported length can be missing or wrong, so count while reading too.
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        data.extend_from_slice(&chunk);
-        if data.len() > max_bytes {
-            bail!("the file is over the {} MB limit", max_bytes >> 20);
-        }
-    }
-    Ok(data)
+    super::http::read_bounded(response, max_bytes).await
 }
 
 /// Downloads a video as it is, for a model that watches videos itself.
@@ -534,20 +417,22 @@ fn seconds(value: &str) -> Option<u64> {
     if let Ok(plain) = value.parse() {
         return Some(plain);
     }
-    let mut total = 0;
+    let mut total: u64 = 0;
     let mut number = String::new();
     for c in value.chars() {
         if c.is_ascii_digit() {
             number.push(c);
             continue;
         }
-        let unit = match c {
+        let unit: u64 = match c {
             'h' => 3600,
             'm' => 60,
             's' => 1,
             _ => return None,
         };
-        total += number.parse::<u64>().ok()? * unit;
+        let amount = number.parse::<u64>().ok()?;
+        let part = amount.checked_mul(unit)?;
+        total = total.checked_add(part)?;
         number.clear();
     }
     number.is_empty().then_some(total)
@@ -862,6 +747,12 @@ mod tests {
         }
         assert_eq!(seconds("1h2m3s"), Some(3723));
         assert_eq!(seconds("1x"), None);
+        assert_eq!(seconds("999999999999999999h"), None);
+        assert_eq!(seconds("18446744073709551615s1s"), None);
+        assert_eq!(
+            youtube_link("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=999999999999999999h"),
+            watch
+        );
         assert_eq!(
             youtube_start("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90"),
             Some(("https://www.youtube.com/watch?v=dQw4w9WgXcQ", 90))

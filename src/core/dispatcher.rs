@@ -67,7 +67,22 @@ fn on_message(bot: &BotCtx, msg: &Message) {
         return;
     }
     let msg = Arc::new(msg.clone());
-    let allowed = enabled_features(bot, msg.guild_id, msg.channel_id);
+    if bot.needs_thread_parent_lookup(msg.guild_id, msg.channel_id, None) {
+        let bot = bot.clone();
+        bot.tasks.clone().spawn(async move {
+            let parent = bot
+                .resolve_thread_parent_async(msg.guild_id, msg.channel_id, None)
+                .await;
+            dispatch_message(&bot, msg, parent);
+        });
+    } else {
+        let parent = bot.thread_parent(msg.guild_id, msg.channel_id);
+        dispatch_message(bot, msg, parent);
+    }
+}
+
+fn dispatch_message(bot: &BotCtx, msg: Arc<Message>, parent: Option<ChannelId>) {
+    let allowed = enabled_features_with_parent(bot, msg.guild_id, msg.channel_id, parent);
 
     for feature in &allowed {
         let (bot2, feature, msg2) = (bot.clone(), feature.clone(), msg.clone());
@@ -130,7 +145,23 @@ fn on_reaction_add(bot: &BotCtx, reaction: &GatewayReaction) {
         return;
     }
     let reaction = Arc::new(reaction.clone());
-    for feature in enabled_features(bot, reaction.guild_id, reaction.channel_id) {
+    if bot.needs_thread_parent_lookup(reaction.guild_id, reaction.channel_id, None) {
+        let bot = bot.clone();
+        bot.tasks.clone().spawn(async move {
+            let parent = bot
+                .resolve_thread_parent_async(reaction.guild_id, reaction.channel_id, None)
+                .await;
+            dispatch_reaction_add(&bot, reaction, parent);
+        });
+    } else {
+        let parent = bot.thread_parent(reaction.guild_id, reaction.channel_id);
+        dispatch_reaction_add(bot, reaction, parent);
+    }
+}
+
+fn dispatch_reaction_add(bot: &BotCtx, reaction: Arc<GatewayReaction>, parent: Option<ChannelId>) {
+    for feature in enabled_features_with_parent(bot, reaction.guild_id, reaction.channel_id, parent)
+    {
         let span = info_span!(
             "reaction",
             feature = feature.name(),
@@ -152,7 +183,22 @@ fn on_message_edit(bot: &BotCtx, event: Message) {
         return;
     }
     let event = Arc::new(event);
-    for feature in enabled_features(bot, event.guild_id, event.channel_id) {
+    if bot.needs_thread_parent_lookup(event.guild_id, event.channel_id, None) {
+        let bot = bot.clone();
+        bot.tasks.clone().spawn(async move {
+            let parent = bot
+                .resolve_thread_parent_async(event.guild_id, event.channel_id, None)
+                .await;
+            dispatch_message_edit(&bot, event, parent);
+        });
+    } else {
+        let parent = bot.thread_parent(event.guild_id, event.channel_id);
+        dispatch_message_edit(bot, event, parent);
+    }
+}
+
+fn dispatch_message_edit(bot: &BotCtx, event: Arc<Message>, parent: Option<ChannelId>) {
+    for feature in enabled_features_with_parent(bot, event.guild_id, event.channel_id, parent) {
         let span = info_span!(
             "message_edit",
             feature = feature.name(),
@@ -174,7 +220,26 @@ fn on_messages_deleted(
     messages: Vec<MessageId>,
 ) {
     let messages = Arc::new(messages);
-    for feature in enabled_features(bot, guild, channel) {
+    if bot.needs_thread_parent_lookup(guild, channel, None) {
+        let bot = bot.clone();
+        bot.tasks.clone().spawn(async move {
+            let parent = bot.resolve_thread_parent_async(guild, channel, None).await;
+            dispatch_messages_deleted(&bot, guild, channel, messages, parent);
+        });
+    } else {
+        let parent = bot.thread_parent(guild, channel);
+        dispatch_messages_deleted(bot, guild, channel, messages, parent);
+    }
+}
+
+fn dispatch_messages_deleted(
+    bot: &BotCtx,
+    guild: Option<GuildId>,
+    channel: ChannelId,
+    messages: Arc<Vec<MessageId>>,
+    parent: Option<ChannelId>,
+) {
+    for feature in enabled_features_with_parent(bot, guild, channel, parent) {
         let span = info_span!(
             "messages_deleted",
             feature = feature.name(),
@@ -248,12 +313,15 @@ fn on_command(bot: &BotCtx, interaction: Interaction) {
     bot.tasks.spawn(
         async move {
             // A command is only allowed where its feature is.
-            if !bot2.allows_with_parent(
-                feature,
-                ctx.guild_id(),
-                ctx.channel_id(),
-                ctx.thread_parent_id(),
-            ) {
+            if !bot2
+                .allows_with_parent_async(
+                    feature,
+                    ctx.guild_id(),
+                    ctx.channel_id(),
+                    ctx.thread_parent_id(),
+                )
+                .await
+            {
                 let draft = Draft::new().content(turned_off(feature)).ephemeral();
                 if let Err(err) = ctx.send(draft).await {
                     warn!("couldn't say the command is turned off: {err:#}");
@@ -297,12 +365,15 @@ fn on_autocomplete(bot: &BotCtx, interaction: Interaction) {
     let ctx = CommandCtx::new(bot.clone(), interaction.clone(), Arc::new(*data), author);
     let bot2 = bot.clone();
     bot.tasks.spawn(async move {
-        let choices = if !bot2.allows_with_parent(
-            feature,
-            ctx.guild_id(),
-            ctx.channel_id(),
-            ctx.thread_parent_id(),
-        ) {
+        let choices = if !bot2
+            .allows_with_parent_async(
+                feature,
+                ctx.guild_id(),
+                ctx.channel_id(),
+                ctx.thread_parent_id(),
+            )
+            .await
+        {
             Vec::new()
         } else {
             match suggest(ctx, typed).await {
@@ -329,10 +400,6 @@ fn on_component(bot: &BotCtx, i: ComponentInteraction) {
         spawn_tell_user(bot, reply, STALE);
         return;
     };
-    if !bot.allows_with_parent(feature.name(), i.guild_id, i.channel_id, i.thread_parent_id) {
-        spawn_tell_user(bot, reply, turned_off(feature.name()));
-        return;
-    }
     let span = info_span!(
         "component",
         feature = feature.name(),
@@ -343,6 +410,29 @@ fn on_component(bot: &BotCtx, i: ComponentInteraction) {
         custom_id = %i.custom_id,
     );
     let (bot2, action) = (bot.clone(), action.to_string());
+    if i.thread_parent_id.is_none()
+        && bot.needs_thread_parent_lookup(i.guild_id, i.channel_id, Some(feature.name()))
+    {
+        run(bot, feature.name(), span, reply, async move {
+            if !bot2
+                .allows_with_parent_async(
+                    feature.name(),
+                    i.guild_id,
+                    i.channel_id,
+                    i.thread_parent_id,
+                )
+                .await
+            {
+                return Err(user_error(turned_off(feature.name())));
+            }
+            feature.on_component(&bot2, &i, &action).await
+        });
+        return;
+    }
+    if !bot.allows_with_parent(feature.name(), i.guild_id, i.channel_id, i.thread_parent_id) {
+        spawn_tell_user(bot, reply, turned_off(feature.name()));
+        return;
+    }
     run(bot, feature.name(), span, reply, async move {
         feature.on_component(&bot2, &i, &action).await
     });
@@ -357,10 +447,6 @@ fn on_modal(bot: &BotCtx, i: ModalInteraction) {
         spawn_tell_user(bot, reply, STALE);
         return;
     };
-    if !bot.allows_with_parent(feature.name(), i.guild_id, i.channel_id, i.thread_parent_id) {
-        spawn_tell_user(bot, reply, turned_off(feature.name()));
-        return;
-    }
     let span = info_span!(
         "modal",
         feature = feature.name(),
@@ -370,6 +456,29 @@ fn on_modal(bot: &BotCtx, i: ModalInteraction) {
         custom_id = %i.custom_id,
     );
     let (bot2, action) = (bot.clone(), action.to_string());
+    if i.thread_parent_id.is_none()
+        && bot.needs_thread_parent_lookup(i.guild_id, i.channel_id, Some(feature.name()))
+    {
+        run(bot, feature.name(), span, reply, async move {
+            if !bot2
+                .allows_with_parent_async(
+                    feature.name(),
+                    i.guild_id,
+                    i.channel_id,
+                    i.thread_parent_id,
+                )
+                .await
+            {
+                return Err(user_error(turned_off(feature.name())));
+            }
+            feature.on_modal(&bot2, &i, &action).await
+        });
+        return;
+    }
+    if !bot.allows_with_parent(feature.name(), i.guild_id, i.channel_id, i.thread_parent_id) {
+        spawn_tell_user(bot, reply, turned_off(feature.name()));
+        return;
+    }
     run(bot, feature.name(), span, reply, async move {
         feature.on_modal(&bot2, &i, &action).await
     });
@@ -520,14 +629,13 @@ fn message_span(feature: &'static str, msg: &Message) -> Span {
 // Routing (pure functions, tested below)
 // ---------------------------------------------------------------------------------------
 
-/// The features allowed in this server and channel. The same check as [`BotCtx::allows`],
-/// with a thread's parent channel looked up once for all features instead of once each.
-fn enabled_features(
+/// The features allowed in this server and channel, using an already-resolved thread `parent`.
+fn enabled_features_with_parent(
     bot: &BotCtx,
     guild: Option<GuildId>,
     channel: ChannelId,
+    parent: Option<ChannelId>,
 ) -> Vec<Arc<dyn Feature>> {
-    let parent = bot.thread_parent(guild, channel);
     bot.features
         .iter()
         .filter(|f| bot.gate(f.name()).allows(guild, channel, parent))

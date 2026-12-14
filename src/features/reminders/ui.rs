@@ -19,6 +19,9 @@ use crate::util::{count, shorten};
 const SNOOZES: [(&str, i64); 2] = [("10 min", 10), ("1 hour", 60)];
 /// Discord's maximum message length in Unicode characters.
 const MAX_MESSAGE_CHARS: usize = 2000;
+/// Maximum length of a reminder's own text, leaving comfortable room for the ping,
+/// link, repeat, and confirmation/snooze footers inside Discord's 2,000-character limit.
+pub const MAX_REMINDER_MESSAGE_CHARS: usize = 1500;
 
 /// Every button, menu and modal this feature makes. The ID text is built and parsed only
 /// here.
@@ -151,18 +154,14 @@ pub fn fired_message(reminder: &Reminder, now: i64, with_images: bool, zone: Tz)
         }
         None => "Reminder set".to_string(),
     };
-    let mut content = format!(
-        "<@{}> ⏰ {}\n-# {set} <t:{}:f>",
-        reminder.user_id,
-        shorten(&reminder.message, 1800),
-        reminder.created_at
-    );
+    let prefix = format!("<@{}> ⏰ ", reminder.user_id);
+    let mut footer = format!("\n-# {set} <t:{}:f>", reminder.created_at);
     // Say so when it's late, for example after the bot was offline.
     if now - reminder.fire_at > 5 * 60 {
-        content.push_str(&format!(", due <t:{}:R>", reminder.fire_at));
+        footer.push_str(&format!(", due <t:{}:R>", reminder.fire_at));
     }
     if let Some(repeat) = &reminder.repeat {
-        content.push_str(&format!(
+        footer.push_str(&format!(
             " · 🔁 {}",
             parse::repeat_for_display(repeat, zone)
         ));
@@ -173,8 +172,19 @@ pub fn fired_message(reminder: &Reminder, now: i64, with_images: bool, zone: Tz)
     }
     match missing {
         0 => {}
-        1 => content.push_str(" · [image missing]"),
-        n => content.push_str(&format!(" · [{n} images missing]")),
+        1 => footer.push_str(" · [image missing]"),
+        n => footer.push_str(&format!(" · [{n} images missing]")),
+    }
+    let overhead = prefix.chars().count() + footer.chars().count();
+    let room = MAX_MESSAGE_CHARS.saturating_sub(overhead);
+    let body = if room == 0 {
+        String::new()
+    } else {
+        shorten(&reminder.message, room)
+    };
+    let mut content = format!("{prefix}{body}{footer}");
+    if content.chars().count() > MAX_MESSAGE_CHARS {
+        content = shorten(&content, MAX_MESSAGE_CHARS);
     }
 
     let id = reminder.id;
@@ -499,5 +509,30 @@ mod tests {
             text.ends_with("so the reminder will link to your message instead."),
             "{text}"
         );
+    }
+
+    #[test]
+    fn fired_message_stays_within_discord_limit_with_full_footer() {
+        let mut r = reminder();
+        r.user_id = 1_234_567_890_123_456_789;
+        r.channel_id = 1_234_567_890_123_456_789;
+        r.guild_id = Some(1_234_567_890_123_456_789);
+        r.source_message_id = Some(1_234_567_890_123_456_789);
+        r.created_at = 1_800_000_000;
+        r.fire_at = 1_800_001_000;
+        r.missing_images = 3;
+        r.repeat = Some("every wednesday at 10:00 America/Argentina/Buenos_Aires".into());
+        r.message = "x".repeat(2500);
+
+        // Delivered late (now > fire_at + 5 min) and with images dropped.
+        let text = content(&fired_message(&r, r.fire_at + 600, false, Tz::UTC));
+        assert!(
+            text.chars().count() <= MAX_MESSAGE_CHARS,
+            "got {} chars",
+            text.chars().count()
+        );
+        assert!(text.contains(", due <t:1800001000:R>"), "{text}");
+        assert!(text.contains(" · 🔁 "), "{text}");
+        assert!(text.ends_with(" · [4 images missing]"), "{text}");
     }
 }
