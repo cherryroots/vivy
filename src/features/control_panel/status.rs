@@ -8,9 +8,6 @@
 //! Every 15 minutes the numbers are also saved for the picture's graphs (`history.rs`), and
 //! the graphs' samples are read back then; between those, the same samples are drawn.
 //! If the picture can't be drawn, the message shows the same information as an embed.
-//!
-//! Under it is the owner mode button (see [`owner_mode_buttons`]), which only Vivy's owner
-//! can press. The stopped message has no button.
 
 use std::time::Duration;
 
@@ -18,7 +15,6 @@ use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
 use tracing::{info, warn};
 use twilight_model::channel::message::Embed;
-use twilight_model::channel::message::component::{ButtonStyle, Component};
 use twilight_util::builder::embed::EmbedBuilder;
 
 use super::history::{self, History};
@@ -27,10 +23,8 @@ use super::render::{
 };
 use crate::ai::{self, AdminKey, Spend, display_name};
 use crate::core::logging::error_stats;
-use crate::core::{BotCtx, GIT_COMMIT, Panel, Result, VERSION, settings};
-use crate::util::discord::{
-    ChannelId, Draft, MessageId, button, buttons, emoji, error_code, field, is_network_error,
-};
+use crate::core::{BotCtx, GIT_COMMIT, Panel, Result, VERSION};
+use crate::util::discord::{ChannelId, Draft, MessageId, error_code, field, is_network_error};
 use crate::util::{shorten, svg};
 
 pub const MIGRATIONS: &[&str] = &[
@@ -116,12 +110,7 @@ pub async fn run(ctx: BotCtx, channel: ChannelId, interval_secs: u64) {
             dashboard.history = history.clone();
             online(dashboard).await
         };
-        let buttons = if stopping {
-            Vec::new()
-        } else {
-            owner_mode_buttons(current_owner_mode(&ctx).await)
-        };
-        match show(&ctx, channel, message, status, buttons).await {
+        match show(&ctx, channel, message, status).await {
             Ok(id) => {
                 failures = 0;
                 warned = false;
@@ -160,42 +149,18 @@ logged at info level until one works."
     }
 }
 
-/// The button ID: `control_panel:owner_mode`.
-pub const OWNER_MODE_ACTION: &str = "owner_mode";
-
-/// The owner mode button, green while it's on. Pressing it turns owner mode on or off.
-pub fn owner_mode_buttons(on: bool) -> Vec<Component> {
-    let (label, style) = if on {
-        ("Owner mode: on", ButtonStyle::Success)
-    } else {
-        ("Owner mode: off", ButtonStyle::Secondary)
-    };
-    let owner_mode =
-        button(format!("control_panel:{OWNER_MODE_ACTION}"), label, style).emoji(emoji("👑"));
-    vec![buttons([owner_mode])]
-}
-
-/// Owner mode now, or off when it can't be read.
-async fn current_owner_mode(ctx: &BotCtx) -> bool {
-    settings::owner_mode(&ctx.db).await.unwrap_or_else(|err| {
-        warn!("couldn't read owner mode: {err:#}");
-        false
-    })
-}
-
 /// Edits the existing message, or posts a new one if there is none (or it was deleted).
 async fn show(
     ctx: &BotCtx,
     channel: ChannelId,
     existing: Option<MessageId>,
     status: Status,
-    buttons: Vec<Component>,
 ) -> Result<MessageId> {
-    // Replaces whatever the message had: the old picture, or the embed.
+    // Replaces whatever the message had: the old picture, embed, or legacy buttons.
     let mut draft = Draft::new()
         .content(status.content)
         .embeds(status.embed.into_iter().collect())
-        .components(buttons)
+        .components(Vec::new())
         .remove_all_files();
     if let Some((name, png)) = status.picture {
         draft = draft.file(name, png);

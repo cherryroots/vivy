@@ -124,7 +124,6 @@ impl Feature for Chat {
             "get_current_time" => "🕒 Checking the time…",
             "get_channel_info" | "list_channels" => "🧭 Looking around the server…",
             "get_user_info" => "👤 Looking someone up…",
-            "get_bot_owner" => "👑 Checking who my owner is…",
             avatar::TOOL => "🖼️ Looking at a profile picture…",
             "read_recent_messages" => "📜 Reading the chat…",
             "get_message" => "🔗 Opening a message…",
@@ -218,7 +217,7 @@ impl Feature for Chat {
                 message: msg.id,
                 posted: Default::default(),
             };
-            let owner = history::is_owner_command(ctx, &msg).await;
+            let owner = history::is_owner_command(ctx, &msg);
             let mut parts = history::read_message(ctx, &msg, rest, false, owner).await;
             // Messages the question links to come with it, so she reads them without asking.
             parts.extend(history::linked_messages(ctx, &asker, rest).await);

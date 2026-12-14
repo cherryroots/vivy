@@ -138,8 +138,8 @@ impl Feature for Antigravity {
             name: TOOL_TASK,
             description: "Owner-only personal Antigravity agent worker (`agy` running on the VPS with its own \
 multi-step agent loop, Python 3.12 data/chart venv, web research, persistent workspace, and skills). \
-STRICTLY OWNER-ONLY: only works when the bot owner asks (or inside a routine owned by the bot owner); \
-refuses all other users immediately (for other users, use `sandbox_run` / normal tools instead). \
+STRICTLY OWNER-ONLY: only works when the bot owner asks (their live messages carry `owner=\"true\"`, or inside a routine owned by the bot owner); \
+ownership is verified automatically by this tool and all other users are refused immediately (for other users, use `sandbox_run` / normal tools instead). \
 When the owner asks for heavy multi-step work — building or updating interactive `pages.kirei.moe` dashboards, \
 analyzing Google Sheets / spreadsheets / CSVs / PDFs, generating charts/reports, multi-source web research, \
 or running complex data pipelines — prefer delegating the entire task in ONE `antigravity_task` call instead \

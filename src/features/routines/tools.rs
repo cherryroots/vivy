@@ -1,4 +1,5 @@
-//! Chat tools for routines: `schedule_routine`, `list_routines`, `cancel_routine`.
+//! Chat tools for routines: `schedule_routine`, `edit_routine`, `list_routines`,
+//! `cancel_routine`, `pause_routine`, `resume_routine`.
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -6,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::scheduler;
 use super::settings;
-use super::store::{self, NewTask};
+use super::store::{self, EditTask, NewTask};
 use super::watch::{self, WatchCheck};
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, settings as user_settings, user_error};
@@ -14,7 +15,7 @@ use crate::util::schedule::{self, Repeat, When};
 use crate::util::shorten;
 
 /// Maximum prompt length for a scheduled routine.
-const MAX_PROMPT_CHARS: usize = 1000;
+const MAX_PROMPT_CHARS: usize = 2000;
 
 /// Maximum total (active + paused) routines one user may store: `max_active_per_user * 2`,
 /// with a floor of `10` so paused routines cannot be created without bound.
@@ -52,6 +53,40 @@ pub fn defs() -> Vec<ToolDef> {
                     }
                 },
                 "required": ["when", "prompt"],
+            }),
+        },
+        ToolDef {
+            name: "edit_routine",
+            description: "Updates an existing scheduled routine in place by ID without changing its ID. Pass only the fields you want to change; omitted fields stay as they are. Only the creator or a bot admin can edit a routine.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "integer",
+                        "description": "Routine ID from list_routines."
+                    },
+                    "when": {
+                        "type": "string",
+                        "description": "New schedule in English (same format as schedule_routine). Reschedules the next run."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "New instructions for what Vivy should check, research, or do when the routine fires."
+                    },
+                    "only_if_triggered": {
+                        "type": "boolean",
+                        "description": "Toggle quiet watcher mode (stay silent unless something noteworthy or new is found)."
+                    },
+                    "watch_url": {
+                        "type": "string",
+                        "description": "New public http(s) URL for the zero-cost change watcher, or empty string \"\" to remove the watcher."
+                    },
+                    "max_runs": {
+                        "type": "integer",
+                        "description": "New positive total run limit, or 0 to remove the run limit."
+                    }
+                },
+                "required": ["id"],
             }),
         },
         ToolDef {
@@ -202,37 +237,10 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
 
             // Best-effort initial baseline probe for zero-cost watchers so the first scheduled
             // poll already knows what is currently live.
-            let mut watch_etag = None;
-            let mut watch_last_modified = None;
-            let mut watch_hash = None;
-            let mut watch_snippet = None;
-            let mut seed_note = None;
-            if let Some(url) = watch_url.as_deref() {
-                match watch::check_url(url, None, None, None, watch::SEED_TIMEOUT).await {
-                    Ok(WatchCheck::Changed(snap)) => {
-                        let detail = match snap.item_count {
-                            Some(n) => format!("{n} {} items", snap.kind.label()),
-                            None => snap.kind.label().to_string(),
-                        };
-                        seed_note = Some(format!(
-                            " Zero-cost watcher seeded from `{}` ({detail}) — unchanged polls cost $0.",
-                            watch::display_host(url)
-                        ));
-                        watch_etag = snap.etag;
-                        watch_last_modified = snap.last_modified;
-                        watch_hash = Some(snap.hash);
-                        watch_snippet = Some(snap.snippet);
-                    }
-                    Ok(WatchCheck::Unchanged { .. }) => {}
-                    Err(err) => {
-                        seed_note = Some(format!(
-                            " Zero-cost watcher set for `{}` (baseline will be seeded on first poll; initial probe failed: {}).",
-                            watch::display_host(url),
-                            shorten(&format!("{err:#}"), 120)
-                        ));
-                    }
-                }
-            }
+            let seed = match watch_url.as_deref() {
+                Some(url) => seed_watch(url).await,
+                None => SeedResult::default(),
+            };
 
             let new = NewTask {
                 guild_id: asker.guild.map(|g| g.get()),
@@ -247,10 +255,10 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 max_runs,
                 created_at: Utc::now().timestamp(),
                 watch_url,
-                watch_etag,
-                watch_last_modified,
-                watch_hash,
-                watch_snippet,
+                watch_etag: seed.etag,
+                watch_last_modified: seed.last_modified,
+                watch_hash: seed.hash,
+                watch_snippet: seed.snippet,
             };
             let id = ctx.db.call(move |conn| Ok(store::add(conn, &new)?)).await?;
 
@@ -265,7 +273,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                     schedule::repeat_for_display(rule, home)
                 ));
             }
-            if let Some(note) = seed_note {
+            if let Some(note) = seed.note {
                 text.push_str(&note);
             } else if only_if_triggered {
                 text.push_str(
@@ -276,6 +284,173 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                 text.push_str(&format!(" Will stop after {max} runs."));
             }
             if zone.is_none() && parsed.uses_home_zone {
+                text.push_str(" The asker has no timezone set, so times were read as UTC; they can set one with /timezone.");
+            }
+            Ok((true, text))
+        }
+        "edit_routine" => {
+            let id = id_arg(args)?;
+            let task = load_managed_task(ctx, asker, id, "edit").await?;
+
+            let has_when = has_arg(args, "when");
+            let has_prompt = has_arg(args, "prompt");
+            let has_quiet = has_arg(args, "only_if_triggered");
+            let has_watch = has_arg(args, "watch_url");
+            let has_max_runs = has_arg(args, "max_runs");
+            if !(has_when || has_prompt || has_quiet || has_watch || has_max_runs) {
+                return Err(user_error(
+                    "Specify at least one field to update (`when`, `prompt`, `only_if_triggered`, `watch_url`, or `max_runs`).",
+                ));
+            }
+
+            let prompt = if has_prompt {
+                let raw = args["prompt"]
+                    .as_str()
+                    .ok_or_else(|| user_error("`prompt` must be a string."))?
+                    .trim()
+                    .to_string();
+                if raw.is_empty() {
+                    return Err(user_error("`prompt` is empty."));
+                }
+                if raw.chars().count() > MAX_PROMPT_CHARS {
+                    return Err(user_error(format!(
+                        "`prompt` is too long (max {MAX_PROMPT_CHARS} characters)."
+                    )));
+                }
+                raw
+            } else {
+                task.prompt.clone()
+            };
+
+            let (schedule_text, repeat_rule, tz, next_run_at, uses_home_zone) = if has_when {
+                let when = args["when"]
+                    .as_str()
+                    .ok_or_else(|| user_error("`when` must be a string."))?;
+                let parsed = parse_schedule(when, Utc::now(), home, cfg.min_interval_minutes)?;
+                (
+                    parsed.schedule_text,
+                    parsed.repeat_rule,
+                    home.name().to_string(),
+                    parsed.next_run_at,
+                    parsed.uses_home_zone,
+                )
+            } else {
+                (
+                    task.schedule_text.clone(),
+                    task.repeat_rule.clone(),
+                    task.tz.clone(),
+                    task.next_run_at,
+                    false,
+                )
+            };
+
+            let only_if_triggered = if has_quiet {
+                args["only_if_triggered"]
+                    .as_bool()
+                    .ok_or_else(|| user_error("`only_if_triggered` must be a boolean."))?
+            } else {
+                task.only_if_triggered
+            };
+
+            let max_runs = if has_max_runs {
+                let next_max = parse_edit_max_runs(args)?;
+                if let Some(max) = next_max
+                    && max <= task.run_count
+                {
+                    return Err(user_error(format!(
+                        "`max_runs` ({max}) must be greater than the routine's current run count ({}).",
+                        task.run_count
+                    )));
+                }
+                next_max
+            } else {
+                task.max_runs
+            };
+
+            let (watch_url, watch_etag, watch_last_modified, watch_hash, watch_snippet, seed_note) =
+                if has_watch {
+                    let raw = args["watch_url"]
+                        .as_str()
+                        .ok_or_else(|| user_error("`watch_url` must be a string."))?
+                        .trim();
+                    if raw.is_empty() {
+                        (None, None, None, None, None, None)
+                    } else if task.watch_url.as_deref() == Some(raw) {
+                        (
+                            task.watch_url.clone(),
+                            task.watch_etag.clone(),
+                            task.watch_last_modified.clone(),
+                            task.watch_hash.clone(),
+                            task.watch_snippet.clone(),
+                            None,
+                        )
+                    } else {
+                        watch::validate_watch_url(raw).map_err(user_error)?;
+                        let seed = seed_watch(raw).await;
+                        (
+                            Some(raw.to_string()),
+                            seed.etag,
+                            seed.last_modified,
+                            seed.hash,
+                            seed.snippet,
+                            seed.note,
+                        )
+                    }
+                } else {
+                    (
+                        task.watch_url.clone(),
+                        task.watch_etag.clone(),
+                        task.watch_last_modified.clone(),
+                        task.watch_hash.clone(),
+                        task.watch_snippet.clone(),
+                        None,
+                    )
+                };
+
+            let edit = EditTask {
+                prompt,
+                only_if_triggered,
+                schedule_text,
+                repeat_rule: repeat_rule.clone(),
+                tz,
+                next_run_at,
+                max_runs,
+                watch_url,
+                watch_etag,
+                watch_last_modified,
+                watch_hash,
+                watch_snippet,
+            };
+            let updated = ctx
+                .db
+                .call(move |conn| Ok(store::update(conn, id, &edit)?))
+                .await?;
+            if !updated {
+                return Err(user_error(format!("There is no routine #{id}.")));
+            }
+
+            let mut text = format!(
+                "Routine #{id} updated. Next run: {} (<t:{next_run_at}:f>).",
+                local(next_run_at, home),
+            );
+            if let Some(rule) = &repeat_rule {
+                text.push_str(&format!(
+                    " Repeats {}.",
+                    schedule::repeat_for_display(rule, home)
+                ));
+            }
+            if let Some(note) = seed_note {
+                text.push_str(&note);
+            } else if only_if_triggered {
+                text.push_str(" Quiet watcher mode enabled.");
+            }
+            if let Some(max) = max_runs {
+                text.push_str(&format!(" Will stop after {max} runs."));
+            }
+            if task.paused {
+                text.push_str(" Note: this routine is currently paused.");
+            }
+            if zone.is_none() && uses_home_zone {
                 text.push_str(" The asker has no timezone set, so times were read as UTC; they can set one with /timezone.");
             }
             Ok((true, text))
@@ -308,9 +483,8 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                         None => "one-off".to_string(),
                     };
                     let mode = match (&t.watch_url, t.only_if_triggered) {
-                        (Some(url), _) => {
-                            format!(", watches {}", watch::display_host(url))
-                        }
+                        (Some(url), true) => format!(", watches {url}, quiet watcher"),
+                        (Some(url), false) => format!(", watches {url}"),
                         (None, true) => ", quiet watcher".to_string(),
                         (None, false) => String::new(),
                     };
@@ -327,7 +501,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                         "ID #{} [{status}, {repeat}{mode}{runs}{owner}, next {}]: {}",
                         t.id,
                         local(t.next_run_at, home),
-                        shorten(&t.prompt, 160),
+                        t.prompt,
                     )
                 })
                 .collect();
@@ -412,6 +586,76 @@ async fn load_managed_task(
     Ok(task)
 }
 
+#[derive(Default)]
+struct SeedResult {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    hash: Option<String>,
+    snippet: Option<String>,
+    note: Option<String>,
+}
+
+async fn seed_watch(url: &str) -> SeedResult {
+    match watch::check_url(url, None, None, None, watch::SEED_TIMEOUT).await {
+        Ok(WatchCheck::Changed(snap)) => {
+            let detail = match snap.item_count {
+                Some(n) => format!("{n} {} items", snap.kind.label()),
+                None => snap.kind.label().to_string(),
+            };
+            SeedResult {
+                etag: snap.etag,
+                last_modified: snap.last_modified,
+                hash: Some(snap.hash),
+                snippet: Some(snap.snippet),
+                note: Some(format!(
+                    " Zero-cost watcher seeded from `{}` ({detail}) — unchanged polls cost $0.",
+                    watch::display_host(url)
+                )),
+            }
+        }
+        Ok(WatchCheck::Unchanged { .. }) => SeedResult::default(),
+        Err(err) => SeedResult {
+            note: Some(format!(
+                " Zero-cost watcher set for `{}` (baseline will be seeded on first poll; initial probe failed: {}).",
+                watch::display_host(url),
+                shorten(&format!("{err:#}"), 120)
+            )),
+            ..SeedResult::default()
+        },
+    }
+}
+
+fn has_arg(args: &Value, key: &str) -> bool {
+    args.get(key).is_some_and(|v| !v.is_null())
+}
+
+/// Parses `max_runs` for `edit_routine`: `0` clears the limit (`None`), positive sets `Some(n)`.
+pub fn parse_edit_max_runs(args: &Value) -> Result<Option<u32>> {
+    match &args["max_runs"] {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let v = n
+                .as_i64()
+                .ok_or_else(|| user_error("`max_runs` must be 0 or a positive integer."))?;
+            if v < 0 || v > i64::from(u32::MAX) {
+                return Err(user_error("`max_runs` must be 0 or a positive integer."));
+            }
+            Ok((v > 0).then_some(v as u32))
+        }
+        Value::String(s) => {
+            let v: i64 = s
+                .trim()
+                .parse()
+                .map_err(|_| user_error("`max_runs` must be 0 or a positive integer."))?;
+            if v < 0 || v > i64::from(u32::MAX) {
+                return Err(user_error("`max_runs` must be 0 or a positive integer."));
+            }
+            Ok((v > 0).then_some(v as u32))
+        }
+        _ => Err(user_error("`max_runs` must be 0 or a positive integer.")),
+    }
+}
+
 /// Parses optional positive `max_runs`.
 pub fn parse_max_runs(args: &Value) -> Result<Option<u32>> {
     match &args["max_runs"] {
@@ -469,6 +713,7 @@ mod tests {
             names,
             [
                 "schedule_routine",
+                "edit_routine",
                 "list_routines",
                 "cancel_routine",
                 "pause_routine",
@@ -494,10 +739,25 @@ mod tests {
         }
         assert_eq!(sched.parameters["required"], json!(["when", "prompt"]));
 
+        // Check edit_routine requires id and exposes all editable fields.
+        let edit = &tools[1];
+        let edit_props = edit.parameters["properties"].as_object().unwrap();
+        for key in [
+            "id",
+            "when",
+            "prompt",
+            "only_if_triggered",
+            "watch_url",
+            "max_runs",
+        ] {
+            assert!(edit_props.contains_key(key), "missing edit property {key}");
+        }
+        assert_eq!(edit.parameters["required"], json!(["id"]));
+
         // Check cancel/pause/resume require id.
-        assert_eq!(tools[2].parameters["required"], json!(["id"]));
         assert_eq!(tools[3].parameters["required"], json!(["id"]));
         assert_eq!(tools[4].parameters["required"], json!(["id"]));
+        assert_eq!(tools[5].parameters["required"], json!(["id"]));
     }
 
     #[test]
@@ -533,6 +793,17 @@ mod tests {
         assert!(parse_max_runs(&json!({"max_runs": 0})).is_err());
         assert!(parse_max_runs(&json!({"max_runs": -2})).is_err());
         assert!(parse_max_runs(&json!({"max_runs": "abc"})).is_err());
+
+        assert_eq!(parse_edit_max_runs(&json!({"max_runs": 0})).unwrap(), None);
+        assert_eq!(
+            parse_edit_max_runs(&json!({"max_runs": "0"})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_edit_max_runs(&json!({"max_runs": 4})).unwrap(),
+            Some(4)
+        );
+        assert!(parse_edit_max_runs(&json!({"max_runs": -1})).is_err());
 
         assert_eq!(id_arg(&json!({"id": 7})).unwrap(), 7);
         assert_eq!(id_arg(&json!({"id": " 7 "})).unwrap(), 7);

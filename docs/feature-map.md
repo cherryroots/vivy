@@ -39,7 +39,7 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 |---|---|---|---|
 | Chat | `chat/` | Answers when someone @-mentions Vivy, with web search, code, files and the bot's own tools; reads along now and then and may react with an emoji; keeps her own blocklist; knows the server's emoji | @-mention, reply to an answer, ❌ and 🔁 reactions, Catch me up, Explain this and Translate this (right-click a message → Apps), `/catchup` |
 | Reminders | `reminders/` | Pings you at a time you name, in plain words, with the pictures you attached, once or on repeat | `@Vivy remind me ...`, `/reminders`, `/timezone`, Cancel and snooze buttons, chat tools |
-| Routines | `routines/` | Proactive scheduled agent tasks where Vivy wakes up on a schedule, runs zero-cost HTTP/RSS/Atom change pre-checks (`watch_url`), researches with web search and read-only tools, and posts updates (or stays silent on `NO_NOTIFY`) | `/routines`, Pause/Resume/Run/Cancel buttons, `schedule_routine`, `list_routines`, `pause_routine`, `resume_routine`, `cancel_routine` chat tools |
+| Routines | `routines/` | Proactive scheduled agent tasks where Vivy wakes up on a schedule, runs zero-cost HTTP/RSS/Atom change pre-checks (`watch_url`), researches with web search and read-only tools, and posts updates (or stays silent on `NO_NOTIFY`) | `/routines`, Pause/Resume/Run/Cancel buttons, `schedule_routine`, `edit_routine`, `list_routines`, `pause_routine`, `resume_routine`, `cancel_routine` chat tools |
 | Cards | `cards/` | Live, SQLite-backed Discord Components V2 polls, RSVPs, checklists, counters, reveal/paged cards, and team lobbies | Interactive card buttons, `create_interactive_card` and `close_interactive_card` chat tools |
 | Movie wheel | `wheel/` | A betting game for movie night, drawn as a picture, in seasons | `/wheel status`, `/wheel history`, `/wheel add`, `/wheel movie`, `/wheel bet`, `/wheel reset`, buttons |
 | Memory | `memory/` | A folder of notes per server (and per person in DMs) that Vivy keeps herself; hybrid FTS5 + Gemini semantic recall; her own notes, mood, face, banner, nickname, and a weekly diary | The `memory`, `recall_memory` and `set_mood` chat tools, `/memory show`, `/memory forget`, `/memory delete` |
@@ -71,7 +71,7 @@ Not features, but parts of the core everyone uses: the **log channel** (`src/cor
 | Drawing | none (only its chat tool) | none |
 | Media Studio | its right-click App command, buttons and modals | none |
 | Snails | every message, edits, deletes | Snail picture retries, plus the backfill and the startup catch-up |
-| Control panel | its button (👑 Owner mode) | the status refresh (every 60 s) and Status graphs (every 15 min) |
+| Control panel | none | the status refresh (every 60 s) and Status graphs (every 15 min) |
 | TinyFish | none (only its chat tools) | none |
 | Sandbox | none (chat & routine tools) | Hourly expired-page cleanup |
 | Antigravity | none (owner-only chat & routine tool) | none |
