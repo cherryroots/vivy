@@ -5,12 +5,13 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
-use super::scheduler;
+use super::scheduler::{self, InFlight, InFlightGuard};
 use super::settings;
-use super::store::{self, EditTask, NewTask};
+use super::store::{self, NewTask, PatchOutcome, SchedulePatch, TaskPatch, WatchPatch};
 use super::watch::{self, WatchCheck};
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, settings as user_settings, user_error};
+use crate::util::discord::UserId;
 use crate::util::schedule::{self, Repeat, When};
 use crate::util::shorten;
 
@@ -57,7 +58,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "edit_routine",
-            description: "Updates an existing scheduled routine in place by ID without changing its ID. Pass only the fields you want to change; omitted fields stay as they are. Only the creator or a bot admin can edit a routine.",
+            description: "Updates an existing scheduled routine in place by ID without changing its ID. Pass only the fields you want to change; omitted fields stay as they are. Only the creator (or the bot owner in a server) can edit a routine.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -178,7 +179,13 @@ pub fn parse_schedule(
 }
 
 /// Runs a routine chat tool. Returns `(changed, text)` where `changed` wakes the scheduler.
-pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Result<(bool, String)> {
+pub async fn run(
+    ctx: &BotCtx,
+    asker: &Asker,
+    in_flight: &InFlight,
+    name: &str,
+    args: &Value,
+) -> Result<(bool, String)> {
     let zone = user_settings::timezone(&ctx.db, asker.user).await?;
     let home = zone.unwrap_or(Tz::UTC);
     let user = asker.user.get();
@@ -290,7 +297,11 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         }
         "edit_routine" => {
             let id = id_arg(args)?;
-            let task = load_managed_task(ctx, asker, id, "edit").await?;
+            let task = load_managed_task(ctx, asker, id, "edit", ManageAction::Edit).await?;
+
+            // Hold the per-task in-flight guard across validation, optional watch seeding, and
+            // the atomic SQLite patch so an edit cannot race with a scheduled or manual run.
+            let _guard = acquire_edit_guard(in_flight, id)?;
 
             let has_when = has_arg(args, "when");
             let has_prompt = has_arg(args, "prompt");
@@ -317,39 +328,37 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                         "`prompt` is too long (max {MAX_PROMPT_CHARS} characters)."
                     )));
                 }
-                raw
+                Some(raw)
             } else {
-                task.prompt.clone()
+                None
             };
 
-            let (schedule_text, repeat_rule, tz, next_run_at, uses_home_zone) = if has_when {
+            let (schedule, uses_home_zone) = if has_when {
                 let when = args["when"]
                     .as_str()
                     .ok_or_else(|| user_error("`when` must be a string."))?;
                 let parsed = parse_schedule(when, Utc::now(), home, cfg.min_interval_minutes)?;
                 (
-                    parsed.schedule_text,
-                    parsed.repeat_rule,
-                    home.name().to_string(),
-                    parsed.next_run_at,
+                    Some(SchedulePatch {
+                        schedule_text: parsed.schedule_text,
+                        repeat_rule: parsed.repeat_rule,
+                        tz: home.name().to_string(),
+                        next_run_at: parsed.next_run_at,
+                    }),
                     parsed.uses_home_zone,
                 )
             } else {
-                (
-                    task.schedule_text.clone(),
-                    task.repeat_rule.clone(),
-                    task.tz.clone(),
-                    task.next_run_at,
-                    false,
-                )
+                (None, false)
             };
 
             let only_if_triggered = if has_quiet {
-                args["only_if_triggered"]
-                    .as_bool()
-                    .ok_or_else(|| user_error("`only_if_triggered` must be a boolean."))?
+                Some(
+                    args["only_if_triggered"]
+                        .as_bool()
+                        .ok_or_else(|| user_error("`only_if_triggered` must be a boolean."))?,
+                )
             } else {
-                task.only_if_triggered
+                None
             };
 
             let max_runs = if has_max_runs {
@@ -362,78 +371,67 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
                         task.run_count
                     )));
                 }
-                next_max
+                Some(next_max)
             } else {
-                task.max_runs
+                None
             };
 
-            let (watch_url, watch_etag, watch_last_modified, watch_hash, watch_snippet, seed_note) =
-                if has_watch {
-                    let raw = args["watch_url"]
-                        .as_str()
-                        .ok_or_else(|| user_error("`watch_url` must be a string."))?
-                        .trim();
-                    if raw.is_empty() {
-                        (None, None, None, None, None, None)
-                    } else if task.watch_url.as_deref() == Some(raw) {
-                        (
-                            task.watch_url.clone(),
-                            task.watch_etag.clone(),
-                            task.watch_last_modified.clone(),
-                            task.watch_hash.clone(),
-                            task.watch_snippet.clone(),
-                            None,
-                        )
-                    } else {
-                        watch::validate_watch_url(raw).map_err(user_error)?;
-                        let seed = seed_watch(raw).await;
-                        (
-                            Some(raw.to_string()),
-                            seed.etag,
-                            seed.last_modified,
-                            seed.hash,
-                            seed.snippet,
-                            seed.note,
-                        )
-                    }
+            let (watch, seed_note) = if has_watch {
+                let raw = args["watch_url"]
+                    .as_str()
+                    .ok_or_else(|| user_error("`watch_url` must be a string."))?
+                    .trim();
+                if raw.is_empty() {
+                    (WatchPatch::Clear, None)
+                } else if task.watch_url.as_deref() == Some(raw) {
+                    (WatchPatch::Unchanged, None)
                 } else {
+                    watch::validate_watch_url(raw).map_err(user_error)?;
+                    let seed = seed_watch(raw).await;
                     (
-                        task.watch_url.clone(),
-                        task.watch_etag.clone(),
-                        task.watch_last_modified.clone(),
-                        task.watch_hash.clone(),
-                        task.watch_snippet.clone(),
-                        None,
+                        WatchPatch::Set {
+                            url: raw.to_string(),
+                            etag: seed.etag,
+                            last_modified: seed.last_modified,
+                            hash: seed.hash,
+                            snippet: seed.snippet,
+                        },
+                        seed.note,
                     )
-                };
+                }
+            } else {
+                (WatchPatch::Unchanged, None)
+            };
 
-            let edit = EditTask {
+            let patch = TaskPatch {
                 prompt,
                 only_if_triggered,
-                schedule_text,
-                repeat_rule: repeat_rule.clone(),
-                tz,
-                next_run_at,
+                schedule,
                 max_runs,
-                watch_url,
-                watch_etag,
-                watch_last_modified,
-                watch_hash,
-                watch_snippet,
+                watch,
             };
-            let updated = ctx
+            let outcome = ctx
                 .db
-                .call(move |conn| Ok(store::update(conn, id, &edit)?))
+                .call(move |conn| Ok(store::apply_patch(conn, id, &patch)?))
                 .await?;
-            if !updated {
-                return Err(user_error(format!("There is no routine #{id}.")));
-            }
+            let updated = match outcome {
+                PatchOutcome::Updated(task) => *task,
+                PatchOutcome::NotFound => {
+                    return Err(user_error(format!("There is no routine #{id}.")));
+                }
+                PatchOutcome::MaxRunsTooLow { max, run_count } => {
+                    return Err(user_error(format!(
+                        "`max_runs` ({max}) must be greater than the routine's current run count ({run_count})."
+                    )));
+                }
+            };
 
             let mut text = format!(
-                "Routine #{id} updated. Next run: {} (<t:{next_run_at}:f>).",
-                local(next_run_at, home),
+                "Routine #{id} updated. Next run: {} (<t:{}:f>).",
+                local(updated.next_run_at, home),
+                updated.next_run_at,
             );
-            if let Some(rule) = &repeat_rule {
+            if let Some(rule) = &updated.repeat_rule {
                 text.push_str(&format!(
                     " Repeats {}.",
                     schedule::repeat_for_display(rule, home)
@@ -441,13 +439,13 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
             }
             if let Some(note) = seed_note {
                 text.push_str(&note);
-            } else if only_if_triggered {
+            } else if updated.only_if_triggered {
                 text.push_str(" Quiet watcher mode enabled.");
             }
-            if let Some(max) = max_runs {
+            if let Some(max) = updated.max_runs {
                 text.push_str(&format!(" Will stop after {max} runs."));
             }
-            if task.paused {
+            if updated.paused {
                 text.push_str(" Note: this routine is currently paused.");
             }
             if zone.is_none() && uses_home_zone {
@@ -509,7 +507,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         }
         "cancel_routine" => {
             let id = id_arg(args)?;
-            let _task = load_managed_task(ctx, asker, id, "cancel").await?;
+            let _task = load_managed_task(ctx, asker, id, "cancel", ManageAction::Control).await?;
             ctx.db
                 .call(move |conn| Ok(store::delete(conn, id)?))
                 .await?;
@@ -517,7 +515,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         }
         "pause_routine" => {
             let id = id_arg(args)?;
-            let task = load_managed_task(ctx, asker, id, "pause").await?;
+            let task = load_managed_task(ctx, asker, id, "pause", ManageAction::Control).await?;
             if task.paused {
                 return Ok((false, format!("Routine #{id} is already paused.")));
             }
@@ -531,7 +529,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         }
         "resume_routine" => {
             let id = id_arg(args)?;
-            let task = load_managed_task(ctx, asker, id, "resume").await?;
+            let task = load_managed_task(ctx, asker, id, "resume", ManageAction::Trigger).await?;
             if !task.paused {
                 return Ok((false, format!("Routine #{id} is already active.")));
             }
@@ -563,25 +561,55 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
     }
 }
 
+#[derive(Clone, Copy)]
+enum ManageAction {
+    Control,
+    Trigger,
+    Edit,
+}
+
 async fn load_managed_task(
     ctx: &BotCtx,
     asker: &Asker,
     id: i64,
     verb: &str,
+    action: ManageAction,
 ) -> Result<store::RoutineTask> {
-    let is_admin = ctx.is_admin(asker.user);
     let task = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
     let Some(task) = task else {
         return Err(user_error(format!("There is no routine #{id}.")));
     };
-    if task.guild_id != asker.guild.map(|g| g.get()) {
+    if task.guild_id != asker.guild.map(|g| g.get())
+        || (task.guild_id.is_none() && task.user_id != asker.user.get())
+    {
         return Err(user_error(format!("There is no routine #{id}.")));
     }
-    if !store::can_manage(&task, asker.user.get(), is_admin) {
-        return Err(user_error(format!(
-            "Only <@{}> or a bot admin can {verb} routine #{id}.",
-            task.user_id
-        )));
+    let is_admin = ctx.is_admin(asker.user);
+    let is_owner = ctx.is_owner(asker.user);
+    let author_is_owner = ctx.is_owner(UserId::new(task.user_id));
+    let allowed = match action {
+        ManageAction::Control => store::can_manage(&task, asker.user.get(), is_admin || is_owner),
+        ManageAction::Trigger => {
+            store::can_trigger(&task, asker.user.get(), is_admin, is_owner, author_is_owner)
+        }
+        ManageAction::Edit => store::can_edit(&task, asker.user.get(), is_owner),
+    };
+    if !allowed {
+        let msg = match action {
+            ManageAction::Edit => format!(
+                "Only <@{}> (or the bot owner) can {verb} routine #{id}.",
+                task.user_id
+            ),
+            ManageAction::Trigger if author_is_owner => format!(
+                "Only <@{}> (the bot owner) can {verb} routine #{id}.",
+                task.user_id
+            ),
+            _ => format!(
+                "Only <@{}> or a bot admin can {verb} routine #{id}.",
+                task.user_id
+            ),
+        };
+        return Err(user_error(msg));
     }
     Ok(task)
 }
@@ -623,6 +651,14 @@ async fn seed_watch(url: &str) -> SeedResult {
             ..SeedResult::default()
         },
     }
+}
+
+fn acquire_edit_guard(in_flight: &InFlight, id: i64) -> Result<InFlightGuard> {
+    InFlightGuard::acquire(in_flight, id).ok_or_else(|| {
+        user_error(format!(
+            "Routine #{id} is currently running. Wait for it to finish before editing it."
+        ))
+    })
 }
 
 fn has_arg(args: &Value, key: &str) -> bool {
@@ -813,5 +849,28 @@ mod tests {
         assert_eq!(max_total_per_user(3), 10);
         assert_eq!(max_total_per_user(5), 10);
         assert_eq!(max_total_per_user(8), 16);
+    }
+
+    #[test]
+    fn edit_guard_rejects_in_flight_routine_and_releases_after_edit() {
+        let in_flight = InFlight::default();
+        let run_guard = InFlightGuard::acquire(&in_flight, 42).expect("run acquires lock");
+
+        let err = acquire_edit_guard(&in_flight, 42)
+            .err()
+            .expect("edit must fail while routine is in flight");
+        assert!(crate::core::errors::is_user_error(&err));
+        assert!(format!("{err:#}").contains("currently running"), "{err:#}");
+
+        // Another routine can still be edited concurrently.
+        let other_edit = acquire_edit_guard(&in_flight, 43).expect("other routine editable");
+        drop(other_edit);
+
+        // Once the run completes, editing succeeds and blocks overlapping runs while held.
+        drop(run_guard);
+        let edit_guard = acquire_edit_guard(&in_flight, 42).expect("editable after run finishes");
+        assert!(InFlightGuard::acquire(&in_flight, 42).is_none());
+        drop(edit_guard);
+        assert!(InFlightGuard::acquire(&in_flight, 42).is_some());
     }
 }
