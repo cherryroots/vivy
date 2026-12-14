@@ -59,17 +59,46 @@ pub enum Action {
     Bet {
         round: i64,
     },
+    /// Opens the bet pick menu from an ephemeral message (Claim followup or bet slip's
+    /// "Another Option"), remembering the public status message to redraw.
+    BetFor {
+        round: i64,
+        message: u64,
+    },
     /// Opens the menu of your bets to remove.
     Unbet {
         round: i64,
+    },
+    /// Removes your bet on `on` directly from the bet slip.
+    RemoveSlip {
+        round: i64,
+        on: u64,
+        message: u64,
     },
     /// Opens the menu to pick the winner (admins).
     Winner {
         round: i64,
     },
+    /// Confirms setting `on` as the winner of `round` (admins).
+    ConfirmWinner {
+        round: i64,
+        on: u64,
+        message: u64,
+    },
+    /// Cancels an ephemeral confirmation card.
+    CancelConfirm,
     /// Clears the winner of a resolved round (admins).
     Undo {
         round: i64,
+    },
+    /// Navigates the status message to another round (`index`) of `season`.
+    Nav {
+        season: i64,
+        index: usize,
+    },
+    /// Shows the season's balance history chart ephemerally.
+    Graph {
+        season: i64,
     },
     /// A menu from [`Action::Bet`], [`Action::Unbet`] or [`Action::Winner`]. The picked user
     /// is the selected value. A big wheel needs several menus; `part` is which one (0 to 4),
@@ -137,9 +166,19 @@ impl Action {
             Action::Current => "wheel:current".to_string(),
             Action::Claim { round } => format!("wheel:claim:{round}"),
             Action::Bet { round } => format!("wheel:bet:{round}"),
+            Action::BetFor { round, message } => format!("wheel:betfor:{round}:{message}"),
             Action::Unbet { round } => format!("wheel:unbet:{round}"),
+            Action::RemoveSlip { round, on, message } => {
+                format!("wheel:rmslip:{round}:{on}:{message}")
+            }
             Action::Winner { round } => format!("wheel:winner:{round}"),
+            Action::ConfirmWinner { round, on, message } => {
+                format!("wheel:winok:{round}:{on}:{message}")
+            }
+            Action::CancelConfirm => "wheel:cancel".to_string(),
             Action::Undo { round } => format!("wheel:undo:{round}"),
+            Action::Nav { season, index } => format!("wheel:nav:{season}:{index}"),
+            Action::Graph { season } => format!("wheel:graph:{season}"),
             Action::Pick {
                 kind,
                 round,
@@ -182,14 +221,36 @@ impl Action {
             ["bet", round] => Action::Bet {
                 round: round.parse().ok()?,
             },
+            ["betfor", round, message] => Action::BetFor {
+                round: round.parse().ok()?,
+                message: parse_nonzero_u64(message)?,
+            },
             ["unbet", round] => Action::Unbet {
                 round: round.parse().ok()?,
+            },
+            ["rmslip", round, on, message] => Action::RemoveSlip {
+                round: round.parse().ok()?,
+                on: parse_nonzero_u64(on)?,
+                message: parse_nonzero_u64(message)?,
             },
             ["winner", round] => Action::Winner {
                 round: round.parse().ok()?,
             },
+            ["winok", round, on, message] => Action::ConfirmWinner {
+                round: round.parse().ok()?,
+                on: parse_nonzero_u64(on)?,
+                message: parse_nonzero_u64(message)?,
+            },
+            ["cancel"] => Action::CancelConfirm,
             ["undo", round] => Action::Undo {
                 round: round.parse().ok()?,
+            },
+            ["nav", season, index] => Action::Nav {
+                season: season.parse().ok()?,
+                index: index.parse().ok()?,
+            },
+            ["graph", season] => Action::Graph {
+                season: season.parse().ok()?,
             },
             ["pick", kind, round, message, part] => Action::Pick {
                 kind: PickKind::parse(kind)?,
@@ -306,24 +367,64 @@ pub fn name(names: &Names, user: u64) -> &str {
 
 /// The buttons under a status message.
 pub fn status_buttons(view: &View) -> Vec<Component> {
-    if !view.active {
-        return Vec::new();
-    }
-    let round = view.season.rounds[view.index].id;
-    let button = |action: Action, label: &str, icon: &str, style| {
+    let make_btn = |action: Action, label: &str, icon: &str, style| {
         button(action.custom_id(), label, style).emoji(emoji(icon))
     };
+    let total_rounds = view.season.rounds.len();
+    let has_nav = total_rounds > 1;
+    let prev_index = view.index.saturating_sub(1);
+    let next_index = (view.index + 1).min(total_rounds.saturating_sub(1));
+
+    if !view.active {
+        // Past seasons are read-only, but still allow paging through rounds and viewing the graph.
+        if !has_nav {
+            return Vec::new();
+        }
+        let nav = vec![
+            make_btn(
+                Action::Nav {
+                    season: view.season.id,
+                    index: prev_index,
+                },
+                "Prev",
+                "◀️",
+                ButtonStyle::Secondary,
+            )
+            .disabled(view.index == 0),
+            make_btn(
+                Action::Nav {
+                    season: view.season.id,
+                    index: next_index,
+                },
+                "Next",
+                "▶️",
+                ButtonStyle::Secondary,
+            )
+            .disabled(view.is_latest()),
+            make_btn(
+                Action::Graph {
+                    season: view.season.id,
+                },
+                "Balance Graph",
+                "📈",
+                ButtonStyle::Secondary,
+            ),
+        ];
+        return vec![buttons(nav)];
+    }
+
+    let round = view.season.rounds[view.index].id;
     let first = if view.is_latest() {
         vec![
-            button(Action::Claim { round }, "Claim", "📈", ButtonStyle::Primary),
-            button(Action::Bet { round }, "Bet", "💸", ButtonStyle::Secondary),
-            button(
+            make_btn(Action::Claim { round }, "Claim", "📈", ButtonStyle::Primary),
+            make_btn(Action::Bet { round }, "Bet", "💸", ButtonStyle::Secondary),
+            make_btn(
                 Action::Unbet { round },
                 "Remove bet",
                 "↩",
                 ButtonStyle::Secondary,
             ),
-            button(
+            make_btn(
                 Action::Winner { round },
                 "Winner",
                 "✨",
@@ -331,14 +432,14 @@ pub fn status_buttons(view: &View) -> Vec<Component> {
             ),
         ]
     } else {
-        let mut first = vec![button(
+        let mut first = vec![make_btn(
             Action::Current,
             "View Current Round",
             "🎯",
             ButtonStyle::Primary,
         )];
         if view.undoable() {
-            first.push(button(
+            first.push(make_btn(
                 Action::Undo { round },
                 "Undo Winner",
                 "⏪",
@@ -347,24 +448,95 @@ pub fn status_buttons(view: &View) -> Vec<Component> {
         }
         first
     };
-    // Discord allows 5 buttons in a row.
-    let more = vec![
-        button(
-            Action::Rename { round },
-            "Change Name",
-            "🏷",
-            ButtonStyle::Secondary,
-        ),
-        button(
-            Action::Help {
-                season: view.season.id,
-            },
-            "Help",
-            "❓",
-            ButtonStyle::Secondary,
-        ),
-    ];
+
+    // Discord allows 5 buttons per row: Prev + Next + Balance Graph + Change Name + Help = 5.
+    let mut more = Vec::new();
+    if has_nav {
+        more.push(
+            make_btn(
+                Action::Nav {
+                    season: view.season.id,
+                    index: prev_index,
+                },
+                "Prev",
+                "◀️",
+                ButtonStyle::Secondary,
+            )
+            .disabled(view.index == 0),
+        );
+        more.push(
+            make_btn(
+                Action::Nav {
+                    season: view.season.id,
+                    index: next_index,
+                },
+                "Next",
+                "▶️",
+                ButtonStyle::Secondary,
+            )
+            .disabled(view.is_latest()),
+        );
+    }
+    more.push(make_btn(
+        Action::Graph {
+            season: view.season.id,
+        },
+        "Balance Graph",
+        "📈",
+        ButtonStyle::Secondary,
+    ));
+    more.push(make_btn(
+        Action::Rename { round },
+        "Change Name",
+        "🏷",
+        ButtonStyle::Secondary,
+    ));
+    more.push(make_btn(
+        Action::Help {
+            season: view.season.id,
+        },
+        "Help",
+        "❓",
+        ButtonStyle::Secondary,
+    ));
     vec![buttons(first), buttons(more)]
+}
+
+/// Button attached to the Claim ephemeral followup so players can jump straight into betting.
+pub fn claim_followup_buttons(round: i64, message: u64) -> Vec<Component> {
+    let place = button(
+        Action::BetFor { round, message }.custom_id(),
+        "Place a Bet",
+        ButtonStyle::Primary,
+    )
+    .emoji(emoji("💸"));
+    vec![buttons([place])]
+}
+
+/// 1-step confirmation card shown after an admin selects a winner from `PickKind::Winner`.
+pub fn winner_confirmation(
+    round: i64,
+    round_number: i64,
+    on: u64,
+    winner_label: &str,
+    message: u64,
+) -> (String, Vec<Component>) {
+    let text = format!(
+        "Confirm **{winner_label}** as the winner of **Round {round_number}**?\n\
+         -# This settles bets, updates balances, and posts the next round."
+    );
+    let confirm = button(
+        Action::ConfirmWinner { round, on, message }.custom_id(),
+        "Confirm Winner",
+        ButtonStyle::Success,
+    )
+    .emoji(emoji("✅"));
+    let cancel = button(
+        Action::CancelConfirm.custom_id(),
+        "Cancel",
+        ButtonStyle::Secondary,
+    );
+    (text, vec![buttons([confirm, cancel])])
 }
 
 /// Options in one Discord select menu, and menus (rows) in one message.
@@ -544,7 +716,27 @@ pub fn bet_slip(
         "Other amount…",
         ButtonStyle::Secondary,
     ));
-    (lines.join("\n"), vec![buttons(row)])
+
+    let mut nav_row = vec![
+        button(
+            Action::BetFor { round, message }.custom_id(),
+            "Another Option",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🔀")),
+    ];
+    if mine.is_some() {
+        nav_row.push(
+            button(
+                Action::RemoveSlip { round, on, message }.custom_id(),
+                "Remove Bet",
+                ButtonStyle::Danger,
+            )
+            .emoji(emoji("↩️")),
+        );
+    }
+
+    (lines.join("\n"), vec![buttons(row), buttons(nav_row)])
 }
 
 /// The modal asking how much to bet. `existing` is the player's current bet on this option.
@@ -766,7 +958,15 @@ mod tests {
         };
         assert_eq!(
             labels(&season, 0, true),
-            ["View Current Round", "Undo Winner", "Change Name", "Help"]
+            [
+                "View Current Round",
+                "Undo Winner",
+                "Prev",
+                "Next",
+                "Balance Graph",
+                "Change Name",
+                "Help"
+            ]
         );
         assert_eq!(
             labels(&season, 1, true),
@@ -775,15 +975,26 @@ mod tests {
                 "Bet",
                 "Remove bet",
                 "Winner",
+                "Prev",
+                "Next",
+                "Balance Graph",
                 "Change Name",
                 "Help"
             ]
         );
-        assert!(labels(&season, 0, false).is_empty());
+        // Past multi-round seasons still get read-only navigation + graph controls.
+        assert_eq!(labels(&season, 0, false), ["Prev", "Next", "Balance Graph"]);
         season.rounds[1].bets.push(bet(1, 1, 10));
         assert_eq!(
             labels(&season, 0, true),
-            ["View Current Round", "Change Name", "Help"]
+            [
+                "View Current Round",
+                "Prev",
+                "Next",
+                "Balance Graph",
+                "Change Name",
+                "Help"
+            ]
         );
     }
 
@@ -802,9 +1013,29 @@ mod tests {
             Action::Current,
             Action::Claim { round: 3 },
             Action::Bet { round: 3 },
+            Action::BetFor {
+                round: 3,
+                message: 99,
+            },
             Action::Unbet { round: 3 },
+            Action::RemoveSlip {
+                round: 3,
+                on: 7,
+                message: 99,
+            },
             Action::Winner { round: 3 },
+            Action::ConfirmWinner {
+                round: 3,
+                on: 7,
+                message: 99,
+            },
+            Action::CancelConfirm,
             Action::Undo { round: 3 },
+            Action::Nav {
+                season: 4,
+                index: 2,
+            },
+            Action::Graph { season: 4 },
             Action::Pick {
                 kind: PickKind::Remove,
                 round: 3,
@@ -967,6 +1198,14 @@ mod tests {
             .collect();
         // Changing the bet on Bob frees its 40, so even 50% (100) fits under the cap.
         assert_eq!(disabled, [false, false, false, false]);
+        // Second row includes Another Option + Remove Bet since Alice has a bet on Bob.
+        let nav_labels: Vec<&str> = rows[1]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(nav_labels, ["Another Option", "Remove Bet"]);
 
         // On Dana, Alice can add at most 60 more.
         let (text, rows) = bet_slip(&season, &numbers[0], 1, 4, "Dana", 99, None);
@@ -983,6 +1222,14 @@ mod tests {
             .map(|b| b["disabled"].as_bool().unwrap_or(false))
             .collect();
         assert_eq!(disabled, [false, false, true, false]);
+        // Without a bet on Dana, second row has only Another Option.
+        let nav_labels: Vec<&str> = rows[1]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(nav_labels, ["Another Option"]);
 
         // Nobody bet on Alice yet.
         let (text, _) = bet_slip(&season, &numbers[0], 1, 1, "Alice", 99, None);
@@ -1018,5 +1265,63 @@ mod tests {
         assert!(clean_movie("<@&1>").is_err());
         assert_eq!(with_movie("Alice", Some("Alien")), "Alice (Alien)");
         assert_eq!(with_movie("Alice", None), "Alice");
+    }
+
+    #[test]
+    fn status_buttons_have_unique_custom_ids_across_views() {
+        let season = Season {
+            id: 7,
+            number: 3,
+            rules: Rules::Pool,
+            options: vec![1, 2, 3],
+            movies: Default::default(),
+            rounds: vec![
+                Round {
+                    id: 10,
+                    number: 1,
+                    winner: Some(1),
+                    claims: vec![1, 2],
+                    bets: vec![bet(1, 2, 20)],
+                },
+                Round {
+                    id: 11,
+                    number: 2,
+                    winner: Some(2),
+                    claims: vec![1, 2],
+                    bets: vec![bet(2, 3, 20)],
+                },
+                Round {
+                    id: 12,
+                    number: 3,
+                    winner: None,
+                    claims: vec![1],
+                    bets: vec![],
+                },
+            ],
+        };
+        let numbers = ledger(&season);
+        let names = HashMap::new();
+        for active in [true, false] {
+            for index in 0..season.rounds.len() {
+                let view = View {
+                    season: &season,
+                    ledger: &numbers,
+                    index,
+                    active,
+                    names: &names,
+                };
+                let rows = status_buttons(&view);
+                let json = serde_json::to_value(&rows).unwrap();
+                let mut seen = std::collections::HashSet::new();
+                for row in json.as_array().unwrap() {
+                    let comps = row["components"].as_array().unwrap();
+                    assert!(comps.len() <= 5, "row exceeds 5 buttons: {comps:?}");
+                    for comp in comps {
+                        let id = comp["custom_id"].as_str().unwrap().to_string();
+                        assert!(seen.insert(id.clone()), "duplicate custom_id {id}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -80,6 +80,10 @@ struct Running {
     lobby: Mutex<Lobby>,
     /// Wakes the game's task: Start or Cancel in the Reaping.
     wake: Notify,
+    /// Wakes the inter-round timer when the host/admin clicks `Next Round` or `End Game`.
+    advance: Notify,
+    /// Set to `Some(user_id)` when the host/admin stops an active game early.
+    ended_by: Mutex<Option<u64>>,
     /// The vote for the coming Octagon's prize, while it's open. An async mutex serializes
     /// button updates with closing the vote so a late press can't overwrite the closed message.
     vote: AsyncMutex<Option<Vote>>,
@@ -124,6 +128,10 @@ enum LobbyReply {
 }
 
 impl Running {
+    fn ended_by(&self) -> Option<u64> {
+        *self.ended_by.lock().unwrap()
+    }
+
     /// Builds the Reaping message from a locked `Lobby`.
     fn lobby_draft(&self, lobby: &Lobby) -> Draft {
         let picked: Vec<u64> = lobby.picked.iter().map(|(id, _)| *id).collect();
@@ -262,7 +270,9 @@ impl Running {
                     .components(Vec::new());
                 (LobbyReply::Update(Box::new(message)), true)
             }
-            ui::Action::Prize(_, _) => unreachable!("prize votes are handled before apply_lobby"),
+            ui::Action::Prize(_, _) | ui::Action::NextRound | ui::Action::EndGame => {
+                unreachable!("active-game actions are handled before apply_lobby")
+            }
         }
     }
 }
@@ -319,6 +329,8 @@ pub async fn hunger_games(ctx: &CommandCtx) -> Result<()> {
             extras: ui::Extras::default(),
         }),
         wake: Notify::new(),
+        advance: Notify::new(),
+        ended_by: Mutex::new(None),
         vote: AsyncMutex::new(None),
     });
     {
@@ -713,13 +725,41 @@ async fn play(
     let mut scatter_pictures = TaskGuard::empty();
     // The first round the next cannon message covers.
     let mut cannons_from = 0;
+    let mut last_controls_msg: Option<MessageId> = None;
+    let clear_controls = |msg: Option<MessageId>| {
+        let http = bot.http.clone();
+        async move {
+            if let Some(id) = msg {
+                let _ = Draft::new()
+                    .components(Vec::new())
+                    .edit(&http, channel, id)
+                    .await;
+            }
+        }
+    };
     while let Some(kind) = game.next_kind() {
+        if let Some(stopper) = running.ended_by() {
+            clear_controls(last_controls_msg.take()).await;
+            let _ = text(format!("🛑 <@{stopper}> ended the Hunger Games early."))
+                .send(&bot.http, channel)
+                .await;
+            return;
+        }
+        clear_controls(last_controls_msg.take()).await;
         let mut writing = pending.take().unwrap_or_else(|| write(&game, kind));
         let written = {
             let _typing = start_typing(&bot.http, channel);
             tokio::select! {
                 () = bot.shutdown.cancelled() => {
                     writing.abort();
+                    return;
+                }
+                () = running.advance.notified(), if running.ended_by().is_some() => {
+                    writing.abort();
+                    let stopper = running.ended_by().unwrap_or(running.host.get());
+                    let _ = text(format!("🛑 <@{stopper}> ended the Hunger Games early."))
+                        .send(&bot.http, channel)
+                        .await;
                     return;
                 }
                 written = &mut writing => written,
@@ -749,11 +789,13 @@ async fn play(
         game.prize = None;
         let over = game.next_kind().is_none();
 
-        // The map and the close-ups go with the round's last part.
+        // The map and the close-ups go with the round's last part, along with host controls
+        // when another round will follow.
         let parts = ui::round(&game, index, &links);
         let count = parts.len();
         for (i, part) in parts.into_iter().enumerate() {
-            let pictures = if i + 1 == count {
+            let is_last = i + 1 == count;
+            let pictures = if is_last {
                 drawn
                     .map
                     .take()
@@ -763,7 +805,11 @@ async fn play(
             } else {
                 Vec::new()
             };
-            post(bot, channel, part, pictures).await;
+            let controls = (is_last && !over).then(|| ui::round_controls(running.id));
+            let posted_id = post_with_controls(bot, channel, part, pictures, controls).await;
+            if is_last && !over {
+                last_controls_msg = posted_id;
+            }
         }
         if let Some(reason) = drawn.missing {
             no_picture(bot, channel, &told, reason).await;
@@ -847,7 +893,15 @@ async fn play(
             pending = TaskGuard::new(write(&game, next));
             tokio::select! {
                 () = bot.shutdown.cancelled() => return,
+                () = running.advance.notified() => {}
                 () = tokio::time::sleep(auto - voting) => {}
+            }
+            if let Some(stopper) = running.ended_by() {
+                clear_controls(last_controls_msg.take()).await;
+                let _ = text(format!("🛑 <@{stopper}> ended the Hunger Games early."))
+                    .send(&bot.http, channel)
+                    .await;
+                return;
             }
             continue;
         }
@@ -857,7 +911,15 @@ async fn play(
         }
         tokio::select! {
             () = bot.shutdown.cancelled() => return,
+            () = running.advance.notified() => {}
             () = tokio::time::sleep(auto) => {}
+        }
+        if let Some(stopper) = running.ended_by() {
+            clear_controls(last_controls_msg.take()).await;
+            let _ = text(format!("🛑 <@{stopper}> ended the Hunger Games early."))
+                .send(&bot.http, channel)
+                .await;
+            return;
         }
     }
     // Keep `scatter_pictures` alive until `play` exits; dropping it aborts any in-flight draw.
@@ -1003,29 +1065,51 @@ async fn no_picture(bot: &BotCtx, channel: ChannelId, told: &AtomicBool, reason:
 /// Posts one message of the game, with its pictures. If Discord won't take them together,
 /// the text goes on its own and each picture after it, so one bad picture loses only itself.
 async fn post(bot: &BotCtx, channel: ChannelId, content: String, pictures: Vec<ModelImage>) {
+    let _ = post_with_controls(bot, channel, content, pictures, None).await;
+}
+
+async fn post_with_controls(
+    bot: &BotCtx,
+    channel: ChannelId,
+    content: String,
+    pictures: Vec<ModelImage>,
+    controls: Option<Vec<twilight_model::channel::message::component::Component>>,
+) -> Option<MessageId> {
     let attach = |message: Draft, n: usize, picture: &ModelImage| {
         let name = pictures::file_name(picture, n);
         message.file(name, picture.data.clone())
     };
     if !pictures.is_empty() {
         let mut message = text(content.clone());
+        if let Some(rows) = &controls {
+            message = message.components(rows.clone());
+        }
         for (i, picture) in pictures.iter().enumerate() {
             message = attach(message, i + 1, picture);
         }
         match message.send(&bot.http, channel).await {
-            Ok(_) => return,
+            Ok(sent) => return Some(sent.id),
             Err(err) => warn!("couldn't post a Hunger Games message with its pictures: {err}"),
         }
     }
-    if let Err(err) = text(content).send(&bot.http, channel).await {
-        warn!("couldn't post a Hunger Games message: {err}");
+    let mut base = text(content);
+    if let Some(rows) = controls {
+        base = base.components(rows);
     }
+    let posted_id = match base.send(&bot.http, channel).await {
+        Ok(sent) => Some(sent.id),
+        Err(err) => {
+            warn!("couldn't post a Hunger Games message: {err}");
+            None
+        }
+    };
     for (i, picture) in pictures.iter().enumerate() {
         let message = attach(Draft::new(), i + 1, picture);
         if let Err(err) = message.send(&bot.http, channel).await {
             warn!("couldn't post a Hunger Games picture: {err}");
         }
     }
+    posted_id
 }
 
 /// Where the game is played.
@@ -1209,6 +1293,30 @@ pub async fn on_component(
     let user = interaction.user.id;
     let in_charge = user == running.host || bot.is_admin(user);
 
+    // Host/admin active-round controls (`Next Round` and `End Game`).
+    if matches!(action, ui::Action::NextRound | ui::Action::EndGame) {
+        if !in_charge {
+            return tell(
+                bot,
+                interaction,
+                "Only the host or an admin can advance or end the Games.",
+            )
+            .await;
+        }
+        if action == ui::Action::EndGame {
+            *running.ended_by.lock().unwrap() = Some(user.get());
+        }
+        running.advance.notify_one();
+        // Strip buttons from the round message immediately so it can't be clicked twice.
+        interaction
+            .create_response(
+                bot,
+                Response::UpdateMessage(Draft::new().components(Vec::new())),
+            )
+            .await?;
+        return Ok(());
+    }
+
     // A vote for the Octagon's prize, during the game.
     if let ui::Action::Prize(round, reward) = action {
         let mut slot = running.vote.lock().await;
@@ -1344,6 +1452,8 @@ mod tests {
                 extras: ui::Extras::default(),
             }),
             wake: Notify::new(),
+            advance: Notify::new(),
+            ended_by: Mutex::new(None),
             vote: AsyncMutex::new(None),
         }
     }

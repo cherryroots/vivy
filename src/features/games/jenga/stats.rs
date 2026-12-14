@@ -10,8 +10,8 @@ use twilight_model::id::marker::UserMarker;
 
 use super::ui::{GameState, GameStatus};
 use crate::core::{CommandCtx, Result, user_error};
+use crate::features::games::{LeaderboardTab, leaderboard_v2_card, rank_badge};
 use crate::util::count;
-use crate::util::discord::{Draft, no_pings};
 
 /// Migration 6 of the `games` owner: stores finished Jenga towers per server.
 pub const MIGRATION: &str = "CREATE TABLE games_jenga_matches (
@@ -94,16 +94,16 @@ pub fn record(
 }
 
 #[derive(Debug, PartialEq)]
-struct Ranked {
-    user: u64,
-    games: u64,
-    duel_wins: u64,
-    pulls: u64,
-    best_pulls: u64,
-    collapses: u64,
+pub(crate) struct Ranked {
+    pub user: u64,
+    pub games: u64,
+    pub duel_wins: u64,
+    pub pulls: u64,
+    pub best_pulls: u64,
+    pub collapses: u64,
 }
 
-fn top(conn: &Connection, guild: u64, limit: usize) -> rusqlite::Result<Vec<Ranked>> {
+pub(crate) fn top(conn: &Connection, guild: u64, limit: usize) -> rusqlite::Result<Vec<Ranked>> {
     let mut stmt = conn.prepare(
         "WITH participations AS (
              SELECT player1_id AS user_id,
@@ -146,7 +146,7 @@ fn top(conn: &Connection, guild: u64, limit: usize) -> rusqlite::Result<Vec<Rank
     .collect()
 }
 
-fn games_played(conn: &Connection, guild: u64) -> rusqlite::Result<u64> {
+pub(crate) fn games_played(conn: &Connection, guild: u64) -> rusqlite::Result<u64> {
     conn.query_row(
         "SELECT COUNT(*) FROM games_jenga_matches WHERE guild_id = ?1",
         [guild],
@@ -154,8 +154,20 @@ fn games_played(conn: &Connection, guild: u64) -> rusqlite::Result<u64> {
     )
 }
 
+/// Returns `(caller_rank_1_based, total_players)` for `caller` in this guild's Jenga rankings.
+pub(crate) fn caller_rank(
+    conn: &Connection,
+    guild: u64,
+    caller: u64,
+) -> rusqlite::Result<(Option<usize>, usize)> {
+    let all = top(conn, guild, 1000)?;
+    let total = all.len();
+    let rank = all.iter().position(|r| r.user == caller).map(|idx| idx + 1);
+    Ok((rank, total))
+}
+
 /// The longest-standing tower in the server: `(total_pulls, player1_id, player2_id)`.
-fn longest_tower(
+pub(crate) fn longest_tower(
     conn: &Connection,
     guild: u64,
 ) -> rusqlite::Result<Option<(u64, u64, Option<u64>)>> {
@@ -172,18 +184,22 @@ fn longest_tower(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Record {
-    games: u64,
-    duel_wins: u64,
-    duel_losses: u64,
-    solo_games: u64,
-    pulls: u64,
-    best_pulls: u64,
-    collapses: u64,
-    biggest_crash: u64,
+pub(crate) struct Record {
+    pub games: u64,
+    pub duel_wins: u64,
+    pub duel_losses: u64,
+    pub solo_games: u64,
+    pub pulls: u64,
+    pub best_pulls: u64,
+    pub collapses: u64,
+    pub biggest_crash: u64,
 }
 
-fn record_of(conn: &Connection, guild: u64, user: u64) -> rusqlite::Result<Option<Record>> {
+pub(crate) fn record_of(
+    conn: &Connection,
+    guild: u64,
+    user: u64,
+) -> rusqlite::Result<Option<Record>> {
     conn.query_row(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN winner_id = ?2 THEN 1 ELSE 0 END), 0),
@@ -230,7 +246,8 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
         .guild_id()
         .context("server-only command without a server")?
         .get();
-    let text = match member {
+    let caller = ctx.author_id().get();
+    let card = match member {
         Some(member) => {
             let user = member.get();
             let record = ctx
@@ -238,10 +255,14 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
                 .db
                 .call(move |conn| Ok(record_of(conn, guild, user)?))
                 .await?;
-            member_text(user, record.as_ref())
+            leaderboard_v2_card(
+                LeaderboardTab::MyStats,
+                member_text(user, record.as_ref()),
+                None,
+            )
         }
         None => {
-            let (ranked, games, best) = ctx
+            let (ranked, games, best, (rank, total)) = ctx
                 .bot
                 .db
                 .call(move |conn| {
@@ -249,15 +270,60 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
                         top(conn, guild, TOP)?,
                         games_played(conn, guild)?,
                         longest_tower(conn, guild)?,
+                        caller_rank(conn, guild, caller)?,
                     ))
                 })
                 .await?;
-            board(&ranked, games, best)
+            let footer = format_footer(games, best, rank, total);
+            leaderboard_v2_card(LeaderboardTab::Jenga, board(&ranked), Some(footer))
         }
     };
-    ctx.send(Draft::new().content(text).allowed_mentions(no_pings()))
-        .await?;
+    ctx.send(card).await?;
     Ok(())
+}
+
+/// Formatted server board + caller rank footer for the unified V2 leaderboard & chat tool.
+pub(crate) fn load_board(
+    conn: &Connection,
+    guild: u64,
+    caller: u64,
+    limit: usize,
+) -> rusqlite::Result<(String, String)> {
+    let ranked = top(conn, guild, limit)?;
+    let games = games_played(conn, guild)?;
+    let best = longest_tower(conn, guild)?;
+    let (rank, total) = caller_rank(conn, guild, caller)?;
+    Ok((board(&ranked), format_footer(games, best, rank, total)))
+}
+
+pub(crate) fn load_member(conn: &Connection, guild: u64, user: u64) -> rusqlite::Result<String> {
+    let rec = record_of(conn, guild, user)?;
+    Ok(member_text(user, rec.as_ref()))
+}
+
+fn format_footer(
+    games: u64,
+    best: Option<(u64, u64, Option<u64>)>,
+    rank: Option<usize>,
+    total: usize,
+) -> String {
+    let mut parts = vec![format!("{} played", count(games as usize, "tower"))];
+    if let Some((pulls, p1, p2)) = best {
+        let who = match p2 {
+            Some(p2) => format!("<@{p1}> vs <@{p2}>"),
+            None => format!("<@{p1}>"),
+        };
+        parts.push(format!(
+            "Longest: {} ({who})",
+            count(pulls as usize, "pull")
+        ));
+    }
+    match rank {
+        Some(r) => parts.push(format!("Your rank: #{r} of {total}")),
+        None if total > 0 => parts.push("You haven't played yet".to_string()),
+        None => {}
+    }
+    parts.join(" · ")
 }
 
 /// `/games resetleaderboard game:jenga` (admin-only, ephemeral).
@@ -279,39 +345,27 @@ pub async fn reset_leaderboard(ctx: &CommandCtx) -> Result<()> {
     Ok(())
 }
 
-fn board(ranked: &[Ranked], games: u64, best: Option<(u64, u64, Option<u64>)>) -> String {
+pub(crate) fn board(ranked: &[Ranked]) -> String {
     if ranked.is_empty() {
-        return "🧱 No Jenga towers finished here yet. Start one with `/games jenga`.".to_string();
+        return "## 🧱 Jenga Leaderboard\nNo Jenga towers finished here yet. Start one with `/games jenga`."
+            .to_string();
     }
-    let mut text = String::from("## 🧱 Jenga leaderboard\n");
+    let mut text = String::from("## 🧱 Jenga Leaderboard\n");
     for (i, r) in ranked.iter().enumerate() {
         let wins = match r.duel_wins {
             0 => String::new(),
-            n => format!("🏆 {} · ", count(n as usize, "win")),
+            n => format!("**{n}W** · "),
         };
         text.push_str(&format!(
-            "{}. <@{}> · {wins}🪵 {} · 🔥 best {} · 💥 {} · {}\n",
-            i + 1,
+            "{} <@{}> — {wins}{} · best {} · 💥 {}\n",
+            rank_badge(i),
             r.user,
             count(r.pulls as usize, "pull"),
             r.best_pulls,
-            count(r.collapses as usize, "collapse"),
-            count(r.games as usize, "game"),
+            r.collapses,
         ));
     }
-    text.push_str(&format!("-# {} played", count(games as usize, "tower")));
-    if let Some((pulls, p1, p2)) = best {
-        let who = match p2 {
-            Some(p2) => format!("<@{p1}> vs <@{p2}>"),
-            None => format!("<@{p1}>"),
-        };
-        text.push_str(&format!(
-            ". Longest tower: {} ({who})",
-            count(pulls as usize, "pull")
-        ));
-    }
-    text.push('.');
-    text
+    text.trim_end().to_string()
 }
 
 fn member_text(user: u64, record: Option<&Record>) -> String {

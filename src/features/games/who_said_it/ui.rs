@@ -7,13 +7,52 @@ use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder};
 
 use super::game::{Outcome, Quote, Round};
 use crate::features::games::{COLOR, escape};
-use crate::util::discord::{button, buttons};
+use crate::util::discord::{button, buttons, emoji};
 use crate::util::shorten;
 
 /// A button's ID: `games:who_said_it:pick:<game>:<round>:<person>`. `game` tells a running game
 /// from an older one in the same channel.
 pub fn button_id(game: u32, round: usize, person: u64) -> String {
     format!("games:who_said_it:pick:{game}:{round}:{person}")
+}
+
+/// Host/admin stop button ID for an active Who Said It game.
+pub fn stop_button_id(game: u32) -> String {
+    format!("games:who_said_it:stop:{game}")
+}
+
+/// Play Again button ID on the final scores embed.
+pub fn replay_button_id() -> &'static str {
+    "games:who_said_it:replay"
+}
+
+/// Parsed Who Said It component action (without the `games:who_said_it:` prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Pick {
+        game: u32,
+        round: usize,
+        person: u64,
+    },
+    Stop(u32),
+    Replay,
+}
+
+/// Reads what [`button_id`], [`stop_button_id`], or [`replay_button_id`] made, without the
+/// `games:who_said_it:` prefix.
+pub fn parse_action(action: &str) -> Option<Action> {
+    if action == "replay" {
+        return Some(Action::Replay);
+    }
+    if let Some(game_str) = action.strip_prefix("stop:") {
+        return Some(Action::Stop(game_str.parse().ok()?));
+    }
+    let (game, round, person) = parse_button(action)?;
+    Some(Action::Pick {
+        game,
+        round,
+        person,
+    })
 }
 
 /// Reads what [`button_id`] made, without the `games:who_said_it:` the dispatcher and the
@@ -26,7 +65,7 @@ pub fn parse_button(action: &str) -> Option<(u32, usize, u64)> {
     parts.next().is_none().then_some((game, round, person))
 }
 
-/// A question: the quote, when the answers close, and a button per person.
+/// A question: the quote, when the answers close, and a 2×2 grid of choices plus a Stop button.
 pub fn question(
     game: u32,
     index: usize,
@@ -38,24 +77,37 @@ pub fn question(
         "{}\n\nAnswers close <t:{ends_at}:R>.",
         quote_block(&round.quote.text)
     );
-    let row = round.choices.iter().map(|person| {
-        button(
-            button_id(game, index, person.id),
-            shorten(&person.name, 80),
-            ButtonStyle::Secondary,
-        )
-    });
-    (embed(index, total, round, description), vec![buttons(row)])
+    let mut rows: Vec<Component> = round
+        .choices
+        .chunks(2)
+        .map(|pair| {
+            buttons(pair.iter().map(|person| {
+                button(
+                    button_id(game, index, person.id),
+                    shorten(&person.name, 80),
+                    ButtonStyle::Secondary,
+                )
+            }))
+        })
+        .collect();
+    rows.push(buttons([button(
+        stop_button_id(game),
+        "Stop",
+        ButtonStyle::Danger,
+    )
+    .emoji(emoji("⏹️"))]));
+    (embed(index, total, round, description), rows)
 }
 
 /// The same question once it's over: the author's button turns green, every button stops
-/// working, and the text says who got it.
+/// working, the text says who got it, and a 1-line `🏆 Top:` leader strip shows live standings.
 pub fn answer(
     game: u32,
     index: usize,
     total: usize,
     round: &Round,
     outcome: &Outcome,
+    standings: &[(String, u32)],
 ) -> (Embed, Vec<Component>) {
     let mut lines = vec![
         quote_block(&round.quote.text),
@@ -81,27 +133,40 @@ pub fn answer(
     if outcome.right.is_empty() && outcome.wrong.is_empty() {
         lines.push("Nobody answered.".to_string());
     }
-    let row = round.choices.iter().map(|person| {
-        let style = if person.id == round.quote.author {
-            ButtonStyle::Success
-        } else {
-            ButtonStyle::Secondary
-        };
-        button(
-            button_id(game, index, person.id),
-            shorten(&person.name, 80),
-            style,
-        )
-        .disabled(true)
-    });
-    (
-        embed(index, total, round, lines.join("\n")),
-        vec![buttons(row)],
-    )
+    if !standings.is_empty() {
+        let top: Vec<String> = standings
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(i, (name, score))| format!("{}. {} ({score})", i + 1, escape(name)))
+            .collect();
+        lines.push(format!("-# 🏆 Top: {}", top.join(" · ")));
+    }
+    let rows: Vec<Component> = round
+        .choices
+        .chunks(2)
+        .map(|pair| {
+            buttons(pair.iter().map(|person| {
+                let style = if person.id == round.quote.author {
+                    ButtonStyle::Success
+                } else {
+                    ButtonStyle::Secondary
+                };
+                button(
+                    button_id(game, index, person.id),
+                    shorten(&person.name, 80),
+                    style,
+                )
+                .disabled(true)
+            }))
+        })
+        .collect();
+    (embed(index, total, round, lines.join("\n")), rows)
 }
 
-/// The final scores, best first. `stopped` says the game ended early because nobody played.
-pub fn scores(standings: &[(String, u32)], stopped: bool) -> Embed {
+/// The final scores, best first, with a `🔁 Play Again` button.
+/// `early_note` explains if the game stopped early (unanswered or host-stopped).
+pub fn scores(standings: &[(String, u32)], early_note: Option<&str>) -> (Embed, Vec<Component>) {
     let medals = ["🥇", "🥈", "🥉"];
     let mut lines: Vec<String> = standings
         .iter()
@@ -117,15 +182,19 @@ pub fn scores(standings: &[(String, u32)], stopped: bool) -> Embed {
     if lines.is_empty() {
         lines.push("Nobody played this time.".to_string());
     }
-    if stopped {
+    if let Some(note) = early_note {
         lines.push(String::new());
-        lines.push("Nobody answered twice in a row, so I stopped there.".to_string());
+        lines.push(note.to_string());
     }
-    EmbedBuilder::new()
+    let embed = EmbedBuilder::new()
         .title("Who said it? Final scores")
         .description(lines.join("\n"))
         .color(COLOR)
-        .build()
+        .build();
+    let replay = buttons([
+        button(replay_button_id(), "Play Again", ButtonStyle::Primary).emoji(emoji("🔁")),
+    ]);
+    (embed, vec![replay])
 }
 
 fn embed(index: usize, total: usize, round: &Round, description: String) -> Embed {
@@ -185,5 +254,79 @@ mod tests {
     #[test]
     fn every_line_of_a_quote_is_quoted() {
         assert_eq!(quote_block("one\ntwo"), "> one\n> two");
+    }
+
+    #[test]
+    fn question_uses_2x2_grid_plus_stop_and_scores_includes_play_again() {
+        use super::super::game::Person;
+        let round = Round::new(
+            Quote {
+                author: 1,
+                text: "hello world".into(),
+                posted: "March 2025".into(),
+                place: None,
+                link: "https://discord.com/channels/1/2/3".into(),
+            },
+            vec![
+                Person {
+                    id: 1,
+                    name: "Alice".into(),
+                },
+                Person {
+                    id: 2,
+                    name: "Bob".into(),
+                },
+                Person {
+                    id: 3,
+                    name: "Charlie".into(),
+                },
+                Person {
+                    id: 4,
+                    name: "Dana".into(),
+                },
+            ],
+        );
+        let (_, rows) = question(7, 0, 5, &round, 1700);
+        assert_eq!(rows.len(), 3);
+        let j = serde_json::to_value(&rows).unwrap();
+        assert_eq!(j[0]["components"].as_array().unwrap().len(), 2);
+        assert_eq!(j[1]["components"].as_array().unwrap().len(), 2);
+        assert_eq!(j[2]["components"][0]["label"], "Stop");
+
+        let stop_id = stop_button_id(7);
+        assert_eq!(
+            parse_action(stop_id.strip_prefix("games:who_said_it:").unwrap()),
+            Some(Action::Stop(7))
+        );
+        assert_eq!(parse_action("replay"), Some(Action::Replay));
+
+        let (ans_embed, ans_rows) = answer(
+            7,
+            0,
+            5,
+            &round,
+            &Outcome {
+                right: vec![("Alice".into(), 180)],
+                wrong: vec![],
+            },
+            &[("Alice".into(), 180), ("Bob".into(), 100)],
+        );
+        assert_eq!(ans_rows.len(), 2);
+        assert!(
+            ans_embed
+                .description
+                .unwrap()
+                .contains("🏆 Top: 1. Alice (180) · 2. Bob (100)")
+        );
+
+        let (score_embed, score_rows) = scores(&[("Alice".into(), 180)], None);
+        assert!(
+            score_embed
+                .description
+                .unwrap()
+                .contains("🥇 **Alice** 180")
+        );
+        let sj = serde_json::to_value(&score_rows).unwrap();
+        assert_eq!(sj[0]["components"][0]["label"], "Play Again");
     }
 }

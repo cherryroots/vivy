@@ -1,19 +1,88 @@
 //! "Check Snail": has this message's link or picture been posted in the server before?
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use anyhow::Context as _;
 use chrono::Utc;
 use image::DynamicImage;
-use tracing::debug;
+use tracing::{debug, warn};
+use twilight_model::channel::message::component::ButtonStyle;
 
 use super::fingerprint::{self, Fingerprint};
 use super::index::{self, LoadedPicture};
 use super::store::{self, Candidate, Catch, Failure, Indexed, Posted};
 use super::{backfill, collect};
-use crate::core::{BotCtx, Command, CommandCtx, Result};
+use crate::core::{
+    BotCtx, Command, CommandCtx, ComponentInteraction, Respond as _, Result, user_error,
+};
 use crate::util::count;
 use crate::util::discord::{
-    ChannelId, Draft, GuildId, Message, MessageId, created_at, error_status, get_message, no_pings,
+    ChannelId, Draft, GuildId, Message, MessageId, UserId, button, buttons, created_at, emoji,
+    error_status, get_message, no_pings,
 };
+
+const MAX_CACHED_CALLOUTS: usize = 64;
+
+struct CachedCallout {
+    user_id: UserId,
+    channel_id: ChannelId,
+    target_message: MessageId,
+    text: String,
+    shared: bool,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct CalloutCache {
+    entries: HashMap<u32, CachedCallout>,
+    next_seq: u64,
+}
+
+impl CalloutCache {
+    fn insert(
+        &mut self,
+        user_id: UserId,
+        channel_id: ChannelId,
+        target_message: MessageId,
+        text: String,
+    ) -> u32 {
+        while self.entries.len() >= MAX_CACHED_CALLOUTS {
+            let Some(&oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        let token = loop {
+            let candidate = fastrand::u32(1..=u32::MAX);
+            if !self.entries.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            token,
+            CachedCallout {
+                user_id,
+                channel_id,
+                target_message,
+                text,
+                shared: false,
+                seq,
+            },
+        );
+        token
+    }
+}
+
+static CALLOUTS: LazyLock<Mutex<CalloutCache>> =
+    LazyLock::new(|| Mutex::new(CalloutCache::default()));
 
 /// At most this many close pictures get the detail check (each needs a download).
 const MAX_CANDIDATES: usize = 12;
@@ -41,13 +110,22 @@ async fn run(ctx: CommandCtx) -> Result<()> {
         .clone();
     // Downloads and the detail check take longer than Discord's 3 seconds.
     ctx.defer().await?;
-    let text = match find_snails(&ctx.bot, guild, &msg).await? {
-        None => "This message has no links or pictures to check.".to_string(),
+    let (text, callout_token) = match find_snails(&ctx.bot, guild, &msg).await? {
+        None => (
+            "This message has no links or pictures to check.".to_string(),
+            None,
+        ),
         Some((snails, unchecked, failed)) => {
             let mut text = match (snails.is_empty(), failed) {
                 (true, 0) => "No snails: this hasn't been posted here before.".to_string(),
                 (true, _) => "No snails among what could be checked.".to_string(),
-                (false, _) => describe(guild, &snails, unchecked),
+                (false, _) => describe(guild, msg.author.id.get(), &snails, unchecked),
+            };
+            let tok = if !snails.is_empty() {
+                let mut cache = CALLOUTS.lock().unwrap_or_else(|e| e.into_inner());
+                Some(cache.insert(ctx.author_id(), ctx.channel_id(), msg.id, text.clone()))
+            } else {
+                None
             };
             if failed > 0 {
                 text.push_str(&format!(
@@ -56,12 +134,107 @@ async fn run(ctx: CommandCtx) -> Result<()> {
                     if failed == 1 { "it was" } else { "they were" }
                 ));
             }
-            text
+            (text, tok)
         }
     };
-    ctx.send(Draft::new().content(text).allowed_mentions(no_pings()))
-        .await?;
+    let mut draft = Draft::new().content(text).allowed_mentions(no_pings());
+    if let Some(tok) = callout_token {
+        draft = draft.components(callout_buttons(tok, false));
+    }
+    ctx.send(draft).await?;
     Ok(())
+}
+
+fn callout_buttons(
+    token: u32,
+    shared: bool,
+) -> Vec<twilight_model::channel::message::component::Component> {
+    let btn = if shared {
+        button(
+            format!("snails:callout:{token}"),
+            "Called Out in Channel",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("✅"))
+        .disabled(true)
+    } else {
+        button(
+            format!("snails:callout:{token}"),
+            "Call Out in Channel",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("📢"))
+    };
+    vec![buttons([btn])]
+}
+
+/// Posts a cached Check Snail result publicly in the channel, replying to the reposted message.
+pub async fn handle_callout(ctx: &BotCtx, i: &ComponentInteraction, token_str: &str) -> Result<()> {
+    let Ok(token) = token_str.parse::<u32>() else {
+        return Ok(());
+    };
+    let entry = {
+        let mut cache = CALLOUTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(item) = cache.entries.get_mut(&token) else {
+            return Err(user_error(
+                "That snail check expired — run `Apps → Check Snail` on the message again.",
+            ));
+        };
+        if item.user_id != i.user.id || item.channel_id != i.channel_id {
+            return Err(user_error(
+                "You can only call out your own Check Snail result.",
+            ));
+        }
+        if item.shared {
+            return Err(user_error("Already called out in this channel!"));
+        }
+        item.shared = true;
+        (item.target_message, item.text.clone())
+    };
+
+    if let Err(err) = i.defer(ctx).await {
+        rollback_callout(token);
+        return Err(err);
+    }
+
+    let (target_msg, text) = entry;
+    let public_body = format!("{text}\n-# Called out by <@{}>", i.user.id);
+    if let Err(err) = Draft::new()
+        .content(public_body)
+        .reply_to(target_msg)
+        .allowed_mentions(no_pings())
+        .send(&ctx.http, i.channel_id)
+        .await
+    {
+        warn!("couldn't post snail callout to channel: {err:#}");
+        rollback_callout(token);
+        let _ = i
+            .create_followup(
+                ctx,
+                Draft::new()
+                    .content(format!("⚠️ Couldn't call out in channel: {err:#}"))
+                    .ephemeral(),
+            )
+            .await;
+        return Ok(());
+    }
+
+    i.edit_response(
+        ctx,
+        Draft::new()
+            .content(text)
+            .components(callout_buttons(token, true))
+            .allowed_mentions(no_pings()),
+    )
+    .await?;
+    Ok(())
+}
+
+fn rollback_callout(token: u32) {
+    let mut cache = CALLOUTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = cache.entries.get_mut(&token) {
+        item.shared = false;
+    }
 }
 
 /// An earlier post of the same thing.
@@ -366,7 +539,8 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 }
 
 /// The reply listing `snails`, plus a line for the `unchecked` ones not listed.
-fn describe(guild: GuildId, snails: &[Snail], unchecked: usize) -> String {
+/// Flags self-reposts with `(self-snail!)` and includes relative `<t:{when}:R>` timestamps.
+fn describe(guild: GuildId, target_author: u64, snails: &[Snail], unchecked: usize) -> String {
     let mut text = String::from("🐌 **Snail!** This was posted before:");
     for snail in snails {
         let p = &snail.posted;
@@ -376,9 +550,14 @@ fn describe(guild: GuildId, snails: &[Snail], unchecked: usize) -> String {
         } else {
             "same picture"
         };
+        let self_tag = if p.author == target_author {
+            " *(self-snail!)*"
+        } else {
+            ""
+        };
         // A masked link and a channel chip keep each line short on a phone.
         text.push_str(&format!(
-            "\n- <t:{when}:d> <@{}> in <#{}>, {what}: [jump](https://discord.com/channels/{guild}/{}/{})",
+            "\n- <t:{when}:R> (<t:{when}:d>) <@{}> in <#{}>, {what}{self_tag}: [jump](https://discord.com/channels/{guild}/{}/{})",
             p.author, p.channel, p.channel, p.message
         ));
     }
@@ -441,5 +620,39 @@ mod tests {
         });
         assert_eq!(allowed.len(), 1);
         assert_eq!(allowed[0].message, 1);
+    }
+
+    #[test]
+    fn describe_includes_relative_timestamp_and_self_snail_callout() {
+        let snails = vec![
+            Snail {
+                posted: Posted {
+                    message: 1_200_000_000_000_000_000,
+                    channel: 10,
+                    author: 42,
+                },
+                same_link: true,
+            },
+            Snail {
+                posted: Posted {
+                    message: 1_200_000_000_000_000_001,
+                    channel: 11,
+                    author: 99,
+                },
+                same_link: false,
+            },
+        ];
+        let text = describe(GuildId::new(1), 42, &snails, 0);
+        assert!(text.contains(":R>"), "missing relative timestamp: {text}");
+        assert!(
+            text.contains("(self-snail!)"),
+            "missing self-snail callout: {text}"
+        );
+        // Only the matching author gets the self-snail tag.
+        assert_eq!(text.matches("(self-snail!)").count(), 1);
+
+        let rows = serde_json::to_value(callout_buttons(7, false)).unwrap();
+        assert_eq!(rows[0]["components"][0]["custom_id"], "snails:callout:7");
+        assert_eq!(rows[0]["components"][0]["label"], "Call Out in Channel");
     }
 }

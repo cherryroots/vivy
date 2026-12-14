@@ -33,6 +33,10 @@ pub enum Action {
     Teams,
     /// A vote for the prize of the coming Octagon at `round`.
     Prize(usize, Reward),
+    /// Host/admin advances immediately to the next round instead of waiting for the timer.
+    NextRound,
+    /// Host/admin ends an active Hunger Games early.
+    EndGame,
 }
 
 /// A button's or menu's ID: `games:hunger:<game>:<action>`. `game` tells a game from
@@ -47,6 +51,8 @@ pub fn custom_id(game: u32, action: Action) -> String {
         Action::Pictures => "pictures".to_string(),
         Action::Teams => "teams".to_string(),
         Action::Prize(round, reward) => format!("prize:{round}:{}", reward_key(reward)),
+        Action::NextRound => "next".to_string(),
+        Action::EndGame => "end".to_string(),
     };
     format!("games:hunger:{game}:{action}")
 }
@@ -64,6 +70,8 @@ pub fn parse_id(action: &str) -> Option<(u32, Action)> {
         "memories" => Action::Memories,
         "pictures" => Action::Pictures,
         "teams" => Action::Teams,
+        "next" => Action::NextRound,
+        "end" => Action::EndGame,
         _ => {
             let rest = what.strip_prefix("prize:")?;
             let (round, reward) = rest.split_once(':')?;
@@ -73,6 +81,24 @@ pub fn parse_id(action: &str) -> Option<(u32, Action)> {
         }
     };
     Some((game, action))
+}
+
+/// Host/admin controls attached to the latest active round message while waiting between rounds.
+pub fn round_controls(game: u32) -> Vec<Component> {
+    vec![buttons([
+        button(
+            custom_id(game, Action::NextRound),
+            "Next Round",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("⏭️")),
+        button(
+            custom_id(game, Action::EndGame),
+            "End Game",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🛑")),
+    ])]
 }
 
 fn reward_key(reward: Reward) -> &'static str {
@@ -212,6 +238,7 @@ pub fn lobby(
     }
     // Discord fits five buttons in a row: entering and starting in one, the host's
     // toggles in the next.
+    let count = tributes.len();
     let entering = [
         button(
             custom_id(game, Action::Volunteer),
@@ -221,9 +248,10 @@ pub fn lobby(
         .emoji(emoji("🙋")),
         button(
             custom_id(game, Action::Start),
-            "Start",
+            format!("Start ({count})"),
             ButtonStyle::Success,
-        ),
+        )
+        .disabled(count < 2),
         button(
             custom_id(game, Action::Cancel),
             "Cancel",
@@ -1043,5 +1071,31 @@ mod tests {
             "Welcome, tributes! Begin."
         );
         assert_eq!(unspoken("No tags [at all"), "No tags [at all");
+    }
+
+    #[test]
+    fn lobby_disables_start_below_two_tributes_and_round_controls_parse() {
+        let (_, rows_0) = lobby(9, 1, &[], &[], 24, 1700, Extras::default());
+        let json_0 = serde_json::to_value(&rows_0).unwrap();
+        let start_0 = &json_0[1]["components"][1];
+        assert_eq!(start_0["label"], "Start (0)");
+        assert_eq!(start_0["disabled"], true);
+
+        let tributes = vec![(1, "Moss".into()), (2, "Ash".into())];
+        let (_, rows_2) = lobby(9, 1, &tributes, &[], 24, 1700, Extras::default());
+        let json_2 = serde_json::to_value(&rows_2).unwrap();
+        let start_2 = &json_2[1]["components"][1];
+        assert_eq!(start_2["label"], "Start (2)");
+        assert!(!start_2["disabled"].as_bool().unwrap_or(false));
+
+        for action in [Action::NextRound, Action::EndGame] {
+            let id = custom_id(9, action);
+            let rest = id.strip_prefix("games:").unwrap();
+            assert_eq!(parse_id(rest), Some((9, action)));
+        }
+        let controls = round_controls(9);
+        let cjson = serde_json::to_value(&controls).unwrap();
+        assert_eq!(cjson[0]["components"][0]["label"], "Next Round");
+        assert_eq!(cjson[0]["components"][1]["label"], "End Game");
     }
 }

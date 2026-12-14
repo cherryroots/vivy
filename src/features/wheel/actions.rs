@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use tracing::{info, warn};
 use twilight_model::channel::message::component::Component;
 
-use super::ledger::{self, CLAIM, Season, TAX_THRESHOLD, check_bet, ledger};
+use super::ledger::{self, CLAIM, Rules, Season, TAX_THRESHOLD, check_bet, ledger};
 use super::ui::{self, Action, PickKind, View};
 use super::{graph, names, render, store};
 use crate::core::errors::UserError;
@@ -23,7 +23,13 @@ use crate::core::{
     BotCtx, BotEvent, ComponentInteraction, ModalInteraction, Respond as _, Response, Result,
     user_error,
 };
+use crate::util::count;
 use crate::util::discord::{ChannelId, Draft, GuildId, MessageId, UserId, no_pings};
+
+/// Tracks the newly posted Round N+1 message for each recently resolved round ID so
+/// `Undo Winner` can cleanly delete or void it instead of leaving an orphan open card.
+static NEXT_ROUND_MESSAGES: LazyLock<Mutex<HashMap<i64, (ChannelId, MessageId)>>> =
+    LazyLock::new(Mutex::default);
 
 const SERVER_ONLY: &str = "The wheel only works in a server.";
 const NO_GAME: &str = "There's no game running. Start one with /wheel status.";
@@ -99,16 +105,16 @@ pub async fn status_message(
     })
 }
 
-/// Posts round `index` as a new message in `channel` and remembers it as the server's
-/// status message. `content` is the line above the picture.
-pub async fn post_status(
+/// Posts round `index` as a new message in `channel`, remembers it as the server's
+/// status message, and returns its Discord message ID. `content` is the line above the picture.
+async fn post_status(
     ctx: &BotCtx,
     channel: ChannelId,
     guild: GuildId,
     game: &Game,
     index: usize,
     content: &str,
-) -> Result<()> {
+) -> Result<MessageId> {
     let status = status_message(ctx, guild, game, index).await?;
     let (name, png) = status.picture;
     let message = Draft::new()
@@ -118,7 +124,7 @@ pub async fn post_status(
         .allowed_mentions(no_pings());
     let sent = message.send(&ctx.http, channel).await?;
     remember_status(ctx, guild, channel, sent.id).await;
-    Ok(())
+    Ok(sent.id)
 }
 
 /// Renders the season's balance history chart as a PNG.
@@ -134,16 +140,23 @@ async fn post_history(
     channel: ChannelId,
     guild: GuildId,
     season: &Season,
+    teaser: Option<&str>,
 ) -> Result<()> {
     let history = ledger::balance_history(season);
     if history.rounds.is_empty() || history.players.is_empty() {
         return Ok(());
     }
     let png = history_png(ctx, guild, season).await?;
-    let content = format!(
-        "Season {} is complete! Here's how everyone's balance changed over the season.",
-        season.number
-    );
+    let content = match teaser {
+        Some(t) => format!(
+            "{t}\nSeason {} is complete! Here's how everyone's balance changed over the season.",
+            season.number
+        ),
+        None => format!(
+            "Season {} is complete! Here's how everyone's balance changed over the season.",
+            season.number
+        ),
+    };
     Draft::new()
         .content(content)
         .file("wheel-history.png", png)
@@ -345,7 +358,10 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action: &str) 
         Some(
             Action::Pick { message, .. }
             | Action::Stake { message, .. }
-            | Action::Other { message, .. },
+            | Action::Other { message, .. }
+            | Action::BetFor { message, .. }
+            | Action::RemoveSlip { message, .. }
+            | Action::ConfirmWinner { message, .. },
         ) => Some(*message),
         _ => None,
     };
@@ -400,10 +416,40 @@ async fn handle_component(
         Some(Action::Current) => current(ctx, i, guild).await,
         Some(Action::Refresh { message }) => refresh(ctx, i, guild, MessageId::new(message)).await,
         Some(Action::Claim { round }) => claim(ctx, i, guild, round).await,
-        Some(Action::Bet { round }) => open_menu(ctx, i, guild, PickKind::Place, round).await,
-        Some(Action::Unbet { round }) => open_menu(ctx, i, guild, PickKind::Remove, round).await,
-        Some(Action::Winner { round }) => open_menu(ctx, i, guild, PickKind::Winner, round).await,
+        Some(Action::Bet { round }) => {
+            open_menu(ctx, i, guild, PickKind::Place, round, i.message.id, false).await
+        }
+        Some(Action::BetFor { round, message }) => {
+            open_menu(
+                ctx,
+                i,
+                guild,
+                PickKind::Place,
+                round,
+                MessageId::new(message),
+                true,
+            )
+            .await
+        }
+        Some(Action::Unbet { round }) => {
+            open_menu(ctx, i, guild, PickKind::Remove, round, i.message.id, false).await
+        }
+        Some(Action::RemoveSlip { round, on, message }) => {
+            remove_from_slip(ctx, i, guild, round, on, MessageId::new(message)).await
+        }
+        Some(Action::Winner { round }) => {
+            open_menu(ctx, i, guild, PickKind::Winner, round, i.message.id, false).await
+        }
+        Some(Action::ConfirmWinner { round, on, message }) => {
+            commit_winner(ctx, i, guild, round, on, MessageId::new(message)).await
+        }
+        Some(Action::CancelConfirm) => {
+            i.create_response(ctx, update_text("Cancelled.".to_string()))
+                .await
+        }
         Some(Action::Undo { round }) => undo(ctx, i, guild, round).await,
+        Some(Action::Nav { season, index }) => navigate_round(ctx, i, guild, season, index).await,
+        Some(Action::Graph { season }) => show_graph(ctx, i, guild, season).await,
         Some(Action::Pick {
             kind,
             round,
@@ -675,29 +721,50 @@ async fn claim(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId, round: i6
     // Looking up names and drawing can take longer than Discord waits for an answer.
     i.defer(ctx).await?;
     update_status(ctx, i, guild, &game, game.latest()).await?;
-    let followup = Draft::new().content(claimed_text(&game, user)).ephemeral();
+    let followup = Draft::new()
+        .content(claimed_text(&game, user))
+        .components(ui::claim_followup_buttons(round, i.message.id.get()))
+        .ephemeral();
     i.create_followup(ctx, followup).await?;
     Ok(())
 }
 
 /// Place Bet, Remove Bet and Set Winner: a private menu to pick a user.
+/// When `in_place` is true (invoked from an ephemeral message like Claim followup or bet slip),
+/// updates that ephemeral message in place instead of spawning a fresh ephemeral reply.
 async fn open_menu(
     ctx: &BotCtx,
     i: &ComponentInteraction,
     guild: GuildId,
     kind: PickKind,
     round: i64,
+    status_message: MessageId,
+    in_place: bool,
 ) -> Result<()> {
     if kind == PickKind::Winner {
         require_admin(ctx, i.user.id, "pick winners")?;
     }
-    let game = ctx
+    let user = i.user.id.get();
+    let (game, auto_claimed) = ctx
         .db
-        .call(move |conn| open_round(conn, guild.get(), round))
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let mut game = open_round(&tx, guild.get(), round)?;
+            let mut auto_claimed = false;
+            if kind == PickKind::Place {
+                let numbers = ledger(&game.season);
+                let money = numbers.last().map_or(0, |n| n.money(user));
+                if money <= 0 && store::claim(&tx, round, user)? {
+                    game.season = store::load_season(&tx, game.season.id)?;
+                    auto_claimed = true;
+                }
+            }
+            tx.commit()?;
+            Ok((game, auto_claimed))
+        })
         .await?;
     let numbers = ledger(&game.season);
     let current = numbers.last().context("a season has rounds")?;
-    let user = i.user.id.get();
 
     let choices: Vec<u64> = match kind {
         PickKind::Place => {
@@ -723,7 +790,11 @@ async fn open_menu(
         }));
     }
 
-    i.defer_ephemeral(ctx).await?;
+    if in_place {
+        i.defer(ctx).await?;
+    } else {
+        i.defer_ephemeral(ctx).await?;
+    }
     let names = names::lookup(ctx, guild, &choices).await;
     // Under each name: the movie, or for Remove bet how much is on it.
     let descriptions: HashMap<u64, String> = match kind {
@@ -735,16 +806,73 @@ async fn open_menu(
             .collect(),
         _ => game.season.movies.clone(),
     };
-    let (content, menu) = ui::pick_menu(
+    let (mut content, menu) = ui::pick_menu(
         kind,
         round,
-        i.message.id.get(),
+        status_message.get(),
         &choices,
         &names,
         &descriptions,
     );
+    if auto_claimed {
+        content = format!("✅ Auto-claimed {CLAIM}!\n{content}");
+    }
     let menu = Draft::new().content(content).components(menu);
     i.edit_response(ctx, menu).await?;
+    if auto_claimed {
+        edit_status(
+            ctx,
+            i.channel_id,
+            status_message,
+            guild,
+            &game,
+            game.latest(),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Removes the user's bet on `on` directly from the bet slip and refreshes the slip + status.
+async fn remove_from_slip(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    guild: GuildId,
+    round: i64,
+    on: u64,
+    message: MessageId,
+) -> Result<()> {
+    let user = i.user.id.get();
+    let game = ctx
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let game = open_round(&tx, guild.get(), round)?;
+            if !store::remove_bet(&tx, round, user, on)? {
+                return Err(user_error("That bet is already gone."));
+            }
+            let season = store::load_season(&tx, game.season.id)?;
+            tx.commit()?;
+            Ok(Game {
+                season,
+                active: true,
+            })
+        })
+        .await?;
+    info!("removed the bet on {on} from bet slip");
+    i.defer(ctx).await?;
+    let slip = slip(
+        ctx,
+        guild,
+        &game,
+        user,
+        on,
+        message.get(),
+        Some("↩️ Removed your bet."),
+    )
+    .await?;
+    i.edit_response(ctx, slip).await?;
+    edit_status(ctx, i.channel_id, message, guild, &game, game.latest()).await;
     Ok(())
 }
 
@@ -799,70 +927,156 @@ async fn picked(
             require_admin(ctx, i.user.id, "pick winners")?;
             let game = ctx
                 .db
-                .call(move |conn| {
-                    let tx = conn.transaction()?;
-                    let game = open_round(&tx, guild.get(), round)?;
-                    let numbers = ledger(&game.season);
-                    if !numbers.last().is_some_and(|n| n.options_left.contains(&on)) {
-                        return Err(user_error("That option isn't on the wheel any more."));
-                    }
-                    store::set_winner(&tx, round, on, now())?;
-                    let season = store::load_season(&tx, game.season.id)?;
-                    tx.commit()?;
-                    Ok(Game {
-                        season,
-                        active: true,
-                    })
-                })
+                .call(move |conn| open_round(conn, guild.get(), round))
                 .await?;
-            // Show the round that just ended, with the button to the new one.
-            let resolved = game.latest() - 1;
-            let number = game.season.rounds[resolved].number;
-            info!("round {number} won by {on}");
+            let numbers = ledger(&game.season);
+            if !numbers.last().is_some_and(|n| n.options_left.contains(&on)) {
+                return Err(user_error("That option isn't on the wheel any more."));
+            }
+            let round_number = game.season.rounds[game.latest()].number;
             let names = names::lookup(ctx, guild, &[on]).await;
-            let winner_name = ui::name(&names, on).to_string();
-            let movie = game.season.movies.get(&on).cloned();
-            ctx.publish(BotEvent::WheelRoundResolved {
-                guild_id: guild,
-                season: game.season.number,
-                round: number,
-                winner: UserId::new(on),
-                winner_name: winner_name.clone(),
-                movie: movie.clone(),
-            });
-            let winner = ui::with_movie(&winner_name, movie.as_deref());
-            let text = format!("Set {winner} as the winner of round {number}.");
-            i.create_response(ctx, update_text(text)).await?;
-            edit_status(ctx, i.channel_id, message, guild, &game, resolved).await;
-            if ledger::is_season_over(&game.season) {
-                if let Err(err) = post_history(ctx, i.channel_id, guild, &game.season).await {
-                    warn!("couldn't post the season balance history: {err:#}");
-                }
-            } else {
-                // The channel only saw a blurred picture so far: open the new round under it,
-                // with its buttons, so nobody has to press View Current Round first.
-                let next = game.season.rounds[game.latest()].number;
-                let line =
-                    format!("Round {number} is over. Round {next} is open: claim and bet below.");
-                if let Err(err) =
-                    post_status(ctx, i.channel_id, guild, &game, game.latest(), &line).await
-                {
-                    warn!("couldn't post the new round: {err:#}");
-                }
+            let winner_name = ui::name(&names, on);
+            let movie = game.season.movies.get(&on).map(String::as_str);
+            let winner_label = ui::with_movie(winner_name, movie);
+            let (text, row) =
+                ui::winner_confirmation(round, round_number, on, &winner_label, message.get());
+            i.create_response(
+                ctx,
+                Response::UpdateMessage(Draft::new().content(text).components(row)),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Commits the confirmed winner selection, posts a spoiler-safe teaser + next round card,
+/// and remembers the Round N+1 message ID so `Undo Winner` can clean it up.
+async fn commit_winner(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    guild: GuildId,
+    round: i64,
+    on: u64,
+    message: MessageId,
+) -> Result<()> {
+    require_admin(ctx, i.user.id, "pick winners")?;
+    let game = ctx
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let game = open_round(&tx, guild.get(), round)?;
+            let numbers = ledger(&game.season);
+            if !numbers.last().is_some_and(|n| n.options_left.contains(&on)) {
+                return Err(user_error("That option isn't on the wheel any more."));
+            }
+            store::set_winner(&tx, round, on, now())?;
+            let season = store::load_season(&tx, game.season.id)?;
+            tx.commit()?;
+            Ok(Game {
+                season,
+                active: true,
+            })
+        })
+        .await?;
+    // Show the round that just ended, with the button to the new one.
+    let resolved = game.latest() - 1;
+    let number = game.season.rounds[resolved].number;
+    info!("round {number} won by {on}");
+    let names = names::lookup(ctx, guild, &[on]).await;
+    let winner_name = ui::name(&names, on).to_string();
+    let movie = game.season.movies.get(&on).cloned();
+    ctx.publish(BotEvent::WheelRoundResolved {
+        guild_id: guild,
+        season: game.season.number,
+        round: number,
+        winner: UserId::new(on),
+        winner_name: winner_name.clone(),
+        movie: movie.clone(),
+    });
+    let winner = ui::with_movie(&winner_name, movie.as_deref());
+    let text = format!("Set {winner} as the winner of round {number}.");
+    i.create_response(ctx, update_text(text)).await?;
+    edit_status(ctx, i.channel_id, message, guild, &game, resolved).await;
+    let teaser = winner_teaser(&game.season, resolved);
+    if ledger::is_season_over(&game.season) {
+        if let Err(err) = post_history(ctx, i.channel_id, guild, &game.season, Some(&teaser)).await
+        {
+            warn!("couldn't post the season balance history: {err:#}");
+        }
+    } else {
+        // The channel only saw a blurred picture so far: open the new round under it,
+        // with its buttons, so nobody has to press View Current Round first.
+        let next = game.season.rounds[game.latest()].number;
+        let line = format!(
+            "{teaser} Click the blurred card above to reveal! Round {next} is open: claim and bet below."
+        );
+        match post_status(ctx, i.channel_id, guild, &game, game.latest(), &line).await {
+            Ok(next_msg) => {
+                NEXT_ROUND_MESSAGES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(round, (i.channel_id, next_msg));
+            }
+            Err(err) => {
+                warn!("couldn't post the new round: {err:#}");
             }
         }
     }
     Ok(())
 }
 
+/// Builds a spoiler-safe one-line teaser for a newly resolved round (pot size and how many
+/// bettors backed the winner, without naming the winner or their movie).
+fn winner_teaser(season: &Season, resolved_index: usize) -> String {
+    let round = &season.rounds[resolved_index];
+    let numbers = ledger(season);
+    let led = &numbers[resolved_index];
+    let winning_bettors = round
+        .winner
+        .map(|w| round.bets.iter().filter(|b| b.on == w).count())
+        .unwrap_or(0);
+    let detail = match led.rules {
+        Rules::Pool => {
+            if winning_bettors == 0 {
+                if led.pot > 0 {
+                    format!(
+                        "nobody backed the winner (pot of {} carries over)!",
+                        led.pot
+                    )
+                } else {
+                    "nobody backed the winner!".to_string()
+                }
+            } else if winning_bettors == 1 {
+                format!("1 lucky bettor took the pot of {}!", led.pot)
+            } else {
+                format!(
+                    "{} split the pot of {}!",
+                    count(winning_bettors, "lucky bettor"),
+                    led.pot
+                )
+            }
+        }
+        Rules::Classic => {
+            if winning_bettors == 0 {
+                "nobody called it!".to_string()
+            } else {
+                format!("{} called it!", count(winning_bettors, "bettor"))
+            }
+        }
+    };
+    format!("🎲 Round {} is over — {detail}", round.number)
+}
+
 /// "Undo Winner" on a resolved round.
 async fn undo(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId, round: i64) -> Result<()> {
     require_admin(ctx, i.user.id, "undo a winner")?;
-    let game = ctx
+    let g = guild.get();
+    let (game, remembered_status) = ctx
         .db
         .call(move |conn| {
             let tx = conn.transaction()?;
-            let game = active_game(&tx, guild.get())?;
+            let game = active_game(&tx, g)?;
             let index = game
                 .season
                 .rounds
@@ -874,22 +1088,108 @@ async fn undo(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId, round: i64
                     "Only the latest winner can be undone, and only while nobody has bet in the new round.",
                 ));
             }
+            let remembered = store::status_message(&tx, g)?;
             store::undo_winner(&tx, round)?;
             let season = store::load_season(&tx, game.season.id)?;
             tx.commit()?;
-            Ok(Game {
-                season,
-                active: true,
-            })
+            Ok((
+                Game {
+                    season,
+                    active: true,
+                },
+                remembered,
+            ))
         })
         .await?;
-    info!(
-        "undid the winner of round {}",
-        game.season.rounds[game.latest()].number
-    );
+    let round_num = game.season.rounds[game.latest()].number;
+    info!("undid the winner of round {round_num}");
+
     // Looking up names and drawing can take longer than Discord waits for an answer.
     i.defer(ctx).await?;
     update_status(ctx, i, guild, &game, game.latest()).await?;
+    remember_status(ctx, guild, i.channel_id, i.message.id).await;
+
+    // Delete (or void) any orphaned Round N+1 message that was posted when this winner was set.
+    let orphan = NEXT_ROUND_MESSAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&round)
+        .or_else(|| {
+            let (ch, msg) = remembered_status?;
+            let msg_id = MessageId::new(msg);
+            (msg_id != i.message.id).then_some((ChannelId::new(ch), msg_id))
+        });
+    if let Some((orphan_ch, orphan_msg)) = orphan
+        && let Err(del_err) = ctx.http.delete_message(orphan_ch, orphan_msg).await
+    {
+        warn!("couldn't delete orphaned round message {orphan_msg}: {del_err}; voiding instead");
+        let voided = Draft::new()
+            .content(format!(
+                "*(Round {} was voided because Round {round_num}'s winner was undone.)*",
+                round_num + 1
+            ))
+            .components(Vec::new())
+            .remove_all_files();
+        let _ = voided.edit(&ctx.http, orphan_ch, orphan_msg).await;
+    }
+    Ok(())
+}
+
+/// `◀️ Prev` / `Next ▶️`: switches this status message to another round of the same season.
+async fn navigate_round(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    guild: GuildId,
+    season_id: i64,
+    index: usize,
+) -> Result<()> {
+    let g = guild.get();
+    let game = ctx
+        .db
+        .call(move |conn| {
+            if !store::seasons(conn, g)?.iter().any(|s| s.id == season_id) {
+                return Err(user_error("That season isn't from this server."));
+            }
+            let season = store::load_season(conn, season_id)?;
+            let active = store::active_season(conn, g)? == Some(season_id);
+            Ok(Game { season, active })
+        })
+        .await?;
+    let clamped = index.min(game.latest());
+    i.defer(ctx).await?;
+    update_status(ctx, i, guild, &game, clamped).await?;
+    Ok(())
+}
+
+/// `📈 Balance Graph`: renders the season's balance history chart ephemerally.
+async fn show_graph(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    guild: GuildId,
+    season_id: i64,
+) -> Result<()> {
+    let g = guild.get();
+    let season = ctx
+        .db
+        .call(move |conn| {
+            if !store::seasons(conn, g)?.iter().any(|s| s.id == season_id) {
+                return Err(user_error("That season isn't from this server."));
+            }
+            Ok(store::load_season(conn, season_id)?)
+        })
+        .await?;
+    let history = ledger::balance_history(&season);
+    if history.rounds.is_empty() || history.players.is_empty() {
+        return Err(user_error(
+            "No balance history yet — check back after Round 1 is resolved!",
+        ));
+    }
+    i.defer_ephemeral(ctx).await?;
+    let png = history_png(ctx, guild, &season).await?;
+    let draft = Draft::new()
+        .content(format!("📈 **Season {} Balance History**", season.number))
+        .file("wheel-history.png", png);
+    i.edit_response(ctx, draft).await?;
     Ok(())
 }
 
@@ -1183,5 +1483,46 @@ mod tests {
         // Unrelated errors or missing status messages pass through untouched.
         assert!(not_current_response(&user_error("other"), status).is_none());
         assert!(not_current_response(&err, None).is_none());
+    }
+
+    #[test]
+    fn winner_teaser_is_spoiler_safe_and_reports_pot_or_carryover() {
+        use super::super::ledger::{Bet, Round};
+        let season = Season {
+            id: 1,
+            number: 1,
+            rules: Rules::Pool,
+            options: vec![1, 2, 3],
+            movies: [(2, "SecretMovie".to_string())].into(),
+            rounds: vec![
+                Round {
+                    id: 1,
+                    number: 1,
+                    winner: Some(2),
+                    claims: vec![1, 2, 3],
+                    bets: vec![
+                        Bet {
+                            by: 1,
+                            on: 2,
+                            amount: 40,
+                        },
+                        Bet {
+                            by: 3,
+                            on: 1,
+                            amount: 60,
+                        },
+                    ],
+                },
+                Round {
+                    id: 2,
+                    number: 2,
+                    ..Round::default()
+                },
+            ],
+        };
+        let teaser = winner_teaser(&season, 0);
+        assert!(teaser.contains("Round 1 is over"), "{teaser}");
+        assert!(teaser.contains("1 lucky bettor"), "{teaser}");
+        assert!(!teaser.contains("SecretMovie"), "{teaser}");
     }
 }

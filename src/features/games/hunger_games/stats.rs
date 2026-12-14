@@ -16,8 +16,8 @@ use twilight_model::id::marker::UserMarker;
 use super::game::{Blow, Game, Kind, PastKills};
 use super::ui;
 use crate::core::{CommandCtx, Result, user_error};
+use crate::features::games::{LeaderboardTab, leaderboard_v2_card, rank_badge};
 use crate::util::count;
-use crate::util::discord::{Draft, no_pings};
 
 pub const MIGRATIONS: &[&str] = &[
     // 1
@@ -354,7 +354,8 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
         .guild_id()
         .context("server-only command without a server")?
         .get();
-    let text = match member {
+    let caller = ctx.author_id().get();
+    let card = match member {
         Some(member) => {
             let user = member.get();
             let record = ctx
@@ -362,27 +363,53 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
                 .db
                 .call(move |conn| Ok(record_of(conn, guild, user)?))
                 .await?;
-            member_text(user, record.as_ref())
+            leaderboard_v2_card(
+                LeaderboardTab::MyStats,
+                member_text(user, record.as_ref()),
+                None,
+            )
         }
         None => {
-            let (ranked, games, best) = ctx
+            let (ranked, games, best, (rank, total)) = ctx
                 .bot
                 .db
                 .call(move |conn| {
+                    let all = top(conn, guild, 1000)?;
+                    let total = all.len();
+                    let rank = all.iter().position(|r| r.user == caller).map(|i| i + 1);
+                    let top_rows = all.into_iter().take(TOP).collect::<Vec<_>>();
                     Ok((
-                        top(conn, guild, TOP)?,
+                        top_rows,
                         games_played(conn, guild)?,
                         most_kills(conn, guild)?,
+                        (rank, total),
                     ))
                 })
                 .await?;
-            board(&ranked, games, best)
+            let footer = format_footer(games, best, rank, total);
+            leaderboard_v2_card(LeaderboardTab::HungerGames, board(&ranked), Some(footer))
         }
     };
-    // Mentions show names without pinging anyone.
-    ctx.send(Draft::new().content(text).allowed_mentions(no_pings()))
-        .await?;
+    ctx.send(card).await?;
     Ok(())
+}
+
+fn format_footer(
+    games: u64,
+    best: Option<(u64, u64)>,
+    rank: Option<usize>,
+    total: usize,
+) -> String {
+    let mut parts = vec![format!("{} played", count(games as usize, "game"))];
+    if let Some((user, kills)) = best {
+        parts.push(format!("Most kills in 1 game: <@{user}> ({kills})"));
+    }
+    match rank {
+        Some(r) => parts.push(format!("Your rank: #{r} of {total}")),
+        None if total > 0 => parts.push("You haven't played yet".to_string()),
+        None => {}
+    }
+    parts.join(" · ")
 }
 
 /// Deletes every saved game of a server, so the leaderboard starts over. How many games
@@ -421,34 +448,29 @@ pub async fn reset_leaderboard(ctx: &CommandCtx) -> Result<()> {
     Ok(())
 }
 
-/// The leaderboard message.
-fn board(ranked: &[Ranked], games: u64, best: Option<(u64, u64)>) -> String {
+/// The leaderboard message body (used inside the unified V2 card).
+fn board(ranked: &[Ranked]) -> String {
     if ranked.is_empty() {
-        return "🏆 No Hunger Games finished here yet. Start one with `/games hungergames`."
+        return "## 🏹 Hunger Games Leaderboard\nNo Hunger Games finished here yet. Start one with `/games hungergames`."
             .to_string();
     }
-    let mut text = String::from("## 🏆 Hunger Games leaderboard\n");
+    let mut text = String::from("## 🏹 Hunger Games Leaderboard\n");
     for (i, r) in ranked.iter().enumerate() {
         // Octagon wins only when there are some, so most lines stay short on a phone.
         let octagons = match r.octagons {
             0 => String::new(),
-            n => format!(" · 🏟️ {}", count(n as usize, "Octagon")),
+            n => format!(" · 🏟️ {n}"),
         };
         text.push_str(&format!(
-            "{}. <@{}> · 👑 {} · 🗡️ {}{octagons} · {}\n",
-            i + 1,
+            "{} <@{}> — **{}W** · 🗡️ {}{octagons} ({})\n",
+            rank_badge(i),
             r.user,
-            count(r.wins as usize, "win"),
-            count(r.kills as usize, "kill"),
+            r.wins,
+            r.kills,
             count(r.games as usize, "game"),
         ));
     }
-    text.push_str(&format!("-# {} played", count(games as usize, "game")));
-    if let Some((user, kills)) = best {
-        text.push_str(&format!(". Most kills in one game: <@{user}> with {kills}"));
-    }
-    text.push('.');
-    text
+    text.trim_end().to_string()
 }
 
 /// One member's record as a message.
@@ -720,11 +742,20 @@ mod tests {
                 octagons: 2,
             },
         ];
-        let text = board(&ranked, 3, Some((5, 3)));
-        assert!(text.contains("1. <@5> · 👑 1 win · 🗡️ 4 kills · 3 games"));
-        assert!(text.contains("2. <@6> · 👑 0 wins · 🗡️ 1 kill · 🏟️ 2 Octagons · 3 games"));
-        assert!(text.ends_with("-# 3 games played. Most kills in one game: <@5> with 3."));
-        assert!(board(&[], 0, None).contains("No Hunger Games finished"));
+        let text = board(&ranked);
+        assert!(text.contains("🥇 <@5> — **1W** · 🗡️ 4 (3 games)"), "{text}");
+        assert!(
+            text.contains("🥈 <@6> — **0W** · 🗡️ 1 · 🏟️ 2 (3 games)"),
+            "{text}"
+        );
+        let footer = format_footer(3, Some((5, 3)), Some(1), 2);
+        assert!(footer.contains("3 games played"), "{footer}");
+        assert!(
+            footer.contains("Most kills in 1 game: <@5> (3)"),
+            "{footer}"
+        );
+        assert!(footer.contains("Your rank: #1 of 2"), "{footer}");
+        assert!(board(&[]).contains("No Hunger Games finished"));
     }
 
     #[test]

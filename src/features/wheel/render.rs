@@ -233,8 +233,24 @@ fn bets_table(svg: &mut Svg, view: &View) {
             .iter()
             .map(|b| format!("{} {}", short(view.name(b.by)), b.amount))
             .collect();
-        let lines = wrap_pieces(&pieces, &plain, BETS_WIDTH, 13.0);
-        let height = 56.0 + 18.0 * (lines.len() - 1) as f32;
+        let movie = view.movie(option);
+        let full_bets_width = text_width(&plain.join(" · "), 13.0);
+        // When bets leave less than 120px on the left, stack the movie title onto its own
+        // full-width line above the bets so long titles don't crush down to "…".
+        let stack_movie = movie.is_some() && (right - 32.0 - full_bets_width - 20.0) < 120.0;
+        let bets_width = if stack_movie {
+            right - 32.0
+        } else {
+            BETS_WIDTH
+        };
+        let lines = wrap_pieces(&pieces, &plain, bets_width, 13.0);
+        let inline_movie_width = right - 32.0 - text_width(&lines[0].1, 13.0) - 20.0;
+        let extra_lines = if stack_movie {
+            lines.len()
+        } else {
+            lines.len() - 1
+        };
+        let height = 56.0 + 18.0 * extra_lines as f32;
         let y = svg.y;
         svg.rect([16.0, y, svg.width - 32.0, height], ROW, 6.0, "");
         svg.text(
@@ -252,23 +268,27 @@ fn bets_table(svg: &mut Svg, view: &View) {
             },
             Style::new(15.0, BLUE).weight(600).end(),
         );
-        // The bets are as small as the movie, so the total above stands out.
-        for (n, (line, _)) in lines.iter().enumerate() {
-            svg.raw_text(
-                right,
-                y + 43.0 + 18.0 * n as f32,
-                line,
-                Style::new(13.0, MUTED).weight(500).end(),
-            );
-        }
-        // The movie shares its line with the first line of bets.
-        if let Some(movie) = view.movie(option) {
-            let width = right - 32.0 - text_width(&lines[0].1, 13.0) - 20.0;
+        if let Some(movie) = movie {
+            let max_w = if stack_movie {
+                right - 32.0
+            } else {
+                inline_movie_width
+            };
             svg.text(
                 32.0,
                 y + 43.0,
-                &fit(movie, width, 13.0),
+                &fit(movie, max_w, 13.0),
                 Style::new(13.0, DIM).weight(500),
+            );
+        }
+        // The bets are as small as the movie, so the total above stands out.
+        let bets_y = if stack_movie { y + 61.0 } else { y + 43.0 };
+        for (n, (line, _)) in lines.iter().enumerate() {
+            svg.raw_text(
+                right,
+                bets_y + 18.0 * n as f32,
+                line,
+                Style::new(13.0, MUTED).weight(500).end(),
             );
         }
         svg.y += height + 4.0;
@@ -792,6 +812,20 @@ mod tests {
         );
         assert!(!svg.contains(">Alien<"));
         assert_eq!(fit("Heat", 100.0, 12.0), "Heat");
+    }
+
+    #[test]
+    fn wide_bets_stack_long_movie_title_on_its_own_line() {
+        let mut season = season();
+        season.movies = [(4, "Everything Everywhere All at Once".to_string())].into();
+        // Pack wide bets onto option 4 so inline remaining width drops well below 120px.
+        season.rounds[1].bets = vec![bet(1, 4, 50), bet(2, 4, 40), bet(3, 4, 30), bet(4, 4, 20)];
+        let svg = render(&season, 1);
+        // The full movie title fits on its own dedicated line instead of crushing to "…".
+        assert!(
+            svg.contains(">Everything Everywhere All at Once<"),
+            "expected untruncated stacked movie title, got:\n{svg}"
+        );
     }
 
     #[test]

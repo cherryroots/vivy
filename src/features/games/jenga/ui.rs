@@ -371,31 +371,38 @@ pub enum Action {
     ToggleDirection,
     Rotate,
     Resign,
+    ConfirmResign(u64),
+    CancelResign,
     NextTurn,
     NewTower,
 }
 
 /// Builds the full `custom_id` routed through `Games::on_component` -> `jenga::on_component`.
 pub fn action_id(game_id: u32, action: Action) -> String {
-    let verb = match action {
-        Action::SelectRow => "row",
-        Action::Pull(Slot::Left) => "pull_l",
-        Action::Pull(Slot::Center) => "pull_c",
-        Action::Pull(Slot::Right) => "pull_r",
-        Action::ToggleStyle => "style",
-        Action::ToggleDirection => "dir",
-        Action::Rotate => "rotate",
-        Action::Resign => "resign",
-        Action::NextTurn => "next",
-        Action::NewTower => "new",
-    };
-    format!("games:jenga:{game_id}:{verb}")
+    match action {
+        Action::SelectRow => format!("games:jenga:{game_id}:row"),
+        Action::Pull(Slot::Left) => format!("games:jenga:{game_id}:pull_l"),
+        Action::Pull(Slot::Center) => format!("games:jenga:{game_id}:pull_c"),
+        Action::Pull(Slot::Right) => format!("games:jenga:{game_id}:pull_r"),
+        Action::ToggleStyle => format!("games:jenga:{game_id}:style"),
+        Action::ToggleDirection => format!("games:jenga:{game_id}:dir"),
+        Action::Rotate => format!("games:jenga:{game_id}:rotate"),
+        Action::Resign => format!("games:jenga:{game_id}:resign"),
+        Action::ConfirmResign(msg_id) => format!("games:jenga:{game_id}:resign_ok:{msg_id}"),
+        Action::CancelResign => format!("games:jenga:{game_id}:resign_no"),
+        Action::NextTurn => format!("games:jenga:{game_id}:next"),
+        Action::NewTower => format!("games:jenga:{game_id}:new"),
+    }
 }
 
 /// Parses the suffix after `games:jenga:` into `(game_id, Action)`.
 pub fn parse_action(action: &str) -> Option<(u32, Action)> {
     let (id_str, verb) = action.split_once(':')?;
     let game_id = id_str.parse::<u32>().ok()?;
+    if let Some(msg_str) = verb.strip_prefix("resign_ok:") {
+        let msg_id = msg_str.parse::<u64>().ok().filter(|&id| id > 0)?;
+        return Some((game_id, Action::ConfirmResign(msg_id)));
+    }
     let parsed = match verb {
         "row" => Action::SelectRow,
         "pull_l" => Action::Pull(Slot::Left),
@@ -405,6 +412,7 @@ pub fn parse_action(action: &str) -> Option<(u32, Action)> {
         "dir" => Action::ToggleDirection,
         "rotate" => Action::Rotate,
         "resign" => Action::Resign,
+        "resign_no" => Action::CancelResign,
         "next" => Action::NextTurn,
         "new" => Action::NewTower,
         _ => return None,
@@ -545,6 +553,71 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
         .components(vec![card])
         .remove_all_files()
         .file("jenga_tower.png", preview_png)
+}
+
+/// Renders a locked temporary Components V2 card that keeps the existing `jenga_tower.png`
+/// attached (no `.remove_all_files()`) during `SelectRow` / `Rotate` so the tower doesn't
+/// disappear and jump the chat layout while the new angle/highlight renders.
+pub fn updating_tower_card(game: &GameState, status_line: &str) -> Draft {
+    let header = format!(
+        "## 🧱 3D Physics Jenga\n\
+         ⏳ **{status_line}**\n\
+         *Turn {} · {} blocks standing · Controls locked while updating view…*",
+        game.turn_number,
+        game.blocks.len(),
+    );
+
+    let locked = buttons([button(
+        format!("games:jenga:{}:busy", game.game_id),
+        "Updating view…",
+        ButtonStyle::Secondary,
+    )
+    .emoji(emoji("⏳"))
+    .disabled(true)]);
+
+    let card = v2_container(
+        Some(ACCENT_PLAYING),
+        vec![
+            v2_text(header),
+            v2_media("jenga_tower.png", Some("3D Jenga tower (updating)".into())),
+            v2_separator(),
+            locked,
+        ],
+    );
+
+    Draft::new().v2().components(vec![card])
+}
+
+/// Ephemeral 2-step confirmation shown when a player or admin clicks Resign on a Jenga card.
+pub fn resign_confirm_card(game_id: u32, board_msg_id: u64, is_admin_cancel: bool) -> Draft {
+    let (prompt, label) = if is_admin_cancel {
+        (
+            "🛑 **Cancel and void this Jenga game?**\n-# Voided games are not counted on the leaderboard.",
+            "Confirm Cancel",
+        )
+    } else {
+        (
+            "🏳️ **Are you sure you want to resign this Jenga game?**",
+            "Confirm Resign",
+        )
+    };
+    let row = buttons([
+        button(
+            action_id(game_id, Action::ConfirmResign(board_msg_id)),
+            label,
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🏳️")),
+        button(
+            action_id(game_id, Action::CancelResign),
+            "Keep Playing",
+            ButtonStyle::Secondary,
+        ),
+    ]);
+    Draft::new()
+        .content(prompt)
+        .components(vec![row])
+        .ephemeral()
 }
 
 /// Renders a locked temporary Components V2 card while MuJoCo is simulating/rendering a move
@@ -1072,5 +1145,34 @@ mod tests {
         assert_eq!(game.pull_style, PullStyle::Steady);
         assert_eq!(game.move_direction, MoveDirection::Pull);
         assert_eq!(game.status, GameStatus::Playing);
+    }
+
+    #[test]
+    fn updating_tower_card_preserves_attachment_and_resign_confirm_round_trips() {
+        let mut game = GameState::new(15, 111, Some(222));
+        game.blocks = sample_blocks();
+        let updating = updating_tower_card(&game, "Highlighting Row 5…");
+        assert!(updating.keep_files.is_none());
+        assert!(updating.files.is_empty());
+        let Component::Container(c) = &updating.components.as_ref().unwrap()[0] else {
+            panic!("expected V2 Container");
+        };
+        assert!(matches!(c.components[1], Component::MediaGallery(_)));
+
+        let id = action_id(15, Action::ConfirmResign(999));
+        let suffix = id.strip_prefix("games:jenga:").unwrap();
+        assert_eq!(parse_action(suffix), Some((15, Action::ConfirmResign(999))));
+        assert_eq!(parse_action("15:resign_ok:0"), None);
+        assert_eq!(
+            parse_action("15:resign_no"),
+            Some((15, Action::CancelResign))
+        );
+
+        let confirm = resign_confirm_card(15, 999, false);
+        assert!(
+            confirm
+                .flags
+                .is_some_and(|f| f.contains(MessageFlags::EPHEMERAL))
+        );
     }
 }
