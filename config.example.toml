@@ -202,7 +202,7 @@ max_runs_per_day = 24
 # Minimum allowed interval between recurring routine runs, in minutes.
 min_interval_minutes = 30
 # Maximum rounds of tool calls per routine run.
-max_tool_rounds = 4
+max_tool_rounds = 10
 # Optional AI job name under [ai.<provider>.jobs.<job>]. Defaults to "routines".
 # job = "routines"
 

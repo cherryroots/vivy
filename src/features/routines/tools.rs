@@ -26,13 +26,13 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "schedule_routine",
-            description: "Schedules a proactive background task where Vivy wakes up later (once or on a repeating schedule), researches or checks something with web search and read-only tools, and posts an update in this channel. Use this when someone asks you to periodically watch, check, monitor, or report on something (unlike a plain reminder).",
+            description: "Schedules a proactive background task where Vivy wakes up later (once or on a repeating schedule), researches, runs sandbox scripts (`sandbox_run` / `sandbox_workspace`), refreshes published pages (`publish_page`), and posts an update in this channel. Use this when someone asks you to periodically watch, check, monitor, refresh a dashboard, or report on something (unlike a plain reminder).",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "when": {
                         "type": "string",
-                        "description": "When to run, in English: \"in 2h\", \"tomorrow at 9am\", \"every 30 minutes\", \"every 2 hours\", \"every day at 9:00\", \"every weekday at 8:30\", \"every monday at 10:00\", \"weekly\". Times without a zone use the asker's timezone."
+                        "description": "When to run, in English: \"in 2h\", \"tomorrow at 9am\", \"every 30 minutes\", \"every 2 hours\", \"every day at 9:00\", \"every weekday at 8:30\", \"every monday at 10:00\", \"weekly\", \"monthly\", \"every month on the 1st at 9:00\". Times without a zone use the asker's timezone."
                     },
                     "prompt": {
                         "type": "string",

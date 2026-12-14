@@ -59,7 +59,7 @@ impl Default for Settings {
             max_active_per_user: 5,
             max_runs_per_day: 24,
             min_interval_minutes: 30,
-            max_tool_rounds: 4,
+            max_tool_rounds: 10,
             job: None,
         }
     }
@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(cfg.max_active_per_user, 5);
         assert_eq!(cfg.max_runs_per_day, 24);
         assert_eq!(cfg.min_interval_minutes, 30);
-        assert_eq!(cfg.max_tool_rounds, 4);
+        assert_eq!(cfg.max_tool_rounds, 10);
         assert_eq!(cfg.job, None);
     }
 

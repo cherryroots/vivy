@@ -20,7 +20,8 @@ use super::store::{self, RoutineTask, WatchUpdate};
 use super::watch::{self, WatchCheck, WatchSnapshot};
 use super::{job_name, settings, ui};
 use crate::ai::{
-    ChatRequest, Input, Part, Role, ToolCall, ToolDef, ToolReply, ToolRunner, Turn, complete,
+    ChatRequest, Input, Part, ReplyFile, Role, ToolCall, ToolDef, ToolReply, ToolRunner, Turn,
+    complete,
 };
 use crate::core::errors::is_user_error;
 use crate::core::{Asker, BotCtx, Feature, Result, settings as user_settings};
@@ -66,11 +67,13 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Strictly read-only tools allowed during routine runs.
+/// Tools allowed during background routine runs (fail-closed explicit allowlist).
 ///
-/// Using an explicit allowlist (fail-closed) guarantees that `ai_blocklist`, scheduling,
-/// reminders, media, voice, cards, physics, mood, memory writes, and any future
-/// side-effecting tool can never be invoked by an untrusted routine prompt.
+/// Includes read-only Discord/web/memory lookup tools plus the hardened gVisor sandbox
+/// (`sandbox_run`, `sandbox_workspace`) and opaque-origin static page publishing
+/// (`publish_page`) so scheduled data/dashboard pipelines can run and refresh end-to-end.
+/// Guarantees that `ai_blocklist`, scheduling, reminders, voice, cards, physics, mood,
+/// drawing, and memory writes can never be invoked by a background routine.
 pub const ALLOWED_TOOLS: &[&str] = &[
     "tinyfish_search",
     "tinyfish_fetch",
@@ -90,17 +93,20 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "list_reminders",
     "list_routines",
     "recall_memory",
+    "sandbox_run",
+    "sandbox_workspace",
+    "publish_page",
 ];
 
 const SYSTEM_PROMPT: &str = "\
 You are Vivy, a Discord bot running a scheduled background routine that a user asked you to perform.
 
 Guidelines:
-- Complete the user's routine prompt concisely and directly using web search and the read-only tools available to you.
+- Complete the user's routine prompt concisely and directly using web search, read-only lookup tools, the isolated gVisor sandbox (`sandbox_run` / `sandbox_workspace`), and `publish_page` (including `action: \"update\"` to refresh an existing page at its same URL).
 - Write a clean, plain Discord message (no bloated preambles or filler). Cite URLs as masked links `[label](<url>)` when helpful.
 - If a previous run summary is provided in `<previous_run>`, focus on what is new or changed since then.
 - If `only_if_triggered` mode is active and there is nothing noteworthy, new, or matching the user's condition since the last run, reply starting with `NO_NOTIFY` (optionally followed by a one-line internal note of what you checked). When you reply starting with `NO_NOTIFY`, nothing is posted to Discord.
-- Never claim to have scheduled, edited, or cancelled reminders or routines; you only have read-only tools here.";
+- Never claim to have scheduled, edited, or cancelled reminders, routines, or memory files; those tools are not available here.";
 
 /// Result of running a single routine immediately (from the scheduler or the Run button).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,7 +380,7 @@ async fn execute_task(
     });
 
     match run_agent_turn(ctx, &task, now, watch_snapshot.as_ref()).await {
-        Ok(raw_text) => {
+        Ok((raw_text, reply_files)) => {
             if task.only_if_triggered
                 && let Some(note) = parse_no_notify(&raw_text)
             {
@@ -428,7 +434,12 @@ async fn execute_task(
 
             let body = raw_text.trim();
             let zone = task_zone(ctx, &task).await;
-            let drafts = ui::fired_messages(&task, body, zone, next_scheduled.is_some());
+            let mut drafts = ui::fired_messages(&task, body, zone, next_scheduled.is_some());
+            if let Some(last) = drafts.last_mut() {
+                for f in reply_files {
+                    *last = std::mem::take(last).file(f.name, f.data);
+                }
+            }
             for draft in drafts {
                 if let Err(err) = draft.send(&ctx.http, channel).await {
                     record_task_failure(ctx, &task, Some(run_id), &scope, now, &err, manual)
@@ -530,13 +541,13 @@ pub fn synthetic_message_id(now_unix_secs: i64) -> MessageId {
     MessageId::new(raw)
 }
 
-/// Runs a clean one-shot agent turn with web search + safe read-only tools.
+/// Runs a clean one-shot agent turn with web search + allowed routine tools.
 async fn run_agent_turn(
     ctx: &BotCtx,
     task: &RoutineTask,
     now: i64,
     watch_snapshot: Option<&WatchSnapshot>,
-) -> Result<String> {
+) -> Result<(String, Vec<ReplyFile>)> {
     let provider = ctx.ai.chat().context("no AI model configured")?;
     let cfg = settings(ctx);
     let asker = Asker {
@@ -566,9 +577,11 @@ async fn run_agent_turn(
         asker,
         tools,
         owners,
+        files: Mutex::new(Vec::new()),
     };
     let completed = complete(provider.as_ref(), request, &runner, cfg.max_tool_rounds).await?;
-    Ok(completed.text)
+    let files = std::mem::take(&mut *runner.files.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok((completed.text, files))
 }
 
 /// Builds the per-run user message, including current local time, the routine prompt,
@@ -695,6 +708,7 @@ struct RoutineToolRunner {
     asker: Asker,
     tools: Vec<ToolDef>,
     owners: HashMap<&'static str, Arc<dyn Feature>>,
+    files: Mutex<Vec<ReplyFile>>,
 }
 
 #[async_trait]
@@ -718,8 +732,16 @@ impl ToolRunner for RoutineToolRunner {
             .run_tool_with_pictures(&self.ctx, &self.asker, &call.name, &args)
             .await
         {
-            Ok(reply) => {
+            Ok(mut reply) => {
                 info!(tool = call.name, "ran a routine tool");
+                if !reply.files.is_empty() {
+                    let mut collected = self.files.lock().unwrap_or_else(|e| e.into_inner());
+                    for f in std::mem::take(&mut reply.files) {
+                        if collected.len() < 4 {
+                            collected.push(f);
+                        }
+                    }
+                }
                 reply
             }
             Err(err) => {
