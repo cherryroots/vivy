@@ -111,22 +111,22 @@ A snooze button does not create a new reminder. "Pick a time…" opens a modal; 
 
 The `/reminders` menu calls `store::delete_pending`, which only deletes a pending reminder of the person who picked it, then shows the list again with "✅ Reminder deleted." on top.
 
-## Chat tools
+## Chat tool
 
-From `tools.rs`. They act as the asker (see `Asker` in `src/core/feature.rs`) and read times in the asker's timezone.
+From `tools.rs`. Exposes a single unified `reminders` tool (`action`: `create`, `list`, `edit`, `cancel`; legacy names remain accepted as internal aliases). It acts as the asker (see `Asker` in `src/core/feature.rs`) and reads times in the asker's timezone.
 
-| Tool | What it does |
+| `action` | What it does |
 |---|---|
-| `create_reminder` | Takes `when` (English, like "in 2h30m", "tomorrow evening" or "every monday at 9:00", parsed by `parse::parse_when`; the description lists the forms and the rules, like one weekday per repeat) and `message`. Sets a reminder in the current channel, linked to the asking message, without images. The answer tells the model the time and says when it was read as UTC because no zone is set. |
-| `list_reminders` | The asker's pending reminders with IDs, soonest first, and how recurring ones repeat. |
-| `edit_reminder` | Takes `id` and a new `when`, a new `message`, or both. Changes the pending reminder in place (`store::edit_pending`), so it keeps its ID, channel, pictures and link, and whatever wasn't given. See below. |
-| `cancel_reminder` | Deletes one of the asker's pending reminders by ID (which stops a recurring one). |
+| `create` | Takes `when` (English, like "in 2h30m", "tomorrow evening" or "every monday at 9:00", parsed by `parse::parse_when`; the description lists the forms and the rules, like one weekday per repeat) and `message`. Sets a reminder in the current channel, linked to the asking message, without images. The answer tells the model the time and says when it was read as UTC because no zone is set. |
+| `list` | The asker's pending reminders with IDs, soonest first, and how recurring ones repeat. |
+| `edit` | Takes `id` and a new `when`, a new `message`, or both. Changes the pending reminder in place (`store::edit_pending`), so it keeps its ID, channel, pictures and link, and whatever wasn't given. See below. |
+| `cancel` | Deletes one of the asker's pending reminders by ID (which stops a recurring one). |
 
 The `id` may come as a number or as text (`"12"`); models send both.
 
-`edit_reminder` rules:
+`edit` rules:
 
-- **A new `when` replaces the whole schedule.** It is read like `create_reminder`'s (`reschedule` in `tools.rs`, the same parser): a repeat form (`every day at 9:00`) sets a new repeat starting at its next time, a one-off form (`tomorrow at 9am`) turns a recurring reminder into a single one. One rule, said in the tool's description, rather than guessing whether "move it to tuesday" meant just the next time; the answer tells the model when a reminder stopped repeating (`It no longer repeats (it was every monday at 9:00 …)`).
+- **A new `when` replaces the whole schedule.** It is read like `create`'s (`reschedule` in `tools.rs`, the same parser): a repeat form (`every day at 9:00`) sets a new repeat starting at its next time, a one-off form (`tomorrow at 9am`) turns a recurring reminder into a single one. One rule, said in the tool's description, rather than guessing whether "move it to tuesday" meant just the next time; the answer tells the model when a reminder stopped repeating (`It no longer repeats (it was every monday at 9:00 …)`).
 - **A time that has passed** is refused by `parse::resolve`, as for a new reminder.
 - **Only the asker's pending reminders.** It looks the ID up in `store::list_pending` for the asker first, so an unknown ID, someone else's reminder or one already delivered all answer "The asker has no pending reminder N." `store::edit_pending`'s `UPDATE` checks owner and `sent_at IS NULL` again. A delivered reminder is changed with its snooze buttons instead.
 - **A new time resets sending:** `next_try_at` and `attempts` start over, so a reminder that was failing to send is tried fresh at the new time.
@@ -144,7 +144,7 @@ The `id` may come as a number or as text (`"12"`); models send both.
 | `commands` | `/reminders` and `/timezone`. |
 | `migrations` | `store::MIGRATIONS`. |
 | `mention_prefixes` | `remind me`, `reminder`, `remind` (the dispatcher picks the longest match). |
-| `tools`, `run_tool` | The four chat tools. |
+| `tools`, `run_tool` | The unified `reminders` chat tool (`create`, `list`, `edit`, `cancel`). |
 | `tool_status` | "⏰ Setting a reminder…" and similar in chat's status line. |
 | `stats` | Control panel lines: Pending, Next, Sent this week, and Failing to send when any are retrying. |
 | `start` | Spawns the scheduler. |

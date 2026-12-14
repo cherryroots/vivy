@@ -66,11 +66,18 @@ impl Feature for Reminders {
         tools::defs()
     }
 
-    fn tool_status(&self, tool: &str, _args: &serde_json::Value) -> Option<&'static str> {
-        match tool {
-            "create_reminder" => Some("⏰ Setting a reminder…"),
-            "edit_reminder" => Some("⏰ Changing a reminder…"),
-            "cancel_reminder" => Some("⏰ Cancelling a reminder…"),
+    fn tool_status(&self, tool: &str, args: &serde_json::Value) -> Option<&'static str> {
+        let action = match tool {
+            "reminders" => args["action"].as_str().unwrap_or("list"),
+            "create_reminder" => "create",
+            "edit_reminder" => "edit",
+            "cancel_reminder" => "cancel",
+            _ => "list",
+        };
+        match action {
+            "create" => Some("⏰ Setting a reminder…"),
+            "edit" => Some("⏰ Changing a reminder…"),
+            "cancel" => Some("⏰ Cancelling a reminder…"),
             _ => Some("⏰ Checking reminders…"),
         }
     }

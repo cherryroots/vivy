@@ -534,24 +534,22 @@ impl Feature for Drawing {
         }
         vec![ToolDef {
             name: TOOL,
-            description: "Draw a picture; it goes out attached to your answer. Use it when someone asks you for a picture (to draw, paint or make one) or to change one; not on your own. It makes real pictures: don't draw with code instead. \
-Write the prompt in English as a clear description of the whole picture: the subject, what's happening, the style (photo, anime, watercolor, pixel art...), colors, light and framing. Put any words that should appear in the picture in quotes. \
-To change a picture or draw from some, list them in `pictures`, and say in the prompt what to do with each (\"keep the first picture, put the character from the second next to him\"). \"message\" is the pictures in the asker's message and the message it replies to (\"put a hat on this\", a reply to a picture you drew: \"make it night\"); a mention, user ID or name is that person's profile picture, and \"me\" is yours; a Discord message link is the pictures in that message (one you found with search_messages, or from earlier); a custom emoji (<:name:id>) is its picture; a picture's own https link is that picture. Use them as you see fit: one profile picture as the base and another's character in it, someone's picture redrawn in a new style, or a new picture with people in it. \
-To draw someone without changing their picture, you can also look at it first (look_at_profile_picture) and describe their looks in the prompt. \
-Drawing takes up to a minute. The picture is your answer, so write at most a short line with it.",
+            description: "Generate or edit a real image and attach it to your reply (only when asked; don't draw with code instead; keep caption to <=1 short line). \
+Write `prompt` in English describing subject, action, style, colors, lighting, framing, and any in-image text in quotes. \
+To edit or combine reference images, pass them in `pictures` (first = base) and state what to do with each in `prompt`. You can also call `look_at_profile_picture` first and describe someone in `prompt`.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "What to draw, or what to do with the pictures."},
-                    "shape": {"type": "string", "enum": ["square", "landscape", "portrait"], "description": "Square if left out."},
+                    "prompt": {"type": "string", "description": "What to draw, or how to edit/combine `pictures`."},
+                    "shape": {"type": "string", "enum": ["square", "landscape", "portrait"], "description": "Default: square."},
                     "pictures": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Pictures to draw from, in order, the first being the base. Each is \"message\" (the pictures in the asker's message and the one it replies to), someone's profile picture (a mention, user ID or name, or \"me\" for yours), a Discord message link (its pictures), a custom emoji code, or a picture's https link. At most 4 pictures in all. Leave out for a new picture."
+                        "description": "Reference images in order (<=4; first = base). Each: \"message\" (asker's + replied-to message), user mention/ID/name or \"me\" (avatar), Discord message link, custom emoji `<:name:id>`, or https image URL. Omit for new image."
                     },
                     "spoiler": {
                         "type": "boolean",
-                        "description": "Mark the attached picture as a Discord spoiler (blurred until clicked). Default false."
+                        "description": "Blur as Discord spoiler (default false)."
                     }
                 },
                 "required": ["prompt"]

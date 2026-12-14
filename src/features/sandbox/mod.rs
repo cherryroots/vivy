@@ -153,68 +153,59 @@ impl Feature for Sandbox {
         vec![
             ToolDef {
                 name: TOOL_RUN,
-                description: "Run Python, Bash, or Node.js inside a hardened gVisor Linux sandbox for data analysis, \
-charts, PDFs, Office files, video/audio/image editing (`ffmpeg`, ImageMagick, Pillow), web scraping/screenshots, \
-and persistent server scripts. Runs in an ephemeral `/work` dir (put output files in `/work/out/`; staged Discord \
-attachments appear in `/work/inputs/`); persistent server files live at `/workspace` (4 GiB quota). \
-Preinstalled: `numpy`, `pandas`, `duckdb`, `scipy`, `matplotlib`, `seaborn`, `pillow`, `openpyxl`, `pypdf`, \
-`pymupdf` (`fitz`), `pdfplumber`, `python-docx`, `python-pptx`, `qrcode`, `beautifulsoup4`, `lxml`, `httpx`, \
-`requests`, `sympy`, `cairosvg`, `typst`, `yt-dlp`, `ffmpeg`, ImageMagick, `sox`, `graphviz`, `pandoc`, \
-`sqlite3`, `jq`, `rg`, `node`, and Playwright Chromium via \
-`import vivy_browse; vivy_browse.fetch_text(url, screenshot='/work/out/shot.png')` (or `vivy_browse.open_page(url)`). \
-Offline by default; pass `network: true` only when fetching public web data/APIs/pages (SSRF-filtered proxy). \
-Pass `send_files` to attach `/work/out/...` files to Discord, `inspect_images` to view generated PNG/JPG/WebP/GIF images yourself before answering, \
-and `publish_page_title` or `update_page_id` to publish/update `/work/out/page/` (must contain `index.html`, may include binary PNG/WebP/SVG/CSS/JS assets) directly to `pages.kirei.moe` in one call without re-emitting HTML.",
+                description: "Run Python, Bash, or Node.js in a hardened gVisor sandbox (ephemeral `/work`, outputs in `/work/out/`, staged attachments in `/work/inputs/`, persistent server dir `/workspace` 4 GiB). \
+Preinstalled: numpy, pandas, duckdb, scipy, matplotlib, seaborn, pillow, openpyxl, pypdf, pymupdf (fitz), pdfplumber, python-docx, python-pptx, qrcode, beautifulsoup4, lxml, httpx, requests, sympy, cairosvg, typst, yt-dlp, ffmpeg, ImageMagick, sox, graphviz, pandoc, sqlite3, jq, rg, node, Playwright Chromium (`import vivy_browse; vivy_browse.fetch_text(url, screenshot='/work/out/shot.png')` / `open_page(url)`). \
+Offline by default (`network: true` enables SSRF-filtered HTTP/HTTPS). Write `/work/out/page/index.html` (+ optional assets) with `publish_page_title` or `update_page_id` to publish/update on `pages.kirei.moe` in one call.",
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "language": {
                             "type": "string",
                             "enum": ["python", "bash", "node"],
-                            "description": "Interpreter to execute `code` with (default: 'python')."
+                            "description": "Interpreter (default: 'python')."
                         },
                         "code": {
                             "type": "string",
-                            "description": "Script or command body to run inside `/work`."
+                            "description": "Script to execute in `/work`."
                         },
                         "network": {
                             "type": "boolean",
-                            "description": "Enable SSRF-proxied public HTTP/HTTPS access (default: false / offline)."
+                            "description": "Enable SSRF-proxied public HTTP/HTTPS (default: false)."
                         },
                         "timeout_secs": {
                             "type": "integer",
-                            "description": "Wall-clock timeout in seconds (1–180, default: 60)."
+                            "description": "Timeout in seconds (1–180, default: 60)."
                         },
                         "include_attachments": {
                             "type": "boolean",
-                            "description": "If true, download attachments from the asker's message (and its replied-to message) into `/work/inputs/` before running."
+                            "description": "Stage attachments from the asker's message (and replied-to message) into `/work/inputs/`."
                         },
                         "message_ids": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional Discord message IDs in this channel whose attachments should be staged into `/work/inputs/`."
+                            "description": "Extra channel message IDs whose attachments to stage into `/work/inputs/`."
                         },
                         "send_files": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Relative paths under `/work/out/` (up to 4 files, within the server's Discord upload limit: 20 MiB default / 50 MiB Tier 2 / 100 MiB Tier 3) to attach to your Discord reply."
+                            "description": "Relative paths under `/work/out/` (<=4 files; server upload cap 20/50/100 MiB) to attach to Discord."
                         },
                         "inspect_images": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Relative paths under `/work/out/` (up to 4 PNG/JPG/WebP/GIF images) returned visually to you so you can inspect charts or screenshots."
+                            "description": "Relative paths under `/work/out/` (<=4 PNG/JPG/WebP/GIF) returned visually to you."
                         },
                         "publish_page_title": {
                             "type": "string",
-                            "description": "If set (and `update_page_id` is not set), publish the `/work/out/page/` bundle (must include `index.html`) as a new page on `pages.kirei.moe` with this title."
+                            "description": "Publish `/work/out/page/` (needs `index.html`) as a new `pages.kirei.moe` page with this title."
                         },
                         "update_page_id": {
                             "type": "string",
-                            "description": "If set, atomically overwrite that existing `pages.kirei.moe` page in-place at its same URL with `/work/out/page/`."
+                            "description": "Overwrite an existing `pages.kirei.moe` page in place at its same URL with `/work/out/page/`."
                         },
                         "pin_page": {
                             "type": "boolean",
-                            "description": "Optional: pin a newly published or updated `/work/out/page/` bundle so it does not auto-expire after 30 days."
+                            "description": "Pin the published/updated page (disable 30-day expiry)."
                         }
                     },
                     "required": ["code"]
@@ -240,38 +231,30 @@ and `publish_page_title` or `update_page_id` to publish/update `/work/out/page/`
             },
             ToolDef {
                 name: TOOL_PUBLISH_PAGE,
-                description: "Publish or update an interactive static web page/app (HTML/CSS/JS/SVG/JSON) at a live URL so server members can click and use it. \
-Pages run in a strict opaque-origin sandbox (`connect-src 'none'`, no external CDNs, noindex) and expire after 30 days unless pinned. \
-Important: inline JSON in `<script>`, do not `fetch()` sibling files (the opaque origin blocks relative `fetch()`). \
-Use `action: 'update'` with an existing `id` to overwrite a page in-place at its same permanent URL (great for scheduled dashboard refreshes). \
-Also supports listing, deleting, pinning, or unpinning this server's published pages. \
-Locally vendored libraries available under `/vendor/` (NO external CDNs allowed): \
-`/vendor/chart.umd.min.js` (Chart.js 4), `/vendor/d3.min.js` (D3.js 7), `/vendor/three.min.js` (Three.js), \
-`/vendor/mermaid.min.js` (Mermaid), `/vendor/Sortable.min.js` (SortableJS drag-and-drop), \
-`/vendor/tabulator.min.js` & `/vendor/tabulator_midnight.min.css` (Tabulator interactive tables), \
-`/vendor/highlight.min.js` & `/vendor/highlight-dark.min.css` (Highlight.js), `/vendor/matter.min.js` (Matter.js 2D physics), \
-`/vendor/panzoom.min.js` (Panzoom), `/vendor/confetti.browser.min.js` (canvas-confetti), \
-`/vendor/marked.min.js` (Marked), `/vendor/katex.min.css` & `/vendor/katex.min.js` (KaTeX), \
-`/vendor/pico.min.css` (Pico CSS).",
+                description: "Publish, update in-place, list, delete, pin, or unpin interactive static web pages on `pages.kirei.moe` (opaque-origin sandbox: `connect-src 'none'`, noindex, 30-day expiry unless pinned). \
+Always inline JSON in `<script>` (opaque origin blocks relative `fetch()`). No external CDNs; vendored under `/vendor/`: \
+chart.umd.min.js (Chart.js 4), d3.min.js (D3 7), three.min.js, mermaid.min.js, Sortable.min.js, \
+tabulator.min.js + tabulator_midnight.min.css, highlight.min.js + highlight-dark.min.css, \
+matter.min.js, panzoom.min.js, confetti.browser.min.js, marked.min.js, katex.min.css + katex.min.js, pico.min.css.",
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
                             "enum": ["publish", "update", "list", "delete", "pin", "unpin"],
-                            "description": "Operation to perform (default: 'publish'). Use 'update' with `id` to overwrite an existing page at its same URL."
+                            "description": "Operation (default: 'publish')."
                         },
                         "title": {
                             "type": "string",
-                            "description": "Short human-readable page title (required for 'publish'; optional rename for 'update')."
+                            "description": "Page title (required for 'publish'; optional rename on 'update')."
                         },
                         "slug": {
                             "type": "string",
-                            "description": "Optional short URL slug prefix (lowercase letters/numbers/hyphens)."
+                            "description": "Optional lowercase URL slug prefix."
                         },
                         "html": {
                             "type": "string",
-                            "description": "Full HTML for a single-file page (saved as `index.html`). Use this or `files`."
+                            "description": "Single-file HTML saved as `index.html` (use this or `files`)."
                         },
                         "files": {
                             "type": "array",
@@ -283,15 +266,15 @@ Locally vendored libraries available under `/vendor/` (NO external CDNs allowed)
                                 },
                                 "required": ["path", "content"]
                             },
-                            "description": "Multi-file static site (HTML, CSS, JS, JSON, SVG, CSV, TXT). Must include `index.html`."
+                            "description": "Multi-file site (HTML/CSS/JS/JSON/SVG/CSV/TXT; must include `index.html`)."
                         },
                         "pinned": {
                             "type": "boolean",
-                            "description": "If true on 'publish' or 'update', disable 30-day auto-expiry (default: false on publish, preserved on update)."
+                            "description": "Disable 30-day auto-expiry (default false on publish, preserved on update)."
                         },
                         "id": {
                             "type": "string",
-                            "description": "Published page ID (required for 'update', 'delete', 'pin', and 'unpin')."
+                            "description": "Page ID (required for update/delete/pin/unpin)."
                         }
                     }
                 }),

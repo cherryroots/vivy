@@ -126,60 +126,54 @@ impl Feature for Antigravity {
     fn tools(&self) -> Vec<ToolDef> {
         vec![ToolDef {
             name: TOOL_TASK,
-            description: "Owner-only personal Antigravity agent worker (`agy` running on the VPS with its own \
-multi-step agent loop, Python 3.12 data/chart venv, web research, persistent workspace, and skills). \
-STRICTLY OWNER-ONLY: only works when the bot owner asks (their live messages carry `owner=\"true\"`, or inside a routine owned by the bot owner); \
-ownership is verified automatically by this tool and all other users are refused immediately (for other users, use `sandbox_run` / normal tools instead). \
-When the owner asks for heavy multi-step work — building or updating interactive `pages.kirei.moe` dashboards, \
-analyzing Google Sheets / spreadsheets / CSVs / PDFs, generating charts/reports, multi-source web research, \
-or running complex data pipelines — prefer delegating the entire task in ONE `antigravity_task` call instead \
-of spending many rounds of `sandbox_run`. Any files Antigravity writes to its job `out/` directory are \
-automatically attached to your Discord reply; any static page written to `out/page/index.html` is \
-automatically published or updated on `pages.kirei.moe` when `publish_page_title` or `update_page_id` is set.",
+            description: "Owner-only Antigravity worker (`agy` on an isolated worker VM with its own multi-step loop, Python 3.12 data/chart venv, web research, persistent workspace, and skills). \
+Requires `owner=\"true\"` (or an owner-authored routine); non-owners are refused (use `sandbox_run` for them). \
+Prefer delegating heavy owner tasks in ONE call: building/updating `pages.kirei.moe` dashboards, analyzing Sheets/CSVs/PDFs, charts, deep web research, or data pipelines. \
+Files written to `out/` attach to Discord automatically; `out/page/index.html` auto-publishes/updates when `publish_page_title` or `update_page_id` is set.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "task": {
                         "type": "string",
-                        "description": "Self-contained task brief for Antigravity, including any URLs, sheet links, goals, and desired outputs (charts in `out/`, interactive page in `out/page/index.html`, or concise text report)."
+                        "description": "Self-contained brief (URLs, goals, desired outputs in `out/` or `out/page/index.html`)."
                     },
                     "include_attachments": {
                         "type": "boolean",
-                        "description": "If true, stage attachments from the owner's message (and its replied-to message) into the job `inputs/` directory."
+                        "description": "Stage attachments from the owner's message (and replied-to message) into `inputs/`."
                     },
                     "message_ids": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional Discord message IDs in this channel whose attachments should be staged into `inputs/`."
+                        "description": "Extra channel message IDs whose attachments to stage into `inputs/`."
                     },
                     "publish_page_title": {
                         "type": "string",
-                        "description": "If set (and `update_page_id` is not set), publish the `out/page/` bundle (must include `index.html`) as a new page on `pages.kirei.moe` with this title."
+                        "description": "Publish `out/page/` (needs `index.html`) as a new `pages.kirei.moe` page with this title."
                     },
                     "update_page_id": {
                         "type": "string",
-                        "description": "If set (e.g. `movie-ratings-eba660dd`), atomically overwrite that existing `pages.kirei.moe` page in-place at its same URL with the `out/page/` bundle built by Antigravity."
+                        "description": "Overwrite an existing `pages.kirei.moe` page in place at its same URL with `out/page/`."
                     },
                     "pin_page": {
                         "type": "boolean",
-                        "description": "Optional: pin a newly published or updated page so it does not auto-expire after 30 days."
+                        "description": "Pin the published/updated page (disable 30-day expiry)."
                     },
                     "resume_conversation_id": {
                         "type": "string",
-                        "description": "Optional Antigravity `conversation_id` returned by an earlier `antigravity_task` call to continue that session."
+                        "description": "Previous `conversation_id` to continue that session."
                     },
                     "effort": {
                         "type": "string",
                         "enum": ["low", "medium", "high", "xhigh", "max"],
-                        "description": "Optional reasoning effort override for this task."
+                        "description": "Optional reasoning effort override."
                     },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "Wall-clock timeout in seconds (15–600, default 300)."
+                        "description": "Timeout in seconds (15–600, default 300)."
                     },
                     "inspect_images": {
                         "type": "boolean",
-                        "description": "If true, also return up to 2 generated PNG/JPG/WebP output images for you to visually inspect before replying (default false to save vision tokens)."
+                        "description": "Return <=2 generated PNG/JPG/WebP outputs visually to you (default false)."
                     }
                 },
                 "required": ["task"]

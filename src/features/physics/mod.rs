@@ -63,46 +63,40 @@ impl Feature for Physics {
         vec![
             ToolDef {
                 name: TOOL,
-                description: "Run a 3D MuJoCo physics simulation from MJCF XML and attach the rendered MP4 video to your reply. \
-Use this when someone asks for a physics simulation, demonstration, or 3D physics animation; not on your own. \
-Write clean, self-contained MJCF XML (no external files: <include>, file=, meshdir, texturedir, assetdir, and content_type are forbidden). \
-For a great-looking Filament PBR render: include <option integrator=\"implicitfast\"/>, a gradient skybox (<texture type=\"skybox\" builtin=\"gradient\" rgb1=\"0.22 0.28 0.38\" rgb2=\"0.05 0.07 0.10\" width=\"256\" height=\"256\"/>), \
-two-point studio lighting (a warm key <light> casting shadows + a softer cool fill <light>), \
-a ground <geom type=\"plane\" size=\"5 5 0.1\"/> with a procedural checker <texture type=\"2d\" builtin=\"checker\"/> + <material reflectance=\"0.12\" roughness=\"0.4\"/>, \
-PBR <material>s with metallic/roughness/specular/shininess on vibrant moving bodies (box, sphere, capsule, cylinder, ellipsoid) with <freejoint/> or hinge/slide joints, \
-and good camera framing (omit <camera> for automatic 3/4 framing on the scene, or add a named <camera> with pos and xyaxes/targetbody). \
-The video goes out attached to your reply, so keep your accompanying text brief.",
+                description: "Run a 3D MuJoCo physics simulation from self-contained MJCF XML and attach the rendered MP4 (only when asked; keep reply brief). \
+Forbidden: `<include>`, `file=`, `meshdir`, `texturedir`, `assetdir`, `content_type`. \
+For clean Filament PBR renders: `<option integrator=\"implicitfast\"/>`, gradient skybox, warm shadow-casting key + cool fill `<light>`, checker ground `<geom type=\"plane\"/>` with subtle reflectance, PBR `<material>`s on dynamic bodies (`<freejoint/>`/hinge/slide), and omit `<camera>` for auto 3/4 framing (or specify `pos` + `xyaxes`/`targetbody`).",
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "mjcf": {
                             "type": "string",
-                            "description": "Self-contained MuJoCo MJCF XML (<mujoco>...</mujoco>) describing the scene."
+                            "description": "Self-contained `<mujoco>...</mujoco>` XML."
                         },
                         "duration": {
                             "type": "number",
-                            "description": "Simulation length in seconds (0.5 to 10.0; default 5.0)."
+                            "description": "Length in seconds (0.5–10.0, default 5.0)."
                         },
                         "width": {
                             "type": "integer",
-                            "description": "Optional video width in pixels (64 to 1280; leave omitted for automatic 960x720 on GPU / 640x480 on CPU)."
+                            "description": "Video width in px (64–1280; omit for auto 960x720 GPU / 640x480 CPU)."
                         },
                         "height": {
                             "type": "integer",
-                            "description": "Optional video height in pixels (64 to 1280; leave omitted for automatic 960x720 on GPU / 640x480 on CPU)."
+                            "description": "Video height in px (64–1280; omit for auto)."
                         },
                         "camera": {
                             "type": "string",
-                            "description": "Optional camera: a named <camera> in the MJCF, \"orbit\" for a smooth 360° turntable, or \"track:<body_name>\" to follow a moving body. Leave out for automatic framing."
+                            "description": "Named `<camera>`, \"orbit\" (360°), or \"track:<body_name>\". Omit for auto."
                         },
                         "initial_velocities": {
                             "type": "array",
-                            "description": "Optional starting velocities so objects can be thrown, rolled, or spun without ramps. Each item: {\"body\": \"ball\", \"linear\": [vx, vy, vz], \"angular\": [wx, wy, wz]} (for a <freejoint/> body) or {\"joint\": \"hinge\", \"velocity\": 5.0}.",
+                            "description": "Starting velocities: `{\"body\": \"ball\", \"linear\": [vx,vy,vz], \"angular\": [wx,wy,wz]}` or `{\"joint\": \"hinge\", \"velocity\": 5.0}`.",
                             "items": { "type": "object" }
                         },
                         "controls": {
                             "type": "array",
-                            "description": "Optional timed or oscillating actuator controls for catapults, spinners, or walkers. Each item: {\"actuator\": \"name\", \"value\": 5.0, \"start\": 0.0, \"end\": 5.0, \"amp\": 0.0, \"freq\": 1.0, \"phase\": 0.0}.",
+                            "description": "Timed/oscillating actuator controls: `{\"actuator\": \"name\", \"value\": 5.0, \"start\": 0.0, \"end\": 5.0, \"amp\": 0.0, \"freq\": 1.0, \"phase\": 0.0}`.",
                             "items": { "type": "object" }
                         }
                     },
