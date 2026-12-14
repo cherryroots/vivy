@@ -1,24 +1,25 @@
-//! Async Unix-socket client for `vivy-agyd` (the isolated owner-only Antigravity CLI daemon).
+//! Async client for `vivy-agyd` (the isolated owner-only Antigravity CLI daemon).
 //!
-//! `vivy` itself never spawns `agy` or holds Antigravity OAuth credentials; it talks to
-//! `vivy-agyd` over `/run/vivy-agy/agy.sock` (mode `0660`, `vivy-agy:vivy`).
+//! Supports two transports:
+//! - **HTTP + Bearer token over Tailscale** (`url = "http://100.x.y.z:8766"` + `VIVY_AGY_TOKEN`
+//!   in `.env`), for talking to an isolated Linux VM on the owner's PC.
+//! - **Local Unix domain socket** (`/run/vivy-agy/agy.sock`), when `vivy-agyd` runs on the same
+//!   host as `vivy`.
 
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 pub use super::agy_proto::{
     AgyRunRequest, AgyRunResponse, DEFAULT_SOCKET_PATH, DEFAULT_TIMEOUT_SECS, DaemonRequest,
     DaemonResponse, FileMeta, HealthInfo, MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES,
     MAX_OUTPUT_FILES, MAX_PAGE_BYTES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES,
-    MAX_TOTAL_OUTPUT_BYTES, MIN_TIMEOUT_SECS, sanitize_rel_path, validate_conversation_id,
-    validate_effort,
+    MAX_TOTAL_OUTPUT_BYTES, MIN_TIMEOUT_SECS, read_frame, sanitize_rel_path,
+    validate_conversation_id, validate_effort, write_frame,
 };
-
-#[cfg(unix)]
-use super::agy_proto::{read_frame, write_frame};
 
 /// One input file streamed into `<job>/inputs/<name>` before executing `agy`.
 #[derive(Debug, Clone)]
@@ -42,54 +43,77 @@ pub struct AgyRunResult {
     pub page_files: Vec<ReturnedFile>,
 }
 
+#[derive(Debug, Clone)]
+enum Transport {
+    Unix(PathBuf),
+    Http { base_url: String, token: String },
+}
+
 /// Thin async client for `vivy-agyd`.
 #[derive(Debug, Clone)]
 pub struct AgyClient {
-    socket_path: PathBuf,
+    transport: Transport,
 }
 
 impl AgyClient {
-    /// Uses `override_path`, else `VIVY_AGY_SOCKET` env var, else [`DEFAULT_SOCKET_PATH`].
-    pub fn from_config(override_path: Option<&str>) -> Self {
-        let path = override_path
+    /// Picks HTTP when `url_override` or `VIVY_AGY_URL` is set (authenticated via
+    /// `VIVY_AGY_TOKEN`), otherwise connects to `socket_override`, `VIVY_AGY_SOCKET`, or
+    /// [`DEFAULT_SOCKET_PATH`].
+    pub fn from_config(url_override: Option<&str>, socket_override: Option<&str>) -> Self {
+        let url = url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| super::env_key("VIVY_AGY_URL"));
+        if let Some(base) = url {
+            let token = super::env_key("VIVY_AGY_TOKEN").unwrap_or_default();
+            return Self {
+                transport: Transport::Http {
+                    base_url: base.trim_end_matches('/').to_string(),
+                    token,
+                },
+            };
+        }
+        let path = socket_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| super::env_key("VIVY_AGY_SOCKET").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
-        Self { socket_path: path }
-    }
-
-    #[cfg(unix)]
-    pub async fn health(&self) -> Result<HealthInfo> {
-        let mut stream = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::UnixStream::connect(&self.socket_path),
-        )
-        .await
-        .context("timed out connecting to vivy-agyd")?
-        .with_context(|| format!("connecting to vivy-agyd at {}", self.socket_path.display()))?;
-        write_frame(&mut stream, &DaemonRequest::Health).await?;
-        stream.flush().await?;
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            read_frame::<_, DaemonResponse>(&mut stream),
-        )
-        .await
-        .context("timed out waiting for vivy-agyd health")??
-        {
-            DaemonResponse::Health(info) => Ok(info),
-            DaemonResponse::Error { message } => bail!("antigravity daemon error: {message}"),
-            other => bail!("unexpected antigravity daemon response: {other:?}"),
+        Self {
+            transport: Transport::Unix(path),
         }
     }
 
-    #[cfg(not(unix))]
     pub async fn health(&self) -> Result<HealthInfo> {
-        bail!("vivy-agyd is only supported on Unix hosts")
+        match &self.transport {
+            Transport::Http { base_url, token } => {
+                if token.is_empty() {
+                    bail!("VIVY_AGY_TOKEN is not set in .env");
+                }
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .context("building HTTP client for vivy-agyd")?;
+                let resp = client
+                    .get(format!("{base_url}/health"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .with_context(|| format!("reaching vivy-agyd at {base_url}"))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    bail!("vivy-agyd health returned {status}: {}", body.trim());
+                }
+                resp.json::<HealthInfo>()
+                    .await
+                    .context("decoding vivy-agyd health response")
+            }
+            Transport::Unix(socket_path) => health_unix(socket_path).await,
+        }
     }
 
-    #[cfg(unix)]
     pub async fn run(
         &self,
         mut req: AgyRunRequest,
@@ -125,65 +149,148 @@ impl AgyClient {
             });
         }
 
-        let mut stream = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::UnixStream::connect(&self.socket_path),
-        )
-        .await
-        .context("timed out connecting to vivy-agyd")?
-        .with_context(|| format!("connecting to vivy-agyd at {}", self.socket_path.display()))?;
-
-        let wait_timeout = Duration::from_secs(req.timeout_secs + 45);
-        write_frame(&mut stream, &DaemonRequest::Run(req)).await?;
-        for inp in inputs {
-            stream
-                .write_all(&inp.data)
-                .await
-                .with_context(|| format!("streaming input '{}'", inp.name))?;
+        match &self.transport {
+            Transport::Http { base_url, token } => run_http(base_url, token, req, inputs).await,
+            Transport::Unix(socket_path) => run_unix(socket_path, req, inputs).await,
         }
-        stream.flush().await?;
-
-        let meta =
-            match tokio::time::timeout(wait_timeout, read_frame::<_, DaemonResponse>(&mut stream))
-                .await
-                .context("timed out waiting for vivy-agyd response")??
-            {
-                DaemonResponse::Run(resp) => resp,
-                DaemonResponse::Error { message } => bail!("{message}"),
-                other => bail!("unexpected antigravity daemon response: {other:?}"),
-            };
-
-        let output_files = read_file_batch(
-            &mut stream,
-            &meta.output_files,
-            MAX_OUTPUT_FILE_BYTES,
-            MAX_TOTAL_OUTPUT_BYTES,
-        )
-        .await?;
-        let page_files = read_file_batch(
-            &mut stream,
-            &meta.page_files,
-            MAX_PAGE_BYTES,
-            MAX_PAGE_BYTES,
-        )
-        .await?;
-
-        Ok(AgyRunResult {
-            meta,
-            output_files,
-            page_files,
-        })
-    }
-
-    #[cfg(not(unix))]
-    pub async fn run(&self, _req: AgyRunRequest, _inputs: &[StagedInput]) -> Result<AgyRunResult> {
-        bail!("vivy-agyd is only supported on Unix hosts")
     }
 }
 
+async fn run_http(
+    base_url: &str,
+    token: &str,
+    req: AgyRunRequest,
+    inputs: &[StagedInput],
+) -> Result<AgyRunResult> {
+    if token.is_empty() {
+        bail!("VIVY_AGY_TOKEN is not set in .env");
+    }
+    let wait_timeout = Duration::from_secs(req.timeout_secs + 45);
+    let mut body = Vec::new();
+    write_frame(&mut body, &DaemonRequest::Run(req)).await?;
+    for inp in inputs {
+        body.extend_from_slice(&inp.data);
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(wait_timeout)
+        .build()
+        .context("building HTTP client for vivy-agyd")?;
+    let resp = client
+        .post(format!("{base_url}/run"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(body)
+        .send()
+        .await
+        .with_context(|| format!("calling vivy-agyd at {base_url}/run"))?;
+
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .context("reading vivy-agyd response body")?;
+    if !status.is_success() {
+        let msg = String::from_utf8_lossy(&bytes);
+        bail!("vivy-agyd returned {status}: {}", msg.trim());
+    }
+
+    let mut cursor = Cursor::new(bytes.as_ref());
+    decode_run_response(&mut cursor).await
+}
+
 #[cfg(unix)]
-async fn read_file_batch(
-    stream: &mut tokio::net::UnixStream,
+async fn health_unix(socket_path: &std::path::Path) -> Result<HealthInfo> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::UnixStream::connect(socket_path),
+    )
+    .await
+    .context("timed out connecting to vivy-agyd")?
+    .with_context(|| format!("connecting to vivy-agyd at {}", socket_path.display()))?;
+    write_frame(&mut stream, &DaemonRequest::Health).await?;
+    stream.flush().await?;
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_frame::<_, DaemonResponse>(&mut stream),
+    )
+    .await
+    .context("timed out waiting for vivy-agyd health")??
+    {
+        DaemonResponse::Health(info) => Ok(info),
+        DaemonResponse::Error { message } => bail!("antigravity daemon error: {message}"),
+        other => bail!("unexpected antigravity daemon response: {other:?}"),
+    }
+}
+
+#[cfg(not(unix))]
+async fn health_unix(_socket_path: &std::path::Path) -> Result<HealthInfo> {
+    bail!("Unix sockets are only supported on Unix hosts; configure `url` for HTTP")
+}
+
+#[cfg(unix)]
+async fn run_unix(
+    socket_path: &std::path::Path,
+    req: AgyRunRequest,
+    inputs: &[StagedInput],
+) -> Result<AgyRunResult> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::UnixStream::connect(socket_path),
+    )
+    .await
+    .context("timed out connecting to vivy-agyd")?
+    .with_context(|| format!("connecting to vivy-agyd at {}", socket_path.display()))?;
+
+    let wait_timeout = Duration::from_secs(req.timeout_secs + 45);
+    write_frame(&mut stream, &DaemonRequest::Run(req)).await?;
+    for inp in inputs {
+        stream
+            .write_all(&inp.data)
+            .await
+            .with_context(|| format!("streaming input '{}'", inp.name))?;
+    }
+    stream.flush().await?;
+
+    tokio::time::timeout(wait_timeout, decode_run_response(&mut stream))
+        .await
+        .context("timed out waiting for vivy-agyd response")?
+}
+
+#[cfg(not(unix))]
+async fn run_unix(
+    _socket_path: &std::path::Path,
+    _req: AgyRunRequest,
+    _inputs: &[StagedInput],
+) -> Result<AgyRunResult> {
+    bail!("Unix sockets are only supported on Unix hosts; configure `url` for HTTP")
+}
+
+async fn decode_run_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<AgyRunResult> {
+    let meta = match read_frame::<_, DaemonResponse>(reader).await? {
+        DaemonResponse::Run(resp) => resp,
+        DaemonResponse::Error { message } => bail!("{message}"),
+        other => bail!("unexpected antigravity daemon response: {other:?}"),
+    };
+    let output_files = read_file_batch(
+        reader,
+        &meta.output_files,
+        MAX_OUTPUT_FILE_BYTES,
+        MAX_TOTAL_OUTPUT_BYTES,
+    )
+    .await?;
+    let page_files =
+        read_file_batch(reader, &meta.page_files, MAX_PAGE_BYTES, MAX_PAGE_BYTES).await?;
+    Ok(AgyRunResult {
+        meta,
+        output_files,
+        page_files,
+    })
+}
+
+async fn read_file_batch<R: AsyncRead + Unpin>(
+    reader: &mut R,
     metas: &[FileMeta],
     max_single: u64,
     max_total: u64,
@@ -199,7 +306,7 @@ async fn read_file_batch(
             bail!("returned files exceed total size limit");
         }
         let mut buf = vec![0u8; f.size as usize];
-        stream
+        reader
             .read_exact(&mut buf)
             .await
             .with_context(|| format!("reading returned file '{}'", f.path))?;

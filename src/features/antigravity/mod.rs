@@ -47,7 +47,10 @@ pub struct Settings {
     /// Optional single Discord user ID allowed to invoke the worker. Even when omitted, only
     /// the Discord application owner (`ctx.is_owner`) is permitted.
     pub owner_id: Option<u64>,
-    /// Override path to `vivy-agyd` Unix socket (default `/run/vivy-agy/agy.sock`).
+    /// Optional HTTP base URL for a remote `vivy-agyd` running in a Hyper-V VM over Tailscale
+    /// (e.g. `http://100.x.y.z:8766`; requires `VIVY_AGY_TOKEN` in `.env`).
+    pub url: Option<String>,
+    /// Override path to a local `vivy-agyd` Unix socket (default `/run/vivy-agy/agy.sock`).
     pub socket: Option<String>,
     /// Default timeout in seconds (15–600, default 300).
     pub timeout_secs: u64,
@@ -69,6 +72,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             owner_id: None,
+            url: None,
             socket: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             model: None,
@@ -83,7 +87,7 @@ impl Default for Settings {
 
 impl Settings {
     fn client(&self) -> AgyClient {
-        AgyClient::from_config(self.socket.as_deref())
+        AgyClient::from_config(self.url.as_deref(), self.socket.as_deref())
     }
 
     fn page_store(&self) -> PageStore {

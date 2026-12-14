@@ -14,6 +14,7 @@
 #[path = "../util/agy_proto.rs"]
 mod proto;
 
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -23,16 +24,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use proto::{
     AgyRunRequest, AgyRunResponse, AgyUsage, DEFAULT_SOCKET_PATH, DaemonRequest, DaemonResponse,
-    FileMeta, HealthInfo, MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES, MAX_OUTPUT_FILES,
-    MAX_PAGE_BYTES, MAX_PAGE_FILES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES,
+    FileMeta, HealthInfo, MAX_CONTROL_FRAME_BYTES, MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES,
+    MAX_OUTPUT_FILES, MAX_PAGE_BYTES, MAX_PAGE_FILES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES,
     MAX_TOTAL_OUTPUT_BYTES, MIN_TIMEOUT_SECS, read_frame, sanitize_rel_path,
     validate_conversation_id, validate_effort, write_frame,
 };
@@ -40,10 +43,13 @@ use proto::{
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_CHARS: usize = 32_000;
 const MAX_STDERR_CHARS: usize = 4_000;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 struct DaemonConfig {
-    socket_path: PathBuf,
+    socket_path: Option<PathBuf>,
+    http_bind: Option<SocketAddr>,
+    http_token: Option<String>,
     agy_bin: PathBuf,
     state_dir: PathBuf,
     max_concurrent: usize,
@@ -53,7 +59,7 @@ struct DaemonConfig {
 }
 
 impl DaemonConfig {
-    fn from_env() -> Self {
+    fn from_env() -> Result<Self> {
         let env_str = |k: &str| {
             std::env::var(k)
                 .ok()
@@ -75,10 +81,37 @@ impl DaemonConfig {
             })
             .unwrap_or(true);
 
-        Self {
-            socket_path: PathBuf::from(
-                env_str("VIVY_AGY_SOCKET").unwrap_or_else(|| DEFAULT_SOCKET_PATH.to_string()),
+        let http_bind = match env_str("VIVY_AGY_HTTP_BIND") {
+            Some(raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .with_context(|| format!("parsing VIVY_AGY_HTTP_BIND={raw:?} as ip:port"))?,
             ),
+            None => None,
+        };
+        let http_token = env_str("VIVY_AGY_TOKEN");
+        if http_bind.is_some() && http_token.as_deref().is_none_or(|t| t.len() < 16) {
+            bail!(
+                "VIVY_AGY_TOKEN (at least 16 chars) is required whenever VIVY_AGY_HTTP_BIND is set"
+            );
+        }
+
+        let socket_path = match env_str("VIVY_AGY_SOCKET") {
+            Some(raw) if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") => {
+                None
+            }
+            Some(raw) => Some(PathBuf::from(raw)),
+            None if http_bind.is_some() => None,
+            None => Some(PathBuf::from(DEFAULT_SOCKET_PATH)),
+        };
+
+        if socket_path.is_none() && http_bind.is_none() {
+            bail!("neither VIVY_AGY_SOCKET nor VIVY_AGY_HTTP_BIND is configured");
+        }
+
+        Ok(Self {
+            socket_path,
+            http_bind,
+            http_token,
             agy_bin: PathBuf::from(
                 env_str("VIVY_AGY_BIN")
                     .unwrap_or_else(|| "/home/vivy-agy/.local/bin/agy".to_string()),
@@ -90,7 +123,7 @@ impl DaemonConfig {
             default_model: env_str("VIVY_AGY_DEFAULT_MODEL"),
             default_effort: env_str("VIVY_AGY_DEFAULT_EFFORT"),
             sandbox,
-        }
+        })
     }
 
     fn workspace_dir(&self) -> PathBuf {
@@ -160,33 +193,47 @@ async fn main() -> Result<()> {
         .compact()
         .init();
 
-    let cfg = DaemonConfig::from_env();
+    let cfg = DaemonConfig::from_env()?;
     std::fs::create_dir_all(cfg.workspace_dir())
         .with_context(|| format!("creating {}", cfg.workspace_dir().display()))?;
     std::fs::create_dir_all(cfg.jobs_dir())
         .with_context(|| format!("creating {}", cfg.jobs_dir().display()))?;
     cleanup_stale_jobs(&cfg.jobs_dir());
 
-    if let Some(parent) = cfg.socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating socket parent {}", parent.display()))?;
-    }
-    if cfg.socket_path.exists() {
-        let _ = std::fs::remove_file(&cfg.socket_path);
-    }
+    let unix_listener = if let Some(ref sock) = cfg.socket_path {
+        if let Some(parent) = sock.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating socket parent {}", parent.display()))?;
+        }
+        if sock.exists() {
+            let _ = std::fs::remove_file(sock);
+        }
+        let listener = UnixListener::bind(sock)
+            .with_context(|| format!("binding Unix socket {}", sock.display()))?;
+        std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o660))
+            .with_context(|| format!("chmod 0660 {}", sock.display()))?;
+        info!(socket = %sock.display(), "vivy-agyd Unix listener ready");
+        Some(listener)
+    } else {
+        None
+    };
 
-    let listener = UnixListener::bind(&cfg.socket_path)
-        .with_context(|| format!("binding Unix socket {}", cfg.socket_path.display()))?;
-    std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o660))
-        .with_context(|| format!("chmod 0660 {}", cfg.socket_path.display()))?;
+    let http_listener = if let Some(addr) = cfg.http_bind {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding HTTP listener on {addr}"))?;
+        info!(http = %addr, "vivy-agyd authenticated HTTP listener ready");
+        Some(listener)
+    } else {
+        None
+    };
 
     info!(
-        socket = %cfg.socket_path.display(),
         agy_bin = %cfg.agy_bin.display(),
         workspace = %cfg.workspace_dir().display(),
         max_concurrent = cfg.max_concurrent,
         sandbox = cfg.sandbox,
-        "vivy-agyd listening"
+        "vivy-agyd started"
     );
 
     let state = Arc::new(DaemonState {
@@ -197,29 +244,55 @@ async fn main() -> Result<()> {
         health_cache: Mutex::new(None),
     });
 
-    loop {
-        tokio::select! {
-            accept = listener.accept() => {
-                match accept {
+    let unix_task = unix_listener.map(|listener| {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
                     Ok((stream, _)) => {
-                        let st = state.clone();
+                        let st = st.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = handle_connection(st, stream).await {
-                                warn!("vivy-agyd client error: {err:#}");
+                            if let Err(err) = handle_unix_connection(st, stream).await {
+                                warn!("vivy-agyd Unix client error: {err:#}");
                             }
                         });
                     }
-                    Err(err) => warn!("accept error: {err:#}"),
+                    Err(err) => warn!("Unix accept error: {err:#}"),
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
-                info!("vivy-agyd shutting down");
-                break;
-            }
-        }
-    }
+        })
+    });
 
-    let _ = std::fs::remove_file(&state.cfg.socket_path);
+    let http_task = http_listener.map(|listener| {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        let st = st.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_http_connection(st, stream).await {
+                                warn!(%peer, "vivy-agyd HTTP client error: {err:#}");
+                            }
+                        });
+                    }
+                    Err(err) => warn!("HTTP accept error: {err:#}"),
+                }
+            }
+        })
+    });
+
+    let _ = tokio::signal::ctrl_c().await;
+    info!("vivy-agyd shutting down");
+    if let Some(t) = unix_task {
+        t.abort();
+    }
+    if let Some(t) = http_task {
+        t.abort();
+    }
+    if let Some(ref sock) = state.cfg.socket_path {
+        let _ = std::fs::remove_file(sock);
+    }
     Ok(())
 }
 
@@ -232,7 +305,7 @@ fn cleanup_stale_jobs(jobs_dir: &Path) {
     }
 }
 
-async fn handle_connection(state: Arc<DaemonState>, mut stream: UnixStream) -> Result<()> {
+async fn handle_unix_connection(state: Arc<DaemonState>, mut stream: UnixStream) -> Result<()> {
     let req: DaemonRequest = match read_frame(&mut stream).await {
         Ok(r) => r,
         Err(err) => {
@@ -277,6 +350,199 @@ async fn handle_connection(state: Arc<DaemonState>, mut stream: UnixStream) -> R
         },
     }
     Ok(())
+}
+
+async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut header_bytes = 0usize;
+    let mut request_line = String::new();
+    let read_res =
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut request_line)).await;
+    if !matches!(read_res, Ok(Ok(n)) if n > 0) {
+        return Ok(());
+    }
+    header_bytes += request_line.len();
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+
+    let mut auth_header: Option<String> = None;
+    let mut content_length: u64 = 0;
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+            .await
+            .context("timed out reading HTTP headers")??;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_bytes += n;
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            write_http_text(
+                reader.get_mut(),
+                431,
+                "Headers Too Large",
+                "headers too large",
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k_low = k.trim().to_ascii_lowercase();
+            let v_trim = v.trim();
+            if k_low == "authorization" {
+                auth_header = Some(v_trim.to_string());
+            } else if k_low == "content-length" {
+                content_length = v_trim.parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let expected = state.cfg.http_token.as_deref().unwrap_or_default();
+    let provided = auth_header
+        .as_deref()
+        .and_then(|h| {
+            h.strip_prefix("Bearer ")
+                .or_else(|| h.strip_prefix("bearer "))
+        })
+        .unwrap_or_default();
+    if expected.is_empty() || !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+        write_http_text(reader.get_mut(), 401, "Unauthorized", "unauthorized").await?;
+        return Ok(());
+    }
+
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/health") => {
+            let info = check_health(&state).await;
+            let body = serde_json::to_vec(&info)?;
+            write_http_bytes(reader.get_mut(), 200, "OK", "application/json", &body).await?;
+        }
+        ("POST", "/run") => {
+            let max_body = MAX_TOTAL_INPUT_BYTES + MAX_CONTROL_FRAME_BYTES as u64;
+            if content_length == 0 || content_length > max_body {
+                write_http_text(
+                    reader.get_mut(),
+                    413,
+                    "Payload Too Large",
+                    "invalid or oversized Content-Length",
+                )
+                .await?;
+                return Ok(());
+            }
+            let mut limited = reader.take(content_length);
+            let req = match read_frame::<_, DaemonRequest>(&mut limited).await {
+                Ok(DaemonRequest::Run(r)) => r,
+                Ok(_) => {
+                    let mut stream = limited.into_inner().into_inner();
+                    write_http_text(&mut stream, 400, "Bad Request", "expected Run request")
+                        .await?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    let mut stream = limited.into_inner().into_inner();
+                    write_http_text(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &format!("invalid request frame: {err:#}"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            let run_result = execute_run(&state, &mut limited, req).await;
+            let mut stream = limited.into_inner().into_inner();
+            match run_result {
+                Ok((resp, out_payloads, page_payloads)) => {
+                    let mut frame_buf = Vec::new();
+                    write_frame(&mut frame_buf, &DaemonResponse::Run(resp)).await?;
+                    let total_len: usize = frame_buf.len()
+                        + out_payloads.iter().map(Vec::len).sum::<usize>()
+                        + page_payloads.iter().map(Vec::len).sum::<usize>();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(head.as_bytes()).await?;
+                    stream.write_all(&frame_buf).await?;
+                    for bytes in out_payloads {
+                        stream.write_all(&bytes).await?;
+                    }
+                    for bytes in page_payloads {
+                        stream.write_all(&bytes).await?;
+                    }
+                    stream.flush().await?;
+                }
+                Err(err) => {
+                    let mut frame_buf = Vec::new();
+                    write_frame(
+                        &mut frame_buf,
+                        &DaemonResponse::Error {
+                            message: format!("{err:#}"),
+                        },
+                    )
+                    .await?;
+                    write_http_bytes(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/octet-stream",
+                        &frame_buf,
+                    )
+                    .await?;
+                }
+            }
+        }
+        _ => {
+            write_http_text(reader.get_mut(), 404, "Not Found", "not found").await?;
+        }
+    }
+    Ok(())
+}
+
+async fn write_http_text(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    body: &str,
+) -> Result<()> {
+    write_http_bytes(
+        stream,
+        code,
+        reason,
+        "text/plain; charset=utf-8",
+        body.as_bytes(),
+    )
+    .await
+}
+
+async fn write_http_bytes(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn check_health(state: &DaemonState) -> HealthInfo {
@@ -347,9 +613,9 @@ async fn probe_agy_login(bin: &Path) -> bool {
     matches!(out, Ok(Ok(o)) if o.status.success())
 }
 
-async fn execute_run(
+async fn execute_run<R: AsyncRead + Unpin>(
     state: &DaemonState,
-    stream: &mut UnixStream,
+    stream: &mut R,
     req: AgyRunRequest,
 ) -> Result<(AgyRunResponse, Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let prompt = req.prompt.trim();

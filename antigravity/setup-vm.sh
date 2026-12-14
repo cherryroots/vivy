@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Bootstrap an isolated Ubuntu Server Hyper-V VM as Cherry's personal Antigravity worker
+# (`vivy-agyd`) reachable by Vivy on the VPS over Tailscale.
+#
+# Run as root inside the Ubuntu VM (after cloning the repo and signing into Tailscale):
+#   sudo bash antigravity/setup-vm.sh
+#
+# Optional flag:
+#   --with-devtools   Also install `chrome-devtools-plugin` alongside `modern-web-guidance` and `context7`
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run as root: sudo bash antigravity/setup-vm.sh" >&2
+  exit 1
+fi
+
+WITH_DEVTOOLS=0
+for arg in "$@"; do
+  case "$arg" in
+    --with-devtools) WITH_DEVTOOLS=1 ;;
+    *) echo "Unknown argument: $arg" >&2; exit 1 ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+echo "==> 1/7 Installing OS dependencies..."
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+  curl git jq ffmpeg ripgrep bubblewrap nodejs npm \
+  build-essential pkg-config libssl-dev ca-certificates \
+  fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji
+
+echo "==> 2/7 Creating isolated vivy-agy user & state directories..."
+id vivy-agy >/dev/null 2>&1 || useradd --system --user-group --create-home --home-dir /home/vivy-agy --shell /bin/bash vivy-agy
+chmod 0750 /home/vivy-agy
+mkdir -p /var/lib/vivy-agy/workspace /var/lib/vivy-agy/jobs /run/vivy-agy /etc/vivy-agy
+chown -R vivy-agy:vivy-agy /var/lib/vivy-agy /run/vivy-agy
+chmod 0750 /var/lib/vivy-agy /var/lib/vivy-agy/workspace /var/lib/vivy-agy/jobs /run/vivy-agy
+
+echo "==> 3/7 Installing AppArmor userns profile for agy --sandbox..."
+cat >/etc/apparmor.d/vivy-agy <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile vivy-agy /home/vivy-agy/.local/bin/agy flags=(unconfined) {
+  userns,
+  include if exists <local/vivy-agy>
+}
+EOF
+if command -v apparmor_parser >/dev/null 2>&1; then
+  apparmor_parser -r /etc/apparmor.d/vivy-agy || true
+fi
+
+echo "==> 4/7 Installing official agy CLI, Python 3.12 venv, skills, and plugins..."
+su - vivy-agy -c '
+  set -euo pipefail
+  curl -fsSL https://antigravity.google/cli/install.sh | bash
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  ~/.local/bin/uv venv /var/lib/vivy-agy/venv --python 3.12 --clear
+  ~/.local/bin/uv pip install --python /var/lib/vivy-agy/venv/bin/python \
+    numpy pandas duckdb scipy matplotlib seaborn pillow openpyxl \
+    pypdf pymupdf pdfplumber python-docx beautifulsoup4 lxml \
+    httpx requests pyyaml qrcode playwright
+  /var/lib/vivy-agy/venv/bin/python -c "import matplotlib.font_manager as fm; fm._load_fontmanager(try_read_cache=False)"
+'
+# Install Playwright Chromium + OS deps so the worker can visually screenshot generated pages.
+/var/lib/vivy-agy/venv/bin/playwright install-deps chromium
+su - vivy-agy -c '/var/lib/vivy-agy/venv/bin/playwright install chromium'
+
+mkdir -p /home/vivy-agy/.gemini/antigravity-cli /home/vivy-agy/.gemini/antigravity
+install -o vivy-agy -g vivy-agy -m 0640 "$SCRIPT_DIR/settings.json" /home/vivy-agy/.gemini/antigravity-cli/settings.json
+rm -rf /home/vivy-agy/.gemini/antigravity/skills
+cp -r "$SCRIPT_DIR/skills" /home/vivy-agy/.gemini/antigravity/skills
+chown -R vivy-agy:vivy-agy /home/vivy-agy/.gemini
+
+su - vivy-agy -c '
+  set -euo pipefail
+  ~/.local/bin/agy plugin install modern-web-guidance-plugin@antigravity-plugins-official
+  ~/.local/bin/agy plugin install context7@antigravity-plugins-partners
+'
+if [[ $WITH_DEVTOOLS -eq 1 ]]; then
+  su - vivy-agy -c '~/.local/bin/agy plugin install chrome-devtools-plugin@antigravity-plugins-official'
+fi
+
+echo "==> 5/7 Building and installing vivy-agyd..."
+if ! command -v cargo >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
+(cd "$REPO_DIR" && cargo build --release --bin vivy-agyd)
+install -o root -g root -m 0755 "$REPO_DIR/target/release/vivy-agyd" /usr/local/bin/vivy-agyd
+
+echo "==> 6/7 Configuring /etc/vivy-agy/env and systemd service..."
+TS_IP=""
+if command -v tailscale >/dev/null 2>&1; then
+  TS_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+fi
+BIND_ADDR="${TS_IP:-0.0.0.0}:8766"
+
+if [[ ! -f /etc/vivy-agy/env ]]; then
+  TOKEN="$(openssl rand -hex 32)"
+  cat >/etc/vivy-agy/env <<EOF
+VIVY_AGY_SOCKET=off
+VIVY_AGY_HTTP_BIND=${BIND_ADDR}
+VIVY_AGY_TOKEN=${TOKEN}
+EOF
+  chown root:vivy-agy /etc/vivy-agy/env
+  chmod 0640 /etc/vivy-agy/env
+else
+  TOKEN="$(grep '^VIVY_AGY_TOKEN=' /etc/vivy-agy/env | cut -d= -f2- || true)"
+  BIND_ADDR="$(grep '^VIVY_AGY_HTTP_BIND=' /etc/vivy-agy/env | cut -d= -f2- || echo "$BIND_ADDR")"
+fi
+
+install -o root -g root -m 0644 "$SCRIPT_DIR/vivy-agyd.service" /etc/systemd/system/vivy-agyd.service
+systemctl daemon-reload
+systemctl enable --now vivy-agyd.service
+
+echo "==> 7/7 Done!"
+echo
+echo "1) Sign into your personal Antigravity account inside this VM:"
+echo "   sudo su - vivy-agy -c '~/.local/bin/agy login --no-browser'"
+echo
+echo "2) Add to /opt/vivy/.env on the VPS:"
+echo "   VIVY_AGY_TOKEN=${TOKEN}"
+echo
+echo "3) Add to /opt/vivy/config.toml on the VPS:"
+echo "   [features.antigravity]"
+echo "   enabled = true"
+echo "   owner_id = 102087943627243520"
+echo "   url = \"http://${BIND_ADDR}\""
+echo "   guilds = [122962330165313536, 663210762684203008]"
