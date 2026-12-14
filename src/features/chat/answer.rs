@@ -139,11 +139,47 @@ fn add_note(notes: &mut Vec<String>, note: &str) {
     }
 }
 
-/// Formats intermediate tool-round narration as compact Discord `-# ` subtext lines.
+/// Whether `provider`'s [`ChatEvent::Progress`] notes can hold user-facing answer text
+/// when the model writes nothing after them (Claude's `display: "updates"`). Gemini's
+/// `thought_summary` is internal chain-of-thought for the live status line only.
+fn keeps_unanswered_notes(provider_name: &str) -> bool {
+    provider_name == "claude"
+}
+
+/// Whether `line` opens a fenced code block (3+ backticks with no backticks in the info
+/// string, so inline spans like ```` ```code``` ```` stay regular text).
+fn opens_code_fence(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("```")
+        .is_some_and(|rest| !rest.trim_start_matches('`').contains('`'))
+}
+
+/// Whether `line` closes a fenced code block (3+ backticks and only whitespace after).
+fn closes_code_fence(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("```")
+        .is_some_and(|rest| rest.trim_start_matches('`').trim().is_empty())
+}
+
+/// Formats intermediate tool-round narration as compact Discord `-# ` subtext lines,
+/// leaving fenced code blocks intact so they aren't corrupted into `-# ``` `.
 fn format_preamble(entries: &[String]) -> String {
     let mut lines = Vec::new();
     for entry in entries {
+        let mut in_fence = false;
         for line in entry.lines() {
+            if in_fence {
+                lines.push(line.to_string());
+                if closes_code_fence(line) {
+                    in_fence = false;
+                }
+                continue;
+            }
+            if opens_code_fence(line) {
+                in_fence = true;
+                lines.push(line.to_string());
+                continue;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -154,8 +190,38 @@ fn format_preamble(entries: &[String]) -> String {
                 lines.push(format!("-# {trimmed}"));
             }
         }
+        if in_fence {
+            lines.push("```".to_string());
+        }
     }
     lines.join("\n")
+}
+
+/// Resolves the final answer body once streaming finishes: promotes the last preamble chunk
+/// when the final round wrote nothing (so a real pre-tool answer isn't trapped in `-# `),
+/// then appends any unanswered Claude progress notes.
+fn finalize_text(
+    preamble: &mut Vec<String>,
+    text: &mut String,
+    unanswered: &[String],
+    tool_posted: bool,
+) {
+    // If the final round wrote nothing after a tool call (e.g. the model stated its answer
+    // right before saving a memory or generating a file), promote the last preamble chunk
+    // back to full body size before applying trailing progress notes.
+    if text.trim().is_empty()
+        && !tool_posted
+        && let Some(last) = preamble.pop()
+    {
+        *text = last;
+    }
+    // Claude Opus 5.5 turns text written right before a tool call into a progress note,
+    // even when it's the answer ("My pick is…", then a tool to remember it). Notes with
+    // nothing written after them stay in the reply, unless a tool's message (like a voice
+    // message) was the whole answer.
+    if !text.trim().is_empty() || !tool_posted {
+        *text = with_notes(text, unanswered);
+    }
 }
 
 /// Combines muted `-# ` preamble lines with the full-size current/final round text.
@@ -312,30 +378,18 @@ pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome
     let (end, written) = match result {
         Ok(Some((done, rounds, files))) => {
             made = files;
-            // Claude Opus 5.5 turns text written right before a tool call into a progress
-            // note, even when it's the answer ("My pick is…", then a tool to remember
-            // it). Notes with nothing written after them stay in the reply, unless a
-            // tool's message (like a voice message) was the whole answer.
-            if !screen.text.trim().is_empty() || job.asker.posted.ids().is_empty() {
-                screen.text = with_notes(&screen.text, &screen.unanswered);
-            }
-            // If the final round wrote nothing after a tool call (e.g. the model stated its
-            // answer right before saving a memory or generating a file), promote the last
-            // preamble chunk back to full body size so the answer isn't stuck in tiny subtext.
-            if screen.text.trim().is_empty()
-                && job.asker.posted.ids().is_empty()
-                && let Some(last) = screen.preamble.pop()
-            {
-                screen.text = last;
-            }
+            let tool_posted = !job.asker.posted.ids().is_empty();
+            finalize_text(
+                &mut screen.preamble,
+                &mut screen.text,
+                &screen.unanswered,
+                tool_posted,
+            );
             screen.note = None;
             screen.status = None;
             // A tool's message (like a voice message) can be the whole answer: then the
             // text message goes away.
-            if screen.is_empty()
-                && made.is_empty()
-                && screen.tool_files.is_empty()
-                && job.asker.posted.ids().is_empty()
+            if screen.is_empty() && made.is_empty() && screen.tool_files.is_empty() && !tool_posted
             {
                 screen.text = EMPTY_ANSWER.to_string();
             }
@@ -348,10 +402,12 @@ pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome
             (End::Finished, Some(written))
         }
         Ok(None) => {
+            screen.note = None;
             screen.status = Some("⏹️ Stopped · ❌ again removes this, 🔁 retries".into());
             (End::Stopped, None)
         }
         Err(err) => {
+            screen.note = None;
             screen.status = Some(friendly_error(&err));
             (End::Failed(err), None)
         }
@@ -468,7 +524,9 @@ async fn stream_answer(
                         screen.status = Some(activity_status(&activity));
                     }
                     Some(Ok(ChatEvent::Progress(note))) => {
-                        add_note(&mut screen.unanswered, &note);
+                        if keeps_unanswered_notes(provider.name()) {
+                            add_note(&mut screen.unanswered, &note);
+                        }
                         screen.note = Some(note);
                     }
                     Some(Ok(ChatEvent::Done(done))) => break done,
@@ -992,5 +1050,75 @@ mod tests {
             ),
             ["-# Let me pull up routine #2 first.\n-# 🗓️ Updating a routine…"]
         );
+    }
+
+    #[test]
+    fn format_preamble_keeps_fenced_code_blocks_intact() {
+        let entry = "Checking this code:\n```rust\nfn main() {\n\n    println!(\"hi\");\n}\n```\nRunning now.\n```inline```";
+        assert_eq!(
+            format_preamble(&[entry.to_string()]),
+            "-# Checking this code:\n\
+             ```rust\n\
+             fn main() {\n\n    println!(\"hi\");\n\
+             }\n\
+             ```\n\
+             -# Running now.\n\
+             -# ```inline```"
+        );
+
+        // An unclosed fence in a preamble is closed so later text isn't swallowed into code.
+        let unclosed = vec![
+            "Draft:\n```py\nx = 1".to_string(),
+            "Checking output.".to_string(),
+        ];
+        assert_eq!(
+            format_preamble(&unclosed),
+            "-# Draft:\n```py\nx = 1\n```\n-# Checking output."
+        );
+    }
+
+    #[test]
+    fn finalize_text_promotes_preamble_before_trailing_notes() {
+        assert!(keeps_unanswered_notes("claude"));
+        assert!(!keeps_unanswered_notes("gemini"));
+        assert!(!keeps_unanswered_notes("openai"));
+
+        // Pre-tool answer is promoted out of preamble even when a Claude progress note follows.
+        let mut preamble = vec!["First step.".to_string(), "Here is the answer.".to_string()];
+        let mut text = String::new();
+        finalize_text(
+            &mut preamble,
+            &mut text,
+            &["Saved to memory.".into()],
+            false,
+        );
+        assert_eq!(preamble, ["First step."]);
+        assert_eq!(text, "Here is the answer.\n\nSaved to memory.");
+
+        // Gemini has no unanswered notes, so only the real pre-tool answer is promoted.
+        let mut preamble = vec!["Here is the answer.".to_string()];
+        let mut text = String::new();
+        finalize_text(&mut preamble, &mut text, &[], false);
+        assert!(preamble.is_empty());
+        assert_eq!(text, "Here is the answer.");
+
+        // With no preamble, Claude's unanswered note still becomes the reply.
+        let mut preamble = Vec::new();
+        let mut text = String::new();
+        finalize_text(
+            &mut preamble,
+            &mut text,
+            &["My pick is pensivesnail.".into()],
+            false,
+        );
+        assert_eq!(text, "My pick is pensivesnail.");
+
+        // When a tool already posted the reply (e.g. voice message), neither preamble nor
+        // unanswered notes are promoted into an extra text message.
+        let mut preamble = vec!["Recording now.".to_string()];
+        let mut text = String::new();
+        finalize_text(&mut preamble, &mut text, &["Done.".into()], true);
+        assert_eq!(preamble, ["Recording now."]);
+        assert!(text.is_empty());
     }
 }

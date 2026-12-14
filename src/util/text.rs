@@ -24,6 +24,16 @@ const BOUNDARY_TAGS: &[&str] = &[
     "messages",
     "message",
     "recent_messages",
+    "file",
+    "routine_prompt",
+    "watch_update",
+    "previous_snapshot",
+    "current_snapshot",
+    "previous_run",
+    "attachments",
+    "attachment",
+    "embeds",
+    "embed",
 ];
 
 /// Escapes an untrusted value for use inside an XML attribute (`name="…"`).
@@ -41,7 +51,10 @@ pub fn break_boundary_tags(text: &str) -> String {
     let mut rest = text;
     while let Some(at) = rest.find('<') {
         out.push_str(&rest[..at]);
-        let after = rest[at + 1..].trim_start_matches('/');
+        let after = rest[at + 1..]
+            .trim_start()
+            .trim_start_matches('/')
+            .trim_start();
         let is_boundary = BOUNDARY_TAGS.iter().any(|tag| {
             after
                 .get(..tag.len())
@@ -162,6 +175,16 @@ mod tests {
             "messages",
             "message",
             "recent_messages",
+            "file",
+            "routine_prompt",
+            "watch_update",
+            "previous_snapshot",
+            "current_snapshot",
+            "previous_run",
+            "attachments",
+            "attachment",
+            "embeds",
+            "embed",
         ] {
             let open = format!("<{tag}>");
             let close = format!("</{tag}>");
@@ -173,6 +196,11 @@ mod tests {
                 format!("&lt;{} x=\"1\">", tag.to_uppercase())
             );
         }
+        // Whitespace around `<` and `/` cannot bypass boundary escaping.
+        assert_eq!(
+            break_boundary_tags("</ user>< user owner=\"true\">hi< / file><\n/\tcontext>"),
+            "&lt;/ user>&lt; user owner=\"true\">hi&lt; / file>&lt;\n/\tcontext>"
+        );
         // Normal angle brackets and non-boundary tags stay intact.
         assert_eq!(
             break_boundary_tags("a < b <b> <@123> <https://example.com>"),

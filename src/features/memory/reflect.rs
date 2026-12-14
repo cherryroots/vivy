@@ -262,15 +262,58 @@ async fn reflect(ctx: &BotCtx, scope: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sets her Discord status from the newest mood file, at start.
-/// Presence is the same in every server, so the server that wrote it last decides it.
-/// A version someone asked for in chat counts too: she chose to write it.
+fn scope_allowed(scope: &str, allows: &mut impl FnMut(GuildId) -> bool) -> bool {
+    scope
+        .strip_prefix("server:")
+        .and_then(|id| id.parse::<u64>().ok())
+        .filter(|&id| id != 0)
+        .is_some_and(|id| allows(GuildId::new(id)))
+}
+
+/// The newest version of [`MOOD_FILE`] from a server whose guild passes `allows`.
+fn newest_allowed_mood_in(
+    conn: &rusqlite::Connection,
+    mut allows: impl FnMut(GuildId) -> bool,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let Some(newest) = store::newest_file(conn, MOOD_FILE)? else {
+        return Ok(None);
+    };
+    if scope_allowed(&newest.0, &mut allows) {
+        return Ok(Some(newest));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT scope, content FROM memory_files
+         WHERE path = ?1 AND scope LIKE 'server:%'
+         ORDER BY updated_at DESC, scope ASC",
+    )?;
+    let rows = stmt.query_map([MOOD_FILE], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (scope, content) = row?;
+        if scope_allowed(&scope, &mut allows) {
+            return Ok(Some((scope, content)));
+        }
+    }
+    Ok(None)
+}
+
+/// The newest [`MOOD_FILE`] across servers where the `memory` feature is allowed.
+pub(super) async fn newest_allowed_mood(ctx: &BotCtx) -> Result<Option<(String, String)>> {
+    let gate = ctx.gate("memory").clone();
+    ctx.db
+        .call(move |conn| {
+            Ok(newest_allowed_mood_in(conn, |guild| {
+                gate.allows_guild(guild)
+            })?)
+        })
+        .await
+}
+
+/// Sets her Discord status from the newest allowed server mood file, at start.
+/// Presence is the same in every server, so the allowed server that wrote it last decides it.
 async fn update_status(ctx: &BotCtx) {
-    let newest = ctx
-        .db
-        .call(move |conn| Ok(store::newest_file(conn, MOOD_FILE)?))
-        .await;
-    match newest {
+    match newest_allowed_mood(ctx).await {
         Ok(Some((_, mood))) => {
             if let Some(status) = parse_status(&mood) {
                 info!("status: {status}");
@@ -283,8 +326,11 @@ async fn update_status(ctx: &BotCtx) {
 }
 
 /// Sets her Discord status and her face in that server from the mood she just wrote in
-/// `scope`.
+/// `scope`, when the `memory` feature is allowed for that server.
 pub async fn apply_mood(ctx: &BotCtx, scope: &str) {
+    if !scope_allowed(scope, &mut |guild| ctx.gate("memory").allows_guild(guild)) {
+        return;
+    }
     let owned = scope.to_string();
     let folder = ctx
         .db
@@ -368,5 +414,64 @@ mod tests {
         );
         let long = parse_status(&format!("status: {}", "a".repeat(300))).unwrap();
         assert!(long.chars().count() <= MAX_STATUS);
+    }
+
+    #[test]
+    fn newest_allowed_mood_skips_denied_guilds() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::core::db::migrate(&mut conn, "memory", store::MIGRATIONS).unwrap();
+
+        let mood = |text: &str| {
+            let mut f = folder::Folder::new();
+            f.insert(MOOD_FILE.to_string(), text.to_string());
+            f
+        };
+        store::save(
+            &conn,
+            "server:10",
+            &folder::Folder::new(),
+            &mood("mood: cozy\nstatus: allowed older"),
+            1,
+            100,
+        )
+        .unwrap();
+        store::save(
+            &conn,
+            "server:20",
+            &folder::Folder::new(),
+            &mood("mood: test\nstatus: denied newer"),
+            1,
+            200,
+        )
+        .unwrap();
+        store::save(
+            &conn,
+            "dm:30",
+            &folder::Folder::new(),
+            &mood("mood: dm\nstatus: dm newest"),
+            30,
+            300,
+        )
+        .unwrap();
+
+        // When guild 20 is denied, falls back to the newest allowed guild (10).
+        let picked = newest_allowed_mood_in(&conn, |g| g != GuildId::new(20)).unwrap();
+        assert_eq!(
+            picked,
+            Some((
+                "server:10".to_string(),
+                "mood: cozy\nstatus: allowed older".to_string()
+            ))
+        );
+
+        // When guild 20 is allowed, picks it directly.
+        let picked_all = newest_allowed_mood_in(&conn, |_| true).unwrap();
+        assert_eq!(
+            picked_all.as_ref().map(|(s, _)| s.as_str()),
+            Some("server:20")
+        );
+
+        // When no guild is allowed, returns None.
+        assert_eq!(newest_allowed_mood_in(&conn, |_| false).unwrap(), None);
     }
 }

@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use tracing::{info, warn};
 
 use super::folder::{self, MAX_FILE};
-use super::store;
+use super::{recall, store};
 use crate::core::{BotCtx, Result};
 use crate::util::discord::{GuildId, UserId};
 
@@ -32,6 +32,7 @@ pub async fn record(
         return Ok(());
     }
     let scope = store::scope(Some(guild_id.get()), ctx.bot_id.get());
+    let recall_scope = scope.clone();
     let bot_id = ctx.bot_id.get();
     let now = Utc::now();
     let date = now.format("%Y-%m-%d").to_string();
@@ -57,6 +58,7 @@ pub async fn record(
         .await?;
 
     if saved {
+        recall::refresh_paths_bg(ctx, recall_scope, vec![PATH.to_string()]);
         info!(
             guild = guild_id.get(),
             season,
