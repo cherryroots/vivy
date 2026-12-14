@@ -208,8 +208,9 @@ Pass `send_files` to attach `/work/out/...` files to Discord, and `inspect_image
             },
             ToolDef {
                 name: TOOL_PUBLISH_PAGE,
-                description: "Publish an interactive static web page/app (HTML/CSS/JS/SVG/JSON) to a live URL so server members can click and use it. \
+                description: "Publish or update an interactive static web page/app (HTML/CSS/JS/SVG/JSON) at a live URL so server members can click and use it. \
 Pages run in a strict opaque-origin sandbox (`connect-src 'none'`, no external CDNs, noindex) and expire after 30 days unless pinned. \
+Use `action: 'update'` with an existing `id` to overwrite a page in-place at its same permanent URL (great for scheduled dashboard refreshes). \
 Also supports listing, deleting, pinning, or unpinning this server's published pages. \
 Locally vendored libraries available under `/vendor/` (NO external CDNs allowed): \
 `/vendor/chart.umd.min.js` (Chart.js 4), `/vendor/d3.min.js` (D3.js 7), `/vendor/three.min.js` (Three.js), \
@@ -224,12 +225,12 @@ Locally vendored libraries available under `/vendor/` (NO external CDNs allowed)
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["publish", "list", "delete", "pin", "unpin"],
-                            "description": "Operation to perform (default: 'publish')."
+                            "enum": ["publish", "update", "list", "delete", "pin", "unpin"],
+                            "description": "Operation to perform (default: 'publish'). Use 'update' with `id` to overwrite an existing page at its same URL."
                         },
                         "title": {
                             "type": "string",
-                            "description": "Short human-readable page title (required for 'publish')."
+                            "description": "Short human-readable page title (required for 'publish'; optional rename for 'update')."
                         },
                         "slug": {
                             "type": "string",
@@ -253,11 +254,11 @@ Locally vendored libraries available under `/vendor/` (NO external CDNs allowed)
                         },
                         "pinned": {
                             "type": "boolean",
-                            "description": "If true on 'publish', disable 30-day auto-expiry (default: false)."
+                            "description": "If true on 'publish' or 'update', disable 30-day auto-expiry (default: false on publish, preserved on update)."
                         },
                         "id": {
                             "type": "string",
-                            "description": "Published page ID (required for 'delete', 'pin', and 'unpin')."
+                            "description": "Published page ID (required for 'update', 'delete', 'pin', and 'unpin')."
                         }
                     }
                 }),
@@ -797,6 +798,79 @@ async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> R
                 meta.id
             ))
         }
+        "update" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| user_error("`id` is required for action 'update'"))?
+                .to_string();
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let pinned = args.get("pinned").and_then(Value::as_bool);
+
+            let mut files = Vec::new();
+            if let Some(html) = args.get("html").and_then(Value::as_str) {
+                files.push(PageFile {
+                    path: "index.html".to_string(),
+                    bytes: html.as_bytes().to_vec(),
+                });
+            }
+            if let Some(arr) = args.get("files").and_then(Value::as_array) {
+                for item in arr {
+                    let path = item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| user_error("each entry in `files` needs `path`"))?;
+                    let content = item
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| user_error("each entry in `files` needs `content`"))?;
+                    files.push(PageFile {
+                        path: path.to_string(),
+                        bytes: content.as_bytes().to_vec(),
+                    });
+                }
+            }
+            if files.is_empty() {
+                return Err(user_error(
+                    "provide `html` or `files` (including `index.html`) to update",
+                ));
+            }
+
+            let st = store.clone();
+            let meta = tokio::task::spawn_blocking(move || {
+                st.update(&id, guild_id, title.as_deref(), pinned, files)
+            })
+            .await
+            .context("update page task panicked")?
+            .map_err(|err| user_error(format!("Could not update page: {err:#}")))?;
+
+            let url = store.url_for(&meta.id);
+            let expiry = match meta.expires_at {
+                Some(ts) => format!("expires {}", fmt_date(ts)),
+                None => "pinned (no expiry)".to_string(),
+            };
+            info!(
+                channel = %asker.channel,
+                user = %asker.user,
+                page_id = %meta.id,
+                bytes = meta.bytes,
+                pinned = meta.pinned,
+                "updated published page in-place"
+            );
+            Ok(format!(
+                "Updated \"{}\" in-place ({}, {expiry})\nID: `{}`\nURL: {url}",
+                meta.title,
+                fmt_bytes(meta.bytes as u64),
+                meta.id
+            ))
+        }
         "list" => {
             let st = store.clone();
             let list = tokio::task::spawn_blocking(move || st.list(guild_id))
@@ -868,7 +942,7 @@ async fn run_publish_page(settings: &Settings, asker: &Asker, args: &Value) -> R
             })
         }
         other => Err(user_error(format!(
-            "unsupported publish_page action '{other}' (use publish, list, delete, pin, or unpin)"
+            "unsupported publish_page action '{other}' (use publish, update, list, delete, pin, or unpin)"
         ))),
     }
 }

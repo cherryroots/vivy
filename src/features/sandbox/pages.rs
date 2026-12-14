@@ -216,6 +216,109 @@ impl PageStore {
         Ok(meta)
     }
 
+    /// Replaces an existing published page's files in-place, preserving its permanent URL.
+    pub fn update(
+        &self,
+        id: &str,
+        guild_id: Option<u64>,
+        title_override: Option<&str>,
+        pinned_override: Option<bool>,
+        files: Vec<PageFile>,
+    ) -> Result<PageMeta> {
+        let id = validate_page_id(id)?;
+        let mut meta = self.read_meta(&id)?;
+        if meta.guild_id != guild_id {
+            bail!("page '{id}' does not belong to this server");
+        }
+        if files.is_empty() {
+            bail!("at least one file (`index.html`) is required");
+        }
+        if files.len() > MAX_FILES_PER_PAGE {
+            bail!("too many files ({}, max {MAX_FILES_PER_PAGE})", files.len());
+        }
+
+        let mut total_bytes: usize = 0;
+        let mut has_index = false;
+        let mut clean_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
+        for f in files {
+            let rel = sanitize_rel_path(&f.path)?;
+            validate_page_extension(&rel)?;
+            if rel == Path::new("index.html") {
+                has_index = true;
+            }
+            total_bytes = total_bytes.saturating_add(f.bytes.len());
+            if total_bytes > self.max_page_bytes {
+                bail!(
+                    "page exceeds size limit ({} bytes > {} bytes)",
+                    total_bytes,
+                    self.max_page_bytes
+                );
+            }
+            clean_files.push((rel, f.bytes));
+        }
+        if !has_index {
+            bail!("updated page must include `index.html`");
+        }
+
+        let pages_root = self.pages_root();
+        let meta_root = self.meta_root();
+        std::fs::create_dir_all(&pages_root)?;
+        set_public_dir_mode(&pages_root);
+        std::fs::create_dir_all(&meta_root)?;
+
+        let nonce = format!("{:08x}", fastrand::u32(..));
+        let stage_dir = meta_root.join(format!(".stage-{id}-{nonce}"));
+        let backup_dir = meta_root.join(format!(".old-{id}-{nonce}"));
+        std::fs::create_dir_all(&stage_dir)?;
+        set_public_dir_mode(&stage_dir);
+
+        let mut file_names = Vec::with_capacity(clean_files.len());
+        for (rel, data) in clean_files {
+            let dest = stage_dir.join(&rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+                set_public_dir_mode(parent);
+            }
+            std::fs::write(&dest, data)?;
+            set_public_file_mode(&dest);
+            file_names.push(rel.to_string_lossy().into_owned());
+        }
+        file_names.sort();
+
+        let final_dir = pages_root.join(&id);
+        let had_existing = final_dir.exists();
+        if had_existing {
+            std::fs::rename(&final_dir, &backup_dir).with_context(|| {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                format!("backing up existing page {}", final_dir.display())
+            })?;
+        }
+        if let Err(err) = std::fs::rename(&stage_dir, &final_dir) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_dir, &final_dir);
+            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(err)
+                .with_context(|| format!("replacing published page {}", final_dir.display()));
+        }
+        if backup_dir.exists() {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
+
+        if let Some(t) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
+            meta.title = t.chars().take(120).collect();
+        }
+        if let Some(p) = pinned_override {
+            meta.pinned = p;
+        }
+        meta.bytes = total_bytes;
+        meta.files = file_names;
+        meta.expires_at =
+            (!meta.pinned).then_some(Utc::now().timestamp() + (self.ttl_days as i64) * 86_400);
+        self.write_meta(&meta)?;
+        Ok(meta)
+    }
+
     pub fn set_pinned(&self, id: &str, guild_id: Option<u64>, pinned: bool) -> Result<PageMeta> {
         let id = validate_page_id(id)?;
         let mut meta = self.read_meta(&id)?;
@@ -415,9 +518,47 @@ mod tests {
         assert!(pinned.pinned);
         assert!(pinned.expires_at.is_none());
 
+        // Unpin restores expiry, update replaces files in-place at the same ID/URL.
         let unpinned = store.set_pinned(&meta.id, Some(42), false).unwrap();
         assert!(!unpinned.pinned);
         assert!(unpinned.expires_at.is_some());
+
+        let updated = store
+            .update(
+                &meta.id,
+                Some(42),
+                Some("Updated Movie Ratings"),
+                Some(true),
+                vec![PageFile {
+                    path: "index.html".into(),
+                    bytes: b"<!doctype html><h1>v2</h1>".to_vec(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(updated.id, meta.id);
+        assert_eq!(updated.title, "Updated Movie Ratings");
+        assert!(updated.pinned);
+        assert!(updated.expires_at.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("p").join(&meta.id).join("index.html"))
+                .unwrap(),
+            "<!doctype html><h1>v2</h1>"
+        );
+        // Another server cannot overwrite this server's page.
+        assert!(
+            store
+                .update(
+                    &meta.id,
+                    Some(99),
+                    None,
+                    None,
+                    vec![PageFile {
+                        path: "index.html".into(),
+                        bytes: b"pwn".to_vec(),
+                    }],
+                )
+                .is_err()
+        );
 
         // Deleting removes both files and metadata.
         store.delete(&meta.id, Some(42)).unwrap();
