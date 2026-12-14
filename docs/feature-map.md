@@ -52,6 +52,8 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 | Games | `games/` | `/games` and its games: who said it?, Hunger Games, Jenga, and Connect 4 | `/games whosaidit`, `/games hungergames`, `/games jenga`, `/games connect4`, `/games leaderboard`, `/games resetleaderboard` |
 | Help | `help/` | Interactive Components V2 category browser listing every enabled command, subcommand, and chat tool | `/help` and its category select menu |
 | Physics | `physics/` | Headless MuJoCo physics simulations (`simulate_physics`) and 3D Physics Dice Tray (`/roll`, `roll_physics_dice`) | `/roll`, `simulate_physics` and `roll_physics_dice` chat tools |
+| Sandbox | `sandbox/` | Hardened gVisor Linux sandbox (`sandbox_run`, `sandbox_workspace`) and static interactive page publishing (`publish_page`) on `pages.kirei.moe` | `sandbox_run`, `sandbox_workspace`, `publish_page` chat & routine tools |
+| Antigravity | `antigravity/` | Owner-only personal Antigravity CLI worker (`antigravity_task`) running in isolated `vivy-agyd` on the VPS for heavy coding, data analysis, research, and page building | `antigravity_task` chat & routine tool (bot owner only) |
 
 Not features, but parts of the core everyone uses: the **log channel** (`src/core/logging.rs`), the **AI providers** (`src/ai/`), and the **shared helpers** (`src/util/`).
 
@@ -71,6 +73,8 @@ Not features, but parts of the core everyone uses: the **log channel** (`src/cor
 | Snails | every message, edits, deletes | Snail picture retries, plus the backfill and the startup catch-up |
 | Control panel | its button (👑 Owner mode) | the status refresh (every 60 s) and Status graphs (every 15 min) |
 | TinyFish | none (only its chat tools) | none |
+| Sandbox | none (chat & routine tools) | Hourly expired-page cleanup |
+| Antigravity | none (owner-only chat & routine tool) | none |
 | Who said it? | its buttons | a task per running game |
 | Hunger Games | its buttons and menus | a task per running game |
 

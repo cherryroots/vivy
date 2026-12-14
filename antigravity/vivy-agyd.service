@@ -1,0 +1,39 @@
+[Unit]
+Description=Vivy owner-only isolated Antigravity CLI worker daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vivy-agy
+Group=vivy
+ExecStart=/usr/local/bin/vivy-agyd
+RuntimeDirectory=vivy-agy
+RuntimeDirectoryMode=0750
+StateDirectory=vivy-agy
+StateDirectoryMode=0750
+Environment=HOME=/home/vivy-agy
+Environment=PATH=/var/lib/vivy-agy/venv/bin:/home/vivy-agy/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=RUST_LOG=info
+Environment=VIVY_AGY_SOCKET=/run/vivy-agy/agy.sock
+Environment=VIVY_AGY_BIN=/home/vivy-agy/.local/bin/agy
+Environment=VIVY_AGY_STATE_DIR=/var/lib/vivy-agy
+Environment=VIVY_AGY_MAX_CONCURRENT=1
+Environment=VIVY_AGY_DEFAULT_EFFORT=medium
+Environment=VIVY_AGY_SANDBOX=true
+Restart=on-failure
+RestartSec=3
+UMask=0007
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+LockPersonality=true
+ReadWritePaths=/var/lib/vivy-agy /run/vivy-agy /home/vivy-agy
+ReadOnlyPaths=-/var/www/vivy-pages/vendor
+InaccessiblePaths=/opt/vivy /home/bot /root /var/lib/vivy-sandbox /var/www/vivy-pages/.meta
+
+[Install]
+WantedBy=multi-user.target

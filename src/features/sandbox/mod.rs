@@ -8,8 +8,6 @@
 //! - `publish_page`: publish self-contained interactive HTML/CSS/JS pages (with locally
 //!   vendored libraries under `/vendor/`) to Caddy on `pages.kirei.moe`.
 
-mod pages;
-
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -24,13 +22,13 @@ use crate::ai::{ReplyFile, ToolDef, ToolReply};
 use crate::core::{Asker, BotCtx, Feature, Result, Stat, user_error};
 use crate::util::discord::{MessageId, get_message};
 use crate::util::media::{self, ModelImage};
+use crate::util::pages::{
+    self, DEFAULT_MAX_PAGE_BYTES, DEFAULT_PAGE_TTL_DAYS, DEFAULT_PAGES_BASE_URL, DEFAULT_PAGES_DIR,
+    PageFile, PageStore,
+};
 use crate::util::sandbox::{
     DEFAULT_TIMEOUT_SECS, InputSource, Language, MAX_TIMEOUT_SECS, RunRequest, SandboxClient,
     WorkspaceAction, WorkspaceRequest, sanitize_rel_path,
-};
-use pages::{
-    DEFAULT_MAX_PAGE_BYTES, DEFAULT_PAGE_TTL_DAYS, DEFAULT_PAGES_BASE_URL, DEFAULT_PAGES_DIR,
-    PageFile, PageStore,
 };
 
 const TOOL_RUN: &str = "sandbox_run";
