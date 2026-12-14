@@ -1064,7 +1064,7 @@ fn parse_pages_action(action: &str) -> Option<PagesAction> {
     let mut parts = rest.splitn(3, ':');
     let op = parts.next()?;
     match op {
-        "list" => Some(PagesAction::List {
+        "list" | "prev" | "next" | "refresh" => Some(PagesAction::List {
             page: parts.next()?.parse().ok()?,
         }),
         "select" => Some(PagesAction::Select {
@@ -1395,7 +1395,7 @@ fn render_pages_list(
     if total_pages > 1 {
         nav.push(
             button(
-                format!("sandbox:pages:list:{}", page.saturating_sub(1)),
+                format!("sandbox:pages:prev:{}", page.saturating_sub(1)),
                 "Prev",
                 ButtonStyle::Secondary,
             )
@@ -1404,7 +1404,7 @@ fn render_pages_list(
         );
         nav.push(
             button(
-                format!("sandbox:pages:list:{}", (page + 1).min(total_pages - 1)),
+                format!("sandbox:pages:next:{}", (page + 1).min(total_pages - 1)),
                 "Next",
                 ButtonStyle::Secondary,
             )
@@ -1414,7 +1414,7 @@ fn render_pages_list(
     }
     nav.push(
         button(
-            format!("sandbox:pages:list:{page}"),
+            format!("sandbox:pages:refresh:{page}"),
             "Refresh",
             ButtonStyle::Secondary,
         )
@@ -1614,6 +1614,18 @@ mod tests {
             Some(PagesAction::List { page: 2 })
         );
         assert_eq!(
+            parse_pages_action("pages:prev:0"),
+            Some(PagesAction::List { page: 0 })
+        );
+        assert_eq!(
+            parse_pages_action("pages:next:1"),
+            Some(PagesAction::List { page: 1 })
+        );
+        assert_eq!(
+            parse_pages_action("pages:refresh:2"),
+            Some(PagesAction::List { page: 2 })
+        );
+        assert_eq!(
             parse_pages_action("pages:select:0"),
             Some(PagesAction::Select { page: 0 })
         );
@@ -1688,8 +1700,28 @@ mod tests {
         let json_confirm = serde_json::to_string(&confirm).unwrap();
         assert!(json_confirm.contains("sandbox:pages:delok:0:alpha-0123456789abcdef"));
 
-        // Multi-page list paginates cleanly with select menu and nav controls.
-        let many: Vec<PageMeta> = (0..8)
+        // Multi-page list paginates cleanly with select menu, nav controls, and unique custom_ids
+        // on page 0, middle pages, and the last page.
+        fn collect_custom_ids(val: &Value, out: &mut Vec<String>) {
+            match val {
+                Value::Object(map) => {
+                    if let Some(id) = map.get("custom_id").and_then(Value::as_str) {
+                        out.push(id.to_string());
+                    }
+                    for v in map.values() {
+                        collect_custom_ids(v, out);
+                    }
+                }
+                Value::Array(arr) => {
+                    for v in arr {
+                        collect_custom_ids(v, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let many: Vec<PageMeta> = (0..15)
             .map(|i| PageMeta {
                 id: format!("page-{i}-0123456789abcdef"),
                 title: format!("Page {i}"),
@@ -1707,10 +1739,25 @@ mod tests {
                 files: vec!["index.html".into()],
             })
             .collect();
+        for p in 0..3 {
+            let draft = render_pages_list(&store, &author, &many, p, None);
+            let val = serde_json::to_value(&draft).unwrap();
+            let mut ids = Vec::new();
+            collect_custom_ids(&val, &mut ids);
+            let unique: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            assert_eq!(
+                ids.len(),
+                unique.len(),
+                "duplicate custom_id on page {p}: {ids:?}"
+            );
+            for id in &ids {
+                assert!(id.len() <= 100, "custom_id too long: {id}");
+            }
+        }
         let page0 = render_pages_list(&store, &author, &many, 0, None);
         let json_p0 = serde_json::to_string(&page0).unwrap();
         assert!(json_p0.contains("sandbox:pages:select:0"));
-        assert!(json_p0.contains("Page 1 of 2"));
+        assert!(json_p0.contains("Page 1 of 3"));
         assert!(json_p0.contains("📌 pinned (no expiry)"));
     }
 }
