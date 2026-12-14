@@ -1,11 +1,15 @@
 //! What routines look like in Discord: plain notification messages, `/routines` list,
 //! interactive buttons, and custom IDs.
 
+use std::collections::HashSet;
+use std::time::Duration;
+
 use chrono_tz::Tz;
 use twilight_model::channel::message::component::{ButtonStyle, Component};
 
 use super::store::RoutineTask;
 use super::watch;
+use crate::ai::Activity;
 use crate::util::discord::{Draft, UserId, button, buttons, no_pings, ping_users};
 use crate::util::schedule;
 use crate::util::shorten;
@@ -59,12 +63,14 @@ impl Action {
 }
 
 /// The `/routines` list, with interactive Pause/Resume, Run, and Cancel buttons for up to 5
-/// routines (Discord's 5-row limit).
+/// routines (Discord's 5-row limit). Routines whose IDs are in `running` show an active
+/// indicator and a disabled Run button so they cannot be double-triggered.
 pub fn list_message(
     tasks: &[RoutineTask],
     note: Option<&str>,
     zone: Tz,
     show_owners: bool,
+    running: &HashSet<i64>,
 ) -> (String, Vec<Component>) {
     let mut text = note
         .map(|n| format!("{}\n", shorten(n, MAX_NOTE_CHARS)))
@@ -90,12 +96,21 @@ pub fn list_message(
     let mut shown_count = 0;
 
     for task in &tasks[..max_listed] {
-        let status = if task.paused { "⏸️" } else { "▶️" };
+        let is_running = running.contains(&task.id);
+        let status = if is_running {
+            "⏳"
+        } else if task.paused {
+            "⏸️"
+        } else {
+            "▶️"
+        };
         let schedule_part = match &task.repeat_rule {
             Some(rule) => format!("🔁 {}", schedule::repeat_for_display(rule, zone)),
             None => "one-off".to_string(),
         };
-        let timing = if task.paused {
+        let timing = if is_running {
+            "running now".to_string()
+        } else if task.paused {
             "paused".to_string()
         } else {
             format!("next <t:{}:R>", task.next_run_at)
@@ -156,13 +171,13 @@ pub fn list_message(
     let rows: Vec<Component> = tasks
         .iter()
         .take(shown_count.min(MAX_BUTTON_ROWS))
-        .map(task_button_row)
+        .map(|task| task_button_row(task, running.contains(&task.id)))
         .collect();
     (text, rows)
 }
 
 /// One compact row of buttons for a routine in `/routines`: Pause/Resume, Run, Cancel.
-fn task_button_row(task: &RoutineTask) -> Component {
+fn task_button_row(task: &RoutineTask, is_running: bool) -> Component {
     let id = task.id;
     let toggle = if task.paused {
         button(
@@ -177,11 +192,20 @@ fn task_button_row(task: &RoutineTask) -> Component {
             ButtonStyle::Secondary,
         )
     };
-    let run = button(
-        Action::Run { id }.custom_id(),
-        format!("⚡ Run #{id}"),
-        ButtonStyle::Primary,
-    );
+    let run = if is_running {
+        button(
+            Action::Run { id }.custom_id(),
+            format!("⏳ Running #{id}…"),
+            ButtonStyle::Primary,
+        )
+        .disabled(true)
+    } else {
+        button(
+            Action::Run { id }.custom_id(),
+            format!("⚡ Run #{id}"),
+            ButtonStyle::Primary,
+        )
+    };
     let cancel = button(
         Action::Cancel { id }.custom_id(),
         format!("🗑 Cancel #{id}"),
@@ -287,6 +311,70 @@ pub fn with_status_line(original: &str, line: &str) -> String {
     format!("{}{line}", shorten(original, room))
 }
 
+/// Live progress header shown at the top of `/routines` while a manual Run is in flight.
+pub fn running_note(id: i64, started_unix: i64, status: &str, tool_calls: usize) -> String {
+    let steps = if tool_calls > 0 {
+        format!(" · step {tool_calls}")
+    } else {
+        String::new()
+    };
+    format!("⏳ Running routine **#{id}** (started <t:{started_unix}:R>{steps}) — {status}")
+}
+
+/// Human-readable label for a streamed model [`Activity`].
+pub fn activity_status(activity: &Activity) -> String {
+    match activity {
+        Activity::Thinking => "💭 Thinking…".to_string(),
+        Activity::SearchingWeb => "🔍 Searching the web…".to_string(),
+        Activity::Searching(query) => format!("🔍 Searching for \"{}\"…", shorten(query, 48)),
+        Activity::Reading(site) => format!("📄 Reading {}…", shorten(site, 48)),
+        Activity::RunningCode => "💻 Running code…".to_string(),
+        Activity::Writing => "✍️ Writing response…".to_string(),
+    }
+}
+
+/// Fallback label when a tool's owning feature doesn't provide a custom `tool_status`.
+pub fn plain_tool_status(name: &str) -> String {
+    let words = name.replace('_', " ");
+    let mut chars = words.chars();
+    let label: String = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    };
+    format!("🔧 {label}…")
+}
+
+/// Compact elapsed time like `0.4s`, `12.3s`, or `1m 14s`.
+pub fn format_duration(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let total = elapsed.as_secs();
+        let mins = total / 60;
+        let rem = total % 60;
+        format!("{mins}m {rem}s")
+    }
+}
+
+/// Compact summary of tools/files used during a run, e.g. `" (3 tools, 1 file)"`.
+pub fn run_stats_suffix(tool_calls: usize, files: usize) -> String {
+    let mut parts = Vec::new();
+    if tool_calls > 0 {
+        let noun = if tool_calls == 1 { "tool" } else { "tools" };
+        parts.push(format!("{tool_calls} {noun}"));
+    }
+    if files > 0 {
+        let noun = if files == 1 { "file" } else { "files" };
+        parts.push(format!("{files} {noun}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -368,7 +456,8 @@ mod tests {
     #[test]
     fn list_message_respects_discord_limits() {
         let tasks: Vec<RoutineTask> = (1..=8).map(sample_task).collect();
-        let (text, rows) = list_message(&tasks, Some("⏸ Paused #1."), Tz::UTC, true);
+        let (text, rows) =
+            list_message(&tasks, Some("⏸ Paused #1."), Tz::UTC, true, &HashSet::new());
         assert!(text.chars().count() <= DISCORD_LIMIT);
         assert_eq!(rows.len(), MAX_BUTTON_ROWS);
         assert!(text.contains("**Server routines**"));
@@ -377,14 +466,52 @@ mod tests {
     }
 
     #[test]
+    fn list_message_marks_running_routines_and_disables_run_button() {
+        let tasks = vec![sample_task(1), sample_task(2)];
+        let running = HashSet::from([1]);
+        let (text, rows) = list_message(
+            &tasks,
+            Some(&running_note(1, 1_800_000_000, "🔍 Searching the web…", 2)),
+            Tz::UTC,
+            false,
+            &running,
+        );
+        assert!(text.contains("⏳ Running routine **#1**"));
+        assert!(text.contains("step 2"));
+        assert!(text.contains("⏳ **#1**"));
+        assert!(text.contains("running now"));
+        assert!(text.contains("▶️ **#2**"));
+
+        let row1 = serde_json::to_value(&rows[0]).unwrap();
+        let run1 = &row1["components"][1];
+        assert_eq!(run1["label"].as_str(), Some("⏳ Running #1…"));
+        assert_eq!(run1["disabled"].as_bool(), Some(true));
+
+        let row2 = serde_json::to_value(&rows[1]).unwrap();
+        let run2 = &row2["components"][1];
+        assert_eq!(run2["label"].as_str(), Some("⚡ Run #2"));
+        assert_ne!(run2["disabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn duration_and_stats_formatting() {
+        assert_eq!(format_duration(Duration::from_millis(420)), "0.4s");
+        assert_eq!(format_duration(Duration::from_millis(12_340)), "12.3s");
+        assert_eq!(format_duration(Duration::from_secs(74)), "1m 14s");
+        assert_eq!(run_stats_suffix(0, 0), "");
+        assert_eq!(run_stats_suffix(1, 0), " (1 tool)");
+        assert_eq!(run_stats_suffix(3, 2), " (3 tools, 2 files)");
+    }
+
+    #[test]
     fn list_message_truncates_huge_error_note_within_discord_limit() {
         let huge_note = format!("⚠️ Routine #1 failed: {}", "upstream error ".repeat(400));
-        let (empty_text, _) = list_message(&[], Some(&huge_note), Tz::UTC, false);
+        let (empty_text, _) = list_message(&[], Some(&huge_note), Tz::UTC, false, &HashSet::new());
         assert!(empty_text.chars().count() <= DISCORD_LIMIT);
         assert!(empty_text.chars().count() <= MAX_NOTE_CHARS + 100);
 
         let tasks: Vec<RoutineTask> = (1..=15).map(sample_task).collect();
-        let (text, rows) = list_message(&tasks, Some(&huge_note), Tz::UTC, true);
+        let (text, rows) = list_message(&tasks, Some(&huge_note), Tz::UTC, true, &HashSet::new());
         assert!(
             text.chars().count() <= DISCORD_LIMIT,
             "list exceeded limit: {}",
