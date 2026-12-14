@@ -35,4 +35,5 @@ Static pages written to `<job_dir>/out/page/index.html` are served by Caddy on `
    - Confirm `<job_dir>/out/page/index.html` exists and is non-empty.
    - Verify no external `http://` or `https://` `<script>`/`<link>` tags or runtime `fetch()` calls exist.
    - Extract inline JS and syntax-check it with `node --check` so there are zero runtime syntax errors.
+   - For complex layouts/charts, optionally verify visually in headless Chromium (`chrome-devtools` MCP or Playwright) to catch broken layout or console errors before finishing.
    - Keep total page bundle under 10 MiB.

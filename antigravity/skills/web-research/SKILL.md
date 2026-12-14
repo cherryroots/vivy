@@ -8,7 +8,9 @@ description: Conducts multi-source web research, structured comparisons, and cha
 ## Approach
 
 1. **Gather primary sources first:** Prefer official docs, release notes, changelogs, and primary data pages over aggregator summaries.
-2. **Fetch cleanly:** Use `read_url` / web search tools or Python `httpx` + `beautifulsoup4` when parsing structured pages, RSS/Atom feeds, or JSON endpoints. Verify dates and version numbers explicitly against the page content.
+2. **Fetch cleanly (static first, headless browser when needed):**
+   - For static pages, RSS/Atom feeds, or JSON endpoints, prefer `read_url` / web search or Python `httpx` + `beautifulsoup4` (fast and lightweight).
+   - For JS-rendered apps, interactive tables, showtimes/prices, or visual screenshots, use the configured **`chrome-devtools` MCP server** (isolated headless Chromium: `navigate_page`, `click`, `fill`, `take_snapshot`, `take_screenshot`, `list_network_requests`) or Playwright in Python. Never attempt to bypass CAPTCHAs or anti-bot walls; if a site blocks automated access, report that clearly.
 3. **Cross-check key facts:** For prices, release dates, specs, or status claims, verify across at least two sources when possible and note the exact date observed.
 4. **Format for Discord:**
    - Lead with the bottom-line answer in 1–3 sentences, followed by tight bullets or a compact comparison.

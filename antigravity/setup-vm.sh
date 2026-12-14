@@ -28,9 +28,16 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 echo "==> 1/7 Installing OS dependencies..."
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  curl git jq ffmpeg ripgrep bubblewrap nodejs npm \
+  curl git jq ffmpeg ripgrep bubblewrap \
   build-essential pkg-config libssl-dev ca-certificates \
   fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji
+
+# chrome-devtools-mcp requires Node.js 20.19+ (Ubuntu 24.04 apt defaults to Node 18).
+NODE_MAJOR="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
+if [[ "${NODE_MAJOR:-0}" -lt 22 ]]; then
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+fi
 
 echo "==> 2/7 Creating isolated vivy-agy user & state directories..."
 id vivy-agy >/dev/null 2>&1 || useradd --system --user-group --create-home --home-dir /home/vivy-agy --shell /bin/bash vivy-agy
@@ -65,9 +72,11 @@ su - vivy-agy -c '
     httpx requests pyyaml qrcode playwright
   /var/lib/vivy-agy/venv/bin/python -c "import matplotlib.font_manager as fm; fm._load_fontmanager(try_read_cache=False)"
 '
-# Install Playwright Chromium + OS deps so the worker can visually screenshot generated pages.
+# Install Playwright Chromium + OS deps, plus global chrome-devtools-mcp for interactive headless browsing.
 /var/lib/vivy-agy/venv/bin/playwright install-deps chromium
 su - vivy-agy -c '/var/lib/vivy-agy/venv/bin/playwright install chromium'
+npm install -g chrome-devtools-mcp@latest
+CHROMIUM_PATH="$(su - vivy-agy -c '/var/lib/vivy-agy/venv/bin/python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()"')"
 
 mkdir -p /home/vivy-agy/.gemini/antigravity-cli /home/vivy-agy/.gemini/antigravity
 install -o vivy-agy -g vivy-agy -m 0640 "$SCRIPT_DIR/settings.json" /home/vivy-agy/.gemini/antigravity-cli/settings.json
@@ -75,11 +84,12 @@ rm -rf /home/vivy-agy/.gemini/antigravity/skills
 cp -r "$SCRIPT_DIR/skills" /home/vivy-agy/.gemini/antigravity/skills
 chown -R vivy-agy:vivy-agy /home/vivy-agy/.gemini
 
-su - vivy-agy -c '
+su - vivy-agy -c "
   set -euo pipefail
   ~/.local/bin/agy plugin install modern-web-guidance-plugin@antigravity-plugins-official
   ~/.local/bin/agy plugin install context7@antigravity-plugins-partners
-'
+  ~/.local/bin/agy mcp add chrome-devtools -- chrome-devtools-mcp --headless --isolated --executablePath '${CHROMIUM_PATH}'
+"
 if [[ $WITH_DEVTOOLS -eq 1 ]]; then
   su - vivy-agy -c '~/.local/bin/agy plugin install chrome-devtools-plugin@antigravity-plugins-official'
 fi
