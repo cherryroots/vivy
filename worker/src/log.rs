@@ -14,6 +14,7 @@ use chrono::Local;
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 struct FileLogger {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     path: PathBuf,
     file: Mutex<std::fs::File>,
 }

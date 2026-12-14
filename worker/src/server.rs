@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -19,15 +20,23 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::bootstrap::{RuntimeEnv, hidden_cmd};
-use crate::config::Config;
-use crate::hot_pool::HotPool;
+use crate::config::{Config, MIN_TOKEN_LEN};
+use crate::hot_pool::{HotPool, kill_pid_tree};
 use crate::log;
 use crate::scripts;
 
 const MAX_BODY_BYTES: usize = 280 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HANDLER_THREADS: usize = 32;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_READ_DEADLINE: Duration = Duration::from_secs(90);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MIN_RENDER_TIMEOUT_SECS: u64 = 5;
+const MAX_RENDER_TIMEOUT_SECS: u64 = 300;
+const MAX_COLD_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Fixed allowlist of top-level payload keys that may hold worker output file paths.
 const ALLOWED_OUTPUT_KEYS: [&str; 8] = [
@@ -56,6 +65,7 @@ pub enum WorkerPhase {
     Error(String),
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusKind {
     Ready,
@@ -73,6 +83,8 @@ pub struct WorkerState {
     pub completed_renders: AtomicU64,
     pub failed_renders: AtomicU64,
     semaphore: Semaphore,
+    handler_slots: Arc<Semaphore>,
+    server_stopped: (Mutex<bool>, Condvar),
 }
 
 impl WorkerState {
@@ -87,6 +99,8 @@ impl WorkerState {
             completed_renders: AtomicU64::new(0),
             failed_renders: AtomicU64::new(0),
             semaphore: Semaphore::new(slots),
+            handler_slots: Arc::new(Semaphore::new(MAX_HANDLER_THREADS)),
+            server_stopped: (Mutex::new(false), Condvar::new()),
         })
     }
 
@@ -96,7 +110,37 @@ impl WorkerState {
         }
     }
 
-    /// Kill any warm Python worker processes when shutting down.
+    /// Marks the HTTP server thread as exited so callers waiting before relaunch can proceed.
+    pub fn mark_server_stopped(&self) {
+        let (lock, cvar) = &self.server_stopped;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cvar.notify_all();
+    }
+
+    /// Waits up to `timeout` for the HTTP server thread to finish and release its TCP port.
+    #[allow(dead_code)]
+    pub fn wait_server_stopped(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &self.server_stopped;
+        let deadline = Instant::now() + timeout;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*stopped {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, wait_res) = cvar
+                .wait_timeout(stopped, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            stopped = guard;
+            if wait_res.timed_out() {
+                return *stopped;
+            }
+        }
+        true
+    }
+
+    /// Kill any warm/active Python worker processes when shutting down.
+    #[allow(dead_code)]
     pub fn shutdown_pool(&self) {
         if let Ok(guard) = self.phase.read()
             && let WorkerPhase::Ready(rt) = &*guard
@@ -107,6 +151,7 @@ impl WorkerState {
     }
 
     /// Short status string for the system tray menu and tooltip.
+    #[allow(dead_code)]
     pub fn status_summary(&self) -> (StatusKind, String) {
         if self.paused.load(Ordering::Relaxed) {
             return (StatusKind::Paused, "Paused (VPS fallback active)".into());
@@ -156,6 +201,17 @@ impl Semaphore {
         *avail -= 1;
         SemaphoreGuard { sem: self }
     }
+
+    fn try_acquire_owned(self: &Arc<Self>) -> Option<OwnedSemaphoreGuard> {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        if *avail == 0 {
+            return None;
+        }
+        *avail -= 1;
+        Some(OwnedSemaphoreGuard {
+            sem: Arc::clone(self),
+        })
+    }
 }
 
 struct SemaphoreGuard<'a> {
@@ -163,6 +219,18 @@ struct SemaphoreGuard<'a> {
 }
 
 impl Drop for SemaphoreGuard<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.sem.available.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.sem.cvar.notify_one();
+    }
+}
+
+struct OwnedSemaphoreGuard {
+    sem: Arc<Semaphore>,
+}
+
+impl Drop for OwnedSemaphoreGuard {
     fn drop(&mut self) {
         let mut avail = self.sem.available.lock().unwrap_or_else(|e| e.into_inner());
         *avail += 1;
@@ -178,60 +246,225 @@ struct RunRequest {
     input_files: HashMap<String, String>,
     #[serde(default)]
     output_keys: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+struct ParsedHeaders {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+impl ParsedHeaders {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// Bind and run the HTTP server until `state.shutdown` becomes `true`.
 pub fn run_server(state: Arc<WorkerState>) -> Result<(), String> {
+    struct StopSignal(Arc<WorkerState>);
+    impl Drop for StopSignal {
+        fn drop(&mut self) {
+            self.0.mark_server_stopped();
+        }
+    }
+    let _stop = StopSignal(Arc::clone(&state));
+
     let bind = state.config.bind_addr();
-    let server = Server::http(&bind).map_err(|e| format!("failed to bind {bind}: {e}"))?;
+    let listener = TcpListener::bind(&bind).map_err(|e| format!("failed to bind {bind}: {e}"))?;
     log::info(&format!("HTTP worker listening on http://{bind}"));
-    serve_loop(server, state);
+    serve_loop(listener, state, BODY_READ_TIMEOUT);
     log::info("HTTP worker stopped");
     Ok(())
 }
 
-fn serve_loop(server: Server, state: Arc<WorkerState>) {
+fn serve_loop(listener: TcpListener, state: Arc<WorkerState>, body_read_timeout: Duration) {
+    let _ = listener.set_nonblocking(true);
+
     while !state.shutdown.load(Ordering::Relaxed) {
-        let req = match server.recv_timeout(Duration::from_millis(250)) {
-            Ok(Some(r)) => r,
-            Ok(None) => continue,
+        let stream = match listener.accept() {
+            Ok((stream, _addr)) => stream,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             Err(e) => {
                 log::warn(&format!("HTTP accept error: {e}"));
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
         };
 
+        // Accepted sockets on BSD/macOS may inherit O_NONBLOCK from the listener.
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+
+        let Some(permit) = state.handler_slots.try_acquire_owned() else {
+            let mut s = stream;
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            respond_json(
+                &mut s,
+                503,
+                &json!({ "ok": false, "error": "too many concurrent connections" }),
+            );
+            continue;
+        };
+
         let st = Arc::clone(&state);
-        thread::spawn(move || handle_request(st, req));
+        thread::spawn(move || {
+            let _permit = permit;
+            handle_connection(st, stream, body_read_timeout);
+        });
     }
 }
 
-fn handle_request(state: Arc<WorkerState>, req: Request) {
-    let method = req.method().clone();
-    let path = req.url().to_string();
+fn read_http_headers(reader: &mut BufReader<TcpStream>) -> Result<ParsedHeaders, (u16, String)> {
+    let mut total_bytes = 0usize;
+    let mut request_line = String::new();
+    let mut line_buf = Vec::new();
 
-    if method == Method::Get && path == "/health" {
-        handle_health(&state, req);
-        return;
+    // Read request line bounded by MAX_HEADER_BYTES.
+    let n = read_line_bounded(reader, &mut line_buf, MAX_HEADER_BYTES)?;
+    if n == 0 {
+        return Err((400, "empty request".into()));
+    }
+    total_bytes += n;
+    request_line.push_str(
+        std::str::from_utf8(&line_buf)
+            .map_err(|_| (400, "invalid UTF-8 in request line".to_string()))?
+            .trim_end_matches(['\r', '\n']),
+    );
+
+    let mut parts = request_line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return Err((400, "malformed request line".into()));
+    };
+    let Some(path) = parts.next() else {
+        return Err((400, "malformed request line".into()));
+    };
+    let Some(version) = parts.next() else {
+        return Err((400, "malformed request line".into()));
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err((400, "unsupported HTTP version".into()));
     }
 
-    if method == Method::Post && path == "/run" {
-        handle_run(&state, req);
-        return;
+    let mut headers = Vec::new();
+    loop {
+        line_buf.clear();
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            return Err((431, "request headers too large".into()));
+        }
+        let n = read_line_bounded(reader, &mut line_buf, remaining)?;
+        if n == 0 {
+            return Err((400, "unexpected EOF while reading headers".into()));
+        }
+        total_bytes += n;
+        let line = std::str::from_utf8(&line_buf)
+            .map_err(|_| (400, "invalid UTF-8 in header".to_string()))?
+            .trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err((400, "malformed HTTP header".into()));
+        };
+        headers.push((name.trim().to_string(), value.trim().to_string()));
     }
 
-    respond_json(req, 404, &json!({ "ok": false, "error": "not found" }));
+    Ok(ParsedHeaders {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers,
+    })
 }
 
-fn handle_health(state: &WorkerState, req: Request) {
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, (u16, String)> {
+    let mut read_total = 0usize;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok([]) => return Ok(read_total),
+            Ok(data) => data,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err((408, "timed out reading request headers".into()));
+            }
+            Err(e) => return Err((400, format!("failed to read headers: {e}"))),
+        };
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if read_total + take > max_bytes {
+                return Err((431, "request headers too large".into()));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(read_total + take);
+        }
+        let take = available.len();
+        if read_total + take > max_bytes {
+            return Err((431, "request headers too large".into()));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
+        read_total += take;
+    }
+}
+
+fn handle_connection(state: Arc<WorkerState>, stream: TcpStream, body_read_timeout: Duration) {
+    let mut reader = BufReader::new(stream);
+    let parsed = match read_http_headers(&mut reader) {
+        Ok(p) => p,
+        Err((status, msg)) => {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+
+    if parsed.method == "GET" && parsed.path == "/health" {
+        handle_health(&state, reader.get_mut());
+        return;
+    }
+
+    if parsed.method == "POST" && parsed.path == "/run" {
+        handle_run(&state, &parsed, &mut reader, body_read_timeout);
+        return;
+    }
+
+    respond_json(
+        reader.get_mut(),
+        404,
+        &json!({ "ok": false, "error": "not found" }),
+    );
+}
+
+fn handle_health(state: &WorkerState, stream: &mut TcpStream) {
     if state.paused.load(Ordering::Relaxed) {
-        respond_json(req, 503, &json!({ "ok": false, "status": "paused" }));
+        respond_json(stream, 503, &json!({ "ok": false, "status": "paused" }));
         return;
     }
 
     match state.phase.read().ok().as_deref() {
         Some(WorkerPhase::Ready(rt)) => respond_json(
-            req,
+            stream,
             200,
             &json!({
                 "ok": true,
@@ -245,28 +478,163 @@ fn handle_health(state: &WorkerState, req: Request) {
             }),
         ),
         Some(WorkerPhase::Bootstrapping(msg)) => respond_json(
-            req,
+            stream,
             503,
             &json!({ "ok": false, "status": "bootstrapping", "detail": msg }),
         ),
         Some(WorkerPhase::Error(err)) => respond_json(
-            req,
+            stream,
             503,
             &json!({ "ok": false, "status": "error", "error": err }),
         ),
-        None => respond_json(req, 500, &json!({ "ok": false, "error": "internal error" })),
+        None => respond_json(
+            stream,
+            500,
+            &json!({ "ok": false, "error": "internal error" }),
+        ),
     }
 }
 
-fn handle_run(state: &WorkerState, mut req: Request) {
-    if !check_auth(&req, &state.config.token) {
-        respond_json(req, 401, &json!({ "ok": false, "error": "unauthorized" }));
+fn read_body_with_timeout(
+    reader: &mut BufReader<TcpStream>,
+    parsed: &ParsedHeaders,
+    read_timeout: Duration,
+) -> Result<Vec<u8>, (u16, String)> {
+    // Always enforce socket read timeout before reading the request body.
+    reader
+        .get_ref()
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| (500, format!("set socket read timeout: {e}")))?;
+
+    if parsed
+        .header("Expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
+    }
+
+    let is_chunked = parsed
+        .header("Transfer-Encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+
+    let deadline = Instant::now() + BODY_READ_DEADLINE.max(read_timeout);
+
+    if is_chunked {
+        return read_chunked_body(reader, deadline);
+    }
+
+    let Some(cl_raw) = parsed.header("Content-Length") else {
+        return Err((411, "Content-Length header required".into()));
+    };
+    let len: usize = cl_raw
+        .parse()
+        .map_err(|_| (400, "invalid Content-Length".to_string()))?;
+    if len == 0 || len > MAX_BODY_BYTES {
+        return Err((413, "payload too large or empty".into()));
+    }
+
+    let mut body = Vec::with_capacity(len.min(1024 * 1024));
+    let mut remaining = len;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        if Instant::now() >= deadline {
+            return Err((408, "timed out reading request body".into()));
+        }
+        let want = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => return Err((400, "unexpected EOF while reading request body".into())),
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err((408, "timed out reading request body".into()));
+            }
+            Err(e) => return Err((400, format!("failed to read body: {e}"))),
+        }
+    }
+    Ok(body)
+}
+
+fn read_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> Result<Vec<u8>, (u16, String)> {
+    let mut body = Vec::new();
+    let mut size_line = Vec::new();
+    loop {
+        if Instant::now() >= deadline {
+            return Err((408, "timed out reading request body".into()));
+        }
+        size_line.clear();
+        let n = read_line_bounded(reader, &mut size_line, 128)?;
+        if n == 0 {
+            return Err((400, "unexpected EOF in chunked body".into()));
+        }
+        let line = std::str::from_utf8(&size_line)
+            .map_err(|_| (400, "invalid chunk size line".to_string()))?
+            .trim();
+        let hex_part = line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| (400, "invalid chunk size".to_string()))?;
+        if chunk_len == 0 {
+            break;
+        }
+        if body.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+            return Err((413, "payload too large or empty".into()));
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        if let Err(e) = reader.read_exact(&mut body[start..]) {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                return Err((408, "timed out reading request body".into()));
+            }
+            return Err((400, format!("failed to read chunked body: {e}")));
+        }
+        let mut crlf = [0u8; 2];
+        if let Err(e) = reader.read_exact(&mut crlf) {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                return Err((408, "timed out reading request body".into()));
+            }
+            return Err((400, format!("failed to read chunk terminator: {e}")));
+        }
+    }
+    if body.is_empty() {
+        return Err((413, "payload too large or empty".into()));
+    }
+    Ok(body)
+}
+
+fn handle_run(
+    state: &WorkerState,
+    parsed: &ParsedHeaders,
+    reader: &mut BufReader<TcpStream>,
+    body_read_timeout: Duration,
+) {
+    if !check_auth(parsed.header("Authorization"), &state.config.token) {
+        respond_json(
+            reader.get_mut(),
+            401,
+            &json!({ "ok": false, "error": "unauthorized" }),
+        );
         return;
     }
 
     if state.paused.load(Ordering::Relaxed) {
         respond_json(
-            req,
+            reader.get_mut(),
             503,
             &json!({ "ok": false, "error": "worker is paused" }),
         );
@@ -277,7 +645,7 @@ fn handle_run(state: &WorkerState, mut req: Request) {
         Some(WorkerPhase::Ready(rt)) => rt.clone(),
         Some(WorkerPhase::Bootstrapping(msg)) => {
             respond_json(
-                req,
+                reader.get_mut(),
                 503,
                 &json!({ "ok": false, "error": format!("worker still setting up: {msg}") }),
             );
@@ -285,60 +653,64 @@ fn handle_run(state: &WorkerState, mut req: Request) {
         }
         Some(WorkerPhase::Error(err)) => {
             respond_json(
-                req,
+                reader.get_mut(),
                 503,
                 &json!({ "ok": false, "error": format!("worker setup error: {err}") }),
             );
             return;
         }
         None => {
-            respond_json(req, 500, &json!({ "ok": false, "error": "internal error" }));
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": "internal error" }),
+            );
             return;
         }
     };
 
-    if let Some(len) = req.body_length()
-        && (len == 0 || len > MAX_BODY_BYTES)
-    {
-        respond_json(
-            req,
-            413,
-            &json!({ "ok": false, "error": "payload too large or empty" }),
-        );
-        return;
+    if let Some(cl_raw) = parsed.header("Content-Length") {
+        match cl_raw.parse::<usize>() {
+            Ok(len) if len == 0 || len > MAX_BODY_BYTES => {
+                respond_json(
+                    reader.get_mut(),
+                    413,
+                    &json!({ "ok": false, "error": "payload too large or empty" }),
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                respond_json(
+                    reader.get_mut(),
+                    400,
+                    &json!({ "ok": false, "error": "invalid Content-Length" }),
+                );
+                return;
+            }
+        }
     }
 
     // Acquire a concurrency slot before buffering up to MAX_BODY_BYTES in memory.
     let _permit = state.semaphore.acquire();
 
-    // Read body up to MAX_BODY_BYTES.
-    let mut body_bytes = Vec::new();
-    let read_res = req
-        .as_reader()
-        .take((MAX_BODY_BYTES + 1) as u64)
-        .read_to_end(&mut body_bytes);
-    if let Err(e) = read_res {
-        respond_json(
-            req,
-            400,
-            &json!({ "ok": false, "error": format!("failed to read body: {e}") }),
-        );
-        return;
-    }
-    if body_bytes.is_empty() || body_bytes.len() > MAX_BODY_BYTES {
-        respond_json(
-            req,
-            413,
-            &json!({ "ok": false, "error": "payload too large or empty" }),
-        );
-        return;
-    }
+    let body_bytes = match read_body_with_timeout(reader, parsed, body_read_timeout) {
+        Ok(bytes) => bytes,
+        Err((status, msg)) => {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
 
     let mut run_req: RunRequest = match serde_json::from_slice(&body_bytes) {
         Ok(parsed) => parsed,
         Err(e) => {
             respond_json(
-                req,
+                reader.get_mut(),
                 400,
                 &json!({ "ok": false, "error": format!("invalid json: {e}") }),
             );
@@ -354,7 +726,7 @@ fn handle_run(state: &WorkerState, mut req: Request) {
         .to_string();
     if !scripts::is_allowed(&script_name) {
         respond_json(
-            req,
+            reader.get_mut(),
             400,
             &json!({ "ok": false, "error": format!("script '{script_name}' not allowed") }),
         );
@@ -364,7 +736,7 @@ fn handle_run(state: &WorkerState, mut req: Request) {
     let script_path = rt.env.scripts_dir.join(&script_name);
     if !script_path.exists() {
         respond_json(
-            req,
+            reader.get_mut(),
             500,
             &json!({ "ok": false, "error": format!("missing script {script_name}") }),
         );
@@ -373,23 +745,28 @@ fn handle_run(state: &WorkerState, mut req: Request) {
 
     if !run_req.payload.is_object() {
         respond_json(
-            req,
+            reader.get_mut(),
             400,
             &json!({ "ok": false, "error": "payload must be a JSON object" }),
         );
         return;
     }
 
+    let effective_timeout =
+        resolve_request_timeout(run_req.timeout_secs, state.config.timeout_secs);
+
     state.active_renders.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
-    log::info(&format!("Starting render: {script_name}"));
+    log::info(&format!(
+        "Starting render: {script_name} (timeout={effective_timeout}s)"
+    ));
 
     let outcome = execute_script(
         &rt,
         &script_name,
         &script_path,
         &mut run_req,
-        state.config.timeout_secs,
+        effective_timeout,
     );
 
     state.active_renders.fetch_sub(1, Ordering::Relaxed);
@@ -403,7 +780,7 @@ fn handle_run(state: &WorkerState, mut req: Request) {
                 files.len()
             ));
             respond_json(
-                req,
+                reader.get_mut(),
                 200,
                 &json!({ "ok": true, "result": result, "files": files }),
             );
@@ -411,9 +788,20 @@ fn handle_run(state: &WorkerState, mut req: Request) {
         Err((status, err)) => {
             state.failed_renders.fetch_add(1, Ordering::Relaxed);
             log::warn(&format!("Failed {script_name} in {elapsed_ms}ms: {err}"));
-            respond_json(req, status, &json!({ "ok": false, "error": err }));
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": err }),
+            );
         }
     }
+}
+
+fn resolve_request_timeout(req_timeout: Option<u64>, config_default: u64) -> u64 {
+    let max_t = config_default.max(MAX_RENDER_TIMEOUT_SECS);
+    req_timeout
+        .unwrap_or(config_default)
+        .clamp(MIN_RENDER_TIMEOUT_SECS, max_t)
 }
 
 fn execute_script(
@@ -608,6 +996,21 @@ fn infer_output_ext(key: &str, requested_path: Option<&str>) -> String {
     }
 }
 
+fn read_pipe_capped<R: Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+    }
+    out
+}
+
 fn execute_cold_subprocess(
     env: &RuntimeEnv,
     script_path: &Path,
@@ -624,6 +1027,12 @@ fn execute_cold_subprocess(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
 
     if let Some(extra_dir) = &env.extra_path_dir {
         let mut paths = vec![extra_dir.clone()];
@@ -644,30 +1053,27 @@ fn execute_cold_subprocess(
         drop(stdin);
     }
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
     let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .map(|p| read_pipe_capped(p, MAX_COLD_OUTPUT_BYTES))
+            .unwrap_or_default()
     });
     let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .map(|p| read_pipe_capped(p, MAX_COLD_OUTPUT_BYTES))
+            .unwrap_or_default()
     });
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(5));
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(MIN_RENDER_TIMEOUT_SECS));
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    kill_pid_tree(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err((
@@ -677,7 +1083,11 @@ fn execute_cold_subprocess(
                 }
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err((500, format!("wait for python failed: {e}"))),
+            Err(e) => {
+                kill_pid_tree(child.id());
+                let _ = child.kill();
+                return Err((500, format!("wait for python failed: {e}")));
+            }
         }
     };
 
@@ -699,29 +1109,49 @@ fn execute_cold_subprocess(
     })
 }
 
-fn respond_json(req: Request, status: u16, body: &Value) {
-    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-    let header =
-        Header::from_bytes("Content-Type", "application/json").expect("valid Content-Type header");
-    let response = Response::from_data(bytes)
-        .with_status_code(StatusCode(status))
-        .with_header(header);
-    let _ = req.respond(response);
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    }
 }
 
-fn check_auth(req: &Request, expected_token: &str) -> bool {
-    if expected_token.is_empty() {
-        return true;
+fn respond_json(stream: &mut TcpStream, status: u16, body: &Value) {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status_reason(status),
+        bytes.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&bytes);
+    let _ = stream.flush();
+}
+
+/// Verifies `Authorization: Bearer <token>` using constant-time comparison.
+/// Always fails closed if `expected_token` has fewer than [`MIN_TOKEN_LEN`] (16)
+/// non-whitespace characters.
+fn check_auth(auth_header: Option<&str>, expected_token: &str) -> bool {
+    let expected_token = expected_token.trim();
+    if expected_token.len() < MIN_TOKEN_LEN {
+        return false;
     }
-    let expected = format!("Bearer {expected_token}");
-    let Some(header) = req
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Authorization"))
-    else {
+    let Some(actual_str) = auth_header else {
         return false;
     };
-    let actual = header.value.as_str().as_bytes();
+    let expected = format!("Bearer {expected_token}");
+    let actual = actual_str.as_bytes();
     let expect = expected.as_bytes();
     actual.len() == expect.len() && bool::from(actual.ct_eq(expect))
 }
@@ -729,6 +1159,8 @@ fn check_auth(req: &Request, expected_token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     fn test_state(token: &str) -> Arc<WorkerState> {
         WorkerState::new(Config {
@@ -743,15 +1175,44 @@ mod tests {
         })
     }
 
+    fn spawn_test_server(
+        state: Arc<WorkerState>,
+        body_timeout: Duration,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            serve_loop(listener, Arc::clone(&st), body_timeout);
+            st.mark_server_stopped();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn check_auth_fails_closed_for_empty_and_short_tokens() {
+        assert!(!check_auth(None, ""));
+        assert!(!check_auth(Some("Bearer "), ""));
+        assert!(!check_auth(Some("Bearer    "), "   "));
+        assert!(!check_auth(Some("Bearer short-token"), "short-token"));
+        assert!(!check_auth(
+            Some("Bearer 123456789012345"),
+            "123456789012345"
+        ));
+        assert!(check_auth(
+            Some("Bearer 1234567890123456"),
+            "1234567890123456"
+        ));
+        assert!(!check_auth(
+            Some("Bearer 1234567890123457"),
+            "1234567890123456"
+        ));
+    }
+
     #[test]
     fn health_and_auth_endpoints() {
-        let state = test_state("secret-token");
-        let server = Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
-        let st = Arc::clone(&state);
-        let handle = thread::spawn(move || serve_loop(server, st));
-
-        let base = format!("http://{addr}");
+        let state = test_state(TEST_TOKEN);
+        let (base, handle) = spawn_test_server(Arc::clone(&state), BODY_READ_TIMEOUT);
 
         // Bootstrapping -> 503
         let resp = ureq::get(&format!("{base}/health"))
@@ -803,7 +1264,7 @@ mod tests {
 
         // Disallowed script -> 400
         let resp = ureq::post(&format!("{base}/run"))
-            .header("Authorization", "Bearer secret-token")
+            .header("Authorization", &format!("Bearer {TEST_TOKEN}"))
             .content_type("application/json")
             .config()
             .http_status_as_error(false)
@@ -813,7 +1274,89 @@ mod tests {
         assert_eq!(resp.status(), 400);
 
         state.shutdown.store(true, Ordering::Relaxed);
+        assert!(state.wait_server_stopped(Duration::from_secs(5)));
         let _ = handle.join();
+    }
+
+    #[test]
+    fn empty_token_server_rejects_run_requests() {
+        let state = test_state("");
+        state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+            env: RuntimeEnv {
+                python_exe: PathBuf::from("python3"),
+                scripts_dir: PathBuf::from("."),
+                extra_path_dir: None,
+                mujoco_version: "4.1.0".into(),
+            },
+            pool: None,
+            renderer: "filament".into(),
+            encoder: "h264_amf".into(),
+        }));
+        let (base, handle) = spawn_test_server(Arc::clone(&state), BODY_READ_TIMEOUT);
+
+        let resp = ureq::post(&format!("{base}/run"))
+            .content_type("application/json")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(json!({"script": "mujoco_dice.py", "payload": {}}).to_string())
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn slow_request_body_hits_socket_read_timeout() {
+        let state = test_state(TEST_TOKEN);
+        state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+            env: RuntimeEnv {
+                python_exe: PathBuf::from("python3"),
+                scripts_dir: PathBuf::from("."),
+                extra_path_dir: None,
+                mujoco_version: "4.1.0".into(),
+            },
+            pool: None,
+            renderer: "filament".into(),
+            encoder: "h264_amf".into(),
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::clone(&state);
+        let handle = thread::spawn(move || serve_loop(listener, st, Duration::from_millis(300)));
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let partial = format!(
+            "POST /run HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: 100\r\n\r\n{{\"script\":"
+        );
+        sock.write_all(partial.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let mut resp = String::new();
+        let _ = sock.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 408"),
+            "expected 408 Request Timeout for stalled body, got: {resp:?}"
+        );
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn resolves_request_timeout_with_safe_clamping() {
+        assert_eq!(resolve_request_timeout(None, 60), 60);
+        assert_eq!(resolve_request_timeout(Some(25), 60), 25);
+        assert_eq!(
+            resolve_request_timeout(Some(1), 60),
+            MIN_RENDER_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_request_timeout(Some(9999), 60),
+            MAX_RENDER_TIMEOUT_SECS
+        );
     }
 
     #[test]

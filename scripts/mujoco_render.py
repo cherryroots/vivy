@@ -25,6 +25,7 @@ or on error:
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +45,47 @@ MAX_FPS = 30 if mujoco_gpu.IS_OSMESA else 60
 MIN_DIM = 64
 MAX_DIM = 720 if mujoco_gpu.IS_OSMESA else 1280
 MAX_STEPS = 20_000
+MAX_MJCF_BYTES = 64 * 1024
+
+_FORBIDDEN_TAG_RE = re.compile(r"<\s*(include|plugin|extension)(?=[\s>/]|$)", re.IGNORECASE)
+_FORBIDDEN_FILE_ATTR_RE = re.compile(r"(?<![a-z0-9_-])(file[a-z0-9_-]*)\s*=", re.IGNORECASE)
+_FORBIDDEN_DIR_ATTR_RE = re.compile(
+    r"(?<![a-z0-9_-])(meshdir|texturedir|assetdir|content_type)\s*=",
+    re.IGNORECASE,
+)
+
+
+def validate_mjcf(xml: str) -> None:
+    """Validate untrusted MJCF XML before loading it into MuJoCo.
+
+    Mirrors `src/util/mujoco.rs::validate_mjcf` so remote/hot workers reject
+    external file references and plugins even if invoked directly.
+    """
+    if not isinstance(xml, str) or not xml.strip():
+        raise ValueError("MJCF XML is empty")
+    raw_len = len(xml.encode("utf-8"))
+    if raw_len > MAX_MJCF_BYTES:
+        raise ValueError(f"MJCF XML is too large ({raw_len} bytes; maximum is {MAX_MJCF_BYTES} bytes)")
+    lower = xml.lower()
+    if "<mujoco" not in lower:
+        raise ValueError("MJCF XML must contain a <mujoco> root element")
+    if "<!entity" in lower or "<!doctype" in lower:
+        raise ValueError("MJCF XML must not contain DOCTYPE or ENTITY declarations")
+    tag_match = _FORBIDDEN_TAG_RE.search(xml)
+    if tag_match:
+        raise ValueError(f"MJCF XML must not use <{tag_match.group(1).lower()}> elements")
+    file_attr_match = _FORBIDDEN_FILE_ATTR_RE.search(xml)
+    if file_attr_match:
+        raise ValueError(
+            f"MJCF XML must not use the '{file_attr_match.group(1).lower()}' attribute "
+            "(external file references are forbidden)"
+        )
+    dir_attr_match = _FORBIDDEN_DIR_ATTR_RE.search(xml)
+    if dir_attr_match:
+        raise ValueError(
+            f"MJCF XML must not use the '{dir_attr_match.group(1).lower()}' attribute "
+            "(external file references are forbidden)"
+        )
 
 
 def clamp_even(value: int, low: int, high: int) -> int:
@@ -233,6 +275,7 @@ def render_simulation(req: dict) -> dict:
     if not isinstance(control_specs, list):
         raise ValueError("'controls' must be a list")
 
+    validate_mjcf(mjcf)
     model = mujoco.MjModel.from_xml_string(mjcf)
     data = mujoco.MjData(model)
 

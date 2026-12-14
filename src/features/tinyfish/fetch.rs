@@ -56,8 +56,8 @@ pub async fn run(ctx: &BotCtx, key: &str, settings: &Settings, args: &Value) -> 
     Ok(format_pages(&answer, settings.max_page_characters.max(500)))
 }
 
-/// Checks that `url` is a valid `http://` or `https://` link with a host, refusing schemes
-/// like `file://` or `javascript:`.
+/// Checks that `url` is a valid public `http://` or `https://` link with no credentials,
+/// internal hostnames, or private/non-public IP literals.
 fn validate_url(url: &str) -> Result<()> {
     let parsed = Url::parse(url).map_err(|_| {
         user_error(format!(
@@ -69,6 +69,13 @@ fn validate_url(url: &str) -> Result<()> {
             "unsupported link {url:?}: only http:// and https:// links are allowed"
         )));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(user_error(format!(
+            "unsupported link {url:?}: links with embedded credentials are not allowed"
+        )));
+    }
+    crate::util::http::check_public_url(url)
+        .map_err(|reason| user_error(format!("blocked link {url:?}: {reason}")))?;
     Ok(())
 }
 
@@ -186,6 +193,33 @@ mod tests {
             assert!(
                 err.to_string().contains("http:// and https://"),
                 "expected scheme error for {bad}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_rejects_private_networks_and_credentials() {
+        for bad in [
+            "https://user:pass@example.com/secret",
+            "https://user@example.com/secret",
+            "http://127.0.0.1:8080/admin",
+            "http://localhost/admin",
+            "http://10.0.0.5/",
+            "http://100.64.0.1:8765/health",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/",
+            "http://192.88.99.1/",
+            "http://[::1]/",
+            "http://[fd00::1]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[2001::1]/",
+            "http://[fec0::1]/",
+            "http://metadata.google.internal/",
+            "http://pc.tail1234.ts.net/",
+        ] {
+            assert!(
+                fetch_body(&json!({"urls": [bad]})).is_err(),
+                "expected SSRF/credential rejection for {bad}"
             );
         }
     }

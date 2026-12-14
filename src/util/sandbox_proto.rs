@@ -440,6 +440,10 @@ fn is_public_ipv6(v6: Ipv6Addr) -> bool {
     if segs[0] == 0x2001 && segs[1] == 0x0db8 {
         return false;
     }
+    // 3fff::/20 (RFC 9637 documentation)
+    if segs[0] == 0x3fff && segs[1] < 0x1000 {
+        return false;
+    }
     // 2001:0000::/23 special-purpose (Teredo, benchmarking, ORCHID, etc.)
     if segs[0] == 0x2001 && segs[1] < 0x0200 {
         return false;
@@ -504,23 +508,33 @@ mod tests {
             "172.16.0.1",
             "172.30.0.1",
             "172.31.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
             "192.168.1.1",
             "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
             "224.0.0.1",
             "255.255.255.255",
             "::",
             "::1",
+            "100::1",
             "fc00::1",
             "fd7a:115c:a1e0::9c2f:194a",
             "fe80::1",
+            "fec0::1",
             "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:100.82.110.124",
             "::ffff:169.254.169.254",
             "64:ff9b::127.0.0.1",
             "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2001::1",
             "2001:db8::1",
             "2002:7f00:0001::1",
+            "3fff::1",
         ];
         for raw in blocked {
             let ip: IpAddr = raw.parse().unwrap();

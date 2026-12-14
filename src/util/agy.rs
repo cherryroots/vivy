@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 pub use super::agy_proto::{
     AgyRunRequest, AgyRunResponse, DEFAULT_SOCKET_PATH, DEFAULT_TIMEOUT_SECS, DaemonRequest,
     DaemonResponse, FileMeta, HealthInfo, MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES,
-    MAX_OUTPUT_FILES, MAX_PAGE_BYTES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES,
+    MAX_OUTPUT_FILES, MAX_PAGE_BYTES, MAX_PAGE_FILES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES,
     MAX_TOTAL_OUTPUT_BYTES, MIN_TIMEOUT_SECS, read_frame, sanitize_rel_path,
     validate_conversation_id, validate_effort, write_frame,
 };
@@ -88,15 +88,12 @@ impl AgyClient {
     pub async fn health(&self) -> Result<HealthInfo> {
         match &self.transport {
             Transport::Http { base_url, token } => {
-                if token.is_empty() {
+                if token.trim().is_empty() {
                     bail!("VIVY_AGY_TOKEN is not set in .env");
                 }
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(5))
-                    .build()
-                    .context("building HTTP client for vivy-agyd")?;
-                let resp = client
+                let resp = super::http::internal_client()
                     .get(format!("{base_url}/health"))
+                    .timeout(Duration::from_secs(5))
                     .bearer_auth(token)
                     .send()
                     .await
@@ -162,7 +159,7 @@ async fn run_http(
     req: AgyRunRequest,
     inputs: &[StagedInput],
 ) -> Result<AgyRunResult> {
-    if token.is_empty() {
+    if token.trim().is_empty() {
         bail!("VIVY_AGY_TOKEN is not set in .env");
     }
     let wait_timeout = Duration::from_secs(req.timeout_secs + 45);
@@ -172,13 +169,9 @@ async fn run_http(
         body.extend_from_slice(&inp.data);
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(wait_timeout)
-        .build()
-        .context("building HTTP client for vivy-agyd")?;
-    let resp = client
+    let resp = super::http::internal_client()
         .post(format!("{base_url}/run"))
+        .timeout(wait_timeout)
         .bearer_auth(token)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
         .body(body)
@@ -276,12 +269,19 @@ async fn decode_run_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Agy
     let output_files = read_file_batch(
         reader,
         &meta.output_files,
+        MAX_OUTPUT_FILES,
         MAX_OUTPUT_FILE_BYTES,
         MAX_TOTAL_OUTPUT_BYTES,
     )
     .await?;
-    let page_files =
-        read_file_batch(reader, &meta.page_files, MAX_PAGE_BYTES, MAX_PAGE_BYTES).await?;
+    let page_files = read_file_batch(
+        reader,
+        &meta.page_files,
+        MAX_PAGE_FILES,
+        MAX_PAGE_BYTES,
+        MAX_PAGE_BYTES,
+    )
+    .await?;
     Ok(AgyRunResult {
         meta,
         output_files,
@@ -292,12 +292,21 @@ async fn decode_run_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Agy
 async fn read_file_batch<R: AsyncRead + Unpin>(
     reader: &mut R,
     metas: &[FileMeta],
+    max_files: usize,
     max_single: u64,
     max_total: u64,
 ) -> Result<Vec<ReturnedFile>> {
+    if metas.len() > max_files {
+        bail!(
+            "returned file count ({}) exceeds limit ({max_files})",
+            metas.len()
+        );
+    }
     let mut total: u64 = 0;
     let mut files = Vec::with_capacity(metas.len());
     for f in metas {
+        let clean = sanitize_rel_path(&f.path)
+            .with_context(|| format!("invalid returned file path {:?}", f.path))?;
         if f.size > max_single {
             bail!("returned file '{}' exceeds size limit", f.path);
         }
@@ -311,9 +320,75 @@ async fn read_file_batch<R: AsyncRead + Unpin>(
             .await
             .with_context(|| format!("reading returned file '{}'", f.path))?;
         files.push(ReturnedFile {
-            path: f.path.clone(),
+            path: clean.to_string_lossy().into_owned(),
             data: buf,
         });
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_file_batch_enforces_count_and_sanitizes_paths() {
+        let metas: Vec<FileMeta> = (0..=MAX_OUTPUT_FILES)
+            .map(|i| FileMeta {
+                path: format!("f{i}.txt"),
+                size: 1,
+            })
+            .collect();
+        let data = vec![b'x'; metas.len()];
+        let mut cursor = Cursor::new(data.as_slice());
+        let err = read_file_batch(
+            &mut cursor,
+            &metas,
+            MAX_OUTPUT_FILES,
+            MAX_OUTPUT_FILE_BYTES,
+            MAX_TOTAL_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("file count"), "{err}");
+
+        for bad_path in ["../escape.txt", "/etc/passwd", "a\\b.txt", ""] {
+            let metas = vec![FileMeta {
+                path: bad_path.to_string(),
+                size: 2,
+            }];
+            let mut cursor = Cursor::new(b"hi".as_slice());
+            let err = read_file_batch(
+                &mut cursor,
+                &metas,
+                MAX_PAGE_FILES,
+                MAX_PAGE_BYTES,
+                MAX_PAGE_BYTES,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid returned file path"),
+                "expected invalid path error for {bad_path:?}, got: {err}"
+            );
+        }
+
+        let metas = vec![FileMeta {
+            path: "./sub/report.png".to_string(),
+            size: 3,
+        }];
+        let mut cursor = Cursor::new(b"png".as_slice());
+        let files = read_file_batch(
+            &mut cursor,
+            &metas,
+            MAX_OUTPUT_FILES,
+            MAX_OUTPUT_FILE_BYTES,
+            MAX_TOTAL_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "sub/report.png");
+        assert_eq!(files[0].data, b"png");
+    }
 }

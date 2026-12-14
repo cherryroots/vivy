@@ -41,6 +41,10 @@ ALLOWED_OUTPUT_KEYS = frozenset({
 
 MAX_BODY_BYTES = 280 * 1024 * 1024
 MAX_CONCURRENT = 2
+MIN_TOKEN_LEN = 16
+BODY_READ_TIMEOUT_SECS = 30.0
+MIN_RENDER_TIMEOUT_SECS = 5
+MAX_RENDER_TIMEOUT_SECS = 300
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
@@ -127,8 +131,13 @@ def prepare_payload_paths(
     return out_paths
 
 
+def is_valid_token(token: str) -> bool:
+    return isinstance(token, str) and len(token.strip()) >= MIN_TOKEN_LEN
+
+
 def make_handler(token: str, python_exe: str, timeout_secs: int):
     semaphore = threading.Semaphore(MAX_CONCURRENT)
+    expected_token = (token or "").strip()
 
     class WorkerHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
@@ -144,10 +153,10 @@ def make_handler(token: str, python_exe: str, timeout_secs: int):
             self.wfile.write(raw)
 
         def _check_auth(self) -> bool:
-            if not token:
-                return True
+            if len(expected_token) < MIN_TOKEN_LEN:
+                return False
             auth = self.headers.get("Authorization", "")
-            expected = f"Bearer {token}"
+            expected = f"Bearer {expected_token}"
             return hmac.compare_digest(auth.encode("utf-8"), expected.encode("utf-8"))
 
         def do_GET(self) -> None:  # noqa: N802
@@ -174,8 +183,12 @@ def make_handler(token: str, python_exe: str, timeout_secs: int):
                 return
 
             with semaphore:
+                self.connection.settimeout(BODY_READ_TIMEOUT_SECS)
                 try:
                     req = json.loads(self.rfile.read(length).decode("utf-8"))
+                except TimeoutError:
+                    self._send_json(408, {"ok": False, "error": "timed out reading request body"})
+                    return
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
                     return
@@ -241,6 +254,12 @@ def make_handler(token: str, python_exe: str, timeout_secs: int):
                         self._send_json(400, {"ok": False, "error": str(exc)})
                         return
 
+                    req_timeout = timeout_secs
+                    raw_timeout = req.get("timeout_secs")
+                    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+                        max_t = max(timeout_secs, MAX_RENDER_TIMEOUT_SECS)
+                        req_timeout = max(MIN_RENDER_TIMEOUT_SECS, min(max_t, int(raw_timeout)))
+
                     try:
                         sub_env = os.environ.copy()
                         sub_env["PYTHONUTF8"] = "1"
@@ -251,7 +270,7 @@ def make_handler(token: str, python_exe: str, timeout_secs: int):
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             env=sub_env,
-                            timeout=timeout_secs,
+                            timeout=req_timeout,
                             check=False,
                         )
                     except subprocess.TimeoutExpired:
@@ -294,6 +313,12 @@ def main() -> int:
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args()
+
+    if not is_valid_token(args.token):
+        sys.stderr.write(
+            f"error: --token / VIVY_MUJOCO_REMOTE_TOKEN must be at least {MIN_TOKEN_LEN} non-whitespace characters\n"
+        )
+        return 2
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(args.token, args.python, args.timeout))
     print(f"Vivy MuJoCo worker listening on http://{args.host}:{args.port} (python: {args.python})", flush=True)

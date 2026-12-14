@@ -11,6 +11,14 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+/// Minimum length (in non-whitespace bytes) required for a worker Bearer token.
+pub const MIN_TOKEN_LEN: usize = 16;
+
+/// Returns `true` only if `token` has at least [`MIN_TOKEN_LEN`] non-whitespace bytes.
+pub fn is_valid_token(token: &str) -> bool {
+    token.trim().len() >= MIN_TOKEN_LEN
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// IP address to bind the HTTP server to (use your Tailscale 100.x.y.z IP).
@@ -52,11 +60,13 @@ impl Config {
         format!("{}:{}", self.host, self.port)
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
     }
 
     /// Two `.env` lines ready to paste into `/opt/vivy/.env` on the VPS.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn vps_env_snippet(&self) -> String {
         format!(
             "VIVY_MUJOCO_REMOTE_URL={}\nVIVY_MUJOCO_REMOTE_TOKEN={}",
@@ -96,12 +106,18 @@ pub fn load_or_create(data_dir: &Path) -> Result<(Config, PathBuf, bool), String
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let cfg: Config =
             toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+        if !is_valid_token(&cfg.token) {
+            return Err(format!(
+                "invalid token in {}: must be at least {MIN_TOKEN_LEN} non-whitespace characters",
+                path.display()
+            ));
+        }
         return Ok((cfg, path, false));
     }
 
     let detected_ip = detect_tailscale_ipv4();
     let host = detected_ip.clone().unwrap_or_else(|| "127.0.0.1".into());
-    let token = generate_token();
+    let token = generate_token()?;
 
     let cfg = Config {
         host: host.clone(),
@@ -172,24 +188,16 @@ pub fn detect_tailscale_ipv4() -> Option<String> {
     None
 }
 
-fn generate_token() -> String {
+fn generate_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    if getrandom::fill(&mut bytes).is_err() {
-        // Fallback entropy if OS RNG unexpectedly fails.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = ((now >> ((i % 16) * 8)) as u8) ^ (i as u8).wrapping_mul(37);
-        }
-    }
+    getrandom::fill(&mut bytes)
+        .map_err(|e| format!("OS CSPRNG failed while generating worker token: {e}"))?;
     let mut hex = String::with_capacity(64);
     for b in bytes {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    hex
+    Ok(hex)
 }
 
 #[cfg(test)]
@@ -198,11 +206,33 @@ mod tests {
 
     #[test]
     fn generates_64_hex_char_tokens() {
-        let a = generate_token();
-        let b = generate_token();
+        let a = generate_token().unwrap();
+        let b = generate_token().unwrap();
         assert_eq!(a.len(), 64);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn rejects_empty_or_short_tokens_on_load() {
+        assert!(!is_valid_token(""));
+        assert!(!is_valid_token("   "));
+        assert!(!is_valid_token("short-token-123"));
+        assert!(is_valid_token("0123456789abcdef"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, "host = \"127.0.0.1\"\nport = 8765\ntoken = \"\"\n").unwrap();
+        let err = load_or_create(tmp.path()).unwrap_err();
+        assert!(err.contains("at least 16"), "{err}");
+
+        fs::write(
+            &path,
+            "host = \"127.0.0.1\"\nport = 8765\ntoken = \"too-short\"\n",
+        )
+        .unwrap();
+        let err = load_or_create(tmp.path()).unwrap_err();
+        assert!(err.contains("at least 16"), "{err}");
     }
 
     #[test]

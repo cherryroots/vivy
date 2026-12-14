@@ -7,17 +7,17 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine as _;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
-use crate::util::env_key;
+use crate::util::{env_key, http};
 
 /// Maximum MJCF XML size in bytes (64 KB).
 pub const MAX_MJCF_BYTES: usize = 64 * 1024;
@@ -28,12 +28,12 @@ pub const MAX_VIDEO_BYTES: usize = 10 * 1024 * 1024;
 /// Default script timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
-/// Fast connect timeout for optional Tailscale remote GPU worker before falling back to local VPS.
-const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
-
 /// Maximum serialized HTTP JSON body sent to the remote GPU worker (safely under the worker's
 /// 280 MB `MAX_BODY_BYTES` limit). Larger jobs skip remote upload and run locally instead.
 const MAX_REMOTE_BODY_BYTES: usize = 275 * 1024 * 1024;
+
+/// Maximum stdout/stderr bytes retained per stream from a local MuJoCo Python process (1 MiB).
+const MAX_LOCAL_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Top-level payload keys whose values are local output file paths to transfer back from a remote worker.
 const REMOTE_OUTPUT_KEYS: [&str; 8] = [
@@ -98,9 +98,11 @@ fn default_python() -> String {
 
 /// Validates untrusted MJCF XML before passing it to MuJoCo.
 ///
-/// Rejects oversized XML, external file references (`<include>`, `file=`, `meshdir`,
-/// `texturedir`, `assetdir`, `content_type`), and XML entity declarations so model-written
-/// MJCF can never read arbitrary files from the server.
+/// Rejects oversized XML, external file references (`<include>`, `<plugin>`, `<extension>`,
+/// all `file*` attributes including `filefront`/`fileback`/`fileleft`/`fileright`/`fileup`/
+/// `filedown`/`filegrid`, plus `meshdir`, `texturedir`, `assetdir`, `content_type`), and XML
+/// entity declarations so model-written MJCF can never read arbitrary files or load native
+/// plugins on the server or GPU worker.
 pub fn validate_mjcf(xml: &str) -> Result<(), String> {
     if xml.trim().is_empty() {
         return Err("MJCF XML is empty".to_string());
@@ -123,11 +125,19 @@ pub fn validate_mjcf(xml: &str) -> Result<(), String> {
         return Err("MJCF XML must not contain DOCTYPE or ENTITY declarations".to_string());
     }
 
-    if contains_tag(&lower, "include") {
-        return Err("MJCF XML must not use <include> elements".to_string());
+    for tag in ["include", "plugin", "extension"] {
+        if contains_tag(&lower, tag) {
+            return Err(format!("MJCF XML must not use <{tag}> elements"));
+        }
     }
 
-    for attr in ["file", "meshdir", "texturedir", "assetdir", "content_type"] {
+    if let Some(attr) = contains_attribute_prefix(&lower, "file") {
+        return Err(format!(
+            "MJCF XML must not use the '{attr}' attribute (external file references are forbidden)"
+        ));
+    }
+
+    for attr in ["meshdir", "texturedir", "assetdir", "content_type"] {
         if contains_attribute(&lower, attr) {
             return Err(format!(
                 "MJCF XML must not use the '{attr}' attribute (external file references are forbidden)"
@@ -163,6 +173,39 @@ fn contains_tag(lower: &str, name: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Returns the matched attribute name if `lower` contains an XML attribute starting with
+/// `prefix` (e.g. `file`, `filefront`, `filegrid`) followed by optional whitespace and `=`.
+fn contains_attribute_prefix<'a>(lower: &'a str, prefix: &str) -> Option<&'a str> {
+    let bytes = lower.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(prefix) {
+        let start = search_from + rel;
+        let mut attr_end = start + prefix.len();
+        let boundary_before = start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'-');
+        if boundary_before {
+            while attr_end < bytes.len()
+                && (bytes[attr_end].is_ascii_alphanumeric()
+                    || bytes[attr_end] == b'_'
+                    || bytes[attr_end] == b'-')
+            {
+                attr_end += 1;
+            }
+            let mut after = attr_end;
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if after < bytes.len() && bytes[after] == b'=' {
+                return Some(&lower[start..attr_end]);
+            }
+        }
+        search_from = start + prefix.len();
+    }
+    None
 }
 
 /// Returns `true` if `lower` contains an XML attribute `name=` (allowing whitespace before
@@ -205,9 +248,19 @@ fn resolve_script_path(script_rel_path: &str) -> PathBuf {
     direct.to_path_buf()
 }
 
+enum RemoteError {
+    /// Worker is offline, unreachable, paused/bootstrapping (HTTP 503), or job exceeded
+    /// remote upload size limit: safe and desirable to fall back to local Python.
+    FallbackEligible(anyhow::Error),
+    /// Deterministic script/validation/4xx/timeout error: return immediately without
+    /// wasting local VPS CPU re-running the same failing job.
+    Deterministic(anyhow::Error),
+}
+
 /// Spawns a MuJoCo Python script (trying the optional Tailscale remote GPU worker first
-/// when `VIVY_MUJOCO_REMOTE_URL` is configured, falling back seamlessly to local Python if
-/// the remote worker is offline, paused, or errors), writes `payload` as JSON to stdin,
+/// when `VIVY_MUJOCO_REMOTE_URL` is configured, falling back to local Python only on
+/// transport/connectivity/503/payload-size errors while returning deterministic script,
+/// validation, 4xx, and timeout errors immediately), writes `payload` as JSON to stdin,
 /// enforces the runner's timeout, and parses the JSON object printed to stdout.
 pub async fn run_script(
     runner: &Runner,
@@ -226,7 +279,8 @@ pub async fn run_script(
         .await
         {
             Ok(result) => return Ok(result),
-            Err(err) => {
+            Err(RemoteError::Deterministic(err)) => return Err(err),
+            Err(RemoteError::FallbackEligible(err)) => {
                 info!(
                     script = script_rel_path,
                     "remote MuJoCo worker unavailable ({err:#}); falling back to local runner"
@@ -240,6 +294,7 @@ pub async fn run_script(
 async fn build_remote_request_body(
     script_name: &str,
     payload: &Value,
+    timeout_secs: u64,
     max_body_bytes: usize,
 ) -> anyhow::Result<(Vec<u8>, HashMap<String, PathBuf>)> {
     let (remote_payload, input_files, output_paths) =
@@ -250,6 +305,7 @@ async fn build_remote_request_body(
         "payload": remote_payload,
         "input_files": input_files,
         "output_keys": output_keys,
+        "timeout_secs": timeout_secs.max(1),
     });
     let body_bytes =
         serde_json::to_vec(&body).context("serializing remote MuJoCo request payload")?;
@@ -272,47 +328,78 @@ async fn run_script_remote(
     timeout_secs: u64,
     script_rel_path: &str,
     payload: &Value,
-) -> anyhow::Result<Value> {
+) -> std::result::Result<Value, RemoteError> {
     let script_name = Path::new(script_rel_path)
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("invalid script path '{script_rel_path}'"))?;
+        .ok_or_else(|| {
+            RemoteError::Deterministic(anyhow!("invalid script path '{script_rel_path}'"))
+        })?;
 
     let (body_bytes, output_paths) =
-        build_remote_request_body(script_name, payload, MAX_REMOTE_BODY_BYTES).await?;
+        build_remote_request_body(script_name, payload, timeout_secs, MAX_REMOTE_BODY_BYTES)
+            .await
+            .map_err(RemoteError::FallbackEligible)?;
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(REMOTE_CONNECT_TIMEOUT)
-        .timeout(Duration::from_secs(timeout_secs.max(5)))
-        .build()
-        .context("building remote MuJoCo HTTP client")?;
-
+    let req_timeout = Duration::from_secs(timeout_secs.max(5));
     let url = format!("{}/run", base_url.trim_end_matches('/'));
-    let mut req = client
+    let mut req = http::internal_client()
         .post(&url)
+        .timeout(req_timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body_bytes);
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
         req = req.bearer_auth(tok);
     }
 
-    let resp = req.send().await.context("connecting to remote worker")?;
+    let sent_at = Instant::now();
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            // A full-request timeout means the remote worker accepted the job and the
+            // simulation itself timed out; do not re-run locally. Connect/transport errors
+            // (including quick connect timeouts) fall back to local execution.
+            if err.is_timeout()
+                && !err.is_connect()
+                && sent_at.elapsed() >= req_timeout.saturating_sub(Duration::from_secs(1))
+            {
+                return Err(RemoteError::Deterministic(anyhow!(
+                    "remote MuJoCo script '{script_name}' timed out after {}s",
+                    req_timeout.as_secs()
+                )));
+            }
+            return Err(RemoteError::FallbackEligible(
+                anyhow::Error::new(err).context("connecting to remote worker"),
+            ));
+        }
+    };
+
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        bail!("remote worker returned HTTP {status}: {}", text.trim());
+        let bytes = http::read_bounded(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let err = anyhow!("remote worker returned HTTP {status}: {}", text.trim());
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(RemoteError::FallbackEligible(err));
+        }
+        return Err(RemoteError::Deterministic(err));
     }
 
-    let parsed: Value = resp
-        .json()
+    let resp_bytes = http::read_bounded(resp, MAX_REMOTE_BODY_BYTES)
         .await
-        .context("parsing remote worker JSON response")?;
+        .context("reading remote worker response")
+        .map_err(RemoteError::FallbackEligible)?;
+    let parsed: Value = serde_json::from_slice(&resp_bytes)
+        .context("parsing remote worker JSON response")
+        .map_err(RemoteError::Deterministic)?;
     if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
         let err = parsed
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("remote render failed");
-        bail!("{err}");
+        return Err(RemoteError::Deterministic(anyhow!("{err}")));
     }
 
     if let Some(files) = parsed.get("files").and_then(Value::as_object) {
@@ -320,23 +407,24 @@ async fn run_script_remote(
             if let Some(b64) = files.get(key).and_then(Value::as_str) {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .with_context(|| format!("decoding remote output '{key}'"))?;
+                    .with_context(|| format!("decoding remote output '{key}'"))
+                    .map_err(RemoteError::Deterministic)?;
                 tokio::fs::write(local_path, bytes)
                     .await
-                    .with_context(|| format!("writing remote output '{key}'"))?;
+                    .with_context(|| format!("writing remote output '{key}'"))
+                    .map_err(RemoteError::Deterministic)?;
             }
         }
     }
 
-    let mut result = parsed
-        .get("result")
-        .cloned()
-        .ok_or_else(|| anyhow!("remote worker response missing 'result'"))?;
+    let mut result = parsed.get("result").cloned().ok_or_else(|| {
+        RemoteError::Deterministic(anyhow!("remote worker response missing 'result'"))
+    })?;
     if let Some(err) = result.get("error").and_then(Value::as_str)
         && result.get("ok").and_then(Value::as_bool) != Some(true)
     {
         warn!(script = script_name, "remote MuJoCo script error: {err}");
-        bail!("MuJoCo error: {err}");
+        return Err(RemoteError::Deterministic(anyhow!("MuJoCo error: {err}")));
     }
     rewrite_remote_result_paths(&mut result, &output_paths);
     Ok(result)
@@ -459,6 +547,83 @@ async fn pack_remote_payload(
     Ok((cloned, input_files, output_paths))
 }
 
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) {
+    unsafe extern "C" {
+        fn killpg(pgrp: i32, sig: i32) -> i32;
+    }
+    if let Ok(pgrp) = i32::try_from(pgid)
+        && pgrp > 0
+    {
+        const SIGKILL: i32 = 9;
+        // SAFETY: `pgrp` is a valid positive process group ID created via `process_group(0)`
+        // for a child process owned by this runner.
+        unsafe {
+            let _ = killpg(pgrp, SIGKILL);
+        }
+    }
+}
+
+/// RAII guard that kills a child's Unix process group on drop (timeout or cancellation)
+/// so grandchild processes like `ffmpeg` are never orphaned.
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(#[allow(unused_variables)] pgid: Option<u32>) -> Self {
+        Self {
+            #[cfg(unix)]
+            pgid,
+        }
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            kill_process_group(pgid);
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Reads up to `max_bytes` from an async stream, discarding any further bytes so the child
+/// never deadlocks on a full pipe and memory usage stays strictly bounded.
+async fn read_stream_capped<R: AsyncRead + Unpin>(
+    stream: Option<R>,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let Some(mut reader) = stream else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+    }
+    Ok(out)
+}
+
 async fn run_script_local(
     runner: &Runner,
     script_rel_path: &str,
@@ -477,6 +642,8 @@ async fn run_script_local(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
 
     let mut child = command.spawn().with_context(|| {
         format!(
@@ -485,6 +652,7 @@ async fn run_script_local(
             script_path.display()
         )
     })?;
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -494,20 +662,39 @@ async fn run_script_local(
         // Dropping `stdin` closes the pipe so Python sees EOF.
     }
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let timeout = Duration::from_secs(runner.timeout_secs.max(1));
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            anyhow!(
+
+    let waited = tokio::time::timeout(timeout, async {
+        let (stdout_res, stderr_res, status_res) = tokio::join!(
+            read_stream_capped(stdout_pipe, MAX_LOCAL_OUTPUT_BYTES),
+            read_stream_capped(stderr_pipe, MAX_LOCAL_OUTPUT_BYTES),
+            child.wait(),
+        );
+        Ok::<_, std::io::Error>((stdout_res?, stderr_res?, status_res?))
+    })
+    .await;
+
+    let (stdout_bytes, stderr_bytes, status) = match waited {
+        Ok(res) => {
+            pg_guard.disarm();
+            res.context("waiting for MuJoCo script")?
+        }
+        Err(_) => {
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!(
                 "MuJoCo script '{}' timed out after {}s",
                 script_rel_path,
                 timeout.as_secs()
-            )
-        })?
-        .context("waiting for MuJoCo script")?;
+            );
+        }
+    };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
 
     // Prefer the structured JSON error printed to stdout when available.
     if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
@@ -519,13 +706,13 @@ async fn run_script_local(
         }
     }
 
-    if !output.status.success() {
+    if !status.success() {
         let detail = stderr.trim();
         if detail.is_empty() {
             bail!(
                 "MuJoCo script '{}' exited with status {}",
                 script_rel_path,
-                output.status
+                status
             );
         }
         bail!("MuJoCo script '{}' failed: {detail}", script_rel_path);
@@ -681,7 +868,38 @@ mod tests {
                 r#"<mujoco><asset><mesh FILE = "a.stl"/></asset></mujoco>"#,
                 "file",
             ),
-            (r#"<mujoco><compiler meshdir="/tmp"/></mujoco>"#, "meshdir"),
+            (
+                r#"<mujoco><asset><texture type="cube" filefront="/etc/passwd"/></asset></mujoco>"#,
+                "filefront",
+            ),
+            (
+                r#"<mujoco><asset><texture type="cube" fileback="/etc/passwd"/></asset></mujoco>"#,
+                "fileback",
+            ),
+            (
+                r#"<mujoco><asset><texture type="cube" fileleft="/etc/passwd"/></asset></mujoco>"#,
+                "fileleft",
+            ),
+            (
+                r#"<mujoco><asset><texture type="cube" fileright="/etc/passwd"/></asset></mujoco>"#,
+                "fileright",
+            ),
+            (
+                r#"<mujoco><asset><texture type="cube" fileup="/etc/passwd"/></asset></mujoco>"#,
+                "fileup",
+            ),
+            (
+                r#"<mujoco><asset><texture type="cube" filedown="/etc/passwd"/></asset></mujoco>"#,
+                "filedown",
+            ),
+            (
+                r#"<mujoco><asset><texture type="cube" filegrid="/etc/passwd"/></asset></mujoco>"#,
+                "filegrid",
+            ),
+            (
+                r#"<mujoco><compiler meshdir="/tmp"/></compiler></mujoco>"#,
+                "meshdir",
+            ),
             (
                 r#"<mujoco><compiler texturedir = "/tmp"/></mujoco>"#,
                 "texturedir",
@@ -696,6 +914,27 @@ mod tests {
             ),
         ];
         for (xml, expected) in cases {
+            let err = validate_mjcf(xml).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "expected '{expected}' in error for {xml}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_plugin_and_extension_elements() {
+        for (xml, expected) in [
+            (
+                r#"<mujoco><extension><plugin plugin="mujoco.elasticity.cable"/></extension></mujoco>"#,
+                "plugin",
+            ),
+            (
+                r#"<mujoco><EXTENSION><foo/></EXTENSION></mujoco>"#,
+                "extension",
+            ),
+            (r#"<mujoco><  plugin name="p"/></mujoco>"#, "plugin"),
+        ] {
             let err = validate_mjcf(xml).unwrap_err();
             assert!(
                 err.contains(expected),
@@ -801,7 +1040,7 @@ mod tests {
         });
 
         // With a tight cap (1024 bytes), packing fails cleanly so run_script falls back locally.
-        let err = build_remote_request_body("media_studio.py", &payload, 1024)
+        let err = build_remote_request_body("media_studio.py", &payload, 60, 1024)
             .await
             .unwrap_err();
         assert!(
@@ -809,11 +1048,117 @@ mod tests {
             "expected payload limit error, got: {err:#}"
         );
 
-        // With a generous cap, building succeeds and returns serialized JSON bytes.
-        let (bytes, outputs) = build_remote_request_body("media_studio.py", &payload, 16 * 1024)
+        // With a generous cap, building succeeds and forwards timeout_secs in JSON.
+        let (bytes, outputs) =
+            build_remote_request_body("media_studio.py", &payload, 42, 16 * 1024)
+                .await
+                .unwrap();
+        assert!(bytes.len() <= 16 * 1024);
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["timeout_secs"], json!(42));
+        assert_eq!(outputs.get("output_file"), Some(&out_png));
+    }
+
+    #[tokio::test]
+    async fn remote_error_classification_distinguishes_503_from_4xx_504_and_script_errors() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        async fn serve_status(status_line: &str, body: &str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status = status_line.to_string();
+            let payload = body.to_string();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        // HTTP 503 (paused / bootstrapping) -> FallbackEligible
+        let url_503 = serve_status(
+            "503 Service Unavailable",
+            r#"{"ok":false,"error":"paused"}"#,
+        )
+        .await;
+        let res = run_script_remote(&url_503, None, 10, "mujoco_render.py", &json!({})).await;
+        assert!(matches!(res, Err(RemoteError::FallbackEligible(_))));
+
+        // HTTP 400 (validation error) -> Deterministic (no local retry)
+        let url_400 = serve_status("400 Bad Request", r#"{"ok":false,"error":"bad script"}"#).await;
+        let res = run_script_remote(&url_400, None, 10, "mujoco_render.py", &json!({})).await;
+        assert!(matches!(res, Err(RemoteError::Deterministic(_))));
+
+        // HTTP 504 (script timeout on remote worker) -> Deterministic (no local retry)
+        let url_504 =
+            serve_status("504 Gateway Timeout", r#"{"ok":false,"error":"timed out"}"#).await;
+        let res = run_script_remote(&url_504, None, 10, "mujoco_render.py", &json!({})).await;
+        assert!(matches!(res, Err(RemoteError::Deterministic(_))));
+
+        // HTTP 200 with ok=false (script error) -> Deterministic (no local retry)
+        let url_err = serve_status("200 OK", r#"{"ok":false,"error":"bad mjcf"}"#).await;
+        let res = run_script_remote(&url_err, None, 10, "mujoco_render.py", &json!({})).await;
+        assert!(matches!(res, Err(RemoteError::Deterministic(_))));
+
+        // Unreachable TCP port -> FallbackEligible
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url_down = format!("http://127.0.0.1:{closed_port}");
+        let res = run_script_remote(&url_down, None, 10, "mujoco_render.py", &json!({})).await;
+        assert!(matches!(res, Err(RemoteError::FallbackEligible(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_runner_kills_process_group_on_timeout_and_caps_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = dir.path().join("hang.py");
+        let py_src = format!(
+            "import subprocess, sys, time\n\
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n\
+             open({:?}, 'w').write(str(p.pid))\n\
+             time.sleep(60)\n",
+            pid_file.to_string_lossy()
+        );
+        tokio::fs::write(&script, py_src).await.unwrap();
+
+        let runner = Runner {
+            python: "python3".to_string(),
+            timeout_secs: 1,
+        };
+        let err = run_script_local(&runner, &script.to_string_lossy(), &json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        if let Ok(raw_pid) = tokio::fs::read_to_string(&pid_file).await
+            && let Ok(pid) = raw_pid.trim().parse::<i32>()
+        {
+            // Give the OS a brief moment to reap the SIGKILLed grandchild.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // `kill(pid, 0)` returns -1 (ESRCH) once the grandchild is gone.
+            let alive = unsafe { kill(pid, 0) } == 0;
+            assert!(!alive, "grandchild process {pid} survived timeout!");
+        }
+
+        // Verify read_stream_capped bounds memory without erroring on oversized output.
+        let big = vec![b'z'; 4096];
+        let capped = read_stream_capped(Some(std::io::Cursor::new(big)), 128)
             .await
             .unwrap();
-        assert!(bytes.len() <= 16 * 1024);
-        assert_eq!(outputs.get("output_file"), Some(&out_png));
+        assert_eq!(capped.len(), 128);
     }
 }

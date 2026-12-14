@@ -124,12 +124,29 @@ pub fn run_tray(
                         let up = Arc::clone(&updates);
                         up.set(UpdateStatus::Installing(manifest.short_sha.clone()));
                         thread::spawn(move || {
-                            st.shutdown.store(true, Ordering::Relaxed);
-                            st.shutdown_pool();
-                            match updater::download_and_apply(&manifest) {
-                                Ok(()) => std::process::exit(0),
+                            // Download and SHA-256 verify BEFORE shutting down the HTTP server
+                            // or hot pool so any transient error leaves the worker running.
+                            match updater::download_and_verify(&manifest) {
+                                Ok(staged) => {
+                                    st.shutdown.store(true, Ordering::Relaxed);
+                                    st.shutdown_pool();
+                                    if !st.wait_server_stopped(Duration::from_secs(10)) {
+                                        log::warn(
+                                            "HTTP server did not exit within 10s before relaunch",
+                                        );
+                                    }
+                                    match updater::apply_and_relaunch(staged) {
+                                        Ok(()) => std::process::exit(0),
+                                        Err(e) => {
+                                            log::warn(&format!("Manual update apply failed: {e}"));
+                                            up.set(UpdateStatus::Failed);
+                                        }
+                                    }
+                                }
                                 Err(e) => {
-                                    log::warn(&format!("Manual update failed: {e}"));
+                                    log::warn(&format!(
+                                        "Manual update download/verify failed: {e}"
+                                    ));
                                     up.set(UpdateStatus::Failed);
                                 }
                             }
