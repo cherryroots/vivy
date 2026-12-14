@@ -463,7 +463,7 @@ async fn stream_answer(
     cancel: &CancellationToken,
     screen: &mut Screen,
 ) -> anyhow::Result<Option<Finished>> {
-    let (tools, owners) = tools_for(ctx, asker);
+    let (tools, owners) = tools_for(ctx, asker, provider.opens_files());
     let mut rounds = Vec::new();
     let mut files = Vec::new();
     screen.show(ctx).await?;
@@ -592,10 +592,19 @@ pub(super) fn has_voice_tool(ctx: &BotCtx, asker: &Asker) -> bool {
         .any(|f| f.tools().iter().any(|t| t.name == "send_voice_message"))
 }
 
+/// Applies provider-specific tool overrides: only a model that opens files itself (Gemini)
+/// gets `get_message` with `open_files`.
+fn apply_provider_tool_overrides(tools: &mut [ToolDef], opens_files: bool) {
+    if let Some(tool) = tools.iter_mut().find(|t| t.name == "get_message") {
+        *tool = super::tools::get_message_def(opens_files);
+    }
+}
+
 /// The tools of every feature enabled where the asker is, and which feature owns each.
 pub(super) fn tools_for(
     ctx: &BotCtx,
     asker: &Asker,
+    opens_files: bool,
 ) -> (Vec<ToolDef>, HashMap<&'static str, Arc<dyn Feature>>) {
     let mut tools = Vec::new();
     let mut owners = HashMap::new();
@@ -608,12 +617,7 @@ pub(super) fn tools_for(
             tools.push(tool);
         }
     }
-    // A model that opens files itself (Gemini) gets `get_message` with `open_files`.
-    if ctx.ai.chat().is_some_and(|provider| provider.opens_files())
-        && let Some(tool) = tools.iter_mut().find(|t| t.name == "get_message")
-    {
-        *tool = super::tools::get_message_def(true);
-    }
+    apply_provider_tool_overrides(&mut tools, opens_files);
     (tools, owners)
 }
 
@@ -1120,5 +1124,34 @@ mod tests {
         finalize_text(&mut preamble, &mut text, &["Done.".into()], true);
         assert_eq!(preamble, ["Recording now."]);
         assert!(text.is_empty());
+    }
+
+    #[test]
+    fn provider_tool_overrides_gate_open_files_on_selected_provider() {
+        let mut tools = vec![super::super::tools::get_message_def(false)];
+        apply_provider_tool_overrides(&mut tools, false);
+        assert!(
+            tools[0].parameters["properties"]
+                .get("open_files")
+                .is_none(),
+            "non-file-opening providers must not see open_files"
+        );
+
+        apply_provider_tool_overrides(&mut tools, true);
+        assert!(
+            tools[0].parameters["properties"]
+                .get("open_files")
+                .is_some(),
+            "file-opening providers should see open_files"
+        );
+
+        // Switching back to a non-file-opening provider strips open_files again.
+        apply_provider_tool_overrides(&mut tools, false);
+        assert!(
+            tools[0].parameters["properties"]
+                .get("open_files")
+                .is_none(),
+            "open_files must be stripped when opens_files is false"
+        );
     }
 }

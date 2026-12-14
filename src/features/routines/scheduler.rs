@@ -118,7 +118,6 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "list_server_emoji",
     "describe_server_emoji",
     "get_wheel_status",
-    "list_reminders",
     "list_routines",
     "recall_memory",
     "sandbox_run",
@@ -1134,6 +1133,7 @@ mod tests {
             "pause_routine",
             "resume_routine",
             "create_reminder",
+            "list_reminders",
             "edit_reminder",
             "cancel_reminder",
             "draw_picture",
@@ -1186,6 +1186,7 @@ mod tests {
         let all_defs = || {
             vec![
                 def("schedule_routine"),
+                def("list_reminders"),
                 def("ai_blocklist"),
                 def("tinyfish_search"),
                 def("draw_picture"),
