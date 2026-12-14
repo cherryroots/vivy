@@ -5,8 +5,9 @@
 # Run as root inside the Ubuntu VM (after cloning the repo and signing into Tailscale):
 #   sudo bash antigravity/setup-vm.sh
 #
-# Optional flag:
-#   --with-devtools   Also install `chrome-devtools-plugin` alongside `modern-web-guidance` and `context7`
+# Optional flags:
+#   --with-devtools      Also install `chrome-devtools-plugin` alongside `modern-web-guidance` and `context7`
+#   --owner-id <id>      Your Discord user ID for the printed config.toml snippet (otherwise prompted)
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then
@@ -15,10 +16,21 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 WITH_DEVTOOLS=0
-for arg in "$@"; do
-  case "$arg" in
-    --with-devtools) WITH_DEVTOOLS=1 ;;
-    *) echo "Unknown argument: $arg" >&2; exit 1 ;;
+OWNER_ID=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --with-devtools)
+      WITH_DEVTOOLS=1
+      shift
+      ;;
+    --owner-id)
+      OWNER_ID="${2:?--owner-id requires a Discord user ID}"
+      shift 2
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 1
+      ;;
   esac
 done
 
@@ -63,8 +75,14 @@ fi
 echo "==> 4/7 Installing official agy CLI, Python 3.12 venv, skills, and plugins..."
 su - vivy-agy -c '
   set -euo pipefail
-  curl -fsSL https://antigravity.google/cli/install.sh | bash
-  curl -LsSf https://astral.sh/uv/install.sh | sh
+  if [[ ! -x ~/.local/bin/agy ]]; then
+    curl -fsSL https://antigravity.google/cli/install.sh | bash
+  else
+    echo "agy already installed ($(~/.local/bin/agy --version)); skipping download."
+  fi
+  if [[ ! -x ~/.local/bin/uv ]]; then
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+  fi
   ~/.local/bin/uv venv /var/lib/vivy-agy/venv --python 3.12 --clear
   ~/.local/bin/uv pip install --python /var/lib/vivy-agy/venv/bin/python \
     numpy pandas duckdb scipy matplotlib seaborn pillow openpyxl \
@@ -84,14 +102,44 @@ rm -rf /home/vivy-agy/.gemini/antigravity/skills
 cp -r "$SCRIPT_DIR/skills" /home/vivy-agy/.gemini/antigravity/skills
 chown -R vivy-agy:vivy-agy /home/vivy-agy/.gemini
 
-su - vivy-agy -c "
-  set -euo pipefail
-  ~/.local/bin/agy plugin install modern-web-guidance-plugin@antigravity-plugins-official
-  ~/.local/bin/agy plugin install context7@antigravity-plugins-partners
-  ~/.local/bin/agy mcp add chrome-devtools -- chrome-devtools-mcp --headless --isolated --executablePath '${CHROMIUM_PATH}'
-"
-if [[ $WITH_DEVTOOLS -eq 1 ]]; then
-  su - vivy-agy -c '~/.local/bin/agy plugin install chrome-devtools-plugin@antigravity-plugins-official'
+# Always configure the headless Chrome DevTools MCP server (doesn't require OAuth login).
+su - vivy-agy -c "~/.local/bin/agy mcp add chrome-devtools -- chrome-devtools-mcp --headless --isolated --executablePath '${CHROMIUM_PATH}'"
+
+# Marketplace plugin installs require an active Antigravity login so the marketplace catalog is loaded.
+SIGNED_IN=0
+if su - vivy-agy -c '~/.local/bin/agy login --status >/dev/null 2>&1'; then
+  SIGNED_IN=1
+elif [[ -t 0 ]]; then
+  echo "==> Signing into Antigravity so marketplace plugins can be installed..."
+  if su - vivy-agy -c '~/.local/bin/agy login --no-browser'; then
+    SIGNED_IN=1
+  fi
+fi
+
+if [[ $SIGNED_IN -eq 1 ]]; then
+  su - vivy-agy -c '
+    set -euo pipefail
+    INSTALLED="$(~/.local/bin/agy plugin list 2>/dev/null || true)"
+    install_if_missing() {
+      local name="$1" target="$2"
+      if grep -qE "^- ${name}\b" <<<"$INSTALLED"; then
+        echo "Plugin ${name} already installed."
+      else
+        ~/.local/bin/agy plugin install "$target"
+      fi
+    }
+    install_if_missing modern-web-guidance-plugin modern-web-guidance-plugin@antigravity-plugins-official
+    install_if_missing context7 context7@antigravity-plugins-partners
+  '
+  if [[ $WITH_DEVTOOLS -eq 1 ]]; then
+    su - vivy-agy -c '
+      INSTALLED="$(~/.local/bin/agy plugin list 2>/dev/null || true)"
+      grep -qE "^- chrome-devtools-plugin\b" <<<"$INSTALLED" || ~/.local/bin/agy plugin install chrome-devtools-plugin@antigravity-plugins-official
+    '
+  fi
+else
+  echo "Note: not signed in to agy yet; skipping marketplace plugin install."
+  echo "      Run: sudo su - vivy-agy -c '~/.local/bin/agy login --no-browser' && sudo bash antigravity/setup-vm.sh"
 fi
 
 echo "==> 5/7 Building and installing vivy-agyd..."
@@ -125,19 +173,30 @@ fi
 
 install -o root -g root -m 0644 "$SCRIPT_DIR/vivy-agyd.service" /etc/systemd/system/vivy-agyd.service
 systemctl daemon-reload
-systemctl enable --now vivy-agyd.service
+systemctl enable vivy-agyd.service
+systemctl restart vivy-agyd.service
 
 echo "==> 7/7 Done!"
 echo
-echo "1) Sign into your personal Antigravity account inside this VM:"
-echo "   sudo su - vivy-agy -c '~/.local/bin/agy login --no-browser'"
+if [[ -z "$OWNER_ID" && -t 0 ]]; then
+  read -r -p "Discord owner user ID for config.toml (optional, Enter to skip): " OWNER_ID || true
+  OWNER_ID="$(echo "$OWNER_ID" | tr -d '[:space:]')"
+fi
+if [[ $SIGNED_IN -ne 1 ]]; then
+  echo "1) Sign into your personal Antigravity account inside this VM, then re-run setup-vm.sh to install plugins:"
+  echo "   sudo su - vivy-agy -c '~/.local/bin/agy login --no-browser'"
+  echo "   sudo bash antigravity/setup-vm.sh"
+  echo
+fi
+echo "Add to /opt/vivy/.env on the VPS:"
+echo "  VIVY_AGY_TOKEN=${TOKEN}"
 echo
-echo "2) Add to /opt/vivy/.env on the VPS:"
-echo "   VIVY_AGY_TOKEN=${TOKEN}"
-echo
-echo "3) Add to /opt/vivy/config.toml on the VPS:"
-echo "   [features.antigravity]"
-echo "   enabled = true"
-echo "   owner_id = 102087943627243520"
-echo "   url = \"http://${BIND_ADDR}\""
-echo "   guilds = [122962330165313536, 663210762684203008]"
+echo "Add to /opt/vivy/config.toml on the VPS:"
+echo "  [features.antigravity]"
+echo "  enabled = true"
+if [[ -n "$OWNER_ID" ]]; then
+  echo "  owner_id = ${OWNER_ID}"
+else
+  echo "  # owner_id = <your_discord_user_id>"
+fi
+echo "  url = \"http://${BIND_ADDR}\""

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Manage Antigravity's built-in Remote Control daemon for the headless `vivy-agy`
+# user inside the Ubuntu VM so you can inspect Vivy's delegated conversations,
+# browse /var/lib/vivy-agy/workspace, and run tasks from https://antigravity.google.com.
+#
+# Usage:
+#   sudo bash antigravity/remote-control.sh start [--name vivy-agy]
+#   sudo bash antigravity/remote-control.sh status
+#   sudo bash antigravity/remote-control.sh stop
+#   sudo bash antigravity/remote-control.sh session   # one-off interactive session (stops on exit)
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run as root: sudo bash antigravity/remote-control.sh [start|status|stop|session]" >&2
+  exit 1
+fi
+
+ACTION="${1:-start}"
+shift || true
+
+INSTANCE_NAME="vivy-agy"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --name)
+      INSTANCE_NAME="${2:?--name requires a value}"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: sudo bash antigravity/remote-control.sh [start [--name <name>] | status | stop | session]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+AGY_USER="vivy-agy"
+AGY_HOME="/home/${AGY_USER}"
+AGY_BIN="${AGY_HOME}/.local/bin/agy"
+AGY_WORKSPACE="/var/lib/vivy-agy/workspace"
+AGY_PATH="/var/lib/vivy-agy/venv/bin:${AGY_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+if ! id "$AGY_USER" >/dev/null 2>&1; then
+  echo "Error: user '${AGY_USER}' does not exist. Run antigravity/setup-vm.sh first." >&2
+  exit 1
+fi
+if [[ ! -x "$AGY_BIN" ]]; then
+  echo "Error: '${AGY_BIN}' not found. Run antigravity/setup-vm.sh first." >&2
+  exit 1
+fi
+
+AGY_UID="$(id -u "$AGY_USER")"
+RUNTIME_DIR="/run/user/${AGY_UID}"
+DBUS_ADDR="unix:path=${RUNTIME_DIR}/bus"
+
+ensure_user_bus() {
+  loginctl enable-linger "$AGY_USER"
+  systemctl start "user@${AGY_UID}.service" >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do
+    if [[ -S "${RUNTIME_DIR}/bus" ]]; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  echo "Warning: ${RUNTIME_DIR}/bus did not appear; continuing anyway." >&2
+}
+
+run_agy() {
+  sudo -u "$AGY_USER" \
+    HOME="$AGY_HOME" \
+    PATH="$AGY_PATH" \
+    XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+    DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
+    "$AGY_BIN" "$@"
+}
+
+case "$ACTION" in
+  start)
+    if ! run_agy login --status >/dev/null 2>&1; then
+      echo "Error: '${AGY_USER}' is not signed into Antigravity yet." >&2
+      echo "Run: sudo su - ${AGY_USER} -c '~/.local/bin/agy login --no-browser'" >&2
+      exit 1
+    fi
+    echo "==> Enabling persistent user systemd session (linger) for ${AGY_USER}..."
+    ensure_user_bus
+    echo "==> Starting Antigravity Remote Control daemon (--name ${INSTANCE_NAME})..."
+    run_agy remote-control start --name "$INSTANCE_NAME"
+    echo "==> Verifying status..."
+    run_agy remote-control status
+    echo
+    echo "Open https://antigravity.google.com (signed into the same Google account)"
+    echo "and select '${INSTANCE_NAME}' in the instance switcher."
+    echo "To stop later: sudo bash antigravity/remote-control.sh stop"
+    ;;
+  status)
+    ensure_user_bus
+    run_agy remote-control status
+    ;;
+  stop)
+    ensure_user_bus
+    run_agy remote-control stop
+    ;;
+  session)
+    if ! run_agy login --status >/dev/null 2>&1; then
+      echo "Error: '${AGY_USER}' is not signed into Antigravity yet." >&2
+      echo "Run: sudo su - ${AGY_USER} -c '~/.local/bin/agy login --no-browser'" >&2
+      exit 1
+    fi
+    exec su - "$AGY_USER" -c "cd '${AGY_WORKSPACE}' && PATH='${AGY_PATH}' '${AGY_BIN}' --remote-control"
+    ;;
+  *)
+    echo "Unknown subcommand: ${ACTION} (expected: start, status, stop, or session)" >&2
+    exit 1
+    ;;
+esac
