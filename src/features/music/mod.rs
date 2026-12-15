@@ -1,14 +1,17 @@
 //! Music: Vivy composes and iteratively edits songs with Google's Lyria 4.
 //!
-//! Chat gets one tool, `generate_music`: she writes a musical prompt (with optional custom
-//! lyrics or timestamps), optionally chains a prior `previous_track_id` (or `"latest"`) for
-//! multi-turn editing/inpainting/outpainting/stem changes, or passes a purely instrumental
-//! MP3/WAV reference from chat via `reference_audio`. The generated MP3 (or WAV) goes out
-//! attached to her reply via [`ToolReply::files`], and its `track_id` is saved in SQLite and
-//! returned in tool output so follow-up edits work seamlessly across turns.
+//! Chat gets two deferred tools:
+//! - `generate_music`: compose a new 48 kHz stereo song (~45s–5min) or iteratively edit a
+//!   prior track (inpainting, extending, prepending, inserting sections, single-stem edits,
+//!   lyric edits/translations, covers, or instrumental audio references). The generated MP3
+//!   (or WAV) attaches to her reply via [`ToolReply::files`], and its `#id`, `track_id`,
+//!   `filename`, and full Song Plan / lyrics are saved in SQLite.
+//! - `list_music_tracks`: zero-cost SQLite lookup for recent tracks in the current channel
+//!   (their `#id`, `track_id`, parent lineage, and full saved Song Plan / timestamps) so Vivy
+//!   can target exact sections/timestamps or branch from earlier turns.
 //!
 //! Needs `GEMINI_API_KEY` in `.env` (paid tier for `lyria-4`), whichever provider chats.
-//! Without it the tool isn't offered.
+//! Without it the tools aren't offered.
 
 mod store;
 
@@ -29,17 +32,22 @@ use crate::util::media;
 use crate::util::message_links::{linked_message, parse_link};
 use crate::util::{env_key, month_start};
 
-const TOOL: &str = "generate_music";
+const GENERATE_TOOL: &str = "generate_music";
+const LIST_TOOL: &str = "list_music_tracks";
 /// In `reference_audio`: audio attached to the asker's message or the one it replies to.
 const FROM_MESSAGE: &str = "message";
-/// In `previous_track_id`: resolve to the most recent Lyria 4 track generated in this channel.
+/// In `previous_track_id` / `track_id`: resolve to the replied-to Vivy track or else channel latest.
 const LATEST_TRACK: &str = "latest";
+/// In `previous_track_id` / `track_id`: resolve strictly to the Vivy track being replied to.
+const REPLIED_TRACK: &str = "replied";
 /// How many of Vivy's neighbouring messages to inspect when replying to a multi-message answer.
 const NEIGHBOURS: u16 = 4;
 /// Maximum reference audio download size (50 MiB: inline base64 up to 10 MiB, Files API above).
 const MAX_REFERENCE_AUDIO_BYTES: usize = 50 * 1024 * 1024;
-/// Maximum lyrics characters returned in tool output so huge responses don't bloat context.
-const MAX_LYRICS_CHARS: usize = 3000;
+/// Maximum Song Plan / lyrics characters returned inline in `generate_music` tool output.
+const MAX_LYRICS_CHARS: usize = 4000;
+/// Maximum Song Plan / lyrics characters returned by `list_music_tracks` when inspecting one track.
+const MAX_INSPECT_LYRICS_CHARS: usize = 6000;
 
 /// `[features.music]` settings.
 #[derive(Debug, Deserialize)]
@@ -170,6 +178,107 @@ fn output_filename(title_or_prompt: &str, format: &str, spoiler: bool) -> String
     }
 }
 
+/// Parses a short numeric track reference like `"#12"` or `"12"`.
+fn parse_short_id(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        digits.parse().ok().filter(|&n| n > 0)
+    } else {
+        None
+    }
+}
+
+/// Normalizes `edit_mode` to one of the supported Lyria 4 edit kinds.
+fn parse_edit_mode(args: &Value) -> Option<&'static str> {
+    match args
+        .get("edit_mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("inpaint") => Some("inpaint"),
+        Some("extend") => Some("extend"),
+        Some("prepend") => Some("prepend"),
+        Some("insert") => Some("insert"),
+        Some("stem") => Some("stem"),
+        Some("lyrics") => Some("lyrics"),
+        Some("cover") => Some("cover"),
+        _ => None,
+    }
+}
+
+/// Normalizes `reference_mode` (`"style"` vs `"arrange"`).
+fn parse_reference_mode(args: &Value) -> Option<&'static str> {
+    match args
+        .get("reference_mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("style") => Some("style"),
+        Some("arrange") => Some("arrange"),
+        _ => None,
+    }
+}
+
+/// Composes the final prompt sent to Lyria 4, applying clean framing for `reference_mode`,
+/// `edit_mode: "prepend"`, and an explicit `Lyrics:` block when `lyrics` is passed separately.
+fn compose_prompt(
+    prompt: &str,
+    lyrics: Option<&str>,
+    edit_mode: Option<&str>,
+    reference_mode: Option<&str>,
+    has_reference_audio: bool,
+) -> String {
+    let mut out = prompt.trim().to_string();
+    let lower = out.to_ascii_lowercase();
+
+    if has_reference_audio {
+        match reference_mode {
+            Some("style")
+                if !lower.contains("reference")
+                    && !lower.contains("inspired by")
+                    && !lower.contains("using the") =>
+            {
+                out = format!(
+                    "Using the tempo, harmonic feel, and sonic palette of this instrumental reference, compose a new track: {out}"
+                );
+            }
+            Some("arrange")
+                if !lower.contains("timeline")
+                    && !lower.contains("intact")
+                    && !lower.contains("build around")
+                    && !lower.contains("re-perform") =>
+            {
+                out = format!(
+                    "Keep this uploaded instrumental intact on its exact timeline and build the arrangement around it: {out}"
+                );
+            }
+            _ => {}
+        }
+    } else if edit_mode == Some("prepend")
+        && !lower.contains("prepend")
+        && !lower.contains("before 0:00")
+        && !lower.contains("before the current track")
+    {
+        // Lyria docs warn that "replace the intro" inpaints in place, whereas "prepend" shifts
+        // the existing song intact behind the new intro.
+        out = format!(
+            "Prepend before 0:00 while keeping the existing song intact right after it: {out}"
+        );
+    }
+
+    if let Some(lyrics) = lyrics.map(str::trim).filter(|s| !s.is_empty())
+        && !out.to_ascii_lowercase().contains("lyrics:")
+    {
+        out.push_str("\n\nLyrics:\n");
+        out.push_str(lyrics);
+    }
+
+    out
+}
+
 /// Classifies a Discord attachment as a Lyria-supported instrumental audio file (`audio/mpeg` or `audio/wav`).
 fn audio_mime(content_type: Option<&str>, filename: &str) -> Option<&'static str> {
     if let Some(ct) = content_type {
@@ -198,15 +307,21 @@ struct AudioAttachment {
     name: String,
     url: String,
     mime: &'static str,
+    from_bot: bool,
 }
 
-fn first_supported_audio(msg: &Message) -> Option<AudioAttachment> {
+fn first_supported_audio(
+    msg: &Message,
+    bot_id: twilight_model::id::Id<twilight_model::id::marker::UserMarker>,
+) -> Option<AudioAttachment> {
+    let from_bot = msg.author.id == bot_id;
     msg.attachments.iter().find_map(|att| {
         let mime = audio_mime(att.content_type.as_deref(), &att.filename)?;
         Some(AudioAttachment {
             name: att.filename.clone(),
             url: att.url.clone(),
             mime,
+            from_bot,
         })
     })
 }
@@ -227,12 +342,12 @@ fn has_any_audio_attachment(msg: &Message) -> bool {
 }
 
 async fn find_audio_around(ctx: &BotCtx, msg: &Message) -> (Option<AudioAttachment>, bool) {
-    if let Some(att) = first_supported_audio(msg) {
+    if let Some(att) = first_supported_audio(msg, ctx.bot_id) {
         return (Some(att), true);
     }
     let mut saw_other_audio = has_any_audio_attachment(msg);
     if let Some(replied) = &msg.referenced_message {
-        if let Some(att) = first_supported_audio(replied) {
+        if let Some(att) = first_supported_audio(replied, ctx.bot_id) {
             return (Some(att), true);
         }
         saw_other_audio |= has_any_audio_attachment(replied);
@@ -241,7 +356,7 @@ async fn find_audio_around(ctx: &BotCtx, msg: &Message) -> (Option<AudioAttachme
             let mut after = neighbours(ctx, msg, Page::After(replied.id)).await;
             after.reverse();
             for message in own_run(ctx, before).chain(own_run(ctx, after)) {
-                if let Some(att) = first_supported_audio(&message) {
+                if let Some(att) = first_supported_audio(&message, ctx.bot_id) {
                     return (Some(att), true);
                 }
                 saw_other_audio |= has_any_audio_attachment(&message);
@@ -249,6 +364,40 @@ async fn find_audio_around(ctx: &BotCtx, msg: &Message) -> (Option<AudioAttachme
         }
     }
     (None, saw_other_audio)
+}
+
+/// Checks whether the asker replied directly to one of Vivy's own messages containing a tracked
+/// Lyria 4 audio attachment, returning its matching [`store::TrackDetail`] if found.
+async fn find_replied_bot_track(ctx: &BotCtx, asker: &Asker) -> Option<store::TrackDetail> {
+    let msg = get_message(&ctx.http, asker.channel, asker.message)
+        .await
+        .ok()?;
+    let replied = msg.referenced_message.as_deref()?;
+    if replied.author.id != ctx.bot_id {
+        return None;
+    }
+    let mut filenames: Vec<String> = Vec::new();
+    if let Some(att) = first_supported_audio(replied, ctx.bot_id) {
+        filenames.push(att.name);
+    }
+    if filenames.is_empty() {
+        let before = neighbours(ctx, &msg, Page::Before(replied.id)).await;
+        let mut after = neighbours(ctx, &msg, Page::After(replied.id)).await;
+        after.reverse();
+        for message in own_run(ctx, before).chain(own_run(ctx, after)) {
+            if let Some(att) = first_supported_audio(&message, ctx.bot_id) {
+                filenames.push(att.name);
+                break;
+            }
+        }
+    }
+    let filename = filenames.into_iter().next()?;
+    let channel = asker.channel.get();
+    ctx.db
+        .call(move |conn| Ok(store::find_by_filename(conn, channel, &filename)?))
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn neighbours(ctx: &BotCtx, msg: &Message, which: Page) -> Vec<Message> {
@@ -268,14 +417,23 @@ fn own_run(ctx: &BotCtx, messages: Vec<Message>) -> impl Iterator<Item = Message
         .take_while(move |message| message.author.id == bot)
 }
 
-/// Downloaded reference audio ready to pass to Lyria 4.
-struct LoadedAudio {
-    name: String,
-    mime: &'static str,
-    data: Vec<u8>,
+/// Downloaded reference audio ready to pass to Lyria 4, or an auto-matched Vivy track when
+/// the caller pointed `reference_audio` at one of Vivy's own generated songs.
+enum ReferenceInput {
+    Uploaded {
+        name: String,
+        mime: &'static str,
+        data: Vec<u8>,
+    },
+    MatchedBotTrack(store::TrackDetail),
 }
 
-async fn load_reference_audio(ctx: &BotCtx, asker: &Asker, source: &str) -> Result<LoadedAudio> {
+async fn load_reference_audio(
+    ctx: &BotCtx,
+    asker: &Asker,
+    source: &str,
+    allow_bot_chain_upgrade: bool,
+) -> Result<ReferenceInput> {
     let source = source.trim();
     let (attachment, saw_other_audio) = if source.eq_ignore_ascii_case(FROM_MESSAGE) {
         let msg = get_message(&ctx.http, asker.channel, asker.message)
@@ -284,7 +442,10 @@ async fn load_reference_audio(ctx: &BotCtx, asker: &Asker, source: &str) -> Resu
         find_audio_around(ctx, &msg).await
     } else if parse_link(source).is_some() {
         let msg = linked_message(ctx, asker, source).await?;
-        (first_supported_audio(&msg), has_any_audio_attachment(&msg))
+        (
+            first_supported_audio(&msg, ctx.bot_id),
+            has_any_audio_attachment(&msg),
+        )
     } else {
         return Err(user_error(
             "`reference_audio` must be \"message\" or a Discord message link with an MP3 or WAV attachment.",
@@ -302,6 +463,21 @@ async fn load_reference_audio(ctx: &BotCtx, asker: &Asker, source: &str) -> Resu
         ));
     };
 
+    // If the audio came from one of Vivy's own generated tracks and the caller didn't already
+    // pass `previous_track_id`, chain via `previous_interaction_id` instead of re-uploading
+    // (re-uploading vocal songs hits Lyria's `prohibited_content` filter and loses Song Plan state).
+    if allow_bot_chain_upgrade && att.from_bot {
+        let channel = asker.channel.get();
+        let filename = att.name.clone();
+        if let Some(track) = ctx
+            .db
+            .call(move |conn| Ok(store::find_by_filename(conn, channel, &filename)?))
+            .await?
+        {
+            return Ok(ReferenceInput::MatchedBotTrack(track));
+        }
+    }
+
     let data = media::download(&att.url, MAX_REFERENCE_AUDIO_BYTES)
         .await
         .map_err(|err| {
@@ -310,11 +486,67 @@ async fn load_reference_audio(ctx: &BotCtx, asker: &Asker, source: &str) -> Resu
                 att.name
             ))
         })?;
-    Ok(LoadedAudio {
+    Ok(ReferenceInput::Uploaded {
         name: att.name,
         mime: att.mime,
         data,
     })
+}
+
+/// Resolves a track selector (`"replied"`, `"latest"`, `"#12"`, `"12"`, or raw `interaction_id`)
+/// within the current channel.
+async fn resolve_track_selector(
+    ctx: &BotCtx,
+    asker: &Asker,
+    raw: &str,
+) -> Result<(String, Option<store::TrackDetail>)> {
+    let selector = raw.trim();
+    let channel = asker.channel.get();
+
+    if selector.eq_ignore_ascii_case(REPLIED_TRACK) {
+        let Some(track) = find_replied_bot_track(ctx, asker).await else {
+            return Err(user_error(
+                "couldn't match a Vivy Lyria 4 track on the replied-to message. Call `list_music_tracks` to find the track's `#id` or pass `previous_track_id: \"latest\"`.",
+            ));
+        };
+        return Ok((track.interaction_id.clone(), Some(track)));
+    }
+
+    if selector.eq_ignore_ascii_case(LATEST_TRACK) {
+        if let Some(replied) = find_replied_bot_track(ctx, asker).await {
+            return Ok((replied.interaction_id.clone(), Some(replied)));
+        }
+        let latest = ctx
+            .db
+            .call(move |conn| Ok(store::latest_in_channel(conn, channel)?))
+            .await?;
+        let Some(track) = latest else {
+            return Err(user_error(
+                "there is no previous Lyria 4 track in this channel yet. Omit `previous_track_id` to generate a new song.",
+            ));
+        };
+        return Ok((track.interaction_id.clone(), Some(track)));
+    }
+
+    if let Some(short_id) = parse_short_id(selector) {
+        let found = ctx
+            .db
+            .call(move |conn| Ok(store::find_by_id(conn, channel, short_id)?))
+            .await?;
+        let Some(track) = found else {
+            return Err(user_error(format!(
+                "track #{short_id} wasn't found in this channel. Call `list_music_tracks` to see recent tracks here."
+            )));
+        };
+        return Ok((track.interaction_id.clone(), Some(track)));
+    }
+
+    let id_owned = selector.to_string();
+    let found = ctx
+        .db
+        .call(move |conn| Ok(store::find_by_interaction_id(conn, channel, &id_owned)?))
+        .await?;
+    Ok((selector.to_string(), found))
 }
 
 /// Tracks songs currently generating so concurrent calls cannot race past monthly caps.
@@ -383,6 +615,130 @@ pub struct Music {
     reservations: Reservations,
 }
 
+impl Music {
+    async fn run_list_tracks(
+        &self,
+        ctx: &BotCtx,
+        asker: &Asker,
+        args: &Value,
+    ) -> Result<ToolReply> {
+        let channel = asker.channel.get();
+        if let Some(raw) = args
+            .get("track_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (_, found) = resolve_track_selector(ctx, asker, raw).await?;
+            let Some(track) = found else {
+                return Err(user_error(format!(
+                    "no saved details for `{raw}` in this channel. Call `list_music_tracks` with no arguments to list recent tracks."
+                )));
+            };
+            let parent_line = match &track.parent_interaction_id {
+                Some(parent_id) => {
+                    let p = parent_id.clone();
+                    let parent = ctx
+                        .db
+                        .call(move |conn| Ok(store::find_by_interaction_id(conn, channel, &p)?))
+                        .await?;
+                    match parent {
+                        Some(pt) => format!(" (from #{} `{}`)", pt.id, pt.interaction_id),
+                        None => format!(" (from `{parent_id}`)"),
+                    }
+                }
+                None => String::new(),
+            };
+            let label = track
+                .title
+                .as_deref()
+                .or(track.filename.as_deref())
+                .unwrap_or("Untitled track");
+            let mode = track.edit_mode.as_deref().unwrap_or("new");
+            let mut out = format!(
+                "Track #{} — **{}** [{}]{parent_line}\n- `track_id`: `{}`\n- Created: <t:{}:R> by <@{}>",
+                track.id, label, mode, track.interaction_id, track.at, track.user_id
+            );
+            if let Some(filename) = &track.filename {
+                out.push_str(&format!("\n- File: `{filename}`"));
+            }
+            out.push_str(&format!(
+                "\n- Prompt: {}",
+                crate::util::shorten(&track.prompt, 600)
+            ));
+            match &track.lyrics {
+                Some(lyrics) if !lyrics.trim().is_empty() => {
+                    out.push_str(&format!(
+                        "\n\nSong Plan / Lyrics:\n{}",
+                        crate::util::shorten(lyrics, MAX_INSPECT_LYRICS_CHARS)
+                    ));
+                }
+                _ => out.push_str("\n\n*(No Song Plan or lyrics text returned for this track.)*"),
+            }
+            return Ok(out.into());
+        }
+
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 10) as usize)
+            .unwrap_or(5);
+        let tracks = ctx
+            .db
+            .call(move |conn| Ok(store::recent_in_channel(conn, channel, limit)?))
+            .await?;
+        if tracks.is_empty() {
+            return Ok("No Lyria 4 tracks have been generated in this channel yet."
+                .to_string()
+                .into());
+        }
+
+        // Map interaction_id -> #id among fetched rows for compact lineage display.
+        let id_map: HashMap<&str, i64> = tracks
+            .iter()
+            .map(|t| (t.interaction_id.as_str(), t.id))
+            .collect();
+
+        let mut lines = Vec::with_capacity(tracks.len() + 2);
+        lines.push(format!(
+            "Recent Lyria 4 tracks in this channel (newest first, {} shown):",
+            tracks.len()
+        ));
+        for t in &tracks {
+            let label = t
+                .title
+                .as_deref()
+                .or(t.filename.as_deref())
+                .unwrap_or("Untitled");
+            let mode = t.edit_mode.as_deref().unwrap_or("new");
+            let lineage = match t.parent_interaction_id.as_deref() {
+                Some(pid) => match id_map.get(pid) {
+                    Some(parent_num) => format!(" from #{parent_num}"),
+                    None => format!(" from `{}`", crate::util::shorten(pid, 18)),
+                },
+                None => String::new(),
+            };
+            let has_plan = if t.lyrics.as_deref().is_some_and(|l| !l.trim().is_empty()) {
+                "has Song Plan"
+            } else {
+                "no Song Plan"
+            };
+            lines.push(format!(
+                "- **#{}** `{}` [{mode}{lineage}] — {} ({has_plan}, <t:{}:R>): {}",
+                t.id,
+                t.interaction_id,
+                label,
+                t.at,
+                crate::util::shorten(&t.prompt, 120)
+            ));
+        }
+        lines.push(
+            "Pass `#id` or `track_id` to `list_music_tracks` to read its full Song Plan/timestamps, or to `generate_music`'s `previous_track_id` to edit or branch from it.".to_string(),
+        );
+        Ok(lines.join("\n").into())
+    }
+}
+
 #[async_trait]
 impl Feature for Music {
     fn name(&self) -> &'static str {
@@ -397,64 +753,119 @@ impl Feature for Music {
         if !has_key() {
             return Vec::new();
         }
-        vec![ToolDef {
-            name: TOOL,
-            description: "Generate or iteratively edit a full 48 kHz stereo song (~45s–5min) with Google Lyria 4 and attach it to your reply (only when asked). \
-Describe genre, instruments, BPM, key, mood, duration, and vocals (or 'instrumental only'); write in the language wanted for lyrics and include `[Verse]`/`[Chorus]` lyrics or `[0:00 - 0:20]` timestamps when helpful. Describe musical style, not real artists. \
-To edit a prior Lyria 4 track (inpaint time windows/sections, extend/outpaint, change lyrics, swap stems, or remix vocals), pass `previous_track_id` (the returned `track_id` or `\"latest\"`). \
-For style conditioning or arranging an uploaded instrumental MP3/WAV, pass `reference_audio` (must be purely instrumental).",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "prompt": {
-                        "type": "string",
-                        "description": "Musical prompt (genre, instruments, BPM, mood, duration, vocals/lyrics, timestamps) or edit instructions when `previous_track_id` is set."
+        vec![
+            ToolDef {
+                name: GENERATE_TOOL,
+                description: "Compose or iteratively edit a 48 kHz stereo song (~45s–5min) with Google Lyria 4 and attach it to your reply (only when asked). \
+NEW SONGS: lead with genre/era (or hybrid), tempo (50–200 BPM), key, target duration (~45s–5min), instruments + playing style + studio/reverb cues, section flow (`[Intro] -> [Verse] -> [Chorus]` or `[0:00 - 0:20]` timestamps), and vocal profile (`female soprano/alto`, `male tenor/baritone`, `duet`, `choir`, `wordless vocals`) — Lyria defaults to vocals, so write `instrumental only, no vocals` for instrumentals. Write in the desired vocal language; describe sound/era, never specific real artists. Pass custom lyrics in `lyrics` with `[Section]` tags and `(backing/echo)` parentheses. \
+MULTI-TURN EDITS (`previous_track_id`): inspect the prior Song Plan first with `list_music_tracks` if needed. For inpainting, target a full named section or a 10+ second `M:SS`–`M:SS` window and explicitly state what stays unchanged. For intros before `0:00`, use `edit_mode: \"prepend\"` (not \"replace the intro\"). For stem edits, change ONE stem per call (chain turns for multiple stems). Branch by passing any earlier `#id` or `track_id`. \
+AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5min; vocals/speech/humming fail with `prohibited_content`). Pick `reference_mode: \"style\"` (new track from ~30s groove/palette) or `\"arrange\"` (timeline-locked band/vocals/instrument swap). Never re-upload a song you generated — use `previous_track_id`.",
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "prompt": {
+                            "type": "string",
+                            "description": "Musical direction (genre/era, BPM, key, duration, instruments & playing style, mix/reverb, structure/timestamps, vocal profile or instrumental-only) or targeted edit instructions referencing sections / 10+ s `M:SS–M:SS` spans + what stays unchanged."
+                        },
+                        "lyrics": {
+                            "type": "string",
+                            "description": "Optional custom lyrics (formatted with `[Intro]`, `[Verse 1]`, `[Chorus]`, `[Bridge]` tags and `(echo/backing)` parentheses). Automatically appended under a `Lyrics:` header."
+                        },
+                        "previous_track_id": {
+                            "type": "string",
+                            "description": "Prior Lyria 4 track to edit or branch from: `\"replied\"` (Vivy song being replied to), `\"latest\"` (replied-to Vivy song if any, else channel's newest), `#id` (e.g. `\"#3\"` from `list_music_tracks`), or raw `track_id`. Omit for a brand-new song."
+                        },
+                        "edit_mode": {
+                            "type": "string",
+                            "enum": ["inpaint", "extend", "prepend", "insert", "stem", "lyrics", "cover"],
+                            "description": "Optional edit operation hint when `previous_track_id` is set: `inpaint` (replace section/10+s span), `extend` (append ending), `prepend` (add intro before 0:00), `insert` (add section between existing ones), `stem` (isolate/add/remove/swap ONE layer), `lyrics` (rewrite/translate lines), or `cover` (flip genre / strip vocals)."
+                        },
+                        "reference_audio": {
+                            "type": "string",
+                            "description": "Optional purely instrumental MP3/WAV clip (3s–5min): `\"message\"` (asker's or replied-to message) or a Discord message link. Must contain NO singing, speech, or humming."
+                        },
+                        "reference_mode": {
+                            "type": "string",
+                            "enum": ["style", "arrange"],
+                            "description": "When `reference_audio` is set: `style` (compose a new track inspired by the clip's groove/palette) or `arrange` (lock to the uploaded timeline to build a band, add vocals, or swap instruments)."
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional short title used for the audio filename."
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["mp3", "wav"],
+                            "description": "Output format override (default `mp3`; `wav` is uncompressed 48 kHz PCM and much larger)."
+                        },
+                        "spoiler": {
+                            "type": "boolean",
+                            "description": "Mark the attached audio file as a Discord spoiler (default false)."
+                        }
                     },
-                    "previous_track_id": {
-                        "type": "string",
-                        "description": "Prior Lyria 4 `track_id` to edit across turns (or \"latest\" for the most recent track in this channel). Omit for a brand-new song."
-                    },
-                    "reference_audio": {
-                        "type": "string",
-                        "description": "Optional instrumental MP3/WAV source: \"message\" (asker's or replied-to message) or a Discord message link. Must be purely instrumental (no singing/speech)."
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "Optional short title used for the audio filename."
-                    },
-                    "format": {
-                        "type": "string",
-                        "enum": ["mp3", "wav"],
-                        "description": "Output format override (default mp3; wav is uncompressed and much larger)."
-                    },
-                    "spoiler": {
-                        "type": "boolean",
-                        "description": "Mark the attached audio file as a Discord spoiler (default false)."
+                    "required": ["prompt"]
+                }),
+            },
+            ToolDef {
+                name: LIST_TOOL,
+                description: "List recent Lyria 4 tracks in this channel or inspect one track's full Song Plan, section timestamps, lyrics, and parent branch lineage (free, read-only). Call this before editing an older track, branching back to an earlier version, or checking exact section names/timestamps.",
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "track_id": {
+                            "type": "string",
+                            "description": "Inspect one specific track (`\"replied\"`, `\"latest\"`, `#id` like `\"#3\"`, or raw `track_id`) to read its full Song Plan / lyrics / timestamps. Omit to list recent tracks."
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10,
+                            "description": "How many recent tracks to list when `track_id` is omitted (default 5)."
+                        }
                     }
-                },
-                "required": ["prompt"]
-            }),
-        }]
+                }),
+            },
+        ]
     }
 
-    fn tool_status(&self, _tool: &str, _args: &Value) -> Option<&'static str> {
+    fn tool_status(&self, tool: &str, _args: &Value) -> Option<&'static str> {
+        if tool == LIST_TOOL {
+            return Some("🎵 Checking recent tracks…");
+        }
         Some("🎵 Composing song with Lyria 4, this can take a minute…")
     }
 
-    fn dynamic_tool_status(&self, _tool: &str, args: &Value) -> Option<String> {
+    fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
+        if tool == LIST_TOOL {
+            return Some("🎵 Checking track Song Plan…".to_string());
+        }
         let has_prev = args
             .get("previous_track_id")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
-        if has_prev {
-            return Some("🎵 Editing track with Lyria 4…".to_string());
+        let edit_mode = parse_edit_mode(args);
+        if has_prev || edit_mode.is_some() {
+            let label = match edit_mode {
+                Some("extend") => "🎵 Extending track with Lyria 4…",
+                Some("prepend") => "🎵 Prepending intro with Lyria 4…",
+                Some("insert") => "🎵 Inserting section with Lyria 4…",
+                Some("stem") => "🎵 Editing stem with Lyria 4…",
+                Some("lyrics") => "🎵 Editing lyrics with Lyria 4…",
+                Some("cover") => "🎵 Remixing track with Lyria 4…",
+                _ => "🎵 Editing track with Lyria 4…",
+            };
+            return Some(label.to_string());
         }
         let has_ref = args
             .get("reference_audio")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if has_ref {
-            return Some("🎵 Composing from audio reference with Lyria 4…".to_string());
+            let label = match parse_reference_mode(args) {
+                Some("arrange") => "🎵 Arranging from audio reference with Lyria 4…",
+                _ => "🎵 Composing from style reference with Lyria 4…",
+            };
+            return Some(label.to_string());
         }
         Some("🎵 Composing song with Lyria 4…".to_string())
     }
@@ -463,22 +874,32 @@ For style conditioning or arranging an uploaded instrumental MP3/WAV, pass `refe
         &self,
         ctx: &BotCtx,
         asker: &Asker,
-        _name: &str,
+        name: &str,
         args: &Value,
     ) -> Result<ToolReply> {
+        if name == LIST_TOOL {
+            return self.run_list_tracks(ctx, asker, args).await;
+        }
+
         let music = ctx
             .ai
             .music
             .as_ref()
             .ok_or_else(|| user_error("music generation isn't set up (no GEMINI_API_KEY)"))?;
         let settings: Settings = ctx.config.feature("music")?;
-        let prompt = args
+        let raw_prompt = args
             .get("prompt")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| user_error("give a prompt describing the song or edit"))?
-            .to_string();
+            .ok_or_else(|| user_error("give a prompt describing the song or edit"))?;
+        let custom_lyrics = args
+            .get("lyrics")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let edit_mode = parse_edit_mode(args);
+        let reference_mode = parse_reference_mode(args);
 
         let now = Utc::now();
         let since = month_start(now);
@@ -497,38 +918,52 @@ For style conditioning or arranging an uploaded instrumental MP3/WAV, pass `refe
             .reservations
             .try_reserve(&settings, generated, by_asker, user, reset_at)?;
 
-        let previous_interaction_id = match args
+        let (mut previous_interaction_id, mut parent_track) = match args
             .get("previous_track_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw) if raw.eq_ignore_ascii_case(LATEST_TRACK) => {
-                let channel = asker.channel.get();
-                let latest = ctx
-                    .db
-                    .call(move |conn| Ok(store::latest_in_channel(conn, channel)?))
-                    .await?;
-                let Some(found) = latest else {
-                    return Err(user_error(
-                        "there is no previous Lyria 4 track in this channel yet. Omit `previous_track_id` to generate a new song.",
-                    ));
-                };
-                Some(found.interaction_id)
+            Some(selector) => {
+                let (id, detail) = resolve_track_selector(ctx, asker, selector).await?;
+                (Some(id), detail)
             }
-            Some(id) => Some(id.to_string()),
-            None => None,
+            None => (None, None),
         };
 
+        let mut auto_chained_note: Option<String> = None;
         let loaded_audio = match args
             .get("reference_audio")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(source) => Some(load_reference_audio(ctx, asker, source).await?),
+            Some(source) => {
+                match load_reference_audio(ctx, asker, source, previous_interaction_id.is_none())
+                    .await?
+                {
+                    ReferenceInput::Uploaded { name, mime, data } => Some((name, mime, data)),
+                    ReferenceInput::MatchedBotTrack(track) => {
+                        auto_chained_note = Some(format!(
+                            " Chained onto your previous track #{} (`{}`) via `previous_interaction_id` instead of re-uploading audio.",
+                            track.id, track.interaction_id
+                        ));
+                        previous_interaction_id = Some(track.interaction_id.clone());
+                        parent_track = Some(track);
+                        None
+                    }
+                }
+            }
             None => None,
         };
+
+        let final_prompt = compose_prompt(
+            raw_prompt,
+            custom_lyrics,
+            edit_mode,
+            reference_mode,
+            loaded_audio.is_some(),
+        );
 
         let format = args
             .get("format")
@@ -548,15 +983,17 @@ For style conditioning or arranging an uploaded instrumental MP3/WAV, pass `refe
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let audio_ref = loaded_audio.as_ref().map(|a| AudioReference {
-            name: &a.name,
-            mime_type: a.mime,
-            data: &a.data,
-        });
+        let audio_ref = loaded_audio
+            .as_ref()
+            .map(|(name, mime, data)| AudioReference {
+                name,
+                mime_type: mime,
+                data,
+            });
 
         let request = MusicRequest {
             model: &settings.model,
-            prompt: &prompt,
+            prompt: &final_prompt,
             previous_interaction_id: previous_interaction_id.as_deref(),
             audio_reference: audio_ref,
             format,
@@ -568,10 +1005,29 @@ For style conditioning or arranging an uploaded instrumental MP3/WAV, pass `refe
             channel = %asker.channel,
             model = %settings.model,
             track_id = %track.interaction_id,
+            edit_mode = ?edit_mode,
             bytes = track.data.len(),
             usd = track.usd,
             "generated music track"
         );
+
+        let name_seed = title.as_deref().unwrap_or(raw_prompt);
+        let filename = output_filename(name_seed, &track.format, spoiler);
+        let stored_mode = edit_mode.map(str::to_string).or_else(|| {
+            if previous_interaction_id.is_some() {
+                Some("edit".to_string())
+            } else if loaded_audio.is_some() {
+                Some(
+                    match reference_mode {
+                        Some("arrange") => "arrange",
+                        _ => "style_ref",
+                    }
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
 
         let record = store::TrackRecord {
             guild_id: asker.guild.map(|g| g.get()),
@@ -581,12 +1037,15 @@ For style conditioning or arranging an uploaded instrumental MP3/WAV, pass `refe
             parent_interaction_id: previous_interaction_id,
             model: settings.model.clone(),
             title: title.clone(),
-            prompt: prompt.clone(),
+            filename: Some(filename.clone()),
+            edit_mode: stored_mode,
+            prompt: final_prompt,
             lyrics: track.lyrics.clone(),
             usd: track.usd,
             at: Utc::now().timestamp(),
         };
-        ctx.db
+        let row_id = ctx
+            .db
             .call(move |conn| Ok(store::record(conn, &record)?))
             .await?;
 
@@ -607,38 +1066,52 @@ For style conditioning or arranging an uploaded instrumental MP3/WAV, pass `refe
                 " Try a shorter target duration."
             };
             return Err(user_error(format!(
-                "the generated {} file ({size_mb:.1} MB) is larger than this server's {limit_mb:.0} MB Discord upload limit (track_id: `{}`).{hint}{allowance}",
+                "the generated {} file ({size_mb:.1} MB) is larger than this server's {limit_mb:.0} MB Discord upload limit (track #{row_id}, `track_id`: `{}`).{hint}{allowance}",
                 track.format.to_uppercase(),
                 track.interaction_id,
             )));
         }
 
-        let name_seed = title.as_deref().unwrap_or(&prompt);
-        let filename = output_filename(name_seed, &track.format, spoiler);
-        let note_label = title.as_deref().unwrap_or(&prompt);
+        let note_label = title.as_deref().unwrap_or(raw_prompt);
         let note = if track.interaction_id.is_empty() {
-            format!("[Song you generated] {note_label}")
+            format!("[Song you generated | #{row_id}] {note_label}")
         } else {
             format!(
-                "[Song you generated | track_id: {}] {note_label}",
+                "[Song you generated | #{row_id} | track_id: {}] {note_label}",
                 track.interaction_id
             )
         };
 
         let mut text = format!(
-            "The song (`{filename}`, {:.1} MB) is ready and goes out attached to your answer.",
+            "Track #{row_id} (`{filename}`, {:.1} MB) is ready and goes out attached to your answer.",
             track.data.len() as f64 / (1024.0 * 1024.0)
         );
+        if let Some(parent) = &parent_track {
+            text.push_str(&format!(" Edited from #{}.", parent.id));
+        }
         if !track.interaction_id.is_empty() {
             text.push_str(&format!(
-                " `track_id`: `{}` (pass this in `previous_track_id` for follow-up edits).",
+                " `track_id`: `{}` (pass `\"#{row_id}\"` or this ID in `previous_track_id` for follow-up edits or branching).",
                 track.interaction_id
             ));
+        }
+        if let Some(note) = auto_chained_note {
+            text.push_str(&note);
+        }
+        if track.used_files_api {
+            text.push_str(
+                " Note: the >10 MB audio reference used the Gemini Files API, so follow-up edit turns on this chain stay editable for 48 hours.",
+            );
         }
         text.push_str(&allowance);
         if let Some(lyrics) = &track.lyrics {
             let trimmed = crate::util::shorten(lyrics, MAX_LYRICS_CHARS);
-            text.push_str(&format!("\n\nGenerated lyrics / song plan:\n{trimmed}"));
+            let extra = if lyrics.chars().count() > MAX_LYRICS_CHARS {
+                "\n*(Trimmed — call `list_music_tracks` with this track `#id` to read the full Song Plan.)*"
+            } else {
+                ""
+            };
+            text.push_str(&format!("\n\nSong Plan / Lyrics:\n{trimmed}{extra}"));
         }
 
         Ok(ToolReply {
@@ -680,6 +1153,7 @@ mod tests {
     use crate::core::errors::is_user_error;
     use crate::util::discord::test_message;
     use twilight_model::channel::Attachment;
+    use twilight_model::id::Id;
 
     fn attachment(filename: &str, content_type: Option<&str>) -> Attachment {
         serde_json::from_value(json!({
@@ -707,6 +1181,61 @@ mod tests {
     }
 
     #[test]
+    fn parses_short_track_ids() {
+        assert_eq!(parse_short_id("#7"), Some(7));
+        assert_eq!(parse_short_id("42"), Some(42));
+        assert_eq!(parse_short_id(" #12 "), Some(12));
+        assert_eq!(parse_short_id("#0"), None);
+        assert_eq!(parse_short_id("latest"), None);
+        assert_eq!(parse_short_id("int_abc123"), None);
+    }
+
+    #[test]
+    fn composes_lyrics_prepend_and_reference_mode_framing() {
+        let with_lyrics = compose_prompt(
+            "Upbeat synthwave at 118 BPM in A minor",
+            Some("[Verse 1]\nNeon rain (rain)"),
+            None,
+            None,
+            false,
+        );
+        assert!(with_lyrics.contains("\n\nLyrics:\n[Verse 1]\nNeon rain (rain)"));
+
+        // Does not duplicate Lyrics: header if already present in prompt.
+        let already = compose_prompt(
+            "Synthwave\n\nLyrics:\n[Chorus]\nStay",
+            Some("[Chorus]\nStay"),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(already.matches("Lyrics:").count(), 1);
+
+        // Prepend guard adds explicit prepend phrasing when missing.
+        let prepended = compose_prompt(
+            "Add a 15-second rain and Rhodes intro",
+            None,
+            Some("prepend"),
+            None,
+            false,
+        );
+        assert!(prepended.starts_with("Prepend before 0:00"));
+
+        // Reference mode framing guides Lyria's timeline lock vs style conditioning.
+        let styled = compose_prompt("Lo-fi jazz-hop at 85 BPM", None, None, Some("style"), true);
+        assert!(styled.contains("instrumental reference, compose a new track"));
+
+        let arranged = compose_prompt(
+            "Add brushed drums, upright bass, and soulful vocals",
+            None,
+            None,
+            Some("arrange"),
+            true,
+        );
+        assert!(arranged.contains("exact timeline"));
+    }
+
+    #[test]
     fn detects_mp3_and_wav_attachments() {
         assert_eq!(
             audio_mime(Some("audio/mpeg"), "clip.bin"),
@@ -725,9 +1254,10 @@ mod tests {
             attachment("voice.ogg", Some("audio/ogg")),
             attachment("piano.wav", Some("audio/wav")),
         ];
-        let found = first_supported_audio(&msg).unwrap();
+        let found = first_supported_audio(&msg, Id::new(999)).unwrap();
         assert_eq!(found.name, "piano.wav");
         assert_eq!(found.mime, "audio/wav");
+        assert!(!found.from_bot);
     }
 
     #[test]
@@ -777,41 +1307,52 @@ mod tests {
         let feature = Music::default();
         assert_eq!(
             feature
-                .dynamic_tool_status(TOOL, &json!({"prompt": "lofi beat"}))
+                .dynamic_tool_status(LIST_TOOL, &json!({}))
+                .as_deref(),
+            Some("🎵 Checking track Song Plan…")
+        );
+        assert_eq!(
+            feature
+                .dynamic_tool_status(GENERATE_TOOL, &json!({"prompt": "lofi beat"}))
                 .as_deref(),
             Some("🎵 Composing song with Lyria 4…")
         );
         assert_eq!(
             feature
                 .dynamic_tool_status(
-                    TOOL,
-                    &json!({"prompt": "add guitar solo", "previous_track_id": "latest"})
+                    GENERATE_TOOL,
+                    &json!({"prompt": "add guitar solo", "previous_track_id": "latest", "edit_mode": "stem"})
                 )
                 .as_deref(),
-            Some("🎵 Editing track with Lyria 4…")
+            Some("🎵 Editing stem with Lyria 4…")
         );
         assert_eq!(
             feature
                 .dynamic_tool_status(
-                    TOOL,
-                    &json!({"prompt": "remix", "reference_audio": "message"})
+                    GENERATE_TOOL,
+                    &json!({"prompt": "add 30s outro", "previous_track_id": "#2", "edit_mode": "extend"})
                 )
                 .as_deref(),
-            Some("🎵 Composing from audio reference with Lyria 4…")
+            Some("🎵 Extending track with Lyria 4…")
+        );
+        assert_eq!(
+            feature
+                .dynamic_tool_status(
+                    GENERATE_TOOL,
+                    &json!({"prompt": "remix", "reference_audio": "message", "reference_mode": "arrange"})
+                )
+                .as_deref(),
+            Some("🎵 Arranging from audio reference with Lyria 4…")
         );
     }
 
     #[test]
     fn remaining_allowance_note_formats_cleanly() {
-        let settings = Settings {
-            monthly_songs: 50,
-            per_user_monthly_songs: 10,
-            ..Settings::default()
-        };
+        let settings = Settings::default();
         let note = remaining_allowance_note(&settings, 12, 3, 1_800_000_000);
         assert_eq!(
             note,
-            " Quota: 7 of 10 left for this user, 38 of 50 left overall (resets <t:1800000000:R>)."
+            " Quota: 17 of 20 left for this user, 88 of 100 left overall (resets <t:1800000000:R>)."
         );
 
         let unlimited = Settings {
