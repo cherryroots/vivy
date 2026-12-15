@@ -13,6 +13,7 @@ mod games;
 mod help;
 mod media_studio;
 mod memory;
+mod music;
 mod physics;
 mod reminders;
 mod routines;
@@ -37,6 +38,7 @@ pub fn all() -> Vec<Arc<dyn Feature>> {
         Arc::new(snails::Snails::default()),
         Arc::new(voice::Voice::default()),
         Arc::new(drawing::Drawing::default()),
+        Arc::new(music::Music::default()),
         Arc::new(physics::Physics),
         Arc::new(media_studio::MediaStudio),
         Arc::new(sandbox::Sandbox),
@@ -67,6 +69,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
         "help",
         "media_studio",
         "memory",
+        "music",
         "physics",
         "reminders",
         "routines",
@@ -93,6 +96,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
     config.feature::<GateOnly>("help")?;
     config.feature::<media_studio::Settings>("media_studio")?;
     memory::check_settings(config)?;
+    config.feature::<music::Settings>("music")?;
     config.feature::<physics::Settings>("physics")?;
     config.feature::<GateOnly>("reminders")?;
     config.feature::<routines::Settings>("routines")?;

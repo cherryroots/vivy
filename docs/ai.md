@@ -30,6 +30,7 @@ All three providers are called over plain HTTP with `reqwest` and `serde_json`, 
 | `claude/billing.rs` | Reading Anthropic's Cost API with an Admin key |
 | `gemini/mod.rs` | The Gemini provider (Interactions API), `GeminiConfig`, and `Collector`, which rebuilds the streamed steps |
 | `gemini/files.rs` | `Files`: uploading videos and documents (PDFs, Office files) with Gemini's Files API |
+| `gemini/music.rs` | `Music`: generating and iteratively editing music with Google's Lyria 4 via `/v1beta/interactions` |
 | `gemini/price.rs` | List prices, and what one interaction cost |
 | `gemini/starter.rs` | `Starters`: the stored interaction each new conversation continues from, so Gemini's cache can reuse the system prompt and tools |
 

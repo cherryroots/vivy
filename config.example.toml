@@ -315,6 +315,21 @@ monthly_pictures = 100
 # (0 for no limit per person).
 per_user_monthly_pictures = 20
 
+[features.music]
+# Music generation: Vivy composes and iteratively edits songs with Google's Lyria 4 through
+# chat's `generate_music` tool, whichever provider chats. Needs GEMINI_API_KEY in .env (paid
+# tier for `lyria-4`, flat $0.10 per successful request including each edit turn).
+enabled = true
+# Lyria model ID: "lyria-4" (48 kHz stereo, ~45s–5min, multi-turn edits & instrumental audio
+# references), "lyria-3.5", or "lyria-3-clip-preview" (30s clip).
+model = "lyria-4"
+# Default output format: "mp3" (48 kHz 192 kbps, best for Discord) or "wav" (uncompressed PCM).
+format = "mp3"
+# The most songs a month, all servers together (0 for no limit). At $0.10/song, 50 = $5/mo cap.
+monthly_songs = 50
+# The most songs a month for one person, so nobody uses up the month's songs alone (0 = no limit).
+per_user_monthly_songs = 10
+
 [features.physics]
 # Physics simulations & 3D dice: `/roll` slash command, `roll_physics_dice` chat tool, and
 # `simulate_physics` chat tool (MuJoCo MJCF scenes → MP4). Needs Python with `mujoco`,

@@ -24,6 +24,7 @@ use crate::util::media::ModelImage;
 
 pub use claude::{Claude, ClaudeConfig};
 pub use complete::{ToolRunner, complete, last_tools};
+pub use gemini::music::{AudioReference, Music, MusicRequest};
 pub use gemini::{Gemini, GeminiConfig};
 pub use openai::images::{Images, PictureRequest};
 pub use openai::{OpenAi, OpenAiConfig};
@@ -689,6 +690,8 @@ pub struct Ai {
     pub spends: Vec<Spend>,
     /// Drawing pictures with OpenAI's Image API, when `OPENAI_TOKEN` is set.
     pub images: Option<Images>,
+    /// Generating and editing music with Google's Lyria 4, when `GEMINI_API_KEY` is set.
+    pub music: Option<Music>,
 }
 
 impl Ai {
@@ -698,6 +701,7 @@ impl Ai {
         others: Vec<Arc<dyn ChatProvider>>,
         spends: Vec<Spend>,
         images: Option<Images>,
+        music: Option<Music>,
     ) -> Ai {
         let (Some(inner), Some(backup)) = (main.clone(), backup) else {
             return Ai {
@@ -705,6 +709,7 @@ impl Ai {
                 others,
                 spends,
                 images,
+                music,
                 ..Ai::default()
             };
         };
@@ -721,6 +726,7 @@ impl Ai {
             others,
             spends,
             images,
+            music,
         }
     }
 

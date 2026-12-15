@@ -25,6 +25,7 @@
 
 pub mod embed;
 mod files;
+pub mod music;
 mod price;
 mod starter;
 
