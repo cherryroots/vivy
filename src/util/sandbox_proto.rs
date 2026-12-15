@@ -145,6 +145,19 @@ pub enum WorkspaceAction {
     Delete {
         path: String,
     },
+    /// Write a binary/text file into `/workspace/<path>`; raw bytes of length `size`
+    /// stream immediately after the JSON request frame.
+    Write {
+        path: String,
+        size: u64,
+    },
+    /// Read raw file bytes from `/workspace/<path>`; raw bytes of length `byte_size`
+    /// stream immediately after the JSON response frame.
+    ReadBytes {
+        path: String,
+        #[serde(default)]
+        max_bytes: Option<u64>,
+    },
     Usage,
 }
 
@@ -222,6 +235,9 @@ pub struct WorkspaceResponse {
     pub truncated: bool,
     #[serde(default)]
     pub deleted: bool,
+    /// Number of raw file bytes streamed immediately after this response frame (for `ReadBytes`).
+    #[serde(default)]
+    pub byte_size: u64,
 }
 
 /// Writes one 4-byte length-prefixed JSON frame.

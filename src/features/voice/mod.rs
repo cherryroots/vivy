@@ -1,11 +1,15 @@
-//! Voice: Vivy sends Discord voice messages in her own voice, made with ElevenLabs.
+//! Voice: Vivy speaks in her own voice via ElevenLabs — either posting a Discord voice
+//! message, saving an MP3 directly into the sandbox `/workspace` without posting to the
+//! channel (for `sandbox_run` ffmpeg mixing, video voiceovers, web pages, or `antigravity_task`),
+//! or attaching an MP3 file to her reply.
 //!
 //! Chat gets one tool, `send_voice_message`: she writes a short script with audio tags
-//! (`[whispers]`, `[laughs]`), ElevenLabs speaks it in the voice `voice_id`, and the bot
-//! posts it as a real voice message (the kind with a play button and bars) replying to the
-//! asker. Only her script is sent to ElevenLabs.
+//! (`[whispers]`, `[laughs]`), ElevenLabs speaks it in the voice `voice_id`, and by default
+//! the bot posts it as a real Discord voice message (play button and waveform bars) replying
+//! to the asker. Passing `save_to_workspace` writes an MP3 into `/workspace/<path>` without
+//! posting in the channel; `attach_mp3` attaches it as a regular `.mp3` on her reply.
 //!
-//! - `speech.rs`: the ElevenLabs request
+//! - `speech.rs`: the ElevenLabs request (Opus for voice messages, MP3 for files/workspace)
 //! - `audio.rs`: OGG Opus, length and waveform with ffmpeg
 //! - `store.rs`: what was sent, for the monthly character limit
 //!
@@ -32,11 +36,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::ai::ToolDef;
+use crate::ai::{ReplyFile, ToolDef, ToolReply};
 use crate::core::{Asker, BotCtx, Feature, Result, Stat, user_error};
 use crate::util::discord::send_raw;
+use crate::util::sandbox::{SandboxClient, sanitize_rel_path, workspace_id_for};
 use crate::util::search::snowflake_at;
 use crate::util::{env_key, month_start};
+use speech::OutputFormat;
 
 const KEY_VAR: &str = "ELEVENLABS_API_KEY";
 pub const TOOL: &str = "send_voice_message";
@@ -169,6 +175,57 @@ impl Reservations {
     }
 }
 
+/// Normalizes a relative `/workspace` target path for a voice MP3, appending `.mp3` if
+/// the caller omitted an `.mp3` extension.
+fn normalize_workspace_mp3_path(raw: &str) -> Result<String> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("/workspace/")
+        .or_else(|| raw.trim().strip_prefix("workspace/"))
+        .unwrap_or_else(|| raw.trim());
+    let clean = sanitize_rel_path(trimmed).map_err(|err| user_error(err.to_string()))?;
+    let mut s = clean.to_string_lossy().into_owned();
+    if !s.to_ascii_lowercase().ends_with(".mp3") {
+        s.push_str(".mp3");
+    }
+    Ok(s)
+}
+
+/// Builds a clean `.mp3` filename for Discord attachments.
+fn mp3_filename(custom: Option<&str>, workspace_path: Option<&str>, script: &str) -> String {
+    const MAX_SLUG_LEN: usize = 40;
+    let seed = custom
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            workspace_path
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(script);
+    let seed = seed
+        .strip_suffix(".mp3")
+        .or_else(|| seed.strip_suffix(".MP3"))
+        .unwrap_or(seed);
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in seed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= MAX_SLUG_LEN {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let base = if slug.is_empty() { "voice" } else { slug };
+    format!("{base}.mp3")
+}
+
 #[derive(Default)]
 pub struct Voice {
     reservations: Reservations,
@@ -190,13 +247,26 @@ impl Feature for Voice {
         }
         vec![ToolDef {
             name: TOOL,
-            description: "Send a Discord voice message in your own voice, as a reply to the asker. Use it when someone sends you a voice message or asks to hear you, and now and then when saying something fits better than typing it: a greeting, a laugh, a sleepy good night, a reaction. If voice is unavailable or over quota, answer in text instead. Keep it short, one to four sentences. \
-Write it as spoken words: no markdown, links, emoji or lists. Steer how you say it with audio tags in square brackets before the words they're for, in plain English: [whispers], [excited], [sighs], [laughs], [yawns], [sarcastic], [sleepy, slow]. A tag lasts until the next one; put several in one bracket with commas; don't mix opposite ones like [whispers, shouting]. Let your current mood show in how you sound. \
-The voice message is your whole answer, so usually write no text with it.",
+            description: "Synthesize speech in your own voice via ElevenLabs. By default, posts a Discord voice message replying to the asker (use when someone sends a voice message, asks to hear you, or a spoken reaction fits; if unavailable/over quota, answer in text). \
+To use your voice as an MP3 in another tool WITHOUT posting to Discord, set `save_to_workspace` (e.g. `\"voice/narration.mp3\"`) — it saves the MP3 into `/workspace/<path>` for `sandbox_run` (ffmpeg video/music mixing, sound effects, `/work/out/page/` web pages) or `antigravity_task` (`workspace_files`). Set `attach_mp3: true` to attach a regular `.mp3` file on your reply instead of a voice bubble. \
+Write `script` as spoken words: no markdown, links, emoji or lists. Steer delivery with square-bracket audio tags in plain English: [whispers], [excited], [sighs], [laughs], [yawns], [sarcastic], [sleepy, slow]. A tag lasts until the next one; separate multiple with commas; don't mix opposites. \
+When posting a Discord voice message (default mode), it is your whole answer, so usually write no text with it.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "script": {"type": "string", "description": "What you say, with audio tags."}
+                    "script": {"type": "string", "description": "What you say, with audio tags."},
+                    "save_to_workspace": {
+                        "type": "string",
+                        "description": "Optional relative path under `/workspace` (e.g. `\"voice/line1.mp3\"`) to save the synthesized MP3 without posting in Discord, for `sandbox_run` or `antigravity_task` (`workspace_files`)."
+                    },
+                    "attach_mp3": {
+                        "type": "boolean",
+                        "description": "Attach the synthesized MP3 as a regular `.mp3` file on your reply instead of posting a Discord voice message bubble (default false)."
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Optional `.mp3` filename when `attach_mp3` is true."
+                    }
                 },
                 "required": ["script"]
             }),
@@ -207,13 +277,44 @@ The voice message is your whole answer, so usually write no text with it.",
         Some("🎙️ Recording a voice message…")
     }
 
+    fn dynamic_tool_status(&self, _tool: &str, args: &Value) -> Option<String> {
+        let save_ws = args
+            .get("save_to_workspace")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let attach_mp3 = args
+            .get("attach_mp3")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if save_ws && !attach_mp3 {
+            Some("🎙️ Synthesizing voice MP3 for workspace…".to_string())
+        } else if attach_mp3 {
+            Some("🎙️ Recording voice MP3…".to_string())
+        } else {
+            Some("🎙️ Recording a voice message…".to_string())
+        }
+    }
+
     async fn run_tool(
+        &self,
+        ctx: &BotCtx,
+        asker: &Asker,
+        name: &str,
+        args: &Value,
+    ) -> Result<String> {
+        Ok(self
+            .run_tool_with_pictures(ctx, asker, name, args)
+            .await?
+            .text)
+    }
+
+    async fn run_tool_with_pictures(
         &self,
         ctx: &BotCtx,
         asker: &Asker,
         _name: &str,
         args: &Value,
-    ) -> Result<String> {
+    ) -> Result<ToolReply> {
         let key = key().ok_or_else(|| user_error("voice messages aren't set up"))?;
         let settings: Settings = ctx.config.feature("voice")?;
         let voice_id = match args.get("voice").and_then(Value::as_str) {
@@ -227,6 +328,38 @@ The voice message is your whole answer, so usually write no text with it.",
         }
         let voice_id = voice_id.to_string();
         let reply = args.get("reply").and_then(Value::as_bool).unwrap_or(true);
+        let save_to_workspace = match args
+            .get("save_to_workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(normalize_workspace_mp3_path(raw)?),
+            None => None,
+        };
+        let attach_mp3 = args
+            .get("attach_mp3")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let custom_filename = args
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Validate sandbox workspace availability BEFORE paying ElevenLabs characters.
+        let sandbox_client = if save_to_workspace.is_some() {
+            let client = SandboxClient::from_config(None);
+            if !client.is_configured_and_present() {
+                return Err(user_error(
+                    "couldn't save to `/workspace` because `vivy-sandboxd` is not running on this host. Use `attach_mp3: true` or omit `save_to_workspace` instead.",
+                ));
+            }
+            Some(client)
+        } else {
+            None
+        };
+
         let script = args
             .get("script")
             .and_then(Value::as_str)
@@ -237,7 +370,7 @@ The voice message is your whole answer, so usually write no text with it.",
         let characters = script.chars().count();
         if characters > settings.max_characters {
             return Err(user_error(format!(
-                "that's {characters} characters; a voice message can have at most {}. Say less.",
+                "that's {characters} characters; a voice clip can have at most {}. Say less.",
                 settings.max_characters
             )));
         }
@@ -255,9 +388,17 @@ The voice message is your whole answer, so usually write no text with it.",
             reset_at,
         )?;
 
-        let audio = speech::speak(&ctx.web, &key, &settings, &voice_id, &script).await?;
+        let mp3_mode = save_to_workspace.is_some() || attach_mp3;
+        let output_format = if mp3_mode {
+            OutputFormat::Mp3
+        } else {
+            OutputFormat::Opus
+        };
+
+        let audio =
+            speech::speak(&ctx.web, &key, &settings, &voice_id, &script, output_format).await?;
         // ElevenLabs bills when TTS succeeds, so record the characters right away (under a
-        // temporary ID) before ffmpeg or Discord upload can fail.
+        // temporary ID) before ffmpeg, workspace write, or Discord upload can fail.
         let pending_id = snowflake_at(Utc::now()) + fastrand::u64(..1 << 22);
         let sent = store::Sent {
             message_id: pending_id,
@@ -272,6 +413,104 @@ The voice message is your whole answer, so usually write no text with it.",
             .call(move |conn| Ok(store::record(conn, &sent)?))
             .await?;
         drop(reservation);
+
+        let budget = remaining_voice_note(
+            used.saturating_add(characters as u64),
+            settings.monthly_characters,
+            reset_at,
+        );
+
+        if mp3_mode {
+            let seconds = match audio::duration_secs(&audio).await {
+                Ok(s) => s,
+                Err(err) => {
+                    warn!("couldn't measure voice MP3 duration: {err:#}");
+                    0.0
+                }
+            };
+            if seconds > 0.0
+                && let Err(err) = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::update_sent(conn, pending_id, pending_id, seconds)?)
+                    })
+                    .await
+            {
+                warn!("couldn't update voice MP3 duration record: {err:#}");
+            }
+
+            let mut parts = Vec::new();
+            let kb = audio.len() as f64 / 1024.0;
+            let dur_label = if seconds > 0.0 {
+                format!("{seconds:.1}s, {kb:.1} KB")
+            } else {
+                format!("{kb:.1} KB")
+            };
+
+            if let (Some(client), Some(rel_path)) = (&sandbox_client, save_to_workspace.as_deref())
+            {
+                let ws_id = workspace_id_for(asker.guild.map(|g| g.get()), asker.user.get());
+                client
+                    .write_workspace_file(&ws_id, rel_path, &audio)
+                    .await
+                    .map_err(|err| {
+                        user_error(format!(
+                            "synthesized the MP3 ({dur_label}), but failed to write `/workspace/{rel_path}`: {err:#}"
+                        ))
+                    })?;
+                info!(
+                    channel = %asker.channel,
+                    workspace = %ws_id,
+                    path = %rel_path,
+                    seconds,
+                    characters,
+                    "saved voice MP3 to sandbox workspace"
+                );
+                let channel_note = if attach_mp3 {
+                    ""
+                } else {
+                    " (not posted to Discord)"
+                };
+                parts.push(format!(
+                    "Saved voice MP3 ({dur_label}) to `/workspace/{rel_path}`{channel_note}. Use `/workspace/{rel_path}` in `sandbox_run` (ffmpeg/mixing/pages) or pass `workspace_files: [\"{rel_path}\"]` to `antigravity_task`."
+                ));
+            }
+
+            let mut files = Vec::new();
+            if attach_mp3 {
+                let upload_limit = ctx.upload_limit(asker.guild);
+                if audio.len() > upload_limit {
+                    return Err(user_error(format!(
+                        "the voice MP3 ({:.1} MB) exceeds this server's {:.0} MB upload limit.",
+                        audio.len() as f64 / (1024.0 * 1024.0),
+                        upload_limit as f64 / (1024.0 * 1024.0),
+                    )));
+                }
+                let filename = mp3_filename(custom_filename, save_to_workspace.as_deref(), &script);
+                info!(
+                    channel = %asker.channel,
+                    filename = %filename,
+                    seconds,
+                    characters,
+                    "attaching voice MP3 to reply"
+                );
+                parts.push(format!(
+                    "Voice MP3 (`{filename}`, {dur_label}) goes out attached to your answer."
+                ));
+                files.push(ReplyFile {
+                    name: filename,
+                    data: audio,
+                    note: format!("[Voice MP3] {script}"),
+                });
+            }
+
+            return Ok(ToolReply {
+                text: format!("{}{budget}", parts.join(" ")),
+                images: Vec::new(),
+                files,
+                opened: Vec::new(),
+            });
+        }
 
         let clip = audio::prepare(&audio).await?;
         let mut payload = json!({
@@ -309,15 +548,11 @@ The voice message is your whole answer, so usually write no text with it.",
         {
             warn!("couldn't update voice message record: {err:#}");
         }
-        let budget = remaining_voice_note(
-            used.saturating_add(characters as u64),
-            settings.monthly_characters,
-            reset_at,
-        );
         Ok(format!(
             "Your voice message is sent ({:.1} seconds). It is your answer: write no text after it, unless something can only be shown in writing (a link, code).{budget}",
             clip.seconds
-        ))
+        )
+        .into())
     }
 
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<Stat>> {
@@ -405,5 +640,66 @@ mod tests {
         );
         assert!(note.contains(&format!("<t:{jan}:R>")), "{note}");
         assert_eq!(remaining_voice_note(12_000, 0, jan), "");
+    }
+
+    #[test]
+    fn normalizes_workspace_mp3_paths_and_blocks_traversal() {
+        assert_eq!(
+            normalize_workspace_mp3_path("voice/intro").unwrap(),
+            "voice/intro.mp3"
+        );
+        assert_eq!(
+            normalize_workspace_mp3_path("/workspace/audio/line1.mp3").unwrap(),
+            "audio/line1.mp3"
+        );
+        assert_eq!(
+            normalize_workspace_mp3_path("workspace/clip.MP3").unwrap(),
+            "clip.MP3"
+        );
+        assert!(normalize_workspace_mp3_path("../escape.mp3").is_err());
+        assert!(normalize_workspace_mp3_path("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn builds_mp3_attachment_filenames() {
+        assert_eq!(
+            mp3_filename(Some("Narrator Intro"), None, "hello"),
+            "narrator-intro.mp3"
+        );
+        assert_eq!(
+            mp3_filename(None, Some("voice/scene_1.mp3"), "hello"),
+            "scene-1.mp3"
+        );
+        assert_eq!(
+            mp3_filename(None, None, "[laughs] Good night!"),
+            "laughs-good-night.mp3"
+        );
+        assert_eq!(mp3_filename(None, None, "🎵"), "voice.mp3");
+    }
+
+    #[test]
+    fn dynamic_tool_status_reflects_delivery_mode() {
+        let voice = Voice::default();
+        assert_eq!(
+            voice
+                .dynamic_tool_status(TOOL, &json!({"script": "hi"}))
+                .as_deref(),
+            Some("🎙️ Recording a voice message…")
+        );
+        assert_eq!(
+            voice
+                .dynamic_tool_status(
+                    TOOL,
+                    &json!({"script": "hi", "save_to_workspace": "voice/a.mp3"})
+                )
+                .as_deref(),
+            Some("🎙️ Synthesizing voice MP3 for workspace…")
+        );
+        assert_eq!(
+            voice
+                .dynamic_tool_status(TOOL, &json!({"script": "hi", "attach_mp3": true}))
+                .as_deref(),
+            Some("🎙️ Recording voice MP3…")
+        );
     }
 }

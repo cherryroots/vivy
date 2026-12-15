@@ -31,6 +31,7 @@ use crate::util::media::{
     ModelImage, StageAttachmentLimits, image_mime_for, stage_discord_attachments,
 };
 use crate::util::pages::{self, PageCaller, PageFile, PageStore};
+use crate::util::sandbox::{SandboxClient, sanitize_rel_path, workspace_id_for};
 
 const TOOL_TASK: &str = "antigravity_task";
 const MAX_STAGED_ATTACHMENTS: usize = 8;
@@ -145,6 +146,11 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Extra channel message IDs whose attachments to stage into `inputs/`."
+                    },
+                    "workspace_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Relative paths under sandbox `/workspace` (e.g. `\"voice/narration.mp3\"` from `send_voice_message`) to stage into `inputs/`."
                     },
                     "publish_page_title": {
                         "type": "string",
@@ -313,33 +319,81 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
             })
             .unwrap_or_default();
 
-        let (staged_inputs, stage_warnings) = if include_attachments || !message_ids.is_empty() {
-            let staged = stage_discord_attachments(
-                &ctx.http,
-                asker.channel,
-                asker.message,
-                include_attachments,
-                &message_ids,
-                StageAttachmentLimits {
-                    max_files: MAX_STAGED_ATTACHMENTS,
-                    max_file_bytes: MAX_ATTACHMENT_BYTES,
-                    max_total_bytes: MAX_TOTAL_DOWNLOAD_BYTES,
-                },
-            )
-            .await
-            .map_err(|err| user_error(err.to_string()))?;
-            let inputs = staged
-                .files
-                .into_iter()
-                .map(|f| StagedInput {
-                    name: f.name,
-                    data: f.data,
-                })
-                .collect();
-            (inputs, staged.warnings)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (mut staged_inputs, mut stage_warnings) =
+            if include_attachments || !message_ids.is_empty() {
+                let staged = stage_discord_attachments(
+                    &ctx.http,
+                    asker.channel,
+                    asker.message,
+                    include_attachments,
+                    &message_ids,
+                    StageAttachmentLimits {
+                        max_files: MAX_STAGED_ATTACHMENTS,
+                        max_file_bytes: MAX_ATTACHMENT_BYTES,
+                        max_total_bytes: MAX_TOTAL_DOWNLOAD_BYTES,
+                    },
+                )
+                .await
+                .map_err(|err| user_error(err.to_string()))?;
+                let inputs = staged
+                    .files
+                    .into_iter()
+                    .map(|f| StagedInput {
+                        name: f.name,
+                        data: f.data,
+                    })
+                    .collect();
+                (inputs, staged.warnings)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+        let workspace_files: Vec<String> = args
+            .get("workspace_files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !workspace_files.is_empty() {
+            let sandbox = SandboxClient::from_config(None);
+            if !sandbox.is_configured_and_present() {
+                return Err(user_error(
+                    "couldn't stage `workspace_files` because `vivy-sandboxd` is not running on this host.",
+                ));
+            }
+            let ws_id = workspace_id_for(asker.guild.map(|g| g.get()), asker.user.get());
+            for raw in workspace_files {
+                if staged_inputs.len() >= MAX_STAGED_ATTACHMENTS {
+                    stage_warnings.push(format!(
+                        "skipped workspace file `{raw}` (max {MAX_STAGED_ATTACHMENTS} staged inputs)"
+                    ));
+                    break;
+                }
+                let trimmed = raw
+                    .strip_prefix("/workspace/")
+                    .or_else(|| raw.strip_prefix("workspace/"))
+                    .unwrap_or(&raw);
+                let clean = sanitize_rel_path(trimmed)
+                    .map_err(|err| user_error(format!("invalid workspace file `{raw}`: {err}")))?;
+                let rel = clean.to_string_lossy().into_owned();
+                let data = sandbox
+                    .read_workspace_bytes(&ws_id, &rel, MAX_ATTACHMENT_BYTES as u64)
+                    .await
+                    .map_err(|err| {
+                        user_error(format!("couldn't read `/workspace/{rel}`: {err:#}"))
+                    })?;
+                let name = clean
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(rel);
+                staged_inputs.push(StagedInput { name, data });
+            }
+        }
 
         let expect_page = publish_page_title.is_some() || update_page_id.is_some();
         let req = AgyRunRequest {

@@ -408,10 +408,7 @@ matter.min.js, panzoom.min.js, confetti.browser.min.js, marked.min.js, katex.min
 }
 
 fn workspace_id_for(asker: &Asker) -> String {
-    match asker.guild {
-        Some(g) => format!("guild_{}", g.get()),
-        None => format!("dm_{}", asker.user.get()),
-    }
+    crate::util::sandbox::workspace_id_for(asker.guild.map(|g| g.get()), asker.user.get())
 }
 
 async fn run_sandbox(

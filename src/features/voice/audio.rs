@@ -75,6 +75,31 @@ pub async fn prepare(audio: &[u8]) -> anyhow::Result<Clip> {
     })
 }
 
+/// Measures the duration in seconds of `audio` (MP3, OGG, WAV, etc.) without re-encoding.
+pub async fn duration_secs(audio: &[u8]) -> anyhow::Result<f64> {
+    let dir = tempfile::tempdir().context("creating a temporary folder")?;
+    let input = dir.path().join("input");
+    tokio::fs::write(&input, audio).await?;
+    let rate = WAVE_RATE.to_string();
+    let raw = ffmpeg(&[
+        "-i",
+        path(&input)?,
+        "-ac",
+        "1",
+        "-ar",
+        &rate,
+        "-f",
+        "s16le",
+        "-",
+    ])
+    .await?;
+    let (pairs, _) = raw.as_chunks::<2>();
+    if pairs.is_empty() {
+        bail!("the audio was empty");
+    }
+    Ok(pairs.len() as f64 / f64::from(WAVE_RATE))
+}
+
 fn path(path: &std::path::Path) -> anyhow::Result<&str> {
     path.to_str().context("temporary path isn't UTF-8")
 }
