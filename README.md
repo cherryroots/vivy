@@ -21,7 +21,7 @@ Every feature has a section in `config.toml` and can be turned off or limited to
 - **Tools:** web search and web pages, code in a sandbox that keeps its files per channel (on Claude, with Anthropic's skills for spreadsheets, documents, slides and PDFs), attached files (on Gemini also videos, YouTube links, and Word, PowerPoint and Excel files), message search, pins and server events. Ask for a poll ("@Vivy make a poll for movie night, Friday or Saturday") and she posts a real Discord poll.
 - **Gemini:** Gemini 4 Neon answers (thinking at `high`), and the cheaper Gemini 4 Hydrogen does chime-ins, emoji descriptions and the Apps menu helpers. A stored starter conversation keeps the system prompt and tools in Gemini's cache, and all her tools but `memory` are sent as names only until she needs one (`defer_tools`), which keeps each request small.
 - **Controls:** ❌ under an answer stops or deletes it, 🔁 asks again. Only the person who asked can use them.
-- **Apps menu:** right-click a message, then Apps: **Catch me up** (what was said from there on), **Explain this** and **Translate this** (into your Discord language). `/catchup` sums up what you missed since your last message. Only you see the answer.
+- **Apps menu:** right-click a message, then Apps: **Explain this**, **Translate this** (into your Discord language), **Check Snail**, and **Media Studio**. Only you see the answer (with a button to share if you want).
 - **Chime-ins:** now and then (5% of messages, then a half-hour cooldown per channel) she reads the last 15 messages to learn from them, and 40% of those times she reacts to the last one with an emoji. She never posts a message nobody asked for.
 - **Her blocklist:** she decides herself who she's cold to (mostly people who ask her to leave them alone), and picks what each loses: chime-ins on their messages, real answers (a mention gets a curt reply from the cheap model instead), or the Apps menu helpers. Admins can add people for good with `ai_blocklist` in `config.toml`. Games and reminders still work for them.
 - **Her owner:** whoever owns the bot's Discord application can tell her what to do, even her mood and personality, which nobody else can, while owner mode is on (the 👑 button on the status message, which only the owner can press). Ask her who her owner is and she checks.
@@ -31,7 +31,7 @@ Every feature has a section in `config.toml` and can be turned off or limited to
 
 Vivy keeps notes between conversations in a folder per server (and a private one per person in DMs): a file per person and topic under `/memories/users/<id>/`, server notes like `channels.md` and `culture.md`, and notes about herself under `/memories/vivy/`, so she grows her own personality with each server. A person's own word about themselves overrules what others said.
 
-- `/memory show` shows what she saved about you, `/memory forget` deletes it, and admins can `/memory delete` anything.
+- Open `/dashboard` (Memory tab) to browse, edit, download, or delete what she saved about you, or forget everything about you; admins can edit or delete any file there.
 - Once a day she tidies each server's notes (the ones that changed, plus a slice of older ones she rereads, checking doubtful notes against what people really wrote) and updates her notes about herself. Once a week she writes a diary entry and posts it in `diary_channels`.
 - Her mood sets her Discord status, and optionally her avatar (`faces_dir`), her nickname emoji (`nickname`) and the tone of her answers. Her banner follows the time of day (`banners_dir`).
 - She learns the server's custom emoji and uses them like a regular.
@@ -50,15 +50,15 @@ With `OPENAI_TOKEN` set, Vivy can draw pictures with GPT Image 2.6 (whichever pr
 
 ### Reminders
 
-`@Vivy remind me in 2h30m to …`, `in an hour and a half`, `at 16:30 CET`, `tomorrow evening`, `tonight`, `this friday`, `next week`, `on the 15th`, `march 3` or `on 2026-12-24 at noon`, or on repeat: `every day at 9:00`, `every weekday at 8:30`, `every monday`, `every other week`, `every 2 hours`, `daily`. The reply has a Cancel button, `/reminders` lists and deletes them (deleting a recurring one stops it), `/timezone` sets your zone, and delivered reminders have snooze buttons (10 minutes, an hour, or a time you type).
+`@Vivy remind me in 2h30m to …`, `in an hour and a half`, `at 16:30 CET`, `tomorrow evening`, `tonight`, `this friday`, `next week`, `on the 15th`, `march 3` or `on 2026-12-24 at noon`, or on repeat: `every day at 9:00`, `every weekday at 8:30`, `every monday`, `every other week`, `every 2 hours`, `daily`. The reply has a Cancel button, `/dashboard` lists/edits/deletes them (deleting a recurring one stops it), `/timezone` (or the Dashboard Timezone tab) sets your zone, and delivered reminders have snooze buttons (10 minutes, an hour, or a time you type).
 
 ### Movie wheel
 
-voltgpt's betting game for movie night. `/wheel status` shows the round as a picture with buttons to claim, bet and set the winner. Bets and taxes go into a pot that the bets on the winner share by stake, and a player can bet at most half their money per round. Admins use `/wheel add` (up to five people at once, each with the movie they picked), `/wheel movie` (sets or changes a pick later), `/wheel bet` and `/wheel reset` (which starts a new season). The Help button explains the rules.
+voltgpt's betting game for movie night. `/wheel status` shows the round as a picture with buttons to claim, bet, set the winner, and open the admin panel. Bets and taxes go into a pot that the bets on the winner share by stake, and a player can bet at most half their money per round. Admins use `/wheel admin` (or the ⚙️ Admin button) to manage players, edit movies (individually or in bulk), edit round bets, and start a new season. The Help button explains the rules.
 
 ### Snail detection
 
-Links and pictures are remembered as they're posted. Right-click a message, then Apps, then **Check Snail** to see who posted it first. `/snails top` shows the server's top snailers this week and of all time. Admins can read older history with `/snails backfill start` and start the leaderboard over with `/snails reset`.
+Links and pictures are remembered as they're posted. Right-click a message, then Apps, then **Check Snail** to see who posted it first. `/snails top` shows the server's top snailers this week and of all time (with an admin-only Reset button right on the card). Admins can read older history with `/snails backfill start`.
 
 ### Who said it?
 
@@ -66,7 +66,7 @@ Links and pictures are remembered as they're posted. Right-click a message, then
 
 ### Hunger Games
 
-`/games hungergames` opens the Reaping: the host picks tributes from a menu and anyone can volunteer. Then Vivy, as the Gamemaker, writes each round (with OpenAI by default, on its free daily tokens, whichever provider chats) of a battle royale set in the server's own channels (the Scatter from the Octagon, days and nights, the boldest fighting for a prize in the Octagon, the last two wandering the burning arena until the final showdown), where weapons are found in the places themed to them and alliances form and break until one tribute wins. The fallen get last words (a real message of theirs), the host can let her work in fun things she remembers about the tributes, and with an ElevenLabs key her Gamemaker announcements are also voice messages in a Gamemaker voice of their own. The host can also have her draw a map of the arena with every round, with the tributes as sprites where the action is, and the victor surrounded by everyone they killed. Each round follows the last by itself, and `/games leaderboard` keeps the server's wins, kills and Octagons won (admins can start it over with `/games resetleaderboard`). The victor message names the cowards who never dared to step into the Octagon.
+`/games hungergames` opens the Reaping: the host picks tributes from a menu and anyone can volunteer. Then Vivy, as the Gamemaker, writes each round (with OpenAI by default, on its free daily tokens, whichever provider chats) of a battle royale set in the server's own channels (the Scatter from the Octagon, days and nights, the boldest fighting for a prize in the Octagon, the last two wandering the burning arena until the final showdown), where weapons are found in the places themed to them and alliances form and break until one tribute wins. The fallen get last words (a real message of theirs), the host can let her work in fun things she remembers about the tributes, and with an ElevenLabs key her Gamemaker announcements are also voice messages in a Gamemaker voice of their own. The host can also have her draw a map of the arena with every round, with the tributes as sprites where the action is, and the victor surrounded by everyone they killed. Each round follows the last by itself, and `/games leaderboard` keeps the server's wins, kills and Octagons won (admins can reset right from the card). The victor message names the cowards who never dared to step into the Octagon.
 
 ### Control panel
 

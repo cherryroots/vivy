@@ -5,9 +5,7 @@ Vivy remembers people and places between conversations. She keeps a folder of sh
 ## Using it
 
 - **In chat**, nothing special is needed. The chat model reads and writes the folder with the `memory` tool, searches across notes by meaning and keywords with `recall_memory`, and changes her mood with `set_mood` (see [Chat tools](#chat-tools)). People can ask "remember that I ..." or "what do you know about me?".
-- **`/memory show [path]`** shows memory files. With no path it shows your own folder in a server (everything, in DMs). Any path in the folder can be shown, like `/memories/server/culture.md` or `/memories` for all of it. Long output comes as a file. Answers are only visible to you.
-- **`/memory forget [file]`** deletes one of your own files (autocompleted). With no file it asks first ("This deletes all 4 files I saved about you here. Sure?") with **Forget everything** and **Cancel** buttons (`memory:forget:<user>` / `memory:keep:<user>`, only for the person who asked), then deletes your whole folder (in DMs, everything). The answer says that other people's files and the server's notes may still mention you.
-- **`/memory delete <path>`** (admins, from `admins` in config.toml) deletes any file or folder; its autocomplete also only suggests paths to admins.
+- **Memory in `/dashboard`**: opens an ephemeral Components V2 browser starting on your own folder (or all DM notes). Browse scopes and files via the dropdown, paginate long notes, download `.md`, edit via modal, delete a file/folder, or press **🧹 Forget Me** (with 2-step confirmation) to erase everything Vivy saved about you. Edit and delete buttons are shown only on paths you're allowed to change (your own notes for regular users; any path for admins and the bot owner).
 
 Settings live under `[features.memory]`: `diary_channels`, `mood_checks_per_day`, `timezone`, `faces_dir`, `face_zoom`, `face_center`, `banners_dir`, `nickname`, `sweep_chars`, `semantic_recall` and `embed_model`, plus the usual gate keys like `guilds`. `config.example.toml` explains each one. Setup is in the README.
 
@@ -21,7 +19,7 @@ All under `src/features/memory/`.
 | `retry.rs` | `RetryLater`: when a failed reflection or diary may try again. Small and pure. |
 | `store.rs` | The table migrations and every SQL query (load, save with change log, lists, reflection and diary bookkeeping, pictures). |
 | `tool.rs` | The `memory` chat tool (its description and how it runs), `FolderRunner` for jobs where Vivy acts alone, and the texts chat adds to each question: `<memory_files>`, `<asker_about>`, `<vivy_self>`, `<vivy_mood>`. |
-| `commands.rs` | The `/memory show`, `forget` and `delete` slash commands, with autocomplete. |
+| `commands.rs` | The Components V2 Memory browser, edit modal, download, and inline 2-step delete/forget handlers for `/dashboard`. |
 | `mod.rs` | The `Memory` feature: wires the parts above into the `Feature` trait. |
 | `reflect.rs` | The hourly loop, the daily reflection, reading lines of the mood file, and `apply_mood` (status, face, nickname after any mood change). |
 | `mood.rs` | Mood checks a few times a day, and the `timezone` setting. |

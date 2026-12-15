@@ -15,7 +15,7 @@ use twilight_model::id::marker::UserMarker;
 
 use super::game::{Blow, Game, Kind, PastKills};
 use super::ui;
-use crate::core::{CommandCtx, Result, user_error};
+use crate::core::{CommandCtx, Result};
 use crate::features::games::{LeaderboardTab, leaderboard_v2_card, rank_badge};
 use crate::util::count;
 
@@ -414,7 +414,7 @@ fn format_footer(
 
 /// Deletes every saved game of a server, so the leaderboard starts over. How many games
 /// were deleted.
-fn reset(conn: &mut Connection, guild: u64) -> rusqlite::Result<usize> {
+pub(crate) fn reset(conn: &mut Connection, guild: u64) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
     tx.execute(
         "DELETE FROM games_hunger_tributes WHERE game_id IN
@@ -427,25 +427,6 @@ fn reset(conn: &mut Connection, guild: u64) -> rusqlite::Result<usize> {
     )?;
     tx.commit()?;
     Ok(games)
-}
-
-/// `/games resetleaderboard game:hungergames`. Answers privately.
-pub async fn reset_leaderboard(ctx: &CommandCtx) -> Result<()> {
-    if !ctx.bot.is_admin(ctx.author_id()) {
-        return Err(user_error("Only admins can use this command."));
-    }
-    let guild = ctx
-        .guild_id()
-        .context("server-only command without a server")?
-        .get();
-    let cleared = ctx.bot.db.call(move |conn| Ok(reset(conn, guild)?)).await?;
-    tracing::info!(guild, cleared, "Hunger Games leaderboard reset");
-    ctx.say(format!(
-        "Reset: deleted {}. Everyone's wins, kills and Octagons start from zero.",
-        count(cleared, "saved game")
-    ))
-    .await?;
-    Ok(())
 }
 
 /// The leaderboard message body (used inside the unified V2 card).

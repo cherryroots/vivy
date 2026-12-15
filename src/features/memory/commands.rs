@@ -1,5 +1,5 @@
-//! `/memory show`, `/memory forget` and `/memory delete`. The answers are only visible to
-//! the person who asked.
+//! Components V2 Memory browser for `/dashboard` (view, paginate, edit, download,
+//! delete, and forget), with backwards-compatible handlers for older confirmation buttons.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,30 +7,28 @@ use std::sync::{LazyLock, Mutex};
 
 use chrono::Utc;
 use tracing::info;
-use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::channel::message::component::{
     ButtonStyle, Component, Label, TextInput, TextInputStyle,
 };
 
 use super::folder::{self, Folder, ROOT};
 use super::{recall, store};
-use crate::core::interaction::{Choice, Typed, choice};
 use crate::core::{
-    BotCtx, Command, CommandCtx, ComponentInteraction, ModalInteraction, Respond, Response, Result,
-    user_error,
+    BotCtx, ComponentInteraction, ModalInteraction, Respond, Response, Result, user_error,
 };
 use crate::util::discord::{
-    Draft, Modal, button, buttons, emoji, menu, menu_option, menu_row, no_pings, v2_container,
-    v2_separator, v2_text,
+    Draft, Modal, button, buttons, dashboard_back_button, emoji, menu, menu_option, menu_row,
+    no_pings, v2_container, v2_separator, v2_text,
 };
 use crate::util::{count, shorten};
 
-/// Characters shown per page in the `/memory show` Components V2 browser.
+/// Characters shown per page in the Memory Components V2 browser.
 const PAGE_CHUNK_CHARS: usize = 1800;
 /// Maximum file length editable inside a Discord modal TextInput.
 const MAX_MODAL_EDIT_CHARS: usize = 4000;
-/// Accent color for the `/memory show` Components V2 card.
+/// Accent color for the Memory Components V2 card.
 const ACCENT_MEMORY: u32 = 0x5865F2;
+const ACCENT_DANGER: u32 = 0xED4245;
 /// Maximum inline path length embedded directly in a custom_id before falling back to a token.
 const MAX_INLINE_PATH_BYTES: usize = 64;
 
@@ -63,218 +61,55 @@ fn decode_path_ref(raw: &str) -> Option<String> {
     folder::clean_path(raw).ok()
 }
 
-#[derive(CommandModel, CreateCommand)]
-#[command(name = "memory", desc = "See or wipe what Vivy remembers")]
-pub enum MemoryCommand {
-    #[command(name = "show")]
-    Show(MemoryShow),
-    #[command(name = "forget")]
-    Forget(MemoryForget),
-    #[command(name = "delete")]
-    Delete(MemoryDelete),
-}
-
-pub fn memory() -> Command {
-    Command::slash::<MemoryCommand>(|ctx| Box::pin(run(ctx)))
-        .autocomplete(|ctx, typed| Box::pin(autocomplete(ctx, typed)))
-}
-
-/// Every answer is only visible to the person who asked.
-async fn run(ctx: CommandCtx) -> Result<()> {
-    let ctx = ctx.ephemeral();
-    match ctx.parse::<MemoryCommand>()? {
-        MemoryCommand::Show(args) => show(&ctx, args).await,
-        MemoryCommand::Forget(args) => forget(&ctx, args).await,
-        MemoryCommand::Delete(args) => delete(&ctx, args).await,
+/// Returns a short one-line summary for `/dashboard`'s overview card.
+pub async fn dashboard_summary(bot: &BotCtx, guild: Option<u64>, user: u64) -> Result<String> {
+    let folder = load_in(bot, guild, user).await?;
+    if folder.is_empty() {
+        return Ok("No notes saved yet".to_string());
+    }
+    let own = own_area_for(guild, user);
+    let own_files = matching_count(&folder, &own);
+    if guild.is_some() {
+        Ok(format!(
+            "{} ({} about you)",
+            count(folder.len(), "note"),
+            own_files
+        ))
+    } else {
+        Ok(count(folder.len(), "private note"))
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum AutocompleteMode {
-    None,
-    Own,
-    Any,
-}
-
-fn autocomplete_mode(subcommand: &str, is_admin: bool) -> AutocompleteMode {
-    match subcommand {
-        "forget" => AutocompleteMode::Own,
-        "delete" if !is_admin => AutocompleteMode::None,
-        _ => AutocompleteMode::Any,
-    }
-}
-
-/// `forget` suggests only your own files; `delete` is admin-only; `show` suggests every file here.
-async fn autocomplete(ctx: CommandCtx, typed: Typed) -> Result<Vec<Choice>> {
-    match autocomplete_mode(&typed.subcommand, ctx.bot.is_admin(ctx.author_id())) {
-        AutocompleteMode::None => Ok(Vec::new()),
-        AutocompleteMode::Own => Ok(own_file(&ctx, &typed.value).await),
-        AutocompleteMode::Any => Ok(any_file(&ctx, &typed.value).await),
-    }
-}
-
-#[derive(CommandModel, CreateCommand)]
-#[command(
-    name = "show",
-    desc = "Browse or edit memory files (default: what Vivy saved about you)"
-)]
-pub struct MemoryShow {
-    /// A path like /memories/server/culture.md, or /memories for everything
-    #[command(autocomplete = true)]
-    path: Option<String>,
-}
-
-async fn show(ctx: &CommandCtx, args: MemoryShow) -> Result<()> {
-    let user = ctx.author_id().get();
-    let guild = ctx.guild_id().map(|g| g.get());
-    let path = match args.path {
-        Some(path) => folder::clean_path(&path).map_err(user_error)?,
-        None => own_area_for(guild, user),
-    };
-    let folder = load_in(&ctx.bot, guild, user).await?;
-    let is_admin = ctx.bot.is_admin(ctx.author_id());
-    let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, None);
-    ctx.send(draft).await?;
-    Ok(())
-}
-
-#[derive(CommandModel, CreateCommand)]
-#[command(
-    name = "forget",
-    desc = "Delete one of your memory files, or everything Vivy remembers about you here"
-)]
-pub struct MemoryForget {
-    /// The file to delete (default: all of them)
-    #[command(autocomplete = true)]
-    file: Option<String>,
-}
-
-async fn forget(ctx: &CommandCtx, args: MemoryForget) -> Result<()> {
-    let Some(file) = args.file else {
-        // Nothing picked means everything: that's easy to do by accident on a phone, so it
-        // asks first. The button does the deleting (see `on_component`).
-        let area = own_area(ctx);
-        let folder = load(ctx).await?;
-        let files = matching_count(&folder, &area);
-        if files == 0 {
-            ctx.say("There was nothing to forget.").await?;
-            return Ok(());
-        }
-        let user = ctx.author_id().get();
-        let row = buttons([
-            button(
-                format!("memory:forget:{user}"),
-                "Forget everything",
-                ButtonStyle::Danger,
-            ),
-            button(
-                format!("memory:keep:{user}"),
-                "Cancel",
-                ButtonStyle::Secondary,
-            ),
-        ]);
-        ctx.send(
-            Draft::new()
-                .content(format!(
-                    "This deletes all {} I saved about you here. Sure?",
-                    count(files, "file")
-                ))
-                .components(vec![row]),
-        )
-        .await?;
-        return Ok(());
-    };
-    let path = folder::clean_path(&file).map_err(user_error)?;
-    if !is_own(ctx, &path) {
-        return Err(user_error(
-            "You can only forget your own files. Pick one from the list.",
-        ));
-    }
-    let text = match remove(ctx, &path).await? {
-        0 => "There was nothing to forget.".to_string(),
-        _ => format!("Done. I've forgotten {path}."),
-    };
-    ctx.say(text).await?;
-    Ok(())
+/// Renders the Memory tab inside `/dashboard`.
+pub async fn render_dashboard(
+    bot: &BotCtx,
+    guild: Option<u64>,
+    user: u64,
+    is_admin: bool,
+) -> Result<Draft> {
+    let folder = load_in(bot, guild, user).await?;
+    let path = own_area_for(guild, user);
+    Ok(render_browser_draft(
+        &folder, &path, 0, guild, user, is_admin, None,
+    ))
 }
 
 /// The reply after everything about a person was forgotten.
 const FORGOTTEN: &str = "Done. I've forgotten what I saved about you here. \
     Notes other people or the server's own files may still mention you; \
-    an admin can remove those with /memory delete.";
+    an admin can remove those from Memory in `/dashboard`.";
 
-#[derive(CommandModel, CreateCommand)]
-#[command(name = "delete", desc = "Delete a memory file or folder (admins)")]
-pub struct MemoryDelete {
-    /// A path like /memories/users/123/games.md, or a folder
-    #[command(autocomplete = true)]
-    path: String,
-}
-
-async fn delete(ctx: &CommandCtx, args: MemoryDelete) -> Result<()> {
-    if !ctx.bot.is_admin(ctx.author_id()) {
-        return Err(user_error(
-            "Only admins can use /memory delete. To remove your own notes, use /memory forget.",
-        ));
-    }
-    let path = folder::clean_path(&args.path).map_err(user_error)?;
-    let folder = load(ctx).await?;
-    let files = matching_count(&folder, &path);
-    if files == 0 {
-        ctx.say(format!("There's nothing at {path}.")).await?;
-        return Ok(());
-    }
-    let is_folder = !folder.contains_key(&path);
-    if is_folder || files > 1 {
-        let draft = build_delete_confirm_draft(ctx.author_id().get(), &path, files);
-        ctx.send(draft).await?;
-        return Ok(());
-    }
-    let removed = remove(ctx, &path).await?;
-    let text = match removed {
-        0 => format!("There's nothing at {path}."),
-        1 => format!("Deleted {path}."),
-        n => format!("Deleted {path} ({n} files)."),
-    };
-    ctx.say(text).await?;
-    Ok(())
-}
-
-fn build_delete_confirm_draft(user_id: u64, path: &str, files: usize) -> Draft {
-    let token = encode_path_ref(path);
-    let label = format!("Confirm Delete ({})", count(files, "file"));
-    let row = buttons([
-        button(
-            format!("memory:delok:{user_id}:{token}"),
-            label,
-            ButtonStyle::Danger,
-        ),
-        button(
-            format!("memory:delno:{user_id}"),
-            "Cancel",
-            ButtonStyle::Secondary,
-        ),
-    ]);
-    Draft::new()
-        .content(format!(
-            "⚠️ Delete **{path}** ({})? This removes all matching files from memory.",
-            count(files, "file")
-        ))
-        .components(vec![row])
-        .allowed_mentions(no_pings())
-}
-
-/// Handles all `/memory` buttons and select menus:
-/// - `forget:<user>` / `keep:<user>`: `/memory forget` confirmation
-/// - `delok:<user>:<path_ref>` / `delno:<user>`: admin `/memory delete` confirmation
-/// - `bsel`: `/memory show` scope/file Select Menu
-/// - `bpage:<page>:<path_ref>`: `/memory show` pagination
-/// - `bedit:<path_ref>`: open `/memory show` Edit modal
+/// Handles all Memory buttons and select menus:
+/// - `bsel`: scope/file Select Menu
+/// - `bpage:<page>:<path_ref>`: pagination
+/// - `bedit:<path_ref>`: open Edit modal
 /// - `bdl:<path_ref>`: download full `.md` attachment
+/// - `bdel_ask:<path_ref>` / `bdel_yes:<path_ref>` / `bdel_no:<path_ref>`: inline 2-step delete
+/// - `forget:<user>` / `keep:<user>` / `delok:...` / `delno:...`: legacy confirmation buttons
 pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) -> Result<()> {
     let user = i.user.id.get();
     let guild = i.guild_id.map(|g| g.get());
-    let is_admin = bot.is_admin(i.user.id);
+    let is_admin = bot.is_admin(i.user.id) || bot.is_owner(i.user.id);
 
     if action == "bsel" {
         let raw = i
@@ -282,7 +117,7 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
             .first()
             .ok_or_else(|| user_error("Pick a file or folder first."))?;
         let path = decode_path_ref(raw)
-            .ok_or_else(|| user_error("That menu expired. Run `/memory show` again."))?;
+            .ok_or_else(|| user_error("That menu expired. Reopen Memory in `/dashboard`."))?;
         let folder = load_in(bot, guild, user).await?;
         let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, None);
         i.create_response(bot, Response::UpdateMessage(draft))
@@ -298,7 +133,7 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
             .parse()
             .map_err(|_| user_error("That button is broken."))?;
         let path = decode_path_ref(path_ref)
-            .ok_or_else(|| user_error("That button expired. Run `/memory show` again."))?;
+            .ok_or_else(|| user_error("That button expired. Reopen Memory in `/dashboard`."))?;
         let folder = load_in(bot, guild, user).await?;
         let draft = render_browser_draft(&folder, &path, page, guild, user, is_admin, None);
         i.create_response(bot, Response::UpdateMessage(draft))
@@ -308,7 +143,7 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
 
     if let Some(path_ref) = action.strip_prefix("bedit:") {
         let path = decode_path_ref(path_ref)
-            .ok_or_else(|| user_error("That button expired. Run `/memory show` again."))?;
+            .ok_or_else(|| user_error("That button expired. Reopen Memory in `/dashboard`."))?;
         if !can_edit_path(guild, user, is_admin, &path) {
             return Err(user_error(
                 "You can only edit your own memory files (or any file as a bot admin).",
@@ -328,9 +163,81 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
         return Ok(());
     }
 
+    if let Some(path_ref) = action.strip_prefix("bdel_ask:") {
+        let path = decode_path_ref(path_ref)
+            .ok_or_else(|| user_error("That button expired. Reopen Memory in `/dashboard`."))?;
+        if !can_edit_path(guild, user, is_admin, &path) {
+            return Err(user_error(
+                "You can only delete your own memory files (or any file as a bot admin).",
+            ));
+        }
+        let folder = load_in(bot, guild, user).await?;
+        let files = matching_count(&folder, &path);
+        if files == 0 {
+            let draft = render_browser_draft(
+                &folder,
+                &path,
+                0,
+                guild,
+                user,
+                is_admin,
+                Some("There is nothing left to delete here."),
+            );
+            i.create_response(bot, Response::UpdateMessage(draft))
+                .await?;
+            return Ok(());
+        }
+        let draft = render_delete_confirm_v2(&path, files, guild, user);
+        i.create_response(bot, Response::UpdateMessage(draft))
+            .await?;
+        return Ok(());
+    }
+
+    if let Some(path_ref) = action.strip_prefix("bdel_yes:") {
+        let path = decode_path_ref(path_ref).ok_or_else(|| {
+            user_error("That confirmation expired. Reopen Memory in `/dashboard`.")
+        })?;
+        if !can_edit_path(guild, user, is_admin, &path) {
+            return Err(user_error(
+                "You can only delete your own memory files (or any file as a bot admin).",
+            ));
+        }
+        let removed = remove_in(bot, guild, user, &path).await?;
+        let own = own_area_for(guild, user);
+        let note = if path == own && removed > 0 {
+            format!("🧹 {FORGOTTEN}")
+        } else {
+            match removed {
+                0 => format!("There was nothing at `{path}`."),
+                1 => format!("🗑 Deleted `{path}`."),
+                n => format!("🗑 Deleted `{path}` ({n} files)."),
+            }
+        };
+        let folder = load_in(bot, guild, user).await?;
+        let next_path = if folder.contains_key(&path) || matching_count(&folder, &path) > 0 {
+            path
+        } else {
+            own
+        };
+        let draft =
+            render_browser_draft(&folder, &next_path, 0, guild, user, is_admin, Some(&note));
+        i.create_response(bot, Response::UpdateMessage(draft))
+            .await?;
+        return Ok(());
+    }
+
+    if let Some(path_ref) = action.strip_prefix("bdel_no:") {
+        let path = decode_path_ref(path_ref).unwrap_or_else(|| own_area_for(guild, user));
+        let folder = load_in(bot, guild, user).await?;
+        let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, None);
+        i.create_response(bot, Response::UpdateMessage(draft))
+            .await?;
+        return Ok(());
+    }
+
     if let Some(path_ref) = action.strip_prefix("bdl:") {
         let path = decode_path_ref(path_ref)
-            .ok_or_else(|| user_error("That button expired. Run `/memory show` again."))?;
+            .ok_or_else(|| user_error("That button expired. Reopen Memory in `/dashboard`."))?;
         let folder = load_in(bot, guild, user).await?;
         let text = dump(&folder, &path);
         if text.is_empty() {
@@ -356,10 +263,13 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
             return Err(user_error("Only the person who asked can press this."));
         }
         if !is_admin {
-            return Err(user_error("Only admins can use /memory delete."));
+            return Err(user_error(
+                "Only admins can delete other people's memory files.",
+            ));
         }
-        let path = decode_path_ref(path_ref)
-            .ok_or_else(|| user_error("That confirmation expired. Run `/memory delete` again."))?;
+        let path = decode_path_ref(path_ref).ok_or_else(|| {
+            user_error("That confirmation expired. Reopen Memory in `/dashboard`.")
+        })?;
         let removed = remove_in(bot, guild, user, &path).await?;
         let text = match removed {
             0 => format!("There's nothing at {path}."),
@@ -418,10 +328,10 @@ pub async fn on_modal(bot: &BotCtx, m: &ModalInteraction, action: &str) -> Resul
         return Err(user_error("Unknown memory form."));
     };
     let path = decode_path_ref(path_ref)
-        .ok_or_else(|| user_error("That form expired. Run `/memory show` again."))?;
+        .ok_or_else(|| user_error("That form expired. Reopen Memory in `/dashboard`."))?;
     let user = m.user.id.get();
     let guild = m.guild_id.map(|g| g.get());
-    let is_admin = bot.is_admin(m.user.id);
+    let is_admin = bot.is_admin(m.user.id) || bot.is_owner(m.user.id);
 
     if !can_edit_path(guild, user, is_admin, &path) {
         return Err(user_error(
@@ -439,7 +349,7 @@ pub async fn on_modal(bot: &BotCtx, m: &ModalInteraction, action: &str) -> Resul
         .to_string();
     if new_content.trim().is_empty() {
         return Err(user_error(
-            "File content cannot be empty. Use `/memory forget` or `/memory delete` to remove a file.",
+            "File content cannot be empty. Use the Delete button to remove a file.",
         ));
     }
 
@@ -596,6 +506,7 @@ pub(crate) fn render_browser_draft(
         );
     }
 
+    let own = own_area_for(guild, user);
     let mut action_buttons = Vec::new();
     if is_single_file && can_edit_path(guild, user, is_admin, path) {
         action_buttons.push(
@@ -607,6 +518,21 @@ pub(crate) fn render_browser_draft(
             .disabled(raw_text.chars().count() > MAX_MODAL_EDIT_CHARS),
         );
     }
+    if !raw_text.is_empty() && can_edit_path(guild, user, is_admin, path) {
+        let (label, icon) = if path == own {
+            ("Forget Me", "🧹")
+        } else {
+            ("Delete", "🗑")
+        };
+        action_buttons.push(
+            button(
+                format!("memory:bdel_ask:{path_ref}"),
+                label,
+                ButtonStyle::Danger,
+            )
+            .emoji(emoji(icon)),
+        );
+    }
     if !raw_text.is_empty() {
         action_buttons.push(button(
             format!("memory:bdl:{path_ref}"),
@@ -614,6 +540,7 @@ pub(crate) fn render_browser_draft(
             ButtonStyle::Secondary,
         ));
     }
+    action_buttons.push(dashboard_back_button());
 
     // Pack into 1 row if <= 5 buttons total, otherwise 2 clean rows.
     if !nav_buttons.is_empty() && nav_buttons.len() + action_buttons.len() <= 5 {
@@ -632,6 +559,46 @@ pub(crate) fn render_browser_draft(
         .v2()
         .ephemeral()
         .components(vec![v2_container(Some(ACCENT_MEMORY), children)])
+        .allowed_mentions(no_pings())
+}
+
+/// Inline Components V2 2-step confirmation card for deleting a memory file or folder.
+fn render_delete_confirm_v2(path: &str, files: usize, guild: Option<u64>, user: u64) -> Draft {
+    let token = encode_path_ref(path);
+    let (ic, title) = friendly_label(path, guild, user);
+    let own = own_area_for(guild, user);
+    let confirm_label = if path == own {
+        format!("Confirm Forget ({})", count(files, "file"))
+    } else {
+        format!("Confirm Delete ({})", count(files, "file"))
+    };
+    let row = buttons([
+        button(
+            format!("memory:bdel_yes:{token}"),
+            confirm_label,
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🗑")),
+        button(
+            format!("memory:bdel_no:{token}"),
+            "Cancel",
+            ButtonStyle::Secondary,
+        ),
+    ]);
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(ACCENT_DANGER),
+            vec![
+                v2_text(format!(
+                    "### ⚠️ Delete {ic} {title}?\nThis permanently removes **{}** under `{path}`.",
+                    count(files, "file")
+                )),
+                v2_separator(),
+                row,
+            ],
+        )])
         .allowed_mentions(no_pings())
 }
 
@@ -873,79 +840,11 @@ fn can_edit_path(guild: Option<u64>, user: u64, is_admin: bool, path: &str) -> b
     path == area || path.starts_with(&format!("{area}/"))
 }
 
-/// `/memories/users/<your id>`
-fn own_folder(ctx: &CommandCtx) -> String {
-    format!("{ROOT}/users/{}", ctx.author_id())
-}
-
-/// What `/memory forget` may delete: your folder, or in DMs the whole private folder.
-fn own_area(ctx: &CommandCtx) -> String {
-    if ctx.guild_id().is_some() {
-        own_folder(ctx)
-    } else {
-        ROOT.to_string()
-    }
-}
-
-fn is_own(ctx: &CommandCtx, path: &str) -> bool {
-    let area = own_area(ctx);
-    path == area || path.starts_with(&format!("{area}/"))
-}
-
-/// Your own files that contain what you typed.
-async fn own_file(ctx: &CommandCtx, partial: &str) -> Vec<Choice> {
-    let area = own_area(ctx);
-    suggest(ctx, partial, |path| path.starts_with(&format!("{area}/"))).await
-}
-
-/// Every file here that contains what you typed.
-async fn any_file(ctx: &CommandCtx, partial: &str) -> Vec<Choice> {
-    suggest(ctx, partial, |_| true).await
-}
-
-async fn suggest(ctx: &CommandCtx, partial: &str, keep: impl Fn(&str) -> bool) -> Vec<Choice> {
-    let scope = scope(ctx);
-    let files = ctx
-        .bot
-        .db
-        .call(move |conn| Ok(store::list(conn, &scope)?))
-        .await
-        .unwrap_or_default();
-    let partial = partial.to_lowercase();
-    files
-        .into_iter()
-        .map(|(path, _)| path)
-        // Discord allows 100 characters per choice.
-        .filter(|path| path.len() <= 100 && keep(path) && path.to_lowercase().contains(&partial))
-        .take(25)
-        .map(|path| choice(path.clone(), path))
-        .collect()
-}
-
-fn scope(ctx: &CommandCtx) -> String {
-    store::scope(ctx.guild_id().map(|g| g.get()), ctx.author_id().get())
-}
-
-async fn load(ctx: &CommandCtx) -> Result<Folder> {
-    load_in(
-        &ctx.bot,
-        ctx.guild_id().map(|g| g.get()),
-        ctx.author_id().get(),
-    )
-    .await
-}
-
 async fn load_in(bot: &BotCtx, guild: Option<u64>, user: u64) -> Result<Folder> {
     let scope = store::scope(guild, user);
     bot.db
         .call(move |conn| Ok(store::load(conn, &scope)?))
         .await
-}
-
-/// Deletes a file, or everything under a directory, and logs it. Returns how many files.
-async fn remove(ctx: &CommandCtx, path: &str) -> Result<usize> {
-    let guild = ctx.guild_id().map(|g| g.get());
-    remove_in(&ctx.bot, guild, ctx.author_id().get(), path).await
 }
 
 /// Deletes `path` (a file, or a folder with everything in it) from the memory of `guild`
@@ -1036,15 +935,6 @@ mod tests {
     }
 
     #[test]
-    fn delete_autocomplete_requires_admin() {
-        assert_eq!(autocomplete_mode("delete", false), AutocompleteMode::None);
-        assert_eq!(autocomplete_mode("delete", true), AutocompleteMode::Any);
-        assert_eq!(autocomplete_mode("forget", false), AutocompleteMode::Own);
-        assert_eq!(autocomplete_mode("forget", true), AutocompleteMode::Own);
-        assert_eq!(autocomplete_mode("show", false), AutocompleteMode::Any);
-    }
-
-    #[test]
     fn paginate_text_splits_on_1800_char_chunks() {
         let long = (0..100)
             .map(|i| format!("Line {i:03}: {}", "x".repeat(40)))
@@ -1097,9 +987,24 @@ mod tests {
             .iter()
             .map(|b| b["label"].as_str().unwrap())
             .collect();
-        assert_eq!(btn_labels, ["✏️ Edit", "📎 Download .md"]);
+        assert_eq!(
+            btn_labels,
+            ["✏️ Edit", "Delete", "📎 Download .md", "Dashboard"]
+        );
 
-        // Non-admin viewing server file: no Edit button, only Download .md.
+        // Own folder root offers "Forget Me" instead of generic "Delete".
+        let own_root =
+            render_browser_draft(&folder, "/memories/users/42", 0, Some(10), 42, false, None);
+        let rjson = serde_json::to_value(&own_root).unwrap();
+        let rbtns: Vec<&str> = rjson["components"][0]["components"][3]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(rbtns, ["Forget Me", "📎 Download .md", "Dashboard"]);
+
+        // Non-admin viewing server file: no Edit or Delete button, only Download + Dashboard.
         let server_view = render_browser_draft(
             &folder,
             "/memories/server/culture.md",
@@ -1116,15 +1021,18 @@ mod tests {
             .iter()
             .map(|b| b["label"].as_str().unwrap())
             .collect();
-        assert_eq!(sbtns, ["📎 Download .md"]);
+        assert_eq!(sbtns, ["📎 Download .md", "Dashboard"]);
     }
 
     #[test]
-    fn delete_confirm_draft_shows_file_count() {
-        let draft = build_delete_confirm_draft(42, "/memories/server", 3);
+    fn delete_confirm_v2_shows_file_count() {
+        let draft = render_delete_confirm_v2("/memories/server", 3, Some(10), 42);
         let json = serde_json::to_value(&draft).unwrap();
-        assert!(json["content"].as_str().unwrap().contains("3 files"));
-        let labels: Vec<&str> = json["components"][0]["components"]
+        let body = json["components"][0]["components"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(body.contains("3 files"));
+        let labels: Vec<&str> = json["components"][0]["components"][2]["components"]
             .as_array()
             .unwrap()
             .iter()

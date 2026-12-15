@@ -188,14 +188,14 @@ pub async fn run(
                 .await?;
             if active >= cfg.max_active_per_user {
                 return Err(user_error(format!(
-                    "The asker already has {active} active routines (limit: {}). Pause or cancel one first with /routines.",
+                    "The asker already has {active} active routines (limit: {}). Pause or cancel one first in /dashboard.",
                     cfg.max_active_per_user
                 )));
             }
             let max_total = max_total_per_user(cfg.max_active_per_user);
             if total >= max_total {
                 return Err(user_error(format!(
-                    "The asker already has {total} routines including paused ones (limit: {max_total}). Cancel one first with /routines."
+                    "The asker already has {total} routines including paused ones (limit: {max_total}). Cancel one first in /dashboard."
                 )));
             }
 
@@ -468,7 +468,7 @@ pub async fn run(
             Ok((
                 true,
                 format!(
-                    "Routine #{id} paused. You can resume it anytime in chat or via /routines."
+                    "Routine #{id} paused. You can resume it anytime in chat or in /dashboard."
                 ),
             ))
         }

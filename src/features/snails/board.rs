@@ -1,10 +1,10 @@
-//! `/snails`, with the subcommands `top`, `recent` and `reset` (here) and `backfill` (in
+//! `/snails`, with the subcommands `top` and `recent` (here) and `backfill` (in
 //! `backfill.rs`).
 //!
-//! `/snails top`: the server's top snailers, this week and of all time. Counts the new messages
-//! that repeated an earlier post (`snail_caught`), not what the backfill found in old history.
+//! `/snails top`: the server's top snailers, this week and of all time, with an admin-only
+//! Reset button right on the card. Counts the new messages that repeated an earlier post
+//! (`snail_caught`), not what the backfill found in old history.
 //! `/snails recent`: the last snails counted, with links to each one and to what it repeated.
-//! `/snails reset` (admins): clears those counts for a fresh start.
 
 use anyhow::Context as _;
 use chrono::Utc;
@@ -19,8 +19,8 @@ use crate::core::{
 };
 use crate::util::count;
 use crate::util::discord::{
-    ChannelId, Draft, GuildId, button, buttons, emoji, no_pings, v2_container, v2_separator,
-    v2_text,
+    ChannelId, Draft, GuildId, MessageId, button, buttons, emoji, no_pings, v2_container,
+    v2_separator, v2_text,
 };
 
 const SNAIL_ACCENT: u32 = 0x2bc4b4;
@@ -69,8 +69,6 @@ pub enum SnailsCommand {
     Top(SnailsTop),
     #[command(name = "recent")]
     Recent(SnailsRecent),
-    #[command(name = "reset")]
-    Reset(SnailsReset),
     #[command(name = "backfill")]
     Backfill(SnailsBackfill),
 }
@@ -87,8 +85,7 @@ async fn run(ctx: CommandCtx) -> Result<()> {
     match ctx.parse::<SnailsCommand>()? {
         SnailsCommand::Top(_) => top(ctx, guild).await,
         SnailsCommand::Recent(_) => recent(ctx, guild).await,
-        // The admin commands answer privately.
-        SnailsCommand::Reset(_) => reset(ctx.ephemeral(), guild).await,
+        // Admin command answers privately.
         SnailsCommand::Backfill(args) => snail_backfill(ctx.ephemeral(), args).await,
     }
 }
@@ -189,6 +186,12 @@ fn board_v2_card(active: BoardTab, body: String) -> Draft {
         tab_btn(BoardTab::Week, "This Week", "📅"),
         tab_btn(BoardTab::AllTime, "All Time", "🏆"),
         tab_btn(BoardTab::Recent, "Recent", "🕒"),
+        button(
+            format!("snails:reset:{}", active.key()),
+            "Reset",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🗑")),
     ]);
 
     let footer = "-# A snail is a link or picture the server had already seen. Counted since Vivy started watching, or since the last reset.";
@@ -238,27 +241,122 @@ fn recent_catch_allowed(catch: &RecentCatch, allows: impl Fn(u64) -> bool) -> bo
     catch.channel.is_none_or(&allows) && catch.original.is_none_or(|(ch, _)| allows(ch))
 }
 
-#[derive(CommandModel, CreateCommand)]
-#[command(name = "reset", desc = "Start the leaderboard over (admins)")]
-pub struct SnailsReset;
-
-async fn reset(ctx: CommandCtx, guild: u64) -> Result<()> {
-    if !ctx.bot.is_admin(ctx.author_id()) {
-        return Err(user_error("Only admins can use this command."));
+/// Handles the admin-only `🗑 Reset` button on the Snails leaderboard card.
+pub async fn handle_reset_ask(
+    ctx: &BotCtx,
+    interaction: &ComponentInteraction,
+    tab_str: &str,
+) -> Result<()> {
+    if !(ctx.is_admin(interaction.user.id) || ctx.is_owner(interaction.user.id)) {
+        return Err(user_error("Only admins can reset the snail leaderboard."));
     }
+    let Some(tab) = BoardTab::parse(tab_str) else {
+        return Ok(());
+    };
+    if interaction.guild_id.is_none() {
+        return Ok(());
+    }
+    let msg_id = interaction.message.id.get();
+    let confirm = Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(0xED4245),
+            vec![
+                v2_text(
+                    "### ⚠️ Reset Snail Leaderboard?\n\
+                     Everyone starts from zero. Saved links and pictures stay, so reposts of older posts still count.",
+                ),
+                v2_separator(),
+                buttons([
+                    button(
+                        format!("snails:resetok:{}:{msg_id}", tab.key()),
+                        "Confirm Reset",
+                        ButtonStyle::Danger,
+                    )
+                    .emoji(emoji("🗑")),
+                    button("snails:resetno", "Cancel", ButtonStyle::Secondary),
+                ]),
+            ],
+        )])
+        .allowed_mentions(no_pings());
+    interaction
+        .create_response(ctx, Response::Message(confirm))
+        .await
+}
+
+/// Commits the confirmed snail leaderboard reset and refreshes the public board card.
+pub async fn handle_reset_confirm(
+    ctx: &BotCtx,
+    interaction: &ComponentInteraction,
+    rest: &str,
+) -> Result<()> {
+    if !(ctx.is_admin(interaction.user.id) || ctx.is_owner(interaction.user.id)) {
+        return Err(user_error("Only admins can reset the snail leaderboard."));
+    }
+    let Some((tab_str, msg_str)) = rest.split_once(':') else {
+        return Err(user_error("That confirmation button is broken."));
+    };
+    let tab = BoardTab::parse(tab_str).unwrap_or(BoardTab::Week);
+    let Some(guild) = interaction.guild_id else {
+        return Ok(());
+    };
+    let guild_id = guild.get();
+    let msg_id: Option<MessageId> = msg_str
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .map(MessageId::new);
+
     let cleared = ctx
-        .bot
         .db
-        .call(move |conn| Ok(store::reset_caught(conn, guild)?))
+        .call(move |conn| Ok(store::reset_caught(conn, guild_id)?))
         .await?;
-    info!(guild, cleared, "snail leaderboard reset");
-    ctx.say(format!(
-        "Reset: cleared {}. Everyone starts from zero. \
-         Saved links and pictures stay, so reposts of older posts still count.",
-        count(cleared, "snail")
-    ))
-    .await?;
+    info!(
+        guild = guild_id,
+        cleared,
+        admin = %interaction.user.id,
+        "snail leaderboard reset"
+    );
+
+    let done = Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(SNAIL_ACCENT),
+            vec![v2_text(format!(
+                "✅ Reset: cleared {}. Everyone starts from zero. \
+                 Saved links and pictures stay, so reposts of older posts still count.",
+                count(cleared, "snail")
+            ))],
+        )])
+        .allowed_mentions(no_pings());
+    interaction
+        .create_response(ctx, Response::UpdateMessage(done))
+        .await?;
+
+    if let Some(msg_id) = msg_id
+        && let Ok(refreshed) = load_tab_card(ctx, guild_id, tab).await
+    {
+        let _ = refreshed
+            .edit(&ctx.http, interaction.channel_id, msg_id)
+            .await;
+    }
     Ok(())
+}
+
+pub async fn handle_reset_cancel(ctx: &BotCtx, interaction: &ComponentInteraction) -> Result<()> {
+    let cancelled = Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(SNAIL_ACCENT),
+            vec![v2_text("Reset cancelled.")],
+        )])
+        .allowed_mentions(no_pings());
+    interaction
+        .create_response(ctx, Response::UpdateMessage(cancelled))
+        .await
 }
 
 /// The `/snails recent` list, one line per snail, newest first.
@@ -318,7 +416,7 @@ mod tests {
         let snails = snails().definition;
         let names: Vec<&str> = snails.options.iter().map(|c| c.name.as_ref()).collect();
         assert_eq!(snails.name, "snails");
-        assert_eq!(names, ["top", "recent", "reset", "backfill"]);
+        assert_eq!(names, ["top", "recent", "backfill"]);
     }
 
     #[test]
@@ -336,13 +434,15 @@ mod tests {
         );
         let j = serde_json::to_value(card.components.unwrap()).unwrap();
         let tabs = j[0]["components"][3]["components"].as_array().unwrap();
-        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs.len(), 4);
         assert_eq!(tabs[0]["label"], "This Week");
         assert_eq!(tabs[0]["disabled"], true);
         assert_eq!(tabs[1]["label"], "All Time");
         assert!(!tabs[1]["disabled"].as_bool().unwrap_or(false));
         assert_eq!(tabs[2]["label"], "Recent");
         assert!(!tabs[2]["disabled"].as_bool().unwrap_or(false));
+        assert_eq!(tabs[3]["label"], "Reset");
+        assert_eq!(tabs[3]["custom_id"], "snails:reset:week");
 
         assert_eq!(BoardTab::parse("week"), Some(BoardTab::Week));
         assert_eq!(BoardTab::parse("all"), Some(BoardTab::AllTime));

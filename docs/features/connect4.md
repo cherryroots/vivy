@@ -7,8 +7,7 @@ Play classic 7×6 Connect 4 right inside Discord using **Discord Components V2**
 - `/games connect4` — start a solo match against Vivy (Medium difficulty by default).
 - `/games connect4 difficulty:Hard` — challenge Vivy on Easy, Medium, or Hard.
 - `/games connect4 opponent:@someone` — challenge another server member to a turn-based 1v1 duel.
-- `/games leaderboard game:Connect 4 [member]` — view the server's Connect 4 leaderboard or a member's W/L/D record (including PvP vs Vivy wins).
-- `/games resetleaderboard game:Connect 4` — reset the server's Connect 4 leaderboard (admins only).
+- `/games leaderboard [game:Connect 4] [member]` — view the server's Connect 4 leaderboard or a member's W/L/D record (including PvP vs Vivy wins). Admins can reset directly from the card's **🗑 Reset** button.
 
 One active Connect 4 match is tracked per channel; running `/games connect4` starts a fresh board, and finished games can be restarted in-place with **🔄 Rematch (Swap First)**.
 

@@ -36,7 +36,7 @@ use crate::core::{
 };
 use crate::util::count;
 use crate::util::discord::{
-    Draft, button, buttons, emoji, no_pings, v2_container, v2_separator, v2_text,
+    Draft, MessageId, button, buttons, emoji, no_pings, v2_container, v2_separator, v2_text,
 };
 
 const LEADERBOARD_TOOL: &str = "get_game_leaderboard";
@@ -172,6 +172,15 @@ impl Feature for Games {
         if let Some(tab_str) = action.strip_prefix("lb:") {
             return handle_leaderboard_tab(ctx, interaction, tab_str).await;
         }
+        if let Some(tab_str) = action.strip_prefix("lbreset:") {
+            return handle_leaderboard_reset_ask(ctx, interaction, tab_str).await;
+        }
+        if let Some(rest) = action.strip_prefix("lbresetok:") {
+            return handle_leaderboard_reset_confirm(ctx, interaction, rest).await;
+        }
+        if action == "lbresetno" {
+            return handle_leaderboard_reset_cancel(ctx, interaction).await;
+        }
         if let Some(action) = action.strip_prefix("who_said_it:") {
             return who_said_it::on_component(ctx, interaction, action).await;
         }
@@ -216,6 +225,15 @@ impl LeaderboardTab {
             _ => None,
         }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::HungerGames => "Hunger Games",
+            Self::Connect4 => "Connect 4",
+            Self::Jenga => "Jenga",
+            Self::MyStats => "My Stats",
+        }
+    }
 }
 
 /// Consistent 🥇🥈🥉 medals for the top 3 ranks, numeric `4.`+ below.
@@ -256,13 +274,23 @@ pub(crate) fn leaderboard_v2_card(
             .emoji(emoji(icon))
             .disabled(disabled)
     };
-    let tabs = buttons([
+    let mut row = vec![
         tab_btn(LeaderboardTab::HungerGames, "Hunger Games", "🏹"),
         tab_btn(LeaderboardTab::Connect4, "Connect 4", "🔴"),
         tab_btn(LeaderboardTab::Jenga, "Jenga", "🧱"),
         tab_btn(LeaderboardTab::MyStats, "My Stats", "👤"),
-    ]);
-    children.push(tabs);
+    ];
+    if active != LeaderboardTab::MyStats {
+        row.push(
+            button(
+                format!("games:lbreset:{}", active.key()),
+                "Reset",
+                ButtonStyle::Danger,
+            )
+            .emoji(emoji("🗑")),
+        );
+    }
+    children.push(buttons(row));
 
     Draft::new()
         .v2()
@@ -309,6 +337,157 @@ async fn handle_leaderboard_tab(
 
     interaction
         .create_response(ctx, Response::UpdateMessage(card))
+        .await
+}
+
+async fn handle_leaderboard_reset_ask(
+    ctx: &BotCtx,
+    interaction: &ComponentInteraction,
+    tab_str: &str,
+) -> Result<()> {
+    if !(ctx.is_admin(interaction.user.id) || ctx.is_owner(interaction.user.id)) {
+        return Err(user_error("Only admins can reset game leaderboards."));
+    }
+    let Some(tab) = LeaderboardTab::parse(tab_str).filter(|&t| t != LeaderboardTab::MyStats) else {
+        return Ok(());
+    };
+    if interaction.guild_id.is_none() {
+        return Ok(());
+    }
+    let msg_id = interaction.message.id.get();
+    let confirm = Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(0xED4245),
+            vec![
+                v2_text(format!(
+                    "### ⚠️ Reset {} Leaderboard?\nEveryone's stats for this server will start from zero.",
+                    tab.label()
+                )),
+                v2_separator(),
+                buttons([
+                    button(
+                        format!("games:lbresetok:{}:{msg_id}", tab.key()),
+                        format!("Confirm Reset ({})", tab.label()),
+                        ButtonStyle::Danger,
+                    )
+                    .emoji(emoji("🗑")),
+                    button("games:lbresetno", "Cancel", ButtonStyle::Secondary),
+                ]),
+            ],
+        )])
+        .allowed_mentions(no_pings());
+    interaction
+        .create_response(ctx, Response::Message(confirm))
+        .await
+}
+
+async fn handle_leaderboard_reset_confirm(
+    ctx: &BotCtx,
+    interaction: &ComponentInteraction,
+    rest: &str,
+) -> Result<()> {
+    if !(ctx.is_admin(interaction.user.id) || ctx.is_owner(interaction.user.id)) {
+        return Err(user_error("Only admins can reset game leaderboards."));
+    }
+    let Some((tab_str, msg_str)) = rest.split_once(':') else {
+        return Err(user_error("That confirmation button is broken."));
+    };
+    let Some(tab) = LeaderboardTab::parse(tab_str).filter(|&t| t != LeaderboardTab::MyStats) else {
+        return Err(user_error("That confirmation button is broken."));
+    };
+    let Some(guild) = interaction.guild_id else {
+        return Ok(());
+    };
+    let msg_id: Option<MessageId> = msg_str
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .map(MessageId::new);
+    let guild_id = guild.get();
+    let caller = interaction.user.id.get();
+
+    let (cleared, refreshed_card) = ctx
+        .db
+        .call(move |conn| {
+            let cleared = match tab {
+                LeaderboardTab::HungerGames => hunger_games::reset_stats(conn, guild_id)?,
+                LeaderboardTab::Connect4 => connect4::stats::reset(conn, guild_id)?,
+                LeaderboardTab::Jenga => jenga::stats::reset(conn, guild_id)?,
+                LeaderboardTab::MyStats => 0,
+            };
+            let (body, footer) = match tab {
+                LeaderboardTab::HungerGames => {
+                    let (b, f) = load_hunger_games_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
+                    (b, Some(f))
+                }
+                LeaderboardTab::Connect4 => {
+                    let (b, f) =
+                        connect4::stats::load_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
+                    (b, Some(f))
+                }
+                LeaderboardTab::Jenga => {
+                    let (b, f) = jenga::stats::load_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
+                    (b, Some(f))
+                }
+                LeaderboardTab::MyStats => (load_all_member_stats(conn, guild_id, caller)?, None),
+            };
+            Ok((cleared, leaderboard_v2_card(tab, body, footer)))
+        })
+        .await?;
+
+    let noun = if tab == LeaderboardTab::Jenga {
+        "saved tower"
+    } else {
+        "saved game"
+    };
+    tracing::info!(
+        guild = guild_id,
+        game = tab.label(),
+        cleared,
+        admin = %interaction.user.id,
+        "game leaderboard reset"
+    );
+
+    let done = Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(COLOR),
+            vec![v2_text(format!(
+                "✅ Reset the **{}** leaderboard (cleared {}). Everyone starts from zero.",
+                tab.label(),
+                count(cleared, noun),
+            ))],
+        )])
+        .allowed_mentions(no_pings());
+    interaction
+        .create_response(ctx, Response::UpdateMessage(done))
+        .await?;
+
+    if let Some(msg_id) = msg_id {
+        let _ = refreshed_card
+            .edit(&ctx.http, interaction.channel_id, msg_id)
+            .await;
+    }
+    Ok(())
+}
+
+async fn handle_leaderboard_reset_cancel(
+    ctx: &BotCtx,
+    interaction: &ComponentInteraction,
+) -> Result<()> {
+    let cancelled = Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(COLOR),
+            vec![v2_text("Reset cancelled.")],
+        )])
+        .allowed_mentions(no_pings());
+    interaction
+        .create_response(ctx, Response::UpdateMessage(cancelled))
         .await
 }
 
@@ -511,21 +690,10 @@ pub enum LeaderboardGame {
     desc = "Show a game's leaderboard or one member's record in this server"
 )]
 pub struct Leaderboard {
-    /// Which game's leaderboard to show
-    pub game: LeaderboardGame,
+    /// Which game's leaderboard to show (default: Hunger Games)
+    pub game: Option<LeaderboardGame>,
     /// Show one member's record instead
     pub member: Option<Id<UserMarker>>,
-}
-
-/// `/games resetleaderboard`
-#[derive(CommandModel, CreateCommand)]
-#[command(
-    name = "resetleaderboard",
-    desc = "Start a game's leaderboard over in this server (admins)"
-)]
-pub struct ResetLeaderboard {
-    /// Which game's leaderboard to reset
-    pub game: LeaderboardGame,
 }
 
 /// `/games`: each game is a subcommand.
@@ -542,8 +710,6 @@ pub enum GamesCommand {
     HungerGames(hunger_games::HungerGames),
     #[command(name = "leaderboard")]
     Leaderboard(Leaderboard),
-    #[command(name = "resetleaderboard")]
-    ResetLeaderboard(ResetLeaderboard),
     #[command(name = "jenga")]
     Jenga(jenga::Jenga),
     #[command(name = "connect4")]
@@ -558,20 +724,28 @@ async fn run(ctx: CommandCtx) -> Result<()> {
     match ctx.parse::<GamesCommand>()? {
         GamesCommand::WhoSaidIt(args) => who_said_it::who_said_it(&ctx, args).await,
         GamesCommand::HungerGames(_) => hunger_games::hunger_games(&ctx).await,
-        GamesCommand::Leaderboard(args) => match args.game {
-            LeaderboardGame::HungerGames => hunger_games::leaderboard(&ctx, args.member).await,
-            LeaderboardGame::Connect4 => connect4::leaderboard(&ctx, args.member).await,
-            LeaderboardGame::Jenga => jenga::leaderboard(&ctx, args.member).await,
-        },
-        // Admin commands answer privately.
-        GamesCommand::ResetLeaderboard(args) => {
-            let eph = ctx.ephemeral();
-            match args.game {
-                LeaderboardGame::HungerGames => hunger_games::reset_leaderboard(&eph).await,
-                LeaderboardGame::Connect4 => connect4::reset_leaderboard(&eph).await,
-                LeaderboardGame::Jenga => jenga::reset_leaderboard(&eph).await,
+        GamesCommand::Leaderboard(args) => match (args.game, args.member) {
+            (None, Some(member)) => {
+                let guild = ctx
+                    .guild_id()
+                    .ok_or_else(|| user_error("Game leaderboards are only tracked in servers."))?
+                    .get();
+                let uid = member.get();
+                let body = ctx
+                    .bot
+                    .db
+                    .call(move |conn| Ok(load_all_member_stats(conn, guild, uid)?))
+                    .await?;
+                ctx.send(leaderboard_v2_card(LeaderboardTab::MyStats, body, None))
+                    .await?;
+                Ok(())
             }
-        }
+            (Some(LeaderboardGame::HungerGames) | None, member) => {
+                hunger_games::leaderboard(&ctx, member).await
+            }
+            (Some(LeaderboardGame::Connect4), member) => connect4::leaderboard(&ctx, member).await,
+            (Some(LeaderboardGame::Jenga), member) => jenga::leaderboard(&ctx, member).await,
+        },
         GamesCommand::Jenga(args) => jenga::jenga(&ctx, args).await,
         GamesCommand::Connect4(args) => connect4::connect4(&ctx, args).await,
     }
@@ -641,13 +815,37 @@ mod tests {
         );
         let j = serde_json::to_value(card.components.unwrap()).unwrap();
         let tabs = j[0]["components"][3]["components"].as_array().unwrap();
-        assert_eq!(tabs.len(), 4);
+        assert_eq!(tabs.len(), 5);
         assert_eq!(tabs[0]["label"], "Hunger Games");
         assert_eq!(tabs[1]["label"], "Connect 4");
         assert_eq!(tabs[1]["disabled"], true);
         assert_eq!(tabs[2]["label"], "Jenga");
         assert_eq!(tabs[3]["label"], "My Stats");
         assert!(!tabs[3]["disabled"].as_bool().unwrap_or(false));
+        assert_eq!(tabs[4]["label"], "Reset");
+        assert_eq!(tabs[4]["custom_id"], "games:lbreset:c4");
+
+        // My Stats tab omits the per-game Reset button.
+        let me_card = leaderboard_v2_card(LeaderboardTab::MyStats, "My stats".into(), None);
+        let me_json = serde_json::to_value(me_card.components.unwrap()).unwrap();
+        let me_tabs = me_json[0]["components"][2]["components"]
+            .as_array()
+            .unwrap();
+        assert_eq!(me_tabs.len(), 4);
+
+        // `/games` no longer exposes `resetleaderboard`.
+        let cmd = games().definition;
+        let sub_names: Vec<&str> = cmd.options.iter().map(|o| o.name.as_ref()).collect();
+        assert_eq!(
+            sub_names,
+            [
+                "whosaidit",
+                "hungergames",
+                "leaderboard",
+                "jenga",
+                "connect4"
+            ]
+        );
 
         let conn = test_connection("games", MIGRATIONS);
         let all = run_leaderboard_tool_query(&conn, 42, 1, "all", None, 5).unwrap();

@@ -6,8 +6,7 @@ Play a real-physics 12-layer (36-block) wooden Jenga tower right inside Discord 
 
 - `/games jenga` — start a solo practice tower in the current channel.
 - `/games jenga opponent:@someone` — challenge another server member to a turn-based 1v1 duel.
-- `/games leaderboard game:Jenga [member]` — view the server's Jenga leaderboard (duel wins, completed pulls, best tower, collapses) or a member's record.
-- `/games resetleaderboard game:Jenga` — reset the server's Jenga leaderboard (admins only).
+- `/games leaderboard [game:Jenga] [member]` — view the server's Jenga leaderboard (duel wins, completed pulls, best tower, collapses) or a member's record. Admins can reset directly from the card's **🗑 Reset** button.
 
 Only one active tower can stand in a channel at a time; finished games (collapsed or resigned) can be replaced immediately or restarted in-place with **🧱 New Tower**.
 

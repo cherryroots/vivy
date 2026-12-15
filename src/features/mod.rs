@@ -7,6 +7,7 @@ mod antigravity;
 mod cards;
 mod chat;
 mod control_panel;
+mod dashboard;
 mod drawing;
 mod games;
 mod help;
@@ -42,6 +43,7 @@ pub fn all() -> Vec<Arc<dyn Feature>> {
         Arc::new(antigravity::Antigravity),
         Arc::new(games::Games),
         Arc::new(help::Help),
+        Arc::new(dashboard::Dashboard),
         Arc::new(tinyfish::TinyFish),
         Arc::new(chat::Chat::default()),
     ]
@@ -59,6 +61,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
         "cards",
         "chat",
         "control_panel",
+        "dashboard",
         "drawing",
         "games",
         "help",
@@ -84,6 +87,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
     config.feature::<GateOnly>("cards")?;
     config.feature::<chat::chime::Settings>("chat")?;
     config.feature::<control_panel::Settings>("control_panel")?;
+    config.feature::<GateOnly>("dashboard")?;
     config.feature::<drawing::Settings>("drawing")?;
     config.feature::<games::Settings>("games")?;
     config.feature::<GateOnly>("help")?;

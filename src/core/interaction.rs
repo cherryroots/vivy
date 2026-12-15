@@ -133,8 +133,11 @@ pub fn choice(name: impl Into<String>, value: impl Into<String>) -> Choice {
 /// The option someone is typing, for [`AutocompleteFn`].
 #[derive(Debug, Clone)]
 pub struct Typed {
-    /// The subcommand it's in, like `"show"` for `/memory show`.
-    /// Empty for a command without subcommands.
+    /// The subcommand it's in (empty for a command without subcommands).
+    #[allow(
+        dead_code,
+        reason = "available to any future subcommand with autocomplete"
+    )]
     pub subcommand: String,
     /// What they typed so far.
     pub value: String,

@@ -5,7 +5,7 @@
 //!   (unit-tested, no Discord or subprocess I/O).
 //! - `play.rs`: `/games jenga`, button/menu handling, and running `scripts/mujoco_jenga.py`
 //!   via `crate::util::mujoco::run_script`.
-//! - `stats.rs`: SQLite tower recording and `/games leaderboard` / `resetleaderboard`.
+//! - `stats.rs`: SQLite tower recording and `/games leaderboard`.
 
 mod play;
 pub mod stats;
@@ -14,7 +14,7 @@ pub mod ui;
 use serde::Deserialize;
 
 pub use play::{Jenga, jenga, on_component};
-pub use stats::{MIGRATION, leaderboard, reset_leaderboard};
+pub use stats::{MIGRATION, leaderboard};
 
 /// `[features.games.jenga]` settings.
 #[derive(Debug, Clone, Deserialize)]

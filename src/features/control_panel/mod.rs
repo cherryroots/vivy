@@ -17,7 +17,8 @@ use tracing::{Instrument as _, info_span};
 
 use crate::core::logging::error_stats;
 use crate::core::{
-    BotCtx, ComponentInteraction, Feature, Respond as _, Response, Result, user_error,
+    BotCtx, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab, Feature,
+    Respond as _, Response, Result, user_error,
 };
 use crate::util::discord::{ChannelId, Draft};
 
@@ -56,6 +57,37 @@ impl Feature for ControlPanel {
         status::MIGRATIONS
     }
 
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        if !ctx.is_owner(req.user) {
+            return Ok(Vec::new());
+        }
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "status",
+                emoji: "👑",
+                label: "Bot Status",
+                order: 70,
+            },
+            detail: status::owner_summary_line(ctx),
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "status" || !ctx.is_owner(req.user) {
+            return Ok(None);
+        }
+        Ok(Some(status::render_owner_status_v2(ctx).await))
+    }
+
     async fn start(&self, ctx: &BotCtx) -> Result<()> {
         let settings: Settings = ctx.config.feature(self.name())?;
         let Some(channel) = settings.status_channel else {
@@ -81,7 +113,16 @@ impl Feature for ControlPanel {
         i: &ComponentInteraction,
         action: &str,
     ) -> Result<()> {
-        if !ctx.is_admin(i.user.id) {
+        if action == "dash_refresh" {
+            if !ctx.is_owner(i.user.id) {
+                return Err(user_error("Only the bot owner can view Bot Status."));
+            }
+            i.defer(ctx).await?;
+            let draft = status::render_owner_status_v2(ctx).await;
+            i.edit_response(ctx, draft).await?;
+            return Ok(());
+        }
+        if !(ctx.is_admin(i.user.id) || ctx.is_owner(i.user.id)) {
             return Err(user_error("Only bot admins can use the control panel."));
         }
         match action {

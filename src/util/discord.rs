@@ -342,6 +342,21 @@ pub fn link_button(url: impl Into<String>, label: impl Into<String>) -> ButtonBu
     ButtonBuilder::new(ButtonStyle::Link).url(url).label(label)
 }
 
+/// Shared `🏠 Dashboard` button used inside `/dashboard` sub-views to return to the overview.
+pub fn dashboard_back_button() -> ButtonBuilder {
+    button("dashboard:home", "Dashboard", ButtonStyle::Secondary).emoji(emoji("🏠"))
+}
+
+/// Shared `🌍 Set Timezone` shortcut button jumping straight to `/dashboard`'s Timezone tab.
+pub fn dashboard_tz_button() -> ButtonBuilder {
+    button(
+        "dashboard:tab:timezone",
+        "Set Timezone",
+        ButtonStyle::Secondary,
+    )
+    .emoji(emoji("🌍"))
+}
+
 /// An emoji like "🎯" for a button or menu option.
 pub fn emoji(text: &str) -> EmojiReactionType {
     EmojiReactionType::Unicode {

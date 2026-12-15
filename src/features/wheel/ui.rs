@@ -158,6 +158,8 @@ pub enum Action {
     Name {
         round: i64,
     },
+    /// Opens the ephemeral V2 admin panel (admins only).
+    OpenAdmin,
 }
 
 impl Action {
@@ -207,6 +209,7 @@ impl Action {
             Action::Help { season } => format!("wheel:help:{season}"),
             Action::Rename { round } => format!("wheel:rename:{round}"),
             Action::Name { round } => format!("wheel:name:{round}"),
+            Action::OpenAdmin => "wheel:openadmin".to_string(),
         }
     }
 
@@ -301,6 +304,7 @@ impl Action {
             ["name", round] => Action::Name {
                 round: round.parse().ok()?,
             },
+            ["openadmin"] => Action::OpenAdmin,
             _ => return None,
         })
     }
@@ -430,6 +434,7 @@ pub fn status_buttons(view: &View) -> Vec<Component> {
                 "✨",
                 ButtonStyle::Secondary,
             ),
+            make_btn(Action::OpenAdmin, "Admin", "⚙️", ButtonStyle::Secondary),
         ]
     } else {
         let mut first = vec![make_btn(
@@ -446,6 +451,12 @@ pub fn status_buttons(view: &View) -> Vec<Component> {
                 ButtonStyle::Danger,
             ));
         }
+        first.push(make_btn(
+            Action::OpenAdmin,
+            "Admin",
+            "⚙️",
+            ButtonStyle::Secondary,
+        ));
         first
     };
 
@@ -851,30 +862,8 @@ pub fn help_text(rules: Rules) -> String {
 - **Bet at least {TAX_THRESHOLD}%** of your money every round. Otherwise you lose 3% of your money for every missing percentage point when the round ends, up to 30%.{tax}
 {payouts}
 - **Change Name** sets the name the wheel shows for you; leave it empty to go back to your Discord name.
-- An option leaves the wheel once it has won. Admins add options with `/wheel add` and start a new season with `/wheel reset`."
+- An option leaves the wheel once it has won. Admins manage players, movies, bets, and seasons in `/wheel admin` (or the ⚙️ Admin button)."
     )
-}
-
-/// The `/wheel reset` confirmation. `season` is the active season (0 if none).
-pub fn reset_confirmation(keep_options: bool, season: i64) -> (String, Vec<Component>) {
-    let kept = if keep_options {
-        " with the same options"
-    } else {
-        " with an empty wheel"
-    };
-    let text = format!(
-        "This ends the current season and starts a new one{kept}. The old season stays viewable with `/wheel status season:`."
-    );
-    let action = Action::Reset {
-        keep_options,
-        season,
-    };
-    let start = button(
-        action.custom_id(),
-        "Start a new season",
-        ButtonStyle::Danger,
-    );
-    (text, vec![buttons([start])])
 }
 
 /// What an admin types in the confirm modal to start a new season.
@@ -961,6 +950,7 @@ mod tests {
             [
                 "View Current Round",
                 "Undo Winner",
+                "Admin",
                 "Prev",
                 "Next",
                 "Balance Graph",
@@ -975,6 +965,7 @@ mod tests {
                 "Bet",
                 "Remove bet",
                 "Winner",
+                "Admin",
                 "Prev",
                 "Next",
                 "Balance Graph",
@@ -989,6 +980,7 @@ mod tests {
             labels(&season, 0, true),
             [
                 "View Current Round",
+                "Admin",
                 "Prev",
                 "Next",
                 "Balance Graph",
@@ -1063,6 +1055,7 @@ mod tests {
             Action::Help { season: 4 },
             Action::Rename { round: 3 },
             Action::Name { round: 3 },
+            Action::OpenAdmin,
             Action::Stake {
                 round: 3,
                 on: u64::MAX,

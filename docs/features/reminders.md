@@ -5,10 +5,10 @@ Reminders let people ask Vivy to ping them later. `@Vivy remind me in 2h30m to c
 ## Using it
 
 - **Mention**: `@Vivy remind me ...`, `@Vivy reminder ...` or `@Vivy remind ...`, followed by a time and the text, in either order: `remind me in 2h to check the oven` or `remind me to check the oven in 2h`. Times can be written the way people say them: `in an hour and a half`, `in half an hour`, `tomorrow evening`, `tonight`, `this friday`, `next week`, `on the 15th`, `march 3`, `24.12`, `at 5pm ... tomorrow`.
-- **Recurring reminders**: `remind me every day at 9:00 to stretch`, `every weekday at 8:30`, `every monday`, `every weekend`, `every other week`, `every 2 hours`, `every 3 days`, `daily`, `weekly`, `monthly`. After each one is delivered the next is queued. Deleting it in `/reminders` stops it. A repeat holds one weekday, so `every monday and wednesday` is refused with a note to set two.
+- **Recurring reminders**: `remind me every day at 9:00 to stretch`, `every weekday at 8:30`, `every monday`, `every weekend`, `every other week`, `every 2 hours`, `every 3 days`, `daily`, `weekly`, `monthly`. After each one is delivered the next is queued. Deleting it in `/dashboard` (Reminders tab) stops it. A repeat holds one weekday, so `every monday and wednesday` is refused with a note to set two.
 - **Cancel** under the "I'll remind you" reply deletes that reminder. Only the person who set it can use it.
-- **`/reminders`**: a private list of your pending reminders (soonest first, up to 25 shown and capped to Discord's 2,000-character limit, each with "in 3 days" and the full date, recurring ones marked 🔁 with how they repeat, in your own timezone without the zone's name) with a menu to delete one (kept in sync with the shown rows); each menu entry shows its date in your timezone under the text, so two "stretch" reminders can be told apart. The list stays open after a delete, reloaded, so you can delete several.
-- **`/timezone [zone]`**: sets the timezone used for times without one, like `Europe/Oslo` or `CET`. The option autocompletes the abbreviations Vivy knows first, then zone names. An abbreviation is echoed back with the place it means (`CET (Europe/Paris)`). Without a zone it tells you your current setting and the local time there.
+- **Reminders in `/dashboard`**: a private Components V2 manager (paginated list + detail view with Edit modal, `+1h` delay, and 2-step Delete confirmation), keeping your reminders in your own timezone.
+- **`/timezone [zone]`** (also available as the **Timezone** tab inside `/dashboard`): sets the timezone used for times without one, like `Europe/Oslo` or `CET`. The slash option autocompletes abbreviations first, then IANA zone names with live local times. Without a zone it opens the interactive Components V2 timezone card (15 common zones + custom zone modal).
 - **Snooze buttons** under a delivered reminder: 10 min, 1 hour, and **Pick a time…**, which opens a box to type a time like `in 30m`, `at 18:00` or `friday`. Only the person the reminder is for can use them.
 - **Chat**: in a normal conversation the model can create, list, change and cancel reminders with its [chat tools](#chat-tools).
 
@@ -22,9 +22,9 @@ All in `src/features/reminders/`, in a reading order that starts with the pure l
 |---|---|
 | `parse.rs` | The time grammar, written with the `winnow` crate. Pure: text in, time out, no Discord or database. Also the timezone lookup and the unit tests. |
 | `store.rs` | The migrations and every SQL query, as plain synchronous `rusqlite` functions, with tests on an in-memory database. |
-| `ui.rs` | Message texts, the Cancel and snooze buttons, the snooze modal, the `/reminders` list and delete menu, and the custom IDs (the `Action` enum). |
+| `ui.rs` | Message texts, the Cancel and snooze buttons, the snooze modal, the `/dashboard` Reminders list/detail views and V2 Timezone picker, and custom IDs (the `Action` enum). |
 | `scheduler.rs` | The one background task that delivers due reminders, with retries. |
-| `commands.rs` | The slash commands `/reminders` and `/timezone`, each a struct deriving `CommandModel` and `CreateCommand` (`twilight-interactions`). |
+| `commands.rs` | The standalone `/timezone` slash command with live autocomplete (`twilight-interactions`). |
 | `tools.rs` | The chat tools `create_reminder`, `list_reminders`, `edit_reminder`, `cancel_reminder`. |
 | `mod.rs` | Wires it all in: the `Reminders` struct, its `Feature` implementation, the mention handler, the cancel, snooze and delete handlers, and image downloads. |
 

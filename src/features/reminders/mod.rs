@@ -31,8 +31,8 @@ use self::store::{Image, NewReminder, Reschedule, Summary};
 use self::ui::Action;
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, Command, ComponentInteraction, Feature, Mention, ModalInteraction, Respond as _,
-    Response, Result, Stat, settings, user_error,
+    Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab,
+    Feature, Mention, ModalInteraction, Respond as _, Response, Result, Stat, settings, user_error,
 };
 use crate::util::discord::{Draft, Message, UserId, no_pings};
 use crate::util::media::download;
@@ -51,7 +51,74 @@ impl Feature for Reminders {
     }
 
     fn commands(&self) -> Vec<Command> {
-        vec![commands::reminders(), commands::timezone()]
+        vec![commands::timezone()]
+    }
+
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        let uid = req.user.get();
+        let list = ctx
+            .db
+            .call(move |conn| Ok(store::list_pending(conn, uid)?))
+            .await?;
+        let rem_detail = if list.is_empty() {
+            "No pending reminders".to_string()
+        } else {
+            format!("{} pending · next <t:{}:R>", list.len(), list[0].fire_at)
+        };
+        let saved_zone = settings::timezone(&ctx.db, req.user).await?;
+        let tz_detail = match saved_zone {
+            Some(tz) => format!(
+                "{} ({})",
+                tz.name(),
+                Utc::now().with_timezone(&tz).format("%H:%M")
+            ),
+            None => "Not set (using UTC)".to_string(),
+        };
+        Ok(vec![
+            DashboardSummary {
+                tab: DashboardTab {
+                    key: "reminders",
+                    emoji: "⏰",
+                    label: "Reminders",
+                    order: 10,
+                },
+                detail: rem_detail,
+            },
+            DashboardSummary {
+                tab: DashboardTab {
+                    key: "timezone",
+                    emoji: "🌍",
+                    label: "Timezone",
+                    order: 50,
+                },
+                detail: tz_detail,
+            },
+        ])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        match tab {
+            "reminders" => Ok(Some(render_list(ctx, req.user, 0, None).await?)),
+            "timezone" => {
+                let saved = settings::timezone(&ctx.db, req.user).await?;
+                Ok(Some(ui::timezone_dashboard_draft(
+                    saved,
+                    Utc::now(),
+                    None,
+                    true,
+                )))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn migrations(&self) -> &'static [&'static str] {
@@ -234,6 +301,13 @@ impl Feature for Reminders {
             Some(Action::CancelSnooze { id }) => self.cancel(ctx, i, id, true).await,
             Some(Action::StopRepeat { id, next }) => self.stop_repeat(ctx, i, id, next).await,
             Some(Action::PickTimezone) => self.pick_timezone(ctx, i).await,
+            Some(Action::PickDashboardTimezone) => self.pick_dashboard_timezone(ctx, i).await,
+            Some(Action::OpenTimezoneModal) => {
+                let current = settings::timezone(&ctx.db, i.user.id).await?;
+                i.create_response(ctx, Response::Modal(ui::timezone_modal(current)))
+                    .await?;
+                Ok(())
+            }
             Some(Action::Snooze { id, minutes }) => {
                 let until = Utc::now().timestamp() + minutes * 60;
                 self.snooze(ctx, i.user.id, id, until).await?;
@@ -248,7 +322,10 @@ impl Feature for Reminders {
                     .await?;
                 Ok(())
             }
-            Some(Action::SnoozeTo { .. }) | Some(Action::EditModal { .. }) | None => {
+            Some(Action::SnoozeTo { .. })
+            | Some(Action::EditModal { .. })
+            | Some(Action::SetTimezoneModal)
+            | None => {
                 bail!("unknown action {action:?}")
             }
         }
@@ -276,6 +353,7 @@ impl Feature for Reminders {
                 Ok(())
             }
             Some(Action::EditModal { id, page }) => self.submit_edit_modal(ctx, i, id, page).await,
+            Some(Action::SetTimezoneModal) => self.submit_timezone_modal(ctx, i).await,
             _ => bail!("unknown modal {action:?}"),
         }
     }
@@ -542,6 +620,40 @@ impl Reminders {
         Ok(())
     }
 
+    async fn pick_dashboard_timezone(&self, ctx: &BotCtx, i: &ComponentInteraction) -> Result<()> {
+        let raw = i
+            .values
+            .first()
+            .ok_or_else(|| user_error("Pick a timezone from the menu."))?;
+        let zone = parse::lookup_zone(raw.trim())
+            .ok_or_else(|| user_error(format!("I don't know the timezone \"{raw}\".")))?;
+        settings::set_timezone(&ctx.db, i.user.id, zone).await?;
+        let show_dash =
+            ctx.allows_with_parent("dashboard", i.guild_id, i.channel_id, i.thread_parent_id);
+        let note = format!("✅ Timezone set to **{zone}**.");
+        let draft = ui::timezone_dashboard_draft(Some(zone), Utc::now(), Some(&note), show_dash);
+        i.create_response(ctx, Response::UpdateMessage(draft))
+            .await?;
+        Ok(())
+    }
+
+    async fn submit_timezone_modal(&self, ctx: &BotCtx, m: &ModalInteraction) -> Result<()> {
+        let typed = m.first_value().unwrap_or_default().trim();
+        let zone = parse::lookup_zone(typed).ok_or_else(|| {
+            user_error(format!(
+                "I don't know the timezone \"{typed}\". Try a zone like `Europe/Oslo`, `America/New_York`, `CET`, or `PST`."
+            ))
+        })?;
+        settings::set_timezone(&ctx.db, m.user.id, zone).await?;
+        let show_dash =
+            ctx.allows_with_parent("dashboard", m.guild_id, m.channel_id, m.thread_parent_id);
+        let note = format!("✅ Timezone set to **{zone}**.");
+        let draft = ui::timezone_dashboard_draft(Some(zone), Utc::now(), Some(&note), show_dash);
+        m.create_response(ctx, Response::UpdateMessage(draft))
+            .await?;
+        Ok(())
+    }
+
     /// Stops a delivered recurring reminder from firing again by cancelling its newly queued
     /// next occurrence.
     async fn stop_repeat(
@@ -566,7 +678,7 @@ impl Reminders {
             .await?;
         if !stopped {
             return Err(user_error(
-                "The next occurrence was already cancelled or updated. Check /reminders.",
+                "The next occurrence was already cancelled or updated. Check /dashboard.",
             ));
         }
         self.wake.notify_one();
@@ -599,7 +711,7 @@ impl Reminders {
         }
         if !self.remove(ctx, id, i.user.id).await? {
             return Err(user_error(
-                "That reminder has already gone out or been deleted. Anything still pending is in /reminders.",
+                "That reminder has already gone out or been deleted. Anything still pending is in /dashboard.",
             ));
         }
         info!(reminder = id, is_snooze, "reminder cancelled");
