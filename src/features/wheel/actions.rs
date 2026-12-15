@@ -17,7 +17,7 @@ use twilight_model::channel::message::component::Component;
 
 use super::ledger::{self, CLAIM, Rules, Season, TAX_THRESHOLD, check_bet, ledger};
 use super::ui::{self, Action, PickKind, View};
-use super::{graph, names, render, store};
+use super::{admin, graph, names, render, store};
 use crate::core::errors::UserError;
 use crate::core::{
     BotCtx, BotEvent, ComponentInteraction, ModalInteraction, Respond as _, Response, Result,
@@ -35,7 +35,7 @@ const SERVER_ONLY: &str = "The wheel only works in a server.";
 const NO_GAME: &str = "There's no game running. Start one with /wheel status.";
 const NOT_CURRENT: &str = "This message shows an older round. Tap below to update it.";
 const SEASON_CHANGED: &str =
-    "The season changed since this confirmation was made. Run /wheel reset again.";
+    "The season changed since this confirmation was made. Open /wheel admin to start a new season.";
 
 /// A season as loaded, and whether it's the one being played.
 pub struct Game {
@@ -345,6 +345,9 @@ fn require_admin(ctx: &BotCtx, user: UserId, what: &str) -> Result<()> {
 
 pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action: &str) -> Result<()> {
     let guild = i.guild_id.ok_or_else(|| user_error(SERVER_ONLY))?;
+    if let Some(adm) = action.strip_prefix("adm:") {
+        return admin::on_component(ctx, i, guild, adm).await;
+    }
     let parsed = Action::parse(action);
     // The status message a press is about: the message of a status button, or the one a
     // private menu or bet slip remembers. Used for the button under the stale-round error.
@@ -462,6 +465,7 @@ async fn handle_component(
         }) => confirm_reset(ctx, i, guild, keep_options, season).await,
         Some(Action::Help { season }) => help(ctx, i, guild, season).await,
         Some(Action::Rename { round }) => rename(ctx, i, guild, round).await,
+        Some(Action::OpenAdmin) => admin::open_from_button(ctx, i, guild).await,
         Some(Action::Stake {
             round,
             on,
@@ -481,6 +485,9 @@ async fn handle_component(
 
 pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action: &str) -> Result<()> {
     let guild = i.guild_id.ok_or_else(|| user_error(SERVER_ONLY))?;
+    if let Some(adm) = action.strip_prefix("adm:") {
+        return admin::on_modal(ctx, i, guild, adm).await;
+    }
     let parsed = Action::parse(action);
     let status = modal_status_message(parsed.as_ref());
     let result = match parsed {
@@ -786,7 +793,7 @@ async fn open_menu(
     if choices.is_empty() {
         return Err(user_error(match kind {
             PickKind::Remove => "You don't have any bets in this round.",
-            _ => "Nobody is on the wheel yet. Admins add options with /wheel add.",
+            _ => "Nobody is on the wheel yet. Admins can add players in /wheel admin.",
         }));
     }
 

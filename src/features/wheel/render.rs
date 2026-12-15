@@ -203,7 +203,7 @@ fn bets_table(svg: &mut Svg, view: &View) {
     let right = svg.width - 32.0;
     svg.section("Bets this round");
     if numbers.options_left.is_empty() {
-        svg.note("Nobody is on the wheel yet. Admins add options with /wheel add.");
+        svg.note("Nobody is on the wheel yet. Admins can add players in /wheel admin.");
         return;
     }
     svg.y += 4.0;

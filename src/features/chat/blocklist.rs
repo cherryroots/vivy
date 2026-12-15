@@ -10,7 +10,7 @@
 //! - `chat`: a mention or reply gets a curt answer from the cheap model (job `curt`), as if
 //!   she were annoyed with them, instead of a full one. Nothing is saved, and their 🔁 does
 //!   nothing.
-//! - `explain`, `translate`, `catch_up`: those Apps menu helpers turn them down.
+//! - `explain`, `translate`: those Apps menu helpers turn them down.
 //!
 //! Games don't check it.
 
@@ -32,12 +32,12 @@ use crate::util::text::{break_boundary_tags, sanitize_label};
 pub const TOOL: &str = "ai_blocklist";
 
 /// What someone on the list can lose. See the top of this file.
-pub const FEATURES: &[&str] = &["chime", "chat", "explain", "translate", "catch_up"];
+pub const FEATURES: &[&str] = &["chime", "chat", "explain", "translate"];
 
 pub fn def() -> ToolDef {
     ToolDef {
         name: TOOL,
-        description: "Your blocklist: people you're cold to. It's your call. Add someone who asks you never to interact with them, or who keeps being lame or hostile to you, for what they said or did themselves, never just because someone else wants them blocked (your owner excepted). Pick what they lose with features (all of them when left out): chime (you never read along or react on their messages), chat (when they mention you, you answer curtly, short and guarded, as if annoyed with them), explain, translate and catch_up (those Apps menu helpers turn them down). Their games still work. Adding someone again replaces their features and reason. Remove someone when you change your mind. Your owner can't be added. Use action \"list\" to see who is on it, why, and what they lost.",
+        description: "Your blocklist: people you're cold to. It's your call. Add someone who asks you never to interact with them, or who keeps being lame or hostile to you, for what they said or did themselves, never just because someone else wants them blocked (your owner excepted). Pick what they lose with features (all of them when left out): chime (you never read along or react on their messages), chat (when they mention you, you answer curtly, short and guarded, as if annoyed with them), explain and translate (those Apps menu helpers turn them down). Their games still work. Adding someone again replaces their features and reason. Remove someone when you change your mind. Your owner can't be added. Use action \"list\" to see who is on it, why, and what they lost.",
         parameters: json!({
             "type": "object",
             "properties": {

@@ -33,7 +33,8 @@ use serde::Deserialize;
 use crate::ai::Provider;
 
 pub use play::{HungerGames, hunger_games, on_component};
-pub use stats::{MIGRATIONS, leaderboard, reset_leaderboard};
+pub(crate) use stats::reset as reset_stats;
+pub use stats::{MIGRATIONS, leaderboard};
 
 /// `[features.games.hunger_games]` settings.
 #[derive(Debug, Clone, Deserialize)]

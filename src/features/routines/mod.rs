@@ -5,11 +5,9 @@
 //! Pieces:
 //! - `store.rs`: SQLite migrations and queries (`routines_tasks`, `routines_runs`)
 //! - `tools.rs`: unified `routines` chat tool (`schedule`, `edit`, `list`, `pause`, `resume`, `cancel`)
-//! - `commands.rs`: `/routines` slash command
-//! - `ui.rs`: plain notification messages, `/routines` V2 manager, modals, buttons and custom IDs
+//! - `ui.rs`: plain notification messages, `/dashboard` V2 manager, modals, buttons and custom IDs
 //! - `scheduler.rs`: background loop, safe read-only tool runner, `NO_NOTIFY`, auto-pause
 
-mod commands;
 mod scheduler;
 mod store;
 mod tools;
@@ -34,8 +32,8 @@ use self::ui::Action;
 use self::watch::WatchCheck;
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, Command, ComponentInteraction, Feature, ModalInteraction, Respond as _,
-    Response, Result, Stat, settings as user_settings, user_error,
+    Asker, BotCtx, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab, Feature,
+    ModalInteraction, Respond as _, Response, Result, Stat, settings as user_settings, user_error,
 };
 use crate::util::discord::{Draft, GuildId, UserId, no_pings};
 use crate::util::shorten;
@@ -118,8 +116,63 @@ impl Feature for Routines {
         "routines"
     }
 
-    fn commands(&self) -> Vec<Command> {
-        vec![commands::routines()]
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        let user = req.user;
+        let guild = req.guild.map(|g| g.get());
+        let is_admin = ctx.is_admin(user) || ctx.is_owner(user);
+        let tasks = ctx
+            .db
+            .call(move |conn| {
+                if let Some(guild_id) = guild
+                    && is_admin
+                {
+                    Ok(store::list_for_guild(conn, guild_id)?)
+                } else {
+                    Ok(store::list_for_user(conn, user.get(), guild)?)
+                }
+            })
+            .await?;
+        let active: Vec<_> = tasks.iter().filter(|t| !t.paused).collect();
+        let paused = tasks.len() - active.len();
+        let detail = if tasks.is_empty() {
+            "No scheduled routines".to_string()
+        } else {
+            let mut parts = vec![format!("{} active", active.len())];
+            if paused > 0 {
+                parts.push(format!("{paused} paused"));
+            }
+            if let Some(next) = active.iter().map(|t| t.next_run_at).min() {
+                parts.push(format!("next <t:{next}:R>"));
+            }
+            parts.join(" · ")
+        };
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "routines",
+                emoji: "🗓️",
+                label: "Routines",
+                order: 20,
+            },
+            detail,
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "routines" {
+            return Ok(None);
+        }
+        Ok(Some(
+            render_list(ctx, req.user, req.guild, &self.in_flight, 0, None).await?,
+        ))
     }
 
     fn migrations(&self) -> &'static [&'static str] {
@@ -1001,7 +1054,7 @@ async fn render_list(
     note: Option<&str>,
 ) -> Result<Draft> {
     let guild = guild_id.map(|g| g.get());
-    let is_admin = ctx.is_admin(user);
+    let is_admin = ctx.is_admin(user) || ctx.is_owner(user);
     let show_owners = is_admin && guild.is_some();
     let tasks = ctx
         .db
@@ -1050,8 +1103,17 @@ async fn render_detail(
     let tz_unset = user_zone.is_none();
     let zone = user_zone.unwrap_or(Tz::UTC);
     let is_running = scheduler::snapshot(in_flight).contains(&task_id);
-    let show_owner = ctx.is_admin(user) && guild_id.is_some();
-    let can_edit = store::can_edit(task, user.get(), ctx.is_owner(user));
+    let is_admin = ctx.is_admin(user);
+    let is_owner = ctx.is_owner(user);
+    let show_owner = (is_admin || is_owner) && guild_id.is_some();
+    let can_edit = store::can_edit(task, user.get(), is_owner);
+    let can_trigger = store::can_trigger(
+        task,
+        user.get(),
+        is_admin,
+        is_owner,
+        ctx.is_owner(UserId::new(task.user_id)),
+    );
     Ok(ui::detail_draft(
         task,
         &runs,
@@ -1062,6 +1124,7 @@ async fn render_detail(
         show_owner,
         is_running,
         can_edit,
+        can_trigger,
         confirm_cancel,
     ))
 }

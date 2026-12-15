@@ -8,7 +8,7 @@
 //! - `folder.rs`: the commands on a folder (pure, no Discord or database)
 //! - `store.rs`: the tables and queries, and the log of every change
 //! - `tool.rs`: the chat tool and the file list
-//! - `commands.rs`: `/memory show`, `forget` and `delete`
+//! - `commands.rs`: `/dashboard` Memory browser, edit/delete/forget modals & buttons
 //! - `reflect.rs`: the daily reflection, where Vivy tidies her memory and updates her own notes
 //!   and mood (which sets her Discord status)
 //! - `mood.rs`: mood checks a few times a day, which follow the time of day
@@ -46,9 +46,10 @@ use serde_json::Value;
 
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, BotEvent, Command, ComponentInteraction, Feature, ModalInteraction, Panel,
-    Result, Stat,
+    Asker, BotCtx, BotEvent, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab,
+    Feature, ModalInteraction, Panel, Result, Stat,
 };
+use crate::util::discord::Draft;
 
 pub struct Memory;
 
@@ -58,8 +59,41 @@ impl Feature for Memory {
         "memory"
     }
 
-    fn commands(&self) -> Vec<Command> {
-        vec![commands::memory()]
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        let detail =
+            commands::dashboard_summary(ctx, req.guild.map(|g| g.get()), req.user.get()).await?;
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "memory",
+                emoji: "🧠",
+                label: "Memory",
+                order: 40,
+            },
+            detail,
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "memory" {
+            return Ok(None);
+        }
+        let draft = commands::render_dashboard(
+            ctx,
+            req.guild.map(|g| g.get()),
+            req.user.get(),
+            ctx.is_admin(req.user) || ctx.is_owner(req.user),
+        )
+        .await?;
+        Ok(Some(draft))
     }
 
     fn migrations(&self) -> &'static [&'static str] {

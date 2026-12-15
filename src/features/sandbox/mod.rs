@@ -16,16 +16,18 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
-use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::channel::message::component::ButtonStyle;
 use twilight_util::builder::message::ButtonBuilder;
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
-use crate::core::interaction::{Command, CommandCtx, ComponentInteraction, Respond as _, Response};
-use crate::core::{Asker, BotCtx, Feature, Result, Stat, user_error};
+use crate::core::interaction::{ComponentInteraction, Respond as _, Response};
+use crate::core::{
+    Asker, BotCtx, DashboardCtx, DashboardSummary, DashboardTab, Feature, Result, Stat, user_error,
+};
+use crate::util::count;
 use crate::util::discord::{
-    Draft, GuildId, UserId, button, buttons, emoji, menu, menu_option, menu_row, no_pings,
-    v2_container, v2_separator, v2_text,
+    Draft, GuildId, UserId, button, buttons, dashboard_back_button, emoji, menu, menu_option,
+    menu_row, no_pings, v2_container, v2_separator, v2_text,
 };
 use crate::util::media::{
     ModelImage, StageAttachmentLimits, image_mime_for, stage_discord_attachments,
@@ -98,13 +100,6 @@ impl Settings {
     }
 }
 
-#[derive(CommandModel, CreateCommand)]
-#[command(
-    name = "pages",
-    desc = "Browse, pin, or delete published interactive pages"
-)]
-struct PagesCommand;
-
 pub struct Sandbox;
 
 #[async_trait]
@@ -118,10 +113,48 @@ impl Feature for Sandbox {
         Ok(())
     }
 
-    fn commands(&self) -> Vec<Command> {
-        vec![Command::slash::<PagesCommand>(|ctx| {
-            Box::pin(cmd_pages(ctx))
-        })]
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        let store = PageStore::from_config(&ctx.config);
+        let caller = page_caller_for_ids(ctx, req.guild, req.user);
+        let list = load_pages(&store, &caller).await?;
+        let detail = if list.is_empty() {
+            "No published pages".to_string()
+        } else {
+            let pinned = list.iter().filter(|m| m.pinned).count();
+            if pinned > 0 {
+                format!("{} ({pinned} pinned)", count(list.len(), "published page"))
+            } else {
+                count(list.len(), "published page")
+            }
+        };
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "pages",
+                emoji: "🌐",
+                label: "Pages",
+                order: 30,
+            },
+            detail,
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "pages" {
+            return Ok(None);
+        }
+        let store = PageStore::from_config(&ctx.config);
+        let caller = page_caller_for_ids(ctx, req.guild, req.user);
+        let list = load_pages(&store, &caller).await?;
+        Ok(Some(render_pages_list(&store, &caller, &list, 0, None)))
     }
 
     async fn on_component(
@@ -1139,29 +1172,13 @@ fn parse_pages_action(action: &str) -> Option<PagesAction> {
     }
 }
 
-async fn cmd_pages(ctx: CommandCtx) -> Result<()> {
-    let ctx = ctx.ephemeral();
-    let store = PageStore::from_config(&ctx.bot.config);
-    let caller = page_caller_for_ids(&ctx.bot, ctx.guild_id(), ctx.author_id());
-    let st = store.clone();
-    let caller_c = caller.clone();
-    let list = tokio::task::spawn_blocking(move || st.list(&caller_c))
-        .await
-        .context("list pages task panicked")?
-        .map_err(|err| user_error(format!("Could not list pages: {err:#}")))?;
-
-    let draft = render_pages_list(&store, &caller, &list, 0, None);
-    ctx.send(draft).await?;
-    Ok(())
-}
-
 async fn handle_pages_component(
     ctx: &BotCtx,
     i: &ComponentInteraction,
     action: &str,
 ) -> Result<()> {
     let Some(parsed) = parse_pages_action(action) else {
-        return Err(user_error("That `/pages` button is no longer valid."));
+        return Err(user_error("That Pages button is no longer valid."));
     };
     let store = PageStore::from_config(&ctx.config);
     let caller = page_caller_for_ids(ctx, i.guild_id, i.user.id);
@@ -1319,6 +1336,7 @@ fn render_pages_list(
             buttons([
                 button("sandbox:pages:list:0", "Refresh", ButtonStyle::Secondary)
                     .emoji(emoji("🔄")),
+                dashboard_back_button(),
             ]),
         ];
         return Draft::new()
@@ -1345,41 +1363,42 @@ fn render_pages_list(
         if let Some(n) = notice {
             body.push_str(&format!("\n\n{n}"));
         }
-        let open_btn = ButtonBuilder::new(ButtonStyle::Link)
-            .url(url)
-            .label("Open Page");
-        let pin_btn = if meta.pinned {
-            button(
-                format!("sandbox:pages:unpin:0:{}", meta.id),
-                "Unpin",
-                ButtonStyle::Secondary,
-            )
-            .emoji(emoji("📍"))
-            .disabled(!can_edit)
-        } else {
-            button(
-                format!("sandbox:pages:pin:0:{}", meta.id),
-                "Pin",
-                ButtonStyle::Primary,
-            )
-            .emoji(emoji("📌"))
-            .disabled(!can_edit)
-        };
-        let del_btn = button(
-            format!("sandbox:pages:del:0:{}", meta.id),
-            "Delete",
-            ButtonStyle::Danger,
-        )
-        .emoji(emoji("🗑"))
-        .disabled(!can_edit);
-        let refresh_btn =
-            button("sandbox:pages:list:0", "Refresh", ButtonStyle::Secondary).emoji(emoji("🔄"));
-
-        let children = vec![
-            v2_text(body),
-            v2_separator(),
-            buttons([open_btn, pin_btn, del_btn, refresh_btn]),
+        let mut row = vec![
+            ButtonBuilder::new(ButtonStyle::Link)
+                .url(url)
+                .label("Open Page"),
         ];
+        if can_edit {
+            let pin_btn = if meta.pinned {
+                button(
+                    format!("sandbox:pages:unpin:0:{}", meta.id),
+                    "Unpin",
+                    ButtonStyle::Secondary,
+                )
+                .emoji(emoji("📍"))
+            } else {
+                button(
+                    format!("sandbox:pages:pin:0:{}", meta.id),
+                    "Pin",
+                    ButtonStyle::Primary,
+                )
+                .emoji(emoji("📌"))
+            };
+            let del_btn = button(
+                format!("sandbox:pages:del:0:{}", meta.id),
+                "Delete",
+                ButtonStyle::Danger,
+            )
+            .emoji(emoji("🗑"));
+            row.push(pin_btn);
+            row.push(del_btn);
+        }
+        row.push(
+            button("sandbox:pages:list:0", "Refresh", ButtonStyle::Secondary).emoji(emoji("🔄")),
+        );
+        row.push(dashboard_back_button());
+
+        let children = vec![v2_text(body), v2_separator(), buttons(row)];
         return Draft::new()
             .v2()
             .ephemeral()
@@ -1463,6 +1482,7 @@ fn render_pages_list(
         )
         .emoji(emoji("🔄")),
     );
+    nav.push(dashboard_back_button());
     children.push(buttons(nav));
 
     Draft::new()
@@ -1522,40 +1542,45 @@ fn render_page_detail(
             ),
         ])
     } else {
-        let open_btn = ButtonBuilder::new(ButtonStyle::Link)
-            .url(url)
-            .label("Open Page");
-        let pin_btn = if meta.pinned {
+        let mut row = vec![
+            ButtonBuilder::new(ButtonStyle::Link)
+                .url(url)
+                .label("Open Page"),
+        ];
+        if can_edit {
+            let pin_btn = if meta.pinned {
+                button(
+                    format!("sandbox:pages:unpin:{return_page}:{}", meta.id),
+                    "Unpin",
+                    ButtonStyle::Secondary,
+                )
+                .emoji(emoji("📍"))
+            } else {
+                button(
+                    format!("sandbox:pages:pin:{return_page}:{}", meta.id),
+                    "Pin",
+                    ButtonStyle::Primary,
+                )
+                .emoji(emoji("📌"))
+            };
+            let del_btn = button(
+                format!("sandbox:pages:del:{return_page}:{}", meta.id),
+                "Delete",
+                ButtonStyle::Danger,
+            )
+            .emoji(emoji("🗑"));
+            row.push(pin_btn);
+            row.push(del_btn);
+        }
+        row.push(
             button(
-                format!("sandbox:pages:unpin:{return_page}:{}", meta.id),
-                "Unpin",
+                format!("sandbox:pages:list:{return_page}"),
+                "Back",
                 ButtonStyle::Secondary,
             )
-            .emoji(emoji("📍"))
-            .disabled(!can_edit)
-        } else {
-            button(
-                format!("sandbox:pages:pin:{return_page}:{}", meta.id),
-                "Pin",
-                ButtonStyle::Primary,
-            )
-            .emoji(emoji("📌"))
-            .disabled(!can_edit)
-        };
-        let del_btn = button(
-            format!("sandbox:pages:del:{return_page}:{}", meta.id),
-            "Delete",
-            ButtonStyle::Danger,
-        )
-        .emoji(emoji("🗑"))
-        .disabled(!can_edit);
-        let back_btn = button(
-            format!("sandbox:pages:list:{return_page}"),
-            "Back",
-            ButtonStyle::Secondary,
-        )
-        .emoji(emoji("←"));
-        buttons([open_btn, pin_btn, del_btn, back_btn])
+            .emoji(emoji("←")),
+        );
+        buttons(row)
     };
 
     Draft::new()
@@ -1733,10 +1758,12 @@ mod tests {
         assert!(json_author.contains("<t:1767225600:R>"));
         assert!(json_author.contains("sandbox:pages:pin:0:alpha-0123456789abcdef"));
 
-        // Non-author gets read-only detail view with disabled mutation buttons.
+        // Non-author gets a clean read-only detail view with Pin/Delete omitted.
         let detail_other = render_page_detail(&store, &other, &m1, 0, false, None);
         let json_other = serde_json::to_string(&detail_other).unwrap();
         assert!(json_other.contains("Read-only"));
+        assert!(!json_other.contains("sandbox:pages:pin:"));
+        assert!(!json_other.contains("sandbox:pages:del:"));
 
         // Confirm delete shows confirm button.
         let confirm = render_page_detail(&store, &author, &m1, 0, true, None);

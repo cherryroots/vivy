@@ -28,7 +28,8 @@ use crate::ai::{self, AdminKey, Spend, display_name};
 use crate::core::logging::error_stats;
 use crate::core::{BotCtx, GIT_COMMIT, Panel, Result, VERSION};
 use crate::util::discord::{
-    ChannelId, Draft, MessageId, button, buttons, error_code, field, is_network_error, no_pings,
+    ChannelId, Draft, MessageId, VIVY_TEAL, button, buttons, dashboard_back_button, emoji,
+    error_code, field, is_network_error, no_pings, v2_container, v2_separator, v2_text,
 };
 use crate::util::{shorten, svg};
 
@@ -81,6 +82,120 @@ pub(super) fn status_buttons(has_last_error: bool) -> Vec<Component> {
         ));
     }
     vec![buttons(row)]
+}
+
+/// Short one-line bot health summary for `/dashboard` (Owner-only).
+pub(super) fn owner_summary_line(ctx: &BotCtx) -> String {
+    let uptime = human_duration(Utc::now() - ctx.started_at);
+    let errors = error_stats();
+    format!("Up {uptime} · {} errors (1h)", errors.last_hour)
+}
+
+/// Renders the ephemeral Components V2 Owner Bot Status screen for `/dashboard`.
+pub(super) async fn render_owner_status_v2(ctx: &BotCtx) -> Draft {
+    let d = gather(ctx).await;
+    build_owner_status_v2(&d)
+}
+
+fn build_owner_status_v2(d: &Dashboard) -> Draft {
+    let latency = d
+        .latency_ms
+        .filter(|ms| ms.is_finite())
+        .map_or("–".to_string(), |ms| format!("{ms:.0} ms"));
+    let ram = d
+        .memory_mb
+        .filter(|mb| mb.is_finite())
+        .map_or("–".to_string(), |mb| format!("{mb:.1} MB"));
+    let mut lines = vec![
+        format!("## 👑 {} Status", d.bot_name),
+        format!(
+            "**Uptime:** {} · **Version:** `{}` (`{}`) · **Servers:** {}",
+            human_duration(d.uptime),
+            VERSION,
+            GIT_COMMIT,
+            d.servers
+        ),
+        format!(
+            "**Latency:** {latency} · **RAM:** {ram} · **DB:** {:.1} MB",
+            d.database_mb
+        ),
+        format!(
+            "**Errors:** {} (1h) · {} (24h)",
+            d.errors.last_hour, d.errors.last_day
+        ),
+        format!("**AI:** {}", ai_text(d.ai.as_ref()).replace('\n', " · ")),
+    ];
+
+    if !d.spends.is_empty() {
+        lines.push("\n**Monthly Spend**".to_string());
+        for spend in &d.spends {
+            let summary = spend_text(&spend.view).replace('\n', " · ");
+            lines.push(format!("• **{}:** {summary}", display_name(spend.provider)));
+        }
+    }
+
+    let feature_lines: Vec<String> = d
+        .features
+        .iter()
+        .filter_map(|f| match &f.stats {
+            Ok(stats) if !stats.is_empty() => {
+                let parts: Vec<String> = stats
+                    .iter()
+                    .map(|s| format!("{}: {}", s.name, s.value))
+                    .collect();
+                Some(format!("• **{}:** {}", f.name, parts.join(" · ")))
+            }
+            Err(err) => Some(format!("• **{}:** ⚠️ {}", f.name, shorten(err, 80))),
+            _ => None,
+        })
+        .collect();
+    if !feature_lines.is_empty() {
+        lines.push("\n**Feature Stats**".to_string());
+        lines.extend(feature_lines);
+    }
+
+    if let Some((at, err)) = &d.errors.last {
+        lines.push(format!(
+            "\n**Last Error (<t:{}:R>):** `{}`",
+            at.timestamp(),
+            shorten(&err.replace('\n', " "), 200)
+        ));
+    }
+
+    lines.push(format!("\n-# Snapshot taken <t:{}:R>", d.now.timestamp()));
+
+    let mut row = vec![
+        button(
+            "control_panel:dash_refresh",
+            "Refresh",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("🔄")),
+    ];
+    if d.errors.last.is_some() {
+        row.push(
+            button(
+                "control_panel:last_error",
+                "Full Last Error",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🔍")),
+        );
+    }
+    row.push(dashboard_back_button());
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .allowed_mentions(no_pings())
+        .components(vec![v2_container(
+            Some(VIVY_TEAL),
+            vec![
+                v2_text(shorten(&lines.join("\n"), 3900)),
+                v2_separator(),
+                buttons(row),
+            ],
+        )])
 }
 
 /// Formats the ephemeral full last error response for the `[🔍 Full last error]` button.

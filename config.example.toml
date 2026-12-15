@@ -7,7 +7,7 @@ admins = []
 # Users Vivy is cold to, on top of her own blocklist (she adds people herself, mostly those
 # who ask her never to interact with them, and picks what each one loses). People listed
 # here lose everything: she never chimes in or reacts on their messages, answers their
-# mentions curtly with the cheap model, and Explain this, Translate this and Catch me up
+# mentions curtly with the cheap model, and Explain this and Translate this
 # don't work for them. Games still do. She can't take people off this one.
 ai_blocklist = []
 
@@ -23,7 +23,7 @@ log_level = "warn"
 
 [pages]
 # Shared Caddy static hosting for interactive pages (`publish_page`, `sandbox_run`,
-# `antigravity_task`, and `/pages`). Legacy per-feature `pages_*` keys under
+# `antigravity_task`, and the Pages tab in `/dashboard`). Legacy per-feature `pages_*` keys under
 # `[features.sandbox]` or `[features.antigravity]` still work as automatic fallbacks.
 pages_dir = "/var/www/vivy-pages"
 pages_base_url = "https://pages.kirei.moe"
@@ -96,7 +96,7 @@ batch_wait_minutes = 60
 # built-in default below. Chat answers ("chat") always use the main model. Chime-ins
 # ("chime") use it too on Claude and OpenAI, to share the prompt cache, and Gemini 4
 # Hydrogen on Gemini. Jobs: "chime", "emoji", "mood",
-# "reflection", "diary", "catch_up", "explain", "translate", "curt". Web search and code need Opus
+# "reflection", "diary", "explain", "translate", "curt". Web search and code need Opus
 # or Sonnet, not Haiku.
 #
 # The built-in defaults:
@@ -106,8 +106,8 @@ batch_wait_minutes = 60
 # web = false
 # code = false
 #
-# [ai.claude.jobs.catch_up]    # Catch me up and /catchup; "explain" and "translate"
-# model = "claude-haiku-5-5"    # (Explain this, Translate this) are the same
+# [ai.claude.jobs.explain]     # Explain this and Translate this (same defaults)
+# model = "claude-haiku-5-5"
 # effort = "low"
 # web = false
 # code = false
@@ -457,5 +457,9 @@ timeout_secs = 60
 status_interval_seconds = 60
 
 [features.help]
-# /help: interactive command category browser.
+# /help: interactive command category browser (also available inside /dashboard).
+enabled = true
+
+[features.dashboard]
+# /dashboard: unified ephemeral Components V2 hub for reminders, routines, pages, memory, timezone, and help.
 enabled = true

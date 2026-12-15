@@ -139,6 +139,7 @@ Guidelines:
 - Write a clean, plain Discord message (no bloated preambles or filler). Cite URLs as masked links `[label](<url>)` when helpful.
 - If a previous run summary is provided in `<previous_run>`, focus on what is new or changed since then.
 - If `only_if_triggered` mode is active and there is nothing noteworthy, new, or matching the user's condition since the last run, reply starting with `NO_NOTIFY` (optionally followed by a one-line internal note of what you checked). When you reply starting with `NO_NOTIFY`, nothing is posted to Discord.
+- Only report facts, numbers, and links directly observed in tool output; if a fetch failed or was incomplete, state that plainly rather than filling in gaps.
 - Never claim to have scheduled, edited, or cancelled reminders, routines, or memory files; those tools are not available here.";
 
 const OWNER_SYSTEM_PROMPT: &str = "\
@@ -149,6 +150,7 @@ Guidelines:
 - Write a clean, plain Discord message (no bloated preambles or filler). Cite URLs as masked links `[label](<url>)` when helpful.
 - If a previous run summary is provided in `<previous_run>`, focus on what is new or changed since then.
 - If `only_if_triggered` mode is active and there is nothing noteworthy, new, or matching the user's condition since the last run, reply starting with `NO_NOTIFY` (optionally followed by a one-line internal note of what you checked). When you reply starting with `NO_NOTIFY`, nothing is posted to Discord.
+- Only report facts, numbers, and links directly observed in tool output; if a fetch failed or was incomplete, state that plainly rather than filling in gaps.
 - Never claim to have scheduled, edited, or cancelled reminders, routines, or memory files; those tools are not available here.";
 
 /// Returns the routine system prompt for `is_owner`, omitting `antigravity_task` for non-owners.

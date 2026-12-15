@@ -10,10 +10,12 @@
 //! - `render.rs`: the round as a picture
 //! - `graph.rs`: the season balance history line chart
 //! - `names.rs`: display names for the stored user IDs
-//! - `commands.rs`: `/wheel status`, `/wheel history`, `/wheel add`, `/wheel movie`, `/wheel bet`, `/wheel reset`
+//! - `admin.rs`: ephemeral Components V2 admin panel (`/wheel admin` & `⚙️ Admin` button)
+//! - `commands.rs`: `/wheel status`, `/wheel history`, `/wheel admin`
 //! - `tools.rs`: `get_wheel_status` for chat
 
 mod actions;
+mod admin;
 mod commands;
 mod graph;
 mod ledger;
@@ -30,9 +32,10 @@ use tracing::warn;
 
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, Command, ComponentInteraction, Feature, ModalInteraction, Result, Stat,
+    Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab,
+    Feature, ModalInteraction, Result, Stat,
 };
-use crate::util::discord::GuildId;
+use crate::util::discord::{Draft, GuildId};
 
 pub struct Wheel;
 
@@ -44,6 +47,47 @@ impl Feature for Wheel {
 
     fn commands(&self) -> Vec<Command> {
         vec![commands::wheel()]
+    }
+
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        let Some(guild) = req.guild else {
+            return Ok(Vec::new());
+        };
+        if !(ctx.is_admin(req.user) || ctx.is_owner(req.user)) {
+            return Ok(Vec::new());
+        }
+        let detail = admin::dashboard_summary(ctx, guild).await?;
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "wheel_admin",
+                emoji: "🎡",
+                label: "Wheel Admin",
+                order: 55,
+            },
+            detail,
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "wheel_admin" {
+            return Ok(None);
+        }
+        let Some(guild) = req.guild else {
+            return Ok(None);
+        };
+        if !(ctx.is_admin(req.user) || ctx.is_owner(req.user)) {
+            return Ok(None);
+        }
+        Ok(Some(admin::render_home_for_dashboard(ctx, guild).await?))
     }
 
     fn migrations(&self) -> &'static [&'static str] {

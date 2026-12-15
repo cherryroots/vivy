@@ -14,8 +14,8 @@ use super::store::{RoutineRun, RoutineTask};
 use super::watch;
 use crate::ai::Activity;
 use crate::util::discord::{
-    Draft, Modal, TextBox, UserId, button, buttons, emoji, menu, menu_option, menu_row, no_pings,
-    ping_users, v2_container, v2_separator, v2_text,
+    Draft, Modal, TextBox, UserId, button, buttons, dashboard_back_button, dashboard_tz_button,
+    emoji, menu, menu_option, menu_row, no_pings, ping_users, v2_container, v2_separator, v2_text,
 };
 use crate::util::schedule;
 use crate::util::shorten;
@@ -231,12 +231,20 @@ pub fn list_draft(
             text.push('\n');
             text.push_str(UTC_HINT);
         }
+        let mut row = vec![dashboard_back_button()];
+        if tz_unset {
+            row.push(dashboard_tz_button());
+        }
         return Draft::new()
             .v2()
             .ephemeral()
             .components(vec![v2_container(
                 Some(ACCENT_ACTIVE),
-                vec![v2_text(shorten(&text, MAX_V2_TEXT))],
+                vec![
+                    v2_text(shorten(&text, MAX_V2_TEXT)),
+                    v2_separator(),
+                    buttons(row),
+                ],
             )])
             .allowed_mentions(no_pings());
     }
@@ -314,33 +322,44 @@ pub fn list_draft(
         menu_row(select),
     ];
 
+    let mut nav = Vec::new();
     if total_pages > 1 {
-        let prev = button(
-            Action::Page {
-                page: page.saturating_sub(1),
-            }
-            .custom_id(),
-            "◀ Prev",
-            ButtonStyle::Secondary,
-        )
-        .disabled(page == 0);
-        let indicator = button(
-            format!("routines:noop:{page}"),
-            format!("Page {} / {total_pages}", page + 1),
-            ButtonStyle::Secondary,
-        )
-        .disabled(true);
-        let next = button(
-            Action::Page {
-                page: (page + 1).min(total_pages - 1),
-            }
-            .custom_id(),
-            "Next ▶",
-            ButtonStyle::Secondary,
-        )
-        .disabled(page + 1 >= total_pages);
-        children.push(buttons([prev, indicator, next]));
+        nav.push(
+            button(
+                Action::Page {
+                    page: page.saturating_sub(1),
+                }
+                .custom_id(),
+                "◀ Prev",
+                ButtonStyle::Secondary,
+            )
+            .disabled(page == 0),
+        );
+        nav.push(
+            button(
+                format!("routines:noop:{page}"),
+                format!("Page {} / {total_pages}", page + 1),
+                ButtonStyle::Secondary,
+            )
+            .disabled(true),
+        );
+        nav.push(
+            button(
+                Action::Page {
+                    page: (page + 1).min(total_pages - 1),
+                }
+                .custom_id(),
+                "Next ▶",
+                ButtonStyle::Secondary,
+            )
+            .disabled(page + 1 >= total_pages),
+        );
     }
+    nav.push(dashboard_back_button());
+    if tz_unset {
+        nav.push(dashboard_tz_button());
+    }
+    children.push(buttons(nav));
 
     Draft::new()
         .v2()
@@ -362,6 +381,7 @@ pub fn detail_draft(
     show_owner: bool,
     is_running: bool,
     can_edit: bool,
+    can_trigger: bool,
     confirm_cancel: bool,
 ) -> Draft {
     let status = status_emoji(task, is_running);
@@ -494,37 +514,45 @@ pub fn detail_draft(
                 ButtonStyle::Secondary,
             )
         };
-        let run_btn = if is_running {
-            button(
-                Action::DetailRun { id, page }.custom_id(),
-                "⏳ Running…",
-                ButtonStyle::Primary,
-            )
-            .disabled(true)
-        } else {
-            button(
-                Action::DetailRun { id, page }.custom_id(),
-                "⚡ Run",
-                ButtonStyle::Primary,
-            )
-        };
-        let edit_btn = button(
-            Action::DetailEdit { id, page }.custom_id(),
-            "✏️ Edit",
-            ButtonStyle::Secondary,
-        )
-        .disabled(!can_edit || is_running);
-        let cancel_btn = button(
+        let mut row = vec![toggle];
+        if can_trigger {
+            let run_btn = if is_running {
+                button(
+                    Action::DetailRun { id, page }.custom_id(),
+                    "⏳ Running…",
+                    ButtonStyle::Primary,
+                )
+                .disabled(true)
+            } else {
+                button(
+                    Action::DetailRun { id, page }.custom_id(),
+                    "⚡ Run",
+                    ButtonStyle::Primary,
+                )
+            };
+            row.push(run_btn);
+        }
+        if can_edit {
+            row.push(
+                button(
+                    Action::DetailEdit { id, page }.custom_id(),
+                    "✏️ Edit",
+                    ButtonStyle::Secondary,
+                )
+                .disabled(is_running),
+            );
+        }
+        row.push(button(
             Action::DetailCancelAsk { id, page }.custom_id(),
             "🗑 Cancel",
             ButtonStyle::Danger,
-        );
-        let back_btn = button(
+        ));
+        row.push(button(
             Action::Page { page }.custom_id(),
             "← Back",
             ButtonStyle::Secondary,
-        );
-        children.push(buttons([toggle, run_btn, edit_btn, cancel_btn, back_btn]));
+        ));
+        children.push(buttons(row));
     }
 
     Draft::new()
@@ -964,6 +992,7 @@ mod tests {
             false,
             false,
             true,
+            true,
             false,
         );
         let json = serde_json::to_value(&draft).unwrap();
@@ -985,6 +1014,30 @@ mod tests {
             ["⏸ Pause", "⚡ Run", "✏️ Edit", "🗑 Cancel", "← Back"]
         );
 
+        // When viewer cannot edit or trigger (e.g. admin viewing an owner's routine),
+        // omit Edit and Run buttons instead of showing unusable controls.
+        let restricted = detail_draft(
+            &task,
+            &runs,
+            1,
+            None,
+            Tz::UTC,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        let rjson = serde_json::to_value(&restricted).unwrap();
+        let rlabels: Vec<&str> = rjson["components"][0]["components"][2]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(rlabels, ["⏸ Pause", "🗑 Cancel", "← Back"]);
+
         let confirm = detail_draft(
             &task,
             &runs,
@@ -994,6 +1047,7 @@ mod tests {
             false,
             false,
             false,
+            true,
             true,
             true,
         );

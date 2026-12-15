@@ -6,12 +6,9 @@ The movie wheel is a betting game for movie night. Admins put people (the "optio
 
 - **`/wheel status [round] [season]`**: posts the status picture of a round (default: the current one) of a season (default: the one being played; seasons count from 1 per server). If the server has no game yet, this starts one. Past seasons are shown without buttons.
 - **`/wheel history [season]`**: posts a balance-over-time line chart (`wheel-history.png`) showing every player's balance from `Start` (0) through each resolved round of the season (default: the active or latest season). Available to everyone. If no rounds have resolved yet, replies with a short message instead of an empty chart.
-- **`/wheel add user [movie] [user2 movie2 … user5 movie5] [remove]`** (admins): puts up to five people on the wheel at once, each with the movie they picked (optional), or takes them off with `remove:true`. A movie for someone already on the wheel replaces theirs. A `movie2` without a `user2` is refused. The answer has a line per person, and a last line saying whether the server's wheel picture was redrawn (`actions::redraw_last`, which edits the newest status message, remembered in `wheel_status_messages`) or `/wheel status` is needed. `/wheel movie` ends the same way.
-- **`/wheel movie user [movie]`** (admins): sets or changes the movie someone on the wheel picked; leaving `movie` out clears it. It shows on the next status picture.
-- **`/wheel bet by on amount round`** (admins): sets a bet in any round of the current season by round number; `amount:0` removes it. This is for fixing mistakes, so it skips the betting rules.
-- **`/wheel reset [keep_options]`** (admins): asks for confirmation, then ends the season and starts a new one, empty or with the same options.
-- **Buttons under an open round**: Claim, Bet, Remove bet, Winner (admins), and in a second row Change Name and Help.
-- **Buttons under a resolved round**: View Current Round, Undo Winner (admins, only when allowed), Change Name, Help.
+- **`/wheel admin`** (admins): opens the ephemeral Components V2 Admin Panel (also reachable via the **⚙️ Admin** button on active status cards) with screens for **Players** (native multi-user add/remove), **Movies** (per-player modal or **Bulk Edit Movies** for the whole wheel at once), **Bets** (per-round navigator to add/edit/remove any bet), **New Season** (guided setup keeping players & unwatched movies or starting fresh), and **Post Status** (publishes Round 1 or the latest round).
+- **Buttons under an open round**: Claim, Bet, Remove bet, Winner (admins), Admin (admins), and in a second row Change Name and Help.
+- **Buttons under a resolved round**: View Current Round, Undo Winner (admins, only when allowed), Admin (admins), Change Name, Help.
 
 Admins are the `admins` list at the top of `config.toml`. The feature's own section is `[features.wheel]` (only the common keys). `config.example.toml` explains them. Setup is in the README.
 
@@ -28,7 +25,8 @@ All in `src/features/wheel/`, starting with the pure logic.
 | `graph.rs` | The season balance history line chart (`history_svg`, `history_png`): colorblind-friendly lines per player, Y-axis money gridlines, X-axis round labels (`Start`, `R1`, …), and a legend sorted by final balance. |
 | `names.rs` | Display names for the stored user IDs, with a cache. |
 | `actions.rs` | The handlers for buttons, menus and modals, `status_message`, and `history_png` / auto-posting the final history chart when a season ends. |
-| `commands.rs` | `/wheel` and its six subcommands (`status`, `history`, `add`, `movie`, `bet`, `reset`): the enum `WheelCommand` has one variant per subcommand, each a struct with its options (`twilight-interactions`). Each subcommand function keeps its old name (`wheel_status`, `wheel_history`, `insert_bet`, …). |
+| `admin.rs` | Ephemeral Components V2 Admin Panel (`/wheel admin` and `⚙️ Admin` button): players, single & bulk movies, per-round bets, guided new-season setup, and Post Status. |
+| `commands.rs` | `/wheel` and its three subcommands (`status`, `history`, `admin`): the enum `WheelCommand` has one variant per subcommand, each a struct with its options (`twilight-interactions`). |
 | `tools.rs` | The chat tool `get_wheel_status`. |
 | `sim.rs` | Simulated games that compare the payout rules. Test-only (`#[cfg(test)]`, an ignored test). |
 | `mod.rs` | The `Wheel` struct and its `Feature` implementation. |

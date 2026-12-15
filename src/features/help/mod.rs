@@ -16,12 +16,13 @@ use twilight_model::channel::message::component::ButtonStyle;
 
 use crate::core::interaction::{Choice, Typed, choice};
 use crate::core::{
-    BotCtx, Command, CommandCtx, ComponentInteraction, Feature, Respond as _, Response, Result,
+    BotCtx, Command, CommandCtx, ComponentInteraction, DashboardCtx, DashboardSummary,
+    DashboardTab, Feature, Respond as _, Response, Result,
 };
 use crate::util::count;
 use crate::util::discord::{
-    ChannelId, Draft, GuildId, UserId, VIVY_TEAL, button, buttons, emoji, menu, menu_option,
-    menu_row, no_pings, v2_container, v2_separator, v2_text,
+    ChannelId, Draft, GuildId, UserId, VIVY_TEAL, button, buttons, dashboard_back_button, emoji,
+    menu, menu_option, menu_row, no_pings, v2_container, v2_separator, v2_text,
 };
 
 const OVERVIEW_KEY: &str = "overview";
@@ -44,12 +45,50 @@ impl Feature for Help {
         ]
     }
 
+    async fn dashboard_summaries(
+        &self,
+        _ctx: &BotCtx,
+        _req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "help",
+                emoji: "❓",
+                label: "Help",
+                order: 60,
+            },
+            detail: "Browse commands, apps, and chat tools".to_string(),
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "help" {
+            return Ok(None);
+        }
+        let categories = build_categories(ctx, req.guild, req.channel, req.thread_parent, req.user);
+        Ok(Some(render_card(
+            &ctx.bot_name,
+            &categories,
+            OVERVIEW_KEY,
+            true,
+        )))
+    }
+
     async fn on_component(
         &self,
         ctx: &BotCtx,
         interaction: &ComponentInteraction,
         action: &str,
     ) -> Result<()> {
+        let (in_dashboard, action) = match action.strip_prefix("d:") {
+            Some(rest) => (true, rest),
+            None => (false, action),
+        };
         let selected = if action == "cat" {
             interaction
                 .values
@@ -71,7 +110,7 @@ impl Feature for Help {
             interaction.thread_parent_id,
             interaction.user.id,
         );
-        let card = render_card(&ctx.bot_name, &categories, selected);
+        let card = render_card(&ctx.bot_name, &categories, selected, in_dashboard);
         interaction
             .create_response(ctx, Response::UpdateMessage(card))
             .await?;
@@ -147,7 +186,7 @@ async fn run(ctx: CommandCtx) -> Result<()> {
         ctx.author_id(),
     );
     let selected = resolve_category_selection(&categories, category.as_deref());
-    let card = render_card(&ctx.bot.bot_name, &categories, selected);
+    let card = render_card(&ctx.bot.bot_name, &categories, selected, false);
     ctx.ephemeral().send(card).await?;
     Ok(())
 }
@@ -181,26 +220,41 @@ struct CategoryMeta {
     title: &'static str,
     summary: &'static str,
     tip: Option<&'static str>,
+    admin_tip: Option<&'static str>,
 }
 
 /// Display order and friendly metadata for known feature categories.
 const KNOWN_CATEGORIES: &[CategoryMeta] = &[
     CategoryMeta {
+        key: "dashboard",
+        emoji: "🎛️",
+        title: "Dashboard",
+        summary: "Manage reminders, routines, pages, memory, timezone, and help in one panel",
+        tip: Some(
+            "Run `/dashboard` to see live counts across everything, or `/dashboard section:` to jump straight in.",
+        ),
+        admin_tip: Some(
+            "Run `/dashboard` for your personal tools plus server-wide Routines, Memory, Pages, and Wheel Admin panels.",
+        ),
+    },
+    CategoryMeta {
         key: "chat",
         emoji: "💬",
         title: "Chat & AI",
-        summary: "Catch up, explain, translate, and chat with @Vivy",
+        summary: "Explain, translate, and chat with @Vivy",
         tip: Some(
             "Mention `@Vivy` anywhere to chat, reply to her messages to continue, or react with ❌ to delete / 🔁 to retry.",
         ),
+        admin_tip: None,
     },
     CategoryMeta {
         key: "games",
         emoji: "🎮",
         title: "Games",
         summary: "Connect 4, 3D Jenga, Hunger Games, Who Said It?, and leaderboards",
-        tip: Some(
-            "Use `/games leaderboard` and pick a game to check server rankings or a member's record.",
+        tip: Some("Use `/games leaderboard` to check server rankings or switch tabs."),
+        admin_tip: Some(
+            "Use `/games leaderboard` to check server rankings — admins can reset any leaderboard directly from the card.",
         ),
     },
     CategoryMeta {
@@ -211,6 +265,7 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         tip: Some(
             "Right-click a message → **Apps → Media Studio** for instant sandboxed quick edits, or ask `@Vivy` in chat for custom edits/charts via the sandbox.",
         ),
+        admin_tip: None,
     },
     CategoryMeta {
         key: "physics",
@@ -220,34 +275,27 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         tip: Some(
             "You can also ask `@Vivy` to roll dice or simulate custom 3D physics scenes in chat.",
         ),
+        admin_tip: None,
     },
     CategoryMeta {
         key: "reminders",
-        emoji: "⏰",
-        title: "Reminders & Timezone",
-        summary: "Manage your reminders and local timezone",
-        tip: Some("Quick shortcut: say `@Vivy remind me in 20 minutes to check the oven`."),
-    },
-    CategoryMeta {
-        key: "routines",
-        emoji: "🗓️",
-        title: "Routines",
-        summary: "View, pause, run, or cancel scheduled AI routines",
-        tip: Some("Ask `@Vivy` in chat to set up a recurring check, summary, or watcher routine."),
+        emoji: "🌍",
+        title: "Timezone & Reminders",
+        summary: "Set your local timezone (manage reminders inside /dashboard)",
+        tip: Some(
+            "Quick shortcut: say `@Vivy remind me in 20 minutes to check the oven`, or open `/dashboard`.",
+        ),
+        admin_tip: None,
     },
     CategoryMeta {
         key: "wheel",
         emoji: "🎡",
         title: "Movie Wheel",
         summary: "Movie night wheel, betting rounds, and balance history",
-        tip: None,
-    },
-    CategoryMeta {
-        key: "memory",
-        emoji: "🧠",
-        title: "Memory",
-        summary: "Inspect or clear what Vivy remembers about this server",
-        tip: None,
+        tip: Some("Click Claim, Bet, or Change Name right on the wheel status card."),
+        admin_tip: Some(
+            "Admins can open `/wheel admin` (or click ⚙️ Admin on the wheel card / Dashboard) to manage players, movies, bets, and new seasons.",
+        ),
     },
     CategoryMeta {
         key: "snails",
@@ -255,21 +303,14 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         title: "Snails (Reposts)",
         summary: "Repost detection leaderboard, recent catches, and checks",
         tip: Some("Right-click any message → **Apps → Check Snail** to check if it's a repost."),
-    },
-    CategoryMeta {
-        key: "sandbox",
-        emoji: "🌐",
-        title: "Pages & Sandbox",
-        summary: "Browse, pin, or delete published interactive pages",
-        tip: Some(
-            "Ask `@Vivy` in chat to run Python/Node/Bash or publish an interactive page, then manage pages with `/pages`.",
+        admin_tip: Some(
+            "Right-click any message → **Apps → Check Snail**, or use `/snails backfill` and the Reset button on `/snails top`.",
         ),
     },
 ];
 
 fn message_app_description(name: &str) -> &'static str {
     match name {
-        "Catch me up" => "Summarize everything posted in this channel since the chosen message",
         "Explain this" => "Explain a message, link, or image with context",
         "Translate this" => "Translate a message into your Discord language",
         "Check Snail" => "Check whether a message's link or image was already posted here",
@@ -283,17 +324,7 @@ fn message_app_description(name: &str) -> &'static str {
 /// Whether `syntax` (a slash command or subcommand signature) requires bot admin status.
 fn is_admin_command(syntax: &str) -> bool {
     let base = syntax.split(['<', '[']).next().unwrap_or(syntax).trim();
-    matches!(
-        base,
-        "/games resetleaderboard"
-            | "/memory delete"
-            | "/snails reset"
-            | "/snails backfill"
-            | "/wheel add"
-            | "/wheel movie"
-            | "/wheel bet"
-            | "/wheel reset"
-    )
+    matches!(base, "/snails backfill" | "/wheel admin")
 }
 
 fn allows_in_context(def: &CommandDefinition, in_guild: bool) -> bool {
@@ -401,6 +432,7 @@ fn build_categories(
     caller: UserId,
 ) -> Vec<Category> {
     let in_guild = guild.is_some();
+    let is_admin = bot.is_admin(caller) || bot.is_owner(caller);
     let mut by_feature: HashMap<&'static str, Vec<CommandEntry>> = HashMap::new();
 
     for fc in bot.commands.iter() {
@@ -413,8 +445,13 @@ fn build_categories(
         if !allows_in_context(&fc.command.definition, in_guild) {
             continue;
         }
-        let entries = entries_from_definition(&fc.command.definition);
-        by_feature.entry(fc.feature).or_default().extend(entries);
+        let entries: Vec<CommandEntry> = entries_from_definition(&fc.command.definition)
+            .into_iter()
+            .filter(|e| is_admin || !e.is_admin)
+            .collect();
+        if !entries.is_empty() {
+            by_feature.entry(fc.feature).or_default().extend(entries);
+        }
     }
 
     let mut categories = Vec::new();
@@ -440,13 +477,18 @@ fn build_categories(
         if let Some(entries) = by_feature.remove(meta.key)
             && !entries.is_empty()
         {
+            let tip = if is_admin {
+                meta.admin_tip.or(meta.tip)
+            } else {
+                meta.tip
+            };
             categories.push(Category {
                 key: meta.key.to_string(),
                 emoji: meta.emoji,
                 title: meta.title.to_string(),
                 summary: meta.summary,
                 entries,
-                tip: meta.tip,
+                tip,
             });
         }
     }
@@ -604,7 +646,13 @@ fn clamp_text(text: String) -> String {
 }
 
 /// Builds the Components V2 help card for either the overview or one chosen category.
-fn render_card(bot_name: &str, categories: &[Category], selected: &str) -> Draft {
+fn render_card(
+    bot_name: &str,
+    categories: &[Category],
+    selected: &str,
+    in_dashboard: bool,
+) -> Draft {
+    let prefix = if in_dashboard { "help:d:" } else { "help:" };
     let active = if selected == OVERVIEW_KEY {
         None
     } else {
@@ -639,32 +687,67 @@ fn render_card(bot_name: &str, categories: &[Category], selected: &str) -> Draft
         );
     }
 
-    let select = menu("help:cat", options).placeholder("Select a category to see its commands…");
+    let select =
+        menu(format!("{prefix}cat"), options).placeholder("Select a category to see its commands…");
 
     let mut children = vec![v2_text(clamp_text(body)), v2_separator(), menu_row(select)];
 
-    if active.is_some() {
-        children.push(buttons([button(
-            "help:home",
-            "All Categories",
-            ButtonStyle::Secondary,
-        )
-        .emoji(emoji("🏠"))]));
-    } else if !categories.is_empty() {
-        let jumps = categories.iter().take(MAX_QUICK_JUMP_BUTTONS).map(|cat| {
-            let short_title = if cat.key == CHAT_TOOLS_KEY {
-                "Ask Vivy".to_string()
-            } else {
-                crate::util::shorten(&cat.title, 24)
-            };
+    let has_dashboard = categories.iter().any(|c| c.key == "dashboard");
+
+    if let Some(cat) = active {
+        let mut row = vec![
             button(
-                format!("help:jump:{}", cat.key),
-                short_title,
+                format!("{prefix}home"),
+                "All Categories",
                 ButtonStyle::Secondary,
             )
-            .emoji(emoji(cat.emoji))
-        });
-        children.push(buttons(jumps));
+            .emoji(emoji("🏠")),
+        ];
+        if in_dashboard {
+            row.push(dashboard_back_button());
+        } else if cat.key == "dashboard" {
+            row.push(
+                button("dashboard:home", "Open Dashboard", ButtonStyle::Primary).emoji(emoji("🎛️")),
+            );
+        }
+        children.push(buttons(row));
+    } else if !categories.is_empty() {
+        let show_dash_btn = in_dashboard || has_dashboard;
+        let limit = if show_dash_btn {
+            MAX_QUICK_JUMP_BUTTONS.saturating_sub(1)
+        } else {
+            MAX_QUICK_JUMP_BUTTONS
+        };
+        let mut row: Vec<_> = categories
+            .iter()
+            .filter(|cat| cat.key != "dashboard")
+            .take(limit)
+            .map(|cat| {
+                let short_title = if cat.key == CHAT_TOOLS_KEY {
+                    "Ask Vivy".to_string()
+                } else {
+                    crate::util::shorten(&cat.title, 24)
+                };
+                button(
+                    format!("{prefix}jump:{}", cat.key),
+                    short_title,
+                    ButtonStyle::Secondary,
+                )
+                .emoji(emoji(cat.emoji))
+            })
+            .collect();
+        if in_dashboard {
+            row.push(dashboard_back_button());
+        } else if has_dashboard {
+            row.push(
+                button("dashboard:home", "Open Dashboard", ButtonStyle::Primary).emoji(emoji("🎛️")),
+            );
+        }
+        if !row.is_empty() {
+            children.push(buttons(row));
+        }
+    } else if in_dashboard {
+        children.push(buttons([dashboard_back_button()]));
     }
 
     Draft::new()
@@ -805,7 +888,7 @@ mod tests {
     use super::*;
     use crate::features;
 
-    fn sample_categories() -> Vec<Category> {
+    fn sample_categories(is_admin: bool) -> Vec<Category> {
         let mut by_feature: HashMap<&'static str, Vec<CommandEntry>> = HashMap::new();
         for feature in features::all() {
             let name = feature.name();
@@ -813,10 +896,13 @@ mod tests {
                 continue;
             }
             for cmd in feature.commands() {
-                by_feature
-                    .entry(name)
-                    .or_default()
-                    .extend(entries_from_definition(&cmd.definition));
+                let entries: Vec<CommandEntry> = entries_from_definition(&cmd.definition)
+                    .into_iter()
+                    .filter(|e| is_admin || !e.is_admin)
+                    .collect();
+                if !entries.is_empty() {
+                    by_feature.entry(name).or_default().extend(entries);
+                }
             }
         }
         KNOWN_CATEGORIES
@@ -829,7 +915,11 @@ mod tests {
                     title: meta.title.to_string(),
                     summary: meta.summary,
                     entries,
-                    tip: meta.tip,
+                    tip: if is_admin {
+                        meta.admin_tip.or(meta.tip)
+                    } else {
+                        meta.tip
+                    },
                 })
             })
             .collect()
@@ -837,7 +927,30 @@ mod tests {
 
     #[test]
     fn discovers_all_registered_feature_commands_and_subcommands() {
-        let cats = sample_categories();
+        let cats = sample_categories(true);
+        let user_cats = sample_categories(false);
+        let user_wheel = user_cats
+            .iter()
+            .find(|c| c.key == "wheel")
+            .expect("wheel category for regular users");
+        assert!(
+            !user_wheel
+                .entries
+                .iter()
+                .any(|e| e.syntax.contains("/wheel admin")),
+            "regular users should not see /wheel admin in ephemeral /help"
+        );
+        let user_snails = user_cats
+            .iter()
+            .find(|c| c.key == "snails")
+            .expect("snails category for regular users");
+        assert!(
+            !user_snails
+                .entries
+                .iter()
+                .any(|e| e.syntax.contains("backfill")),
+            "regular users should not see /snails backfill in ephemeral /help"
+        );
         let games = cats
             .iter()
             .find(|c| c.key == "games")
@@ -850,14 +963,12 @@ mod tests {
         assert!(
             syntaxes
                 .iter()
-                .any(|s| s.starts_with("/games leaderboard <game>")),
-            "expected leaderboard with required <game> in games help: {syntaxes:?}"
+                .any(|s| s.starts_with("/games leaderboard [game]")),
+            "expected leaderboard with optional [game] in games help: {syntaxes:?}"
         );
         assert!(
-            syntaxes
-                .iter()
-                .any(|s| s.starts_with("/games resetleaderboard <game>")),
-            "expected resetleaderboard with required <game> in games help: {syntaxes:?}"
+            !syntaxes.iter().any(|s| s.contains("resetleaderboard")),
+            "resetleaderboard should be removed: {syntaxes:?}"
         );
 
         let chat = cats
@@ -869,22 +980,28 @@ mod tests {
                 .iter()
                 .any(|e| e.is_app && e.syntax.contains("Explain this"))
         );
-
-        let sandbox = cats
-            .iter()
-            .find(|c| c.key == "sandbox")
-            .expect("sandbox category");
         assert!(
-            sandbox.entries.iter().any(|e| e.syntax == "/pages"),
-            "expected /pages in sandbox help: {:?}",
-            sandbox.entries
+            !chat.entries.iter().any(|e| e.syntax.contains("Catch")),
+            "catch-up commands should be removed"
+        );
+
+        let dash = cats
+            .iter()
+            .find(|c| c.key == "dashboard")
+            .expect("dashboard category");
+        assert!(
+            dash.entries
+                .iter()
+                .any(|e| e.syntax.starts_with("/dashboard")),
+            "expected /dashboard in dashboard help: {:?}",
+            dash.entries
         );
     }
 
     #[test]
     fn v2_overview_and_category_cards_satisfy_invariants() {
-        let cats = sample_categories();
-        let overview = render_card("Vivy", &cats, OVERVIEW_KEY);
+        let cats = sample_categories(true);
+        let overview = render_card("Vivy", &cats, OVERVIEW_KEY, false);
         assert!(overview.content.is_none());
         assert!(overview.embeds.is_none());
         let flags = overview.flags.expect("flags");
@@ -901,18 +1018,37 @@ mod tests {
         };
         assert!(overview_td.content.contains("Try asking @Vivy:"));
 
+        // Standalone help overview includes the direct Open Dashboard quick button when enabled.
+        let oj = serde_json::to_value(overview.components.unwrap()).unwrap();
+        let overview_btns = oj[0]["components"][3]["components"].as_array().unwrap();
+        assert_eq!(overview_btns.last().unwrap()["custom_id"], "dashboard:home");
+        assert_eq!(overview_btns.last().unwrap()["label"], "Open Dashboard");
+
+        // Dashboard-embedded help adds the Dashboard back button and prefixes IDs with `help:d:`.
+        let dash_overview = render_card("Vivy", &cats, OVERVIEW_KEY, true);
+        let dj = serde_json::to_value(dash_overview.components.unwrap()).unwrap();
+        let dash_btns = dj[0]["components"][3]["components"].as_array().unwrap();
+        assert_eq!(dash_btns.last().unwrap()["custom_id"], "dashboard:home");
+
+        // Viewing the Dashboard category inside standalone /help also offers Open Dashboard.
+        let dash_cat = render_card("Vivy", &cats, "dashboard", false);
+        let dcj = serde_json::to_value(dash_cat.components.unwrap()).unwrap();
+        let dc_btns = dcj[0]["components"][3]["components"].as_array().unwrap();
+        assert_eq!(dc_btns.len(), 2);
+        assert_eq!(dc_btns[1]["custom_id"], "dashboard:home");
+
         // Drilling into a category adds the "All Categories" back button and lists commands.
-        let games_card = render_card("Vivy", &cats, "games");
-        let Component::Container(g_container) = &games_card.components.as_ref().unwrap()[0] else {
+        let wheel_card = render_card("Vivy", &cats, "wheel", false);
+        let Component::Container(w_container) = &wheel_card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 Container");
         };
-        assert_eq!(g_container.components.len(), 4);
-        let Component::TextDisplay(td) = &g_container.components[0] else {
+        assert_eq!(w_container.components.len(), 4);
+        let Component::TextDisplay(td) = &w_container.components[0] else {
             panic!("expected TextDisplay");
         };
-        assert!(td.content.contains("/games connect4"));
-        assert!(td.content.contains("resetleaderboard <game>` *(Admin)*"));
-        assert!(!td.content.contains("/games connect4` *(Admin)*"));
+        assert!(td.content.contains("/wheel status"));
+        assert!(td.content.contains("/wheel admin` *(Admin)*"));
+        assert!(!td.content.contains("/wheel status` *(Admin)*"));
         assert!(td.content.chars().count() <= MAX_TEXT_CHARS);
     }
 
@@ -945,7 +1081,7 @@ mod tests {
             "Translate a message into your Discord language"
         );
 
-        let cats = sample_categories();
+        let cats = sample_categories(true);
         let media = cats
             .iter()
             .find(|c| c.key == "media_studio")

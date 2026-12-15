@@ -9,7 +9,7 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::UserMarker;
 
 use super::ui::{GameState, GameStatus};
-use crate::core::{CommandCtx, Result, user_error};
+use crate::core::{CommandCtx, Result};
 use crate::features::games::{LeaderboardTab, leaderboard_v2_card, rank_badge};
 use crate::util::count;
 
@@ -233,7 +233,7 @@ pub(crate) fn record_of(
     .map(|opt| opt.flatten())
 }
 
-fn reset(conn: &Connection, guild: u64) -> rusqlite::Result<usize> {
+pub(crate) fn reset(conn: &Connection, guild: u64) -> rusqlite::Result<usize> {
     conn.execute(
         "DELETE FROM games_jenga_matches WHERE guild_id = ?1",
         [guild],
@@ -324,25 +324,6 @@ fn format_footer(
         None => {}
     }
     parts.join(" · ")
-}
-
-/// `/games resetleaderboard game:jenga` (admin-only, ephemeral).
-pub async fn reset_leaderboard(ctx: &CommandCtx) -> Result<()> {
-    if !ctx.bot.is_admin(ctx.author_id()) {
-        return Err(user_error("Only admins can use this command."));
-    }
-    let guild = ctx
-        .guild_id()
-        .context("server-only command without a server")?
-        .get();
-    let cleared = ctx.bot.db.call(move |conn| Ok(reset(conn, guild)?)).await?;
-    tracing::info!(guild, cleared, "Jenga leaderboard reset");
-    ctx.say(format!(
-        "Reset: deleted {} from the Jenga leaderboard. Everyone's wins and pulls start from zero.",
-        count(cleared, "saved tower")
-    ))
-    .await?;
-    Ok(())
 }
 
 pub(crate) fn board(ranked: &[Ranked]) -> String {

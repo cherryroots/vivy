@@ -9,8 +9,8 @@ use twilight_model::channel::message::component::{
 
 use super::store::{Reminder, Summary};
 use crate::util::discord::{
-    Draft, Modal, TextBox, UserId, button, buttons, emoji, menu, menu_option, menu_row, no_pings,
-    ping_users, v2_container, v2_separator, v2_text,
+    Draft, Modal, TextBox, UserId, button, buttons, dashboard_back_button, dashboard_tz_button,
+    emoji, menu, menu_option, menu_row, no_pings, ping_users, v2_container, v2_separator, v2_text,
 };
 use crate::util::schedule as parse;
 use crate::util::{count, shorten};
@@ -87,7 +87,13 @@ pub enum Action {
     },
     /// Quick-pick timezone select menu from `/timezone` when unset.
     PickTimezone,
-    /// Paginated `/reminders` V2 manager actions.
+    /// Quick-pick timezone select menu inside `/dashboard` Timezone tab.
+    PickDashboardTimezone,
+    /// Opens the custom timezone modal from `/dashboard` Timezone tab.
+    OpenTimezoneModal,
+    /// Custom timezone modal submission from `/dashboard` Timezone tab.
+    SetTimezoneModal,
+    /// Paginated `/dashboard` reminders V2 manager actions.
     Page {
         page: usize,
     },
@@ -131,6 +137,9 @@ impl Action {
             Action::CancelSnooze { id } => format!("reminders:cancelsnooze:{id}"),
             Action::StopRepeat { id, next } => format!("reminders:stoprepeat:{id}:{next}"),
             Action::PickTimezone => "reminders:tz".to_string(),
+            Action::PickDashboardTimezone => "reminders:tzdash".to_string(),
+            Action::OpenTimezoneModal => "reminders:tzmodal".to_string(),
+            Action::SetTimezoneModal => "reminders:tzset".to_string(),
             Action::Page { page } => format!("reminders:page:{page}"),
             Action::Select { page } => format!("reminders:select:{page}"),
             Action::Detail { id, page } => format!("reminders:detail:{id}:{page}"),
@@ -168,6 +177,9 @@ impl Action {
                 next: next.parse().ok()?,
             }),
             ["tz"] => Some(Action::PickTimezone),
+            ["tzdash"] => Some(Action::PickDashboardTimezone),
+            ["tzmodal"] => Some(Action::OpenTimezoneModal),
+            ["tzset"] => Some(Action::SetTimezoneModal),
             ["page", page] => Some(Action::Page {
                 page: page.parse().ok()?,
             }),
@@ -209,20 +221,75 @@ pub fn format_zone_label(name: &str, zone: Tz, now: DateTime<Utc>) -> String {
     shorten(&format!("{name} — {}", local.format("%H:%M (%Z)")), 100)
 }
 
-/// Ephemeral `/timezone` quick-pick menu of 15 common zones with live clocks when unset.
-pub fn timezone_quick_pick(now: DateTime<Utc>) -> Draft {
+/// Components V2 Timezone picker & viewer used by `/timezone` (no args) and `/dashboard`.
+pub fn timezone_dashboard_draft(
+    saved_zone: Option<Tz>,
+    now: DateTime<Utc>,
+    note: Option<&str>,
+    show_dashboard_back: bool,
+) -> Draft {
+    let mut text = note.map(|n| format!("{n}\n\n")).unwrap_or_default();
+    text.push_str("### 🌍 Your Timezone\n");
+    match saved_zone {
+        Some(tz) => {
+            let local = now.with_timezone(&tz);
+            text.push_str(&format!(
+                "Currently set to **{}** — local time is **{}** ({}).\n\n\
+                 -# Pick a common timezone below, enter any IANA zone/abbreviation, or use `/timezone` for live autocomplete.",
+                tz.name(),
+                local.format("%H:%M"),
+                local.format("%Z"),
+            ));
+        }
+        None => {
+            text.push_str(
+                "Not set yet — reminders, routines, and time references currently use **UTC**.\n\n\
+                 -# Pick a common timezone below, enter any IANA zone/abbreviation, or use `/timezone` for live autocomplete.",
+            );
+        }
+    }
+
     let options = COMMON_TIMEZONES.iter().map(|&tz| {
         let label = format_zone_label(tz.name(), tz, now);
-        menu_option(label, tz.name())
+        menu_option(label, tz.name()).default(saved_zone == Some(tz))
     });
-    let select =
-        menu(Action::PickTimezone.custom_id(), options).placeholder("Pick a common timezone…");
-    Draft::new()
-        .content(
-            "You haven't set a timezone yet, so reminders and routines use **UTC**.\n\
-             Pick a common timezone below, or run `/timezone zone:` to search all timezones.",
+    let select = menu(Action::PickDashboardTimezone.custom_id(), options)
+        .placeholder("Pick a common timezone…");
+
+    let mut row_btns = vec![
+        button(
+            Action::OpenTimezoneModal.custom_id(),
+            "Enter Custom Zone…",
+            ButtonStyle::Primary,
         )
-        .components(vec![menu_row(select)])
+        .emoji(emoji("✏️")),
+    ];
+    if show_dashboard_back {
+        row_btns.push(dashboard_back_button());
+    }
+    let row = buttons(row_btns);
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(ACCENT_ACTIVE),
+            vec![v2_text(text), v2_separator(), menu_row(select), row],
+        )])
+        .allowed_mentions(no_pings())
+}
+
+/// 1-field modal for entering any IANA timezone or abbreviation inside `/dashboard`.
+pub fn timezone_modal(current: Option<Tz>) -> Modal {
+    let mut input = TextBox::short("zone")
+        .placeholder("Europe/Oslo, America/New_York, CET, PST, JST…")
+        .max_length(64)
+        .required(true);
+    if let Some(tz) = current {
+        input = input.value(tz.name());
+    }
+    Modal::new(Action::SetTimezoneModal.custom_id(), "Set Your Timezone")
+        .input("Timezone or abbreviation", input)
 }
 
 /// The reply after setting a reminder. `repeat` is how a recurring one repeats.
@@ -493,12 +560,20 @@ pub fn list_draft(
             text.push('\n');
             text.push_str(UTC_HINT);
         }
+        let mut row = vec![dashboard_back_button()];
+        if tz_unset {
+            row.push(dashboard_tz_button());
+        }
         return Draft::new()
             .v2()
             .ephemeral()
             .components(vec![v2_container(
                 Some(ACCENT_ACTIVE),
-                vec![v2_text(shorten(&text, MAX_V2_TEXT))],
+                vec![
+                    v2_text(shorten(&text, MAX_V2_TEXT)),
+                    v2_separator(),
+                    buttons(row),
+                ],
             )])
             .allowed_mentions(no_pings());
     }
@@ -573,33 +648,44 @@ pub fn list_draft(
         menu_row(select),
     ];
 
+    let mut nav = Vec::new();
     if total_pages > 1 {
-        let prev = button(
-            Action::Page {
-                page: page.saturating_sub(1),
-            }
-            .custom_id(),
-            "◀ Prev",
-            ButtonStyle::Secondary,
-        )
-        .disabled(page == 0);
-        let indicator = button(
-            format!("reminders:noop:{page}"),
-            format!("Page {} / {total_pages}", page + 1),
-            ButtonStyle::Secondary,
-        )
-        .disabled(true);
-        let next = button(
-            Action::Page {
-                page: (page + 1).min(total_pages - 1),
-            }
-            .custom_id(),
-            "Next ▶",
-            ButtonStyle::Secondary,
-        )
-        .disabled(page + 1 >= total_pages);
-        children.push(buttons([prev, indicator, next]));
+        nav.push(
+            button(
+                Action::Page {
+                    page: page.saturating_sub(1),
+                }
+                .custom_id(),
+                "◀ Prev",
+                ButtonStyle::Secondary,
+            )
+            .disabled(page == 0),
+        );
+        nav.push(
+            button(
+                format!("reminders:noop:{page}"),
+                format!("Page {} / {total_pages}", page + 1),
+                ButtonStyle::Secondary,
+            )
+            .disabled(true),
+        );
+        nav.push(
+            button(
+                Action::Page {
+                    page: (page + 1).min(total_pages - 1),
+                }
+                .custom_id(),
+                "Next ▶",
+                ButtonStyle::Secondary,
+            )
+            .disabled(page + 1 >= total_pages),
+        );
     }
+    nav.push(dashboard_back_button());
+    if tz_unset {
+        nav.push(dashboard_tz_button());
+    }
+    children.push(buttons(nav));
 
     Draft::new()
         .v2()
@@ -885,22 +971,47 @@ mod tests {
     }
 
     #[test]
-    fn timezone_formatting_and_quick_pick_have_15_zones() {
+    fn timezone_formatting_and_v2_card_have_15_zones() {
         let now = Utc.with_ymd_and_hms(2026, 7, 15, 19, 15, 0).unwrap();
         assert_eq!(
             format_zone_label("Europe/Oslo", Tz::Europe__Oslo, now),
             "Europe/Oslo — 21:15 (CEST)"
         );
-        let draft = timezone_quick_pick(now);
-        let json = serde_json::to_value(&draft).unwrap();
-        let opts = json["components"][0]["components"][0]["options"]
-            .as_array()
-            .unwrap();
+        let unset = timezone_dashboard_draft(None, now, None, true);
+        let ujson = serde_json::to_value(&unset).unwrap();
+        let uchildren = ujson["components"][0]["components"].as_array().unwrap();
+        assert!(
+            uchildren[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Not set yet")
+        );
+        let opts = uchildren[2]["components"][0]["options"].as_array().unwrap();
         assert_eq!(opts.len(), 15);
         assert!(
             opts.iter()
                 .any(|o| o["label"].as_str() == Some("Europe/Oslo — 21:15 (CEST)"))
         );
+        let btns = uchildren[3]["components"].as_array().unwrap();
+        assert_eq!(btns.len(), 2);
+        assert_eq!(btns[0]["custom_id"], "reminders:tzmodal");
+        assert_eq!(btns[1]["custom_id"], "dashboard:home");
+
+        let set = timezone_dashboard_draft(Some(Tz::Europe__Oslo), now, Some("✅ Saved."), false);
+        let sjson = serde_json::to_value(&set).unwrap();
+        let schildren = sjson["components"][0]["components"].as_array().unwrap();
+        let body = schildren[0]["content"].as_str().unwrap();
+        assert!(body.contains("✅ Saved."));
+        assert!(body.contains("Europe/Oslo"));
+        let sopts = schildren[2]["components"][0]["options"].as_array().unwrap();
+        assert!(
+            sopts
+                .iter()
+                .any(|o| o["value"] == "Europe/Oslo" && o["default"] == true)
+        );
+        let sbtns = schildren[3]["components"].as_array().unwrap();
+        assert_eq!(sbtns.len(), 1);
+        assert_eq!(sbtns[0]["custom_id"], "reminders:tzmodal");
     }
 
     #[test]
@@ -920,6 +1031,9 @@ mod tests {
                 next: 1_800_000_000,
             },
             Action::PickTimezone,
+            Action::PickDashboardTimezone,
+            Action::OpenTimezoneModal,
+            Action::SetTimezoneModal,
             Action::Page { page: 2 },
             Action::Select { page: 1 },
             Action::Detail { id: 12, page: 1 },

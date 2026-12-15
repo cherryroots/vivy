@@ -253,6 +253,15 @@ impl Feature for Snails {
         if let Some(tab) = action.strip_prefix("tab:") {
             return board::handle_tab(ctx, interaction, tab).await;
         }
+        if let Some(tab) = action.strip_prefix("reset:") {
+            return board::handle_reset_ask(ctx, interaction, tab).await;
+        }
+        if let Some(rest) = action.strip_prefix("resetok:") {
+            return board::handle_reset_confirm(ctx, interaction, rest).await;
+        }
+        if action == "resetno" {
+            return board::handle_reset_cancel(ctx, interaction).await;
+        }
         Ok(())
     }
 

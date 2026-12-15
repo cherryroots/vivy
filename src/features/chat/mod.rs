@@ -2,7 +2,7 @@
 //! reply. Replying to an answer continues the conversation.
 //!
 //! - `answer.rs`: one answer: streaming, the status line, tool calls, files
-//! - `apps.rs`: private helpers in the Apps menu: Catch me up (and `/catchup`), Explain this,
+//! - `apps.rs`: private helpers in the Apps menu: Explain this and Translate this
 //!   Translate this
 //! - `channels.rs`: names for channel mentions and links in messages, threads included
 //! - `history.rs`: Discord messages to chat turns, and stored turns to model input
@@ -90,12 +90,7 @@ impl Feature for Chat {
     }
 
     fn commands(&self) -> Vec<Command> {
-        vec![
-            apps::catch_me_up(),
-            apps::explain_this(),
-            apps::translate_this(),
-            apps::catchup(),
-        ]
+        vec![apps::explain_this(), apps::translate_this()]
     }
 
     fn migrations(&self) -> &'static [&'static str] {

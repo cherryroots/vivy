@@ -13,7 +13,7 @@ use twilight_model::gateway::GatewayReaction;
 use super::interaction::{Command, ComponentInteraction, ModalInteraction};
 use super::{BotCtx, BotEvent, Result};
 use crate::ai::{ToolDef, ToolReply};
-use crate::util::discord::{ChannelId, GuildId, Message, MessageId, UserId};
+use crate::util::discord::{ChannelId, Draft, GuildId, Message, MessageId, UserId};
 
 #[async_trait]
 pub trait Feature: Send + Sync + 'static {
@@ -111,6 +111,27 @@ pub trait Feature: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Tabs this feature contributes to the unified `/dashboard` Components V2 hub, with
+    /// live one-line overview summaries.
+    async fn dashboard_summaries(
+        &self,
+        _ctx: &BotCtx,
+        _req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        Ok(Vec::new())
+    }
+
+    /// Renders a `/dashboard` tab owned by this feature as an ephemeral Components V2
+    /// [`Draft`]. Returns `Ok(None)` when this feature does not own `tab`.
+    async fn render_dashboard_tab(
+        &self,
+        _ctx: &BotCtx,
+        _req: &DashboardCtx,
+        _tab: &str,
+    ) -> Result<Option<Draft>> {
+        Ok(None)
+    }
+
     // ---- Lifecycle ----
 
     /// Called once after connecting to Discord. Start background tasks here with
@@ -180,6 +201,31 @@ pub trait Feature: Send + Sync + 'static {
     async fn on_bot_event(&self, _ctx: &BotCtx, _event: &BotEvent) -> Result<()> {
         Ok(())
     }
+}
+
+/// Identifies a tab contributed by a feature to the unified `/dashboard` V2 hub.
+#[derive(Debug, Clone)]
+pub struct DashboardTab {
+    pub key: &'static str,
+    pub emoji: &'static str,
+    pub label: &'static str,
+    pub order: u8,
+}
+
+/// One live summary row shown on the `/dashboard` overview card.
+#[derive(Debug, Clone)]
+pub struct DashboardSummary {
+    pub tab: DashboardTab,
+    pub detail: String,
+}
+
+/// Context for rendering `/dashboard` summaries or a specific tab.
+#[derive(Debug, Clone)]
+pub struct DashboardCtx {
+    pub user: UserId,
+    pub guild: Option<GuildId>,
+    pub channel: ChannelId,
+    pub thread_parent: Option<ChannelId>,
 }
 
 /// What [`Feature::on_mention`] did with a mention.
