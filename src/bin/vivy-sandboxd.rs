@@ -601,14 +601,16 @@ async fn handle_client(state: Arc<DaemonState>, mut stream: UnixStream) -> Resul
             stream.flush().await?;
         }
         DaemonRequest::Workspace(wreq) => {
-            let resp = match handle_workspace(&state, wreq).await {
-                Ok(w) => DaemonResponse::Workspace(w),
-                Err(err) => DaemonResponse::Error {
-                    message: format!("{err:#}"),
-                },
-            };
-            write_frame(&mut stream, &resp).await?;
-            stream.flush().await?;
+            if let Err(err) = handle_workspace(&state, wreq, &mut stream).await {
+                let _ = write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: format!("{err:#}"),
+                    },
+                )
+                .await;
+                let _ = stream.flush().await;
+            }
         }
         DaemonRequest::Run(rreq) => {
             if let Err(err) = handle_run(state, rreq, &mut stream).await {
@@ -626,7 +628,11 @@ async fn handle_client(state: Arc<DaemonState>, mut stream: UnixStream) -> Resul
     Ok(())
 }
 
-async fn handle_workspace(state: &DaemonState, req: WorkspaceRequest) -> Result<WorkspaceResponse> {
+async fn handle_workspace(
+    state: &DaemonState,
+    req: WorkspaceRequest,
+    stream: &mut UnixStream,
+) -> Result<()> {
     validate_workspace_id(&req.workspace_id)?;
     let _ws_guard = tokio::time::timeout(
         Duration::from_secs(15),
@@ -639,17 +645,21 @@ async fn handle_workspace(state: &DaemonState, req: WorkspaceRequest) -> Result<
     ensure_dir_world_rw(&ws_root).await?;
     let quota = state.config.workspace_quota_bytes;
 
-    match req.action {
+    let (resp, payload): (WorkspaceResponse, Option<Vec<u8>>) = match req.action {
         WorkspaceAction::Usage => {
             let used = dir_size_no_symlinks(&ws_root)?;
-            Ok(WorkspaceResponse {
-                used_bytes: used,
-                quota_bytes: quota,
-                entries: Vec::new(),
-                content: None,
-                truncated: false,
-                deleted: false,
-            })
+            (
+                WorkspaceResponse {
+                    used_bytes: used,
+                    quota_bytes: quota,
+                    entries: Vec::new(),
+                    content: None,
+                    truncated: false,
+                    deleted: false,
+                    byte_size: 0,
+                },
+                None,
+            )
         }
         WorkspaceAction::List { path } => {
             let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -662,14 +672,18 @@ async fn handle_workspace(state: &DaemonState, req: WorkspaceRequest) -> Result<
             let truncated = entries.len() > MAX_WORKSPACE_LIST_ENTRIES;
             entries.truncate(MAX_WORKSPACE_LIST_ENTRIES);
             let used = dir_size_no_symlinks(&ws_root)?;
-            Ok(WorkspaceResponse {
-                used_bytes: used,
-                quota_bytes: quota,
-                entries,
-                content: None,
-                truncated,
-                deleted: false,
-            })
+            (
+                WorkspaceResponse {
+                    used_bytes: used,
+                    quota_bytes: quota,
+                    entries,
+                    content: None,
+                    truncated,
+                    deleted: false,
+                    byte_size: 0,
+                },
+                None,
+            )
         }
         WorkspaceAction::Read { path, max_bytes } => {
             let rel = sanitize_rel_path(&path)?;
@@ -693,29 +707,124 @@ async fn handle_workspace(state: &DaemonState, req: WorkspaceRequest) -> Result<
                 )
             })?;
             let used = dir_size_no_symlinks(&ws_root)?;
-            Ok(WorkspaceResponse {
-                used_bytes: used,
-                quota_bytes: quota,
-                entries: Vec::new(),
-                content: Some(content),
-                truncated,
-                deleted: false,
-            })
+            (
+                WorkspaceResponse {
+                    used_bytes: used,
+                    quota_bytes: quota,
+                    entries: Vec::new(),
+                    content: Some(content),
+                    truncated,
+                    deleted: false,
+                    byte_size: 0,
+                },
+                None,
+            )
         }
         WorkspaceAction::Delete { path } => {
             let rel = sanitize_rel_path(&path)?;
             delete_no_follow_at(&ws_root, &rel)?;
             let used = dir_size_no_symlinks(&ws_root)?;
-            Ok(WorkspaceResponse {
-                used_bytes: used,
-                quota_bytes: quota,
-                entries: Vec::new(),
-                content: None,
-                truncated: false,
-                deleted: true,
-            })
+            (
+                WorkspaceResponse {
+                    used_bytes: used,
+                    quota_bytes: quota,
+                    entries: Vec::new(),
+                    content: None,
+                    truncated: false,
+                    deleted: true,
+                    byte_size: 0,
+                },
+                None,
+            )
         }
+        WorkspaceAction::Write { path, size } => {
+            let rel = sanitize_rel_path(&path)?;
+            if size > MAX_INPUT_FILE_BYTES {
+                bail!(
+                    "workspace write '{}' too large ({size} bytes, max {MAX_INPUT_FILE_BYTES})",
+                    rel.display()
+                );
+            }
+            let used_before = dir_size_no_symlinks(&ws_root)?;
+            if used_before.saturating_add(size) > quota {
+                bail!(
+                    "workspace quota exceeded ({used_before} + {size} > {quota} bytes); clean up /workspace first"
+                );
+            }
+            let mut data = vec![0u8; size as usize];
+            tokio::time::timeout(INPUT_STREAM_TIMEOUT, stream.read_exact(&mut data))
+                .await
+                .context("timed out reading workspace file payload")?
+                .with_context(|| format!("reading payload for '{}'", rel.display()))?;
+            let std_file = create_file_no_follow_at(&ws_root, &rel)?;
+            let mut file = tokio::fs::File::from_std(std_file);
+            file.write_all(&data)
+                .await
+                .with_context(|| format!("writing workspace file '{}'", rel.display()))?;
+            file.flush().await?;
+            let used = dir_size_no_symlinks(&ws_root)?;
+            (
+                WorkspaceResponse {
+                    used_bytes: used,
+                    quota_bytes: quota,
+                    entries: Vec::new(),
+                    content: None,
+                    truncated: false,
+                    deleted: false,
+                    byte_size: size,
+                },
+                None,
+            )
+        }
+        WorkspaceAction::ReadBytes { path, max_bytes } => {
+            let rel = sanitize_rel_path(&path)?;
+            let cap = max_bytes
+                .unwrap_or(MAX_OUTPUT_FILE_BYTES)
+                .min(MAX_OUTPUT_FILE_BYTES);
+            let (std_file, file_len) = open_file_no_follow_at(&ws_root, &rel)?;
+            if file_len > cap {
+                bail!(
+                    "workspace file '{}' is too large ({file_len} bytes, max {cap})",
+                    rel.display()
+                );
+            }
+            let file = tokio::fs::File::from_std(std_file);
+            let mut buf = Vec::with_capacity(file_len as usize);
+            file.take(cap.saturating_add(1))
+                .read_to_end(&mut buf)
+                .await?;
+            if buf.len() as u64 > cap {
+                bail!(
+                    "workspace file '{}' exceeded {cap} bytes while reading",
+                    rel.display()
+                );
+            }
+            let used = dir_size_no_symlinks(&ws_root)?;
+            let byte_size = buf.len() as u64;
+            (
+                WorkspaceResponse {
+                    used_bytes: used,
+                    quota_bytes: quota,
+                    entries: Vec::new(),
+                    content: None,
+                    truncated: false,
+                    deleted: false,
+                    byte_size,
+                },
+                Some(buf),
+            )
+        }
+    };
+
+    write_frame(stream, &DaemonResponse::Workspace(resp)).await?;
+    if let Some(bytes) = payload {
+        stream
+            .write_all(&bytes)
+            .await
+            .context("streaming workspace file bytes")?;
     }
+    stream.flush().await?;
+    Ok(())
 }
 
 async fn handle_run(
@@ -1131,9 +1240,13 @@ async fn ensure_dir_world_rw(path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 mod sys_flags {
+    pub type ModeT = u16;
     pub const O_RDONLY: i32 = 0x0000_0000;
+    pub const O_WRONLY: i32 = 0x0000_0001;
     pub const O_NONBLOCK: i32 = 0x0000_0004;
     pub const O_NOFOLLOW: i32 = 0x0000_0100;
+    pub const O_CREAT: i32 = 0x0000_0200;
+    pub const O_TRUNC: i32 = 0x0000_0400;
     pub const O_DIRECTORY: i32 = 0x0010_0000;
     pub const O_CLOEXEC: i32 = 0x0100_0000;
     pub const AT_REMOVEDIR: i32 = 0x0080;
@@ -1141,7 +1254,11 @@ mod sys_flags {
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
 mod sys_flags {
+    pub type ModeT = u32;
     pub const O_RDONLY: i32 = 0x0000_0000;
+    pub const O_WRONLY: i32 = 0o0000001;
+    pub const O_CREAT: i32 = 0o0000100;
+    pub const O_TRUNC: i32 = 0o0001000;
     pub const O_NONBLOCK: i32 = 0o0004000;
     pub const O_DIRECTORY: i32 = 0o0200000;
     pub const O_NOFOLLOW: i32 = 0o0400000;
@@ -1151,7 +1268,11 @@ mod sys_flags {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod sys_flags {
+    pub type ModeT = u32;
     pub const O_RDONLY: i32 = 0x0000_0000;
+    pub const O_WRONLY: i32 = 0o0000001;
+    pub const O_CREAT: i32 = 0o0000100;
+    pub const O_TRUNC: i32 = 0o0001000;
     pub const O_NONBLOCK: i32 = 0o0004000;
     pub const O_DIRECTORY: i32 = 0o0040000;
     pub const O_NOFOLLOW: i32 = 0o0100000;
@@ -1161,6 +1282,7 @@ mod sys_flags {
 
 unsafe extern "C" {
     fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+    fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: sys_flags::ModeT) -> i32;
     fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
 }
 
@@ -1243,6 +1365,82 @@ fn open_file_no_follow_at(root: &Path, rel: &Path) -> Result<(std::fs::File, u64
         bail!("'{}' is not a regular file", rel.display());
     }
     Ok((file, meta.len()))
+}
+
+/// Creates (or truncates) a regular file under `root`, creating intermediate directories as
+/// needed via `mkdirat` + `openat(..., O_DIRECTORY | O_NOFOLLOW)` so symlinks can never be
+/// traversed or overwritten across workspace boundaries.
+fn create_file_no_follow_at(root: &Path, rel: &Path) -> Result<std::fs::File> {
+    let mut comps = rel_c_components(rel)?;
+    let leaf = comps.pop().context("empty relative path")?;
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(sys_flags::O_DIRECTORY | sys_flags::O_NOFOLLOW | sys_flags::O_CLOEXEC)
+        .open(root)
+        .with_context(|| format!("opening root directory {}", root.display()))?;
+
+    for comp in comps {
+        // SAFETY: `dir.as_raw_fd()` is a valid directory fd and `comp` is NUL-terminated.
+        let mk_rc = unsafe { mkdirat(dir.as_raw_fd(), comp.as_ptr(), 0o777 as sys_flags::ModeT) };
+        let created = if mk_rc == 0 {
+            true
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                bail!("cannot create parent dir for '{}': {err}", rel.display());
+            }
+            false
+        };
+        // SAFETY: `dir.as_raw_fd()` is a valid directory fd and `comp` is NUL-terminated.
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                comp.as_ptr(),
+                sys_flags::O_RDONLY
+                    | sys_flags::O_DIRECTORY
+                    | sys_flags::O_NOFOLLOW
+                    | sys_flags::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("cannot traverse '{}': {err}", rel.display());
+        }
+        // SAFETY: `fd` is a newly created valid directory fd owned solely by this `File`.
+        dir = unsafe { std::fs::File::from_raw_fd(fd) };
+        if created {
+            let _ = dir.set_permissions(std::fs::Permissions::from_mode(0o777));
+        }
+    }
+
+    // SAFETY: `dir` is a valid directory fd and `leaf` is NUL-terminated. Passing `0o666` as
+    // `c_uint` matches C variadic promotion for `mode_t` on both Linux and macOS.
+    let fd = unsafe {
+        openat(
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            sys_flags::O_WRONLY
+                | sys_flags::O_CREAT
+                | sys_flags::O_TRUNC
+                | sys_flags::O_NOFOLLOW
+                | sys_flags::O_CLOEXEC,
+            0o666u32 as std::ffi::c_uint,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        bail!("cannot create '{}': {err}", rel.display());
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned solely by `file`.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat failed on '{}'", rel.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("'{}' is not a regular file", rel.display());
+    }
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
+    Ok(file)
 }
 
 /// Safely deletes a file, symlink (without following it), or directory under `root` using
@@ -2098,5 +2296,44 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn create_file_no_follow_at_creates_nested_files_and_blocks_symlinks() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"keep").unwrap();
+
+        std::os::unix::fs::symlink(&secret, ws.join("leaf_link.mp3")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("dir_link")).unwrap();
+
+        // Nested regular file creates parent dirs and writes cleanly.
+        let mut f = create_file_no_follow_at(&ws, Path::new("voice/nested/line1.mp3")).unwrap();
+        f.write_all(b"ID3mp3").unwrap();
+        drop(f);
+        assert_eq!(
+            std::fs::read(ws.join("voice/nested/line1.mp3")).unwrap(),
+            b"ID3mp3"
+        );
+
+        // Overwriting an existing regular file truncates it cleanly.
+        let mut f = create_file_no_follow_at(&ws, Path::new("voice/nested/line1.mp3")).unwrap();
+        f.write_all(b"new").unwrap();
+        drop(f);
+        assert_eq!(
+            std::fs::read(ws.join("voice/nested/line1.mp3")).unwrap(),
+            b"new"
+        );
+
+        // Symlink leaf and symlinked parent dir are both refused without touching target.
+        assert!(create_file_no_follow_at(&ws, Path::new("leaf_link.mp3")).is_err());
+        assert!(create_file_no_follow_at(&ws, Path::new("dir_link/pwn.mp3")).is_err());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"keep");
     }
 }

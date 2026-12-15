@@ -1,6 +1,6 @@
 # Voice
 
-Vivy can answer with a real Discord voice message (the kind with a play button and a waveform) in her own voice. She writes a short script, ElevenLabs speaks it, and the bot posts it as a reply to the person she's answering. It's for when someone asks to hear her, or now and then when saying something fits better than typing it: a greeting, a laugh, a sleepy good night. Voice channels aren't part of it.
+Vivy can speak in her own voice via ElevenLabs — either posting a real Discord voice message (the kind with a play button and waveform) replying to the asker, saving a native MP3 directly into the sandbox `/workspace` **without** posting in Discord (for `sandbox_run` ffmpeg mixing, video voiceovers, web pages, or `antigravity_task`), or attaching a regular `.mp3` file to her reply. Voice channels aren't part of it.
 
 ## Using it
 
@@ -65,7 +65,13 @@ A Discord voice message can't have text. It needs the message flag `IS_VOICE_MES
 
 ## Chat tools
 
-- **`send_voice_message`**: `script` (required). Offered only with `ELEVENLABS_API_KEY` set. Its description says when to use it: when someone asks to hear her, and now and then when saying it fits better than typing it. The chat system prompt (`src/features/chat/prompt.md`) doesn't repeat it: it only says each tool's description tells what it's for.
+- **`send_voice_message`**:
+  - `script` (required): spoken words with ElevenLabs v4 audio tags (`[whispers]`, `[laughs]`, etc.).
+  - `save_to_workspace` (optional): relative path under `/workspace` (e.g. `"voice/narration.mp3"`). Synthesizes native MP3 (`mp3_44100_128`) and writes it directly into the server/DM's persistent sandbox workspace via `vivy-sandboxd` (`WorkspaceAction::Write`) without posting anything to Discord, so `sandbox_run` or `antigravity_task` (`workspace_files`) can use it immediately.
+  - `attach_mp3` (optional bool, default `false`): attaches the MP3 as a regular downloadable `.mp3` file on Vivy's reply (`ToolReply::files`) instead of posting a Discord voice message bubble.
+  - `filename` (optional): custom `.mp3` filename when `attach_mp3` is true.
+
+Offered only with `ELEVENLABS_API_KEY` set. Monthly character quotas and in-flight reservations apply identically across all delivery modes.
 
 ## Feature hooks it uses
 

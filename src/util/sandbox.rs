@@ -42,6 +42,14 @@ pub struct RunResult {
     pub page_files: Vec<FetchedFile>,
 }
 
+/// Canonical persistent sandbox workspace ID for a guild or DM (`guild_<id>` or `dm_<user>`).
+pub fn workspace_id_for(guild: Option<u64>, user: u64) -> String {
+    match guild {
+        Some(g) => format!("guild_{g}"),
+        None => format!("dm_{user}"),
+    }
+}
+
 /// Thin async client for `vivy-sandboxd`.
 #[derive(Debug, Clone)]
 pub struct SandboxClient {
@@ -123,6 +131,140 @@ impl SandboxClient {
 
     #[cfg(not(unix))]
     pub async fn workspace(&self, _req: WorkspaceRequest) -> Result<WorkspaceResponse> {
+        bail!("vivy-sandboxd is only supported on Unix hosts")
+    }
+
+    /// Writes `data` to `/workspace/<rel_path>` inside `workspace_id` without spawning a container.
+    #[cfg(unix)]
+    pub async fn write_workspace_file(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        data: &[u8],
+    ) -> Result<WorkspaceResponse> {
+        validate_workspace_id(workspace_id)?;
+        let clean = sanitize_rel_path(rel_path)?;
+        let size = data.len() as u64;
+        if size > MAX_INPUT_FILE_BYTES {
+            bail!(
+                "workspace file '{}' is too large ({size} bytes, max {MAX_INPUT_FILE_BYTES})",
+                clean.display()
+            );
+        }
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::UnixStream::connect(&self.socket_path),
+        )
+        .await
+        .context("timed out connecting to vivy-sandboxd")?
+        .with_context(|| {
+            format!(
+                "connecting to vivy-sandboxd at {}",
+                self.socket_path.display()
+            )
+        })?;
+        let req = WorkspaceRequest {
+            workspace_id: workspace_id.to_string(),
+            action: WorkspaceAction::Write {
+                path: clean.to_string_lossy().into_owned(),
+                size,
+            },
+        };
+        write_frame(&mut stream, &DaemonRequest::Workspace(req)).await?;
+        stream
+            .write_all(data)
+            .await
+            .context("streaming workspace file bytes to vivy-sandboxd")?;
+        stream.flush().await?;
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            read_frame::<_, DaemonResponse>(&mut stream),
+        )
+        .await
+        .context("timed out waiting for vivy-sandboxd workspace write response")??
+        {
+            DaemonResponse::Workspace(resp) => Ok(resp),
+            DaemonResponse::Error { message } => bail!("{message}"),
+            other => bail!("unexpected sandbox daemon response: {other:?}"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub async fn write_workspace_file(
+        &self,
+        _workspace_id: &str,
+        _rel_path: &str,
+        _data: &[u8],
+    ) -> Result<WorkspaceResponse> {
+        bail!("vivy-sandboxd is only supported on Unix hosts")
+    }
+
+    /// Reads raw bytes of `/workspace/<rel_path>` inside `workspace_id`, capped at `max_bytes`.
+    #[cfg(unix)]
+    pub async fn read_workspace_bytes(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        validate_workspace_id(workspace_id)?;
+        let clean = sanitize_rel_path(rel_path)?;
+        let cap = max_bytes.min(MAX_OUTPUT_FILE_BYTES);
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::UnixStream::connect(&self.socket_path),
+        )
+        .await
+        .context("timed out connecting to vivy-sandboxd")?
+        .with_context(|| {
+            format!(
+                "connecting to vivy-sandboxd at {}",
+                self.socket_path.display()
+            )
+        })?;
+        let req = WorkspaceRequest {
+            workspace_id: workspace_id.to_string(),
+            action: WorkspaceAction::ReadBytes {
+                path: clean.to_string_lossy().into_owned(),
+                max_bytes: Some(cap),
+            },
+        };
+        write_frame(&mut stream, &DaemonRequest::Workspace(req)).await?;
+        stream.flush().await?;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(30),
+            read_frame::<_, DaemonResponse>(&mut stream),
+        )
+        .await
+        .context("timed out waiting for vivy-sandboxd workspace read response")??;
+        match resp {
+            DaemonResponse::Workspace(meta) => {
+                if meta.byte_size > cap {
+                    bail!(
+                        "workspace file '{}' exceeded max_bytes ({} > {cap})",
+                        clean.display(),
+                        meta.byte_size
+                    );
+                }
+                let mut data = vec![0u8; meta.byte_size as usize];
+                tokio::time::timeout(Duration::from_secs(60), stream.read_exact(&mut data))
+                    .await
+                    .context("timed out reading workspace file bytes")?
+                    .with_context(|| format!("reading workspace file '{}'", clean.display()))?;
+                Ok(data)
+            }
+            DaemonResponse::Error { message } => bail!("{message}"),
+            other => bail!("unexpected sandbox daemon response: {other:?}"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub async fn read_workspace_bytes(
+        &self,
+        _workspace_id: &str,
+        _rel_path: &str,
+        _max_bytes: u64,
+    ) -> Result<Vec<u8>> {
         bail!("vivy-sandboxd is only supported on Unix hosts")
     }
 
