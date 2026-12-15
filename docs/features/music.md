@@ -18,8 +18,8 @@ Under `[features.music]` in `config.toml`:
 
 - `model` — Lyria model ID (default `"lyria-4"`, paid tier only).
 - `format` — default audio format: `"mp3"` (recommended for Discord upload limits) or `"wav"` (uncompressed 48 kHz 16-bit PCM).
-- `monthly_songs` — global monthly cap across all servers (default `50`, `$5.00/mo`; `0` disables the limit).
-- `per_user_monthly_songs` — per-user monthly cap (default `10`; `0` disables the limit).
+- `monthly_songs` — global monthly cap across all servers (default `100`, `$10.00/mo`; `0` disables the limit).
+- `per_user_monthly_songs` — per-user monthly cap (default `20`; `0` disables the limit).
 
 ## Files
 

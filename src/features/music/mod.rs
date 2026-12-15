@@ -61,8 +61,8 @@ impl Default for Settings {
         Settings {
             model: "lyria-4".to_string(),
             format: "mp3".to_string(),
-            monthly_songs: 50,
-            per_user_monthly_songs: 10,
+            monthly_songs: 100,
+            per_user_monthly_songs: 20,
         }
     }
 }
