@@ -20,6 +20,7 @@ What Vivy does today, where each feature lives in the code, what happened to eac
 | [features/memory.md](features/memory.md) | Memory: the notes folder, hybrid FTS5 + semantic `recall_memory`, reflection, mood, faces, banners, nickname, diary |
 | [features/voice.md](features/voice.md) | Voice messages through ElevenLabs |
 | [features/drawing.md](features/drawing.md) | Drawing pictures with GPT Image 2.6 |
+| [features/music.md](features/music.md) | Music generation & multi-turn editing with Google Lyria 4 |
 | [features/media-studio.md](features/media-studio.md) | Media Studio: safe video/GIF/audio/image editing (`edit_media`) and dark-Discord-themed charts (`render_chart`) |
 | [features/snails.md](features/snails.md) | Repost detection: link keys, picture fingerprints, backfill |
 | [features/control-panel.md](features/control-panel.md) | The status picture and the log channel |
@@ -46,6 +47,7 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 | Memory | `memory/` | A folder of notes per server (and per person in DMs) that Vivy keeps herself; hybrid FTS5 + Gemini semantic recall; her own notes, mood, face, banner, nickname, and a weekly diary | The `memory`, `recall_memory` and `set_mood` chat tools, `/dashboard` (Memory browser, edit, delete, forget) |
 | Voice | `voice/` | Vivy sends Discord voice messages in her own voice | The `send_voice_message` chat tool |
 | Drawing | `drawing/` | Vivy draws pictures, or changes ones people post, with GPT Image 2.6 | The `draw_picture` chat tool |
+| Music | `music/` | Vivy composes and iteratively edits 48 kHz stereo songs with Google Lyria 4 | The `generate_music` chat tool |
 | Media Studio | `media_studio/` | Transforms Discord video, audio, and image attachments (GIFs, trims, speed, meme captions, collages), transcribes voice/video clips, and renders dark-Discord-themed charts | Right-click message → `Apps → Media Studio`, plus `edit_media` and `render_chart` chat tools |
 | Snails | `snails/` | Quietly notes every link and picture, so reposts can be found and counted | "Check Snail" (right-click a message → Apps), `/snails [tab]` (with admin Reset button), and `/dashboard` (admin Snails Backfill tab) |
 | Control panel | `control_panel/` | A status picture kept up to date in a channel | Watching the channel |
@@ -70,6 +72,7 @@ Not features, but parts of the core everyone uses: the **log channel** (`src/cor
 | Memory | its buttons (`/memory forget` confirm/cancel) and `BotEvent::WheelRoundResolved`; works through chat tools and its loop | Memory upkeep (hourly; also backfills `memory_embeddings`) |
 | Voice | none (only its chat tool) | none |
 | Drawing | none (only its chat tool) | none |
+| Music | none (only its chat tool) | none |
 | Media Studio | its right-click App command, buttons and modals | none |
 | Snails | every message, edits, deletes | Snail picture retries, plus the backfill and the startup catch-up |
 | Control panel | none | the status refresh (every 60 s) and Status graphs (every 15 min) |
@@ -97,6 +100,7 @@ One SQLite file. Each feature owns its tables and migrations; the names start wi
 | memory | `memory_files`, `memory_changes`, `memory_reflections`, `memory_diaries`, `memory_pictures`, `memory_mood_checks`, `memory_sweeps`, `memory_fts`, `memory_embeddings` |
 | voice | `voice_messages` |
 | drawing | `drawings` |
+| music | `music_tracks` |
 | snails | `snail_messages`, `snail_links`, `snail_pictures`, `snail_crawl`, `snail_backfills`, `snail_caught`, `snail_failures`, `snail_dropped`, `snail_link_cleanup` |
 | control_panel | `control_panel_state`, `control_panel_samples` |
 | games | `games_hunger_games`, `games_hunger_tributes`, `games_hunger_kills`, `games_connect4_matches`, `games_jenga_matches` |

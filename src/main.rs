@@ -388,6 +388,7 @@ fn ai_from_env(
     let openai_spend = ai::Spend::new(db.clone(), "openai", config.ai.openai.monthly_budget);
     let gemini_spend = ai::Spend::new(db.clone(), "gemini", config.ai.gemini.monthly_budget);
     let openai_key = env_key("OPENAI_TOKEN");
+    let gemini_key = env_key("GEMINI_API_KEY");
     let mut keep_warm = None;
     let chats_with =
         |provider| config.ai.provider == provider || config.ai.fallback == Some(provider);
@@ -460,6 +461,17 @@ fn ai_from_env(
     }
     let images =
         openai_key.map(|key| ai::Images::new(web.clone(), key, Some(openai_spend.clone())));
+    // Lyria 4 full-length songs can take up to a few minutes; Google recommends a 300s timeout.
+    let music = gemini_key.map(|key| {
+        ai::Music::new(
+            util::http::client_builder()
+                .read_timeout(Duration::from_secs(300))
+                .build()
+                .unwrap_or_else(|_| web.clone()),
+            key,
+            Some(gemini_spend.clone()),
+        )
+    });
     let mut spends = Vec::new();
     if chats_with(ai::Provider::Claude) {
         spends.push(claude_spend);
@@ -468,10 +480,11 @@ fn ai_from_env(
     if chats_with(ai::Provider::Openai) || images.is_some() {
         spends.push(openai_spend);
     }
-    if chats_with(ai::Provider::Gemini) {
+    // Gemini's key is used for Lyria music too, so its spend shows whenever the key is set.
+    if chats_with(ai::Provider::Gemini) || music.is_some() {
         spends.push(gemini_spend);
     }
-    let ai = ai::Ai::new(main, backup, others, spends, images);
+    let ai = ai::Ai::new(main, backup, others, spends, images, music);
     (ai, keep_warm)
 }
 

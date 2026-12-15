@@ -530,6 +530,11 @@ const CHAT_TOOL_CANDIDATES: &[(&str, &str, &str)] = &[
         "Generate new artwork or edit images posted in chat",
     ),
     (
+        "music",
+        "Generate & Edit Music",
+        "Compose and iteratively edit full songs with Google Lyria 4",
+    ),
+    (
         "voice",
         "Voice Messages",
         "Send spoken Discord voice messages in Vivy's own voice",
@@ -774,6 +779,10 @@ fn overview_examples(bot_name: &str, categories: &[Category]) -> Vec<String> {
     let pool: &[(&str, &str)] = &[
         ("cards", "make an anonymous poll for movie night"),
         ("drawing", "draw a cozy rainy cafe in pixel art"),
+        (
+            "music",
+            "write a 90-second synthwave song about rainy nights",
+        ),
         ("reminders", "remind me in 30m to check the oven"),
         ("sandbox", "chart this CSV and publish an interactive page"),
         ("physics", "roll 2d20 with advantage"),

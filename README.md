@@ -48,6 +48,10 @@ With a TinyFish key, Vivy can also search the web and read whole pages with Tiny
 
 With `OPENAI_TOKEN` set, Vivy can draw pictures with GPT Image 2.6 (whichever provider chats), or change a picture someone posts or replies to. `monthly_pictures` under `[features.drawing]` caps the use (and `per_user_monthly_pictures` each person's share), and each picture's cost counts toward OpenAI's spend.
 
+### Music
+
+With `GEMINI_API_KEY` set (paid tier), Vivy can compose and iteratively edit 48 kHz stereo songs (~45 s to 5 min) with Google's Lyria 4 (`generate_music` chat tool, whichever provider chats), including multi-turn inpainting/outpainting/stem/lyric edits and purely instrumental MP3/WAV audio references. `monthly_songs` and `per_user_monthly_songs` under `[features.music]` cap usage, and each successful track ($0.10) counts toward Gemini's spend.
+
 ### Reminders
 
 `@Vivy remind me in 2h30m to …`, `in an hour and a half`, `at 16:30 CET`, `tomorrow evening`, `tonight`, `this friday`, `next week`, `on the 15th`, `march 3` or `on 2026-12-24 at noon`, or on repeat: `every day at 9:00`, `every weekday at 8:30`, `every monday`, `every other week`, `every 2 hours`, `daily`. The reply has a Cancel button, `/dashboard` lists/edits/deletes them (deleting a recurring one stops it), `/timezone` (or the Dashboard Timezone tab) sets your zone, and delivered reminders have snooze buttons (10 minutes, an hour, or a time you type).
@@ -105,7 +109,7 @@ sudo chmod 600 /opt/vivy/.env
 
 Then fill in the two files:
 
-- `.env` holds the secrets: `DISCORD_TOKEN`, plus `ANTHROPIC_API_KEY`, `OPENAI_TOKEN` and/or `GEMINI_API_KEY` for whichever providers `[ai]` names (`OPENAI_TOKEN` also turns on drawing), and optionally `ELEVENLABS_API_KEY`, `TINYFISH_API_KEY` and the two admin keys.
+- `.env` holds the secrets: `DISCORD_TOKEN`, plus `ANTHROPIC_API_KEY`, `OPENAI_TOKEN` and/or `GEMINI_API_KEY` for whichever providers `[ai]` names (`OPENAI_TOKEN` also turns on drawing; `GEMINI_API_KEY` also turns on Lyria 4 music generation), and optionally `ELEVENLABS_API_KEY`, `TINYFISH_API_KEY` and the two admin keys.
 - `config.toml` holds everything else: your user ID in `admins`, the log and status channel IDs, and per-feature settings.
 
 ### 4. Run with systemd
