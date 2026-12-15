@@ -13,8 +13,8 @@ pub use super::sandbox_proto::{
     DEFAULT_SOCKET_PATH, DEFAULT_TIMEOUT_SECS, DaemonRequest, DaemonResponse, HealthInfo, Language,
     MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES, MAX_PAGE_BYTES, MAX_PAGE_FILES, MAX_TIMEOUT_SECS,
     MAX_TOTAL_INPUT_BYTES, MAX_TOTAL_OUTPUT_BYTES, OutputFileMeta, RunRequest, RunResponse,
-    StagedInput, WorkspaceAction, WorkspaceRequest, WorkspaceResponse, sanitize_page_slug,
-    sanitize_rel_path, validate_workspace_id,
+    StagedInput, WorkspaceAction, WorkspaceEntry, WorkspaceRequest, WorkspaceResponse,
+    sanitize_page_slug, sanitize_rel_path, validate_workspace_id,
 };
 
 #[cfg(unix)]
