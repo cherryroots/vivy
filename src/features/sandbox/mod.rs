@@ -8,6 +8,8 @@
 //! - `publish_page`: publish self-contained interactive HTML/CSS/JS pages (with locally
 //!   vendored libraries under `/vendor/`) to Caddy on `pages.kirei.moe`.
 
+mod workspace_ui;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -131,7 +133,7 @@ impl Feature for Sandbox {
                 count(list.len(), "published page")
             }
         };
-        Ok(vec![DashboardSummary {
+        let mut out = vec![DashboardSummary {
             tab: DashboardTab {
                 key: "pages",
                 emoji: "🌐",
@@ -139,7 +141,19 @@ impl Feature for Sandbox {
                 order: 30,
             },
             detail,
-        }])
+        }];
+        if workspace_ui::is_authorized(ctx, req.user) {
+            out.push(DashboardSummary {
+                tab: DashboardTab {
+                    key: "workspace",
+                    emoji: "📁",
+                    label: "Workspace",
+                    order: 65,
+                },
+                detail: workspace_ui::dashboard_summary(ctx, req).await,
+            });
+        }
+        Ok(out)
     }
 
     async fn render_dashboard_tab(
@@ -148,13 +162,16 @@ impl Feature for Sandbox {
         req: &DashboardCtx,
         tab: &str,
     ) -> Result<Option<Draft>> {
-        if tab != "pages" {
-            return Ok(None);
+        match tab {
+            "pages" => {
+                let store = PageStore::from_config(&ctx.config);
+                let caller = page_caller_for_ids(ctx, req.guild, req.user);
+                let list = load_pages(&store, &caller).await?;
+                Ok(Some(render_pages_list(&store, &caller, &list, 0, None)))
+            }
+            "workspace" => Ok(Some(workspace_ui::render_dashboard_tab(ctx, req).await?)),
+            _ => Ok(None),
         }
-        let store = PageStore::from_config(&ctx.config);
-        let caller = page_caller_for_ids(ctx, req.guild, req.user);
-        let list = load_pages(&store, &caller).await?;
-        Ok(Some(render_pages_list(&store, &caller, &list, 0, None)))
     }
 
     async fn on_component(
@@ -163,6 +180,9 @@ impl Feature for Sandbox {
         i: &ComponentInteraction,
         action: &str,
     ) -> Result<()> {
+        if action.starts_with("ws:") {
+            return workspace_ui::handle_component(ctx, i, action).await;
+        }
         handle_pages_component(ctx, i, action).await
     }
 
