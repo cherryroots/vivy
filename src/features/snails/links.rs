@@ -88,7 +88,14 @@ fn site_of_host(host: &str) -> Option<&'static str> {
         "pinterest.com" => "pinterest",
         "discord.com" | "ptb.discord.com" | "canary.discord.com" | "discordapp.com" => "discord",
         "cdn.discordapp.com" | "media.discordapp.net" => "discord-cdn",
-        "klipy.com" | "tenor.com" | "giphy.com" => "gif",
+        _ if is_host_or_subdomain(host, "klipy.com")
+            || is_host_or_subdomain(host, "tenor.com")
+            || is_host_or_subdomain(host, "giphy.com")
+            || is_host_or_subdomain(host, "gfycat.com")
+            || is_host_or_subdomain(host, "redgifs.com") =>
+        {
+            "gif"
+        }
         // Game stores.
         "store.steampowered.com" | "steamcommunity.com" => "steam",
         "store.epicgames.com" => "epic",
@@ -299,16 +306,68 @@ fn is_ignored_site(site: Option<&str>, segs: &[&str]) -> bool {
 /// Whether a file name is a GIF. GIFs saved on Discord are reaction pictures, reused like the
 /// ones from the GIF picker, so they never count.
 pub fn is_gif(file: &str) -> bool {
-    file.to_ascii_lowercase().ends_with(".gif")
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".gif") || lower.ends_with(".gifv")
+}
+
+/// Whether a media URL points to a GIF or a known GIF-transcoder endpoint (such as
+/// `gif.fxtwitter.com`, `gifconvert.vxtwitter.com`, `video.twimg.com/tweet_video/`, or
+/// `*.giphy.com` / `*.tenor.com` / `*.klipy.com`). Strips query strings before checking
+/// file extensions so signed CDN URLs (`.../funny.gif?width=200`) are caught too.
+pub fn is_gif_url(link: &str) -> bool {
+    let Ok(url) = Url::parse(link) else {
+        return is_gif(link);
+    };
+    if is_gif(url.path()) {
+        return true;
+    }
+    let Some(h) = host(&url) else {
+        return false;
+    };
+    if site_of_host(&h) == Some("gif") {
+        return true;
+    }
+    if matches!(h.as_str(), "gif.fxtwitter.com" | "gifconvert.vxtwitter.com") {
+        return true;
+    }
+    h == "video.twimg.com" && url.path().starts_with("/tweet_video/")
 }
 
 /// Whether a link never counts as a snail, like a custom emoji or a GIF from Discord's
 /// picker. Its preview isn't hashed either.
 pub fn is_ignored(link: &str) -> bool {
+    if is_gif_url(link) {
+        return true;
+    }
     let Ok(url) = Url::parse(link) else {
         return false;
     };
     host(&url).is_some_and(|host| is_ignored_site(site_of_host(&host), &segments(&url)))
+}
+
+/// Whether a host is a daily-game domain (e.g. `rngdle.com`, `loldle.net`, `krillion.io`,
+/// `minellion.io`) whose share links are posted repeatedly every day and are never reposts.
+fn is_daily_game_host(host: &str) -> bool {
+    if matches!(host, "krillion.io" | "minellion.io") {
+        return true;
+    }
+    // Many daily Wordle-like games use a `<something>dle.<tld>` domain (rngdle.com,
+    // loldle.net, pokedle.net, moviedle.app, worldle.teuteuf.fr, etc.).
+    host.split('.')
+        .any(|label| label.len() > 3 && label.ends_with("dle"))
+}
+
+/// Whether a URL on an unknown site looks like a specific article/post rather than a
+/// homepage or generic single-word hub/lobby page (like `krillion.io/friends`).
+fn looks_like_article_path(segs: &[&str], has_query: bool) -> bool {
+    if has_query {
+        return true;
+    }
+    match segs {
+        [] => false,
+        [only] => only.contains('-') || only.contains('_') || only.len() >= 16,
+        _ => true,
+    }
 }
 
 /// The key a link is stored under, or None when it isn't a web link, isn't on a site we
@@ -332,8 +391,8 @@ pub fn link_key(link: &str) -> Option<String> {
         return Some(key);
     }
     let key = plain_key(&url, &host, &segs, site_junk(site));
-    // A bare homepage of a root site (`https://tiktok.com/`, `https://youtube.com/`) is not
-    // a specific post (for example a broken short-link redirect to the homepage).
+    // A bare homepage of a root site (`https://tiktok.com/`, `https://youtube.com/`) or
+    // recurring storefront hub (`store.epicgames.com/*/free-games`) is not a specific post.
     if segs.is_empty()
         && key.ends_with('/')
         && !host.ends_with(".tumblr.com")
@@ -341,26 +400,29 @@ pub fn link_key(link: &str) -> Option<String> {
     {
         return None;
     }
+    if site == "epic" && segs.last() == Some(&"free-games") {
+        return None;
+    }
     Some(key)
 }
 
 /// The key of an article on a site we don't know, like a news story: host + path + the
 /// query parameters that matter. Only for links Discord previewed as an article; see
-/// `collect::article_links`. None for known sites, which [`link_key`] keys, and None for
-/// bare site homepages (like `https://rngdle.com/`, which still preview as `article` when
-/// a site sets `og:type=article`).
+/// `collect::article_links`. None for known sites, which [`link_key`] keys, None for daily
+/// game domains, and None for bare homepages or generic single-word hub paths.
 pub fn article_key(link: &str) -> Option<String> {
     let url = Url::parse(link).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
     let host = host(&url)?;
-    if site_of_host(&host).is_some() {
+    if site_of_host(&host).is_some() || is_daily_game_host(&host) {
         return None;
     }
     let segs = segments(&url);
     let key = plain_key(&url, &host, &segs, &[]);
-    if segs.is_empty() && key.ends_with('/') {
+    let has_query = key.contains('?');
+    if !looks_like_article_path(&segs, has_query) {
         return None;
     }
     Some(key)
@@ -440,6 +502,8 @@ pub fn needs_resolving(link: &str) -> bool {
             || is_host_or_subdomain(&host, "rxddit.com"))
             && segs.get(2) == Some(&"s"))
         || (host == "facebook.com" && segs.first() == Some(&"share"))
+        || ((host == "instagram.com" || is_host_or_subdomain(&host, "ddinstagram.com"))
+            && segs.first() == Some(&"share"))
 }
 
 #[cfg(test)]
@@ -778,17 +842,47 @@ mod tests {
         // Known sites already have their own key.
         assert_eq!(article_key("https://x.com/a/status/1"), None);
         assert_eq!(article_key("https://tenor.com/view/cat-1"), None);
-        // Bare site homepages are never articles (even if Discord classifies their embed as
-        // `article`, as happens with daily games like rngdle.com).
+        // Bare site homepages, daily-game domains, and generic single-word hub pages are
+        // never articles (even if Discord classifies their embed as `article`).
         assert_eq!(article_key("https://rngdle.com/"), None);
         assert_eq!(article_key("https://rngdle.com/?utm_source=share"), None);
+        assert_eq!(article_key("https://rngdle.com/daily/123"), None);
+        assert_eq!(article_key("https://minellion.io/"), None);
+        assert_eq!(article_key("https://krillion.io/friends"), None);
+        assert_eq!(article_key("https://loldle.net/classic"), None);
+        assert_eq!(article_key("https://example.com/play"), None);
         assert_eq!(
             article_key("https://example.com/?p=42"),
             Some("example.com/?p=42".to_string())
         );
-        // Bare homepages on root known sites (e.g. broken TikTok redirects) don't count either.
+        assert_eq!(
+            article_key("https://wccftech.com/jensen-huang-financed-ai-startups"),
+            Some("wccftech.com/jensen-huang-financed-ai-startups".to_string())
+        );
+        // Bare homepages on root known sites and Epic's free-games hub don't count.
         assert_eq!(link_key("https://tiktok.com/"), None);
         assert_eq!(link_key("https://www.youtube.com/"), None);
+        assert_eq!(
+            link_key("https://store.epicgames.com/en-US/free-games"),
+            None
+        );
+        // GIF subdomains and GIF transcoder URLs are always ignored.
+        for gif in [
+            "https://media1.giphy.com/media/abc/giphy.gif",
+            "https://c.tenor.com/abc/tenor.gif",
+            "https://i.imgflip.com/b1tqux.gif",
+            "https://i.imgur.com/8Z6WFQz.gif?noredirect=1",
+            "https://gif.fxtwitter.com/tweet_video/HX_vbc6XAAAYkz5.webp",
+            "https://gifconvert.vxtwitter.com/convert.avif?url=foo",
+            "https://video.twimg.com/tweet_video/abc.mp4",
+        ] {
+            assert!(is_gif_url(gif), "{gif}");
+            assert!(is_ignored(gif), "{gif}");
+        }
+        // Instagram share links are resolved to canonical post URLs.
+        assert!(needs_resolving(
+            "https://www.instagram.com/share/BAtje3bc0L"
+        ));
     }
 
     #[test]
