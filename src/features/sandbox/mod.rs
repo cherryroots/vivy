@@ -1366,7 +1366,7 @@ fn render_pages_list(
         let mut row = vec![
             ButtonBuilder::new(ButtonStyle::Link)
                 .url(url)
-                .label("Open Page ↗"),
+                .label("Open Page"),
         ];
         if can_edit {
             let pin_btn = if meta.pinned {
@@ -1545,7 +1545,7 @@ fn render_page_detail(
         let mut row = vec![
             ButtonBuilder::new(ButtonStyle::Link)
                 .url(url)
-                .label("Open Page ↗"),
+                .label("Open Page"),
         ];
         if can_edit {
             let pin_btn = if meta.pinned {
