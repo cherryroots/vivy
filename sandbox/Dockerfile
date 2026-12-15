@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
     curl \
+    espeak-ng \
     ffmpeg \
     fonts-dejavu-core \
     fonts-liberation \
@@ -25,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     imagemagick \
     jq \
     librsvg2-bin \
+    libsndfile1 \
     nodejs \
     pandoc \
     ripgrep \
@@ -42,6 +44,7 @@ RUN python3 -m venv /opt/venv \
         cairosvg \
         duckdb \
         httpx \
+        kokoro-onnx \
         lxml \
         matplotlib \
         numpy \
@@ -59,6 +62,7 @@ RUN python3 -m venv /opt/venv \
         requests \
         scipy \
         seaborn \
+        soundfile \
         sympy \
         tomlkit \
         typst \
@@ -71,8 +75,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
     && chmod -R a+rX /opt/playwright \
     && rm -rf /var/lib/apt/lists/* /root/.cache
 
-# Preinstall helper that launches Playwright Chromium cleanly under gVisor + authenticated proxy.
+# Preinstall helpers for Playwright Chromium and offline Kokoro-82M TTS.
 COPY vivy_browse.py /opt/venv/lib/python3.12/site-packages/vivy_browse.py
+COPY vivy_tts.py /opt/venv/lib/python3.12/site-packages/vivy_tts.py
+
+# Bake Kokoro-82M v1.0 ONNX model and voice pack for 100% offline CPU TTS (~350 MB).
+RUN mkdir -p /opt/kokoro \
+    && curl -fsSL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx" -o /opt/kokoro/kokoro-v1.0.onnx \
+    && curl -fsSL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" -o /opt/kokoro/voices-v1.0.bin \
+    && chmod -R a+rX /opt/kokoro
 
 # Pre-warm matplotlib's font cache into a read-only dir so chart runs skip font scanning.
 RUN mkdir -p /opt/matplotlib \
@@ -87,3 +98,6 @@ RUN /usr/sbin/groupadd --gid 65532 sandbox \
 
 USER 65532:65532
 WORKDIR /work
+
+# Verify offline Kokoro TTS works as unprivileged UID 65532.
+RUN /opt/venv/bin/python3 -c "import vivy_tts, os; info = vivy_tts.speak('Ready.', '/tmp/smoke.mp3'); assert info['duration_secs'] > 0; os.remove('/tmp/smoke.mp3')"
