@@ -48,15 +48,20 @@ RUN python3 -m venv /opt/venv \
         cairosvg \
         duckdb \
         httpx \
+        imageio \
+        imageio-ffmpeg \
         kokoro-onnx \
         librosa \
         lxml \
         matplotlib \
         mido \
+        moviepy \
         mutagen \
         noisereduce \
         numpy \
+        opencv-python-headless \
         openpyxl \
+        opensimplex \
         pandas \
         pdfplumber \
         pedalboard \
@@ -73,6 +78,7 @@ RUN python3 -m venv /opt/venv \
         pyyaml \
         qrcode \
         requests \
+        scikit-image \
         scipy \
         seaborn \
         soundfile \
@@ -112,5 +118,5 @@ RUN /usr/sbin/groupadd --gid 65532 sandbox \
 USER 65532:65532
 WORKDIR /work
 
-# Verify offline Kokoro TTS, audio DSP stack, and FluidSynth MIDI soundfont as unprivileged UID 65532.
-RUN /opt/venv/bin/python3 -c "import os, librosa, mido, mutagen, noisereduce, pedalboard, pretty_midi, pydub, pyloudnorm, soundfile, vivy_tts; assert os.path.isfile(os.environ['SOUNDFONT_PATH']); info = vivy_tts.speak('Ready.', '/tmp/smoke.mp3'); assert info['duration_secs'] > 0; os.remove('/tmp/smoke.mp3')"
+# Verify offline Kokoro TTS, audio DSP/MIDI, and creative video/image stack as unprivileged UID 65532.
+RUN /opt/venv/bin/python3 -c "import os, cv2, imageio, librosa, mido, moviepy, mutagen, noisereduce, opensimplex, pedalboard, pretty_midi, pydub, pyloudnorm, skimage, soundfile, vivy_tts; assert os.path.isfile(os.environ['SOUNDFONT_PATH']); info = vivy_tts.speak('Ready.', '/tmp/smoke.mp3'); assert info['duration_secs'] > 0; os.remove('/tmp/smoke.mp3')"
