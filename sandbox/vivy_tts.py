@@ -12,21 +12,57 @@ Quick start:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
+import shutil
 import subprocess
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import soundfile as sf
 from kokoro_onnx import Kokoro
+from phonemizer.backend.espeak import api as _espeak_api
 
 MODEL_PATH = os.environ.get("KOKORO_MODEL_PATH", "/opt/kokoro/kokoro-v1.0.onnx")
 VOICES_PATH = os.environ.get("KOKORO_VOICES_PATH", "/opt/kokoro/voices-v1.0.bin")
 DEFAULT_VOICE = "af_heart"
 
 _ENGINE: Kokoro | None = None
+_ESPEAK_PATCHED: bool = False
+
+
+def _patch_espeak_for_noexec_tmp() -> None:
+    """Falls back to loading libespeak-ng.so directly when /tmp is mounted noexec (gVisor)."""
+    global _ESPEAK_PATCHED
+    if _ESPEAK_PATCHED:
+        return
+    _ESPEAK_PATCHED = True
+    orig_init = _espeak_api.EspeakAPI.__init__
+
+    def _noexec_safe_init(self: Any, library: Any, data_path: Any) -> None:
+        try:
+            orig_init(self, library, data_path)
+        except OSError:
+            lib = ctypes.cdll.LoadLibrary(str(library))
+            self._library = lib
+            self._library_path = Path(library)
+            self._tempdir = tempfile.mkdtemp()
+            version = self._version()
+            dp = (
+                self._data_path_argument(data_path, version, self._tempdir)
+                if data_path is not None
+                else None
+            )
+            if lib.espeak_Initialize(0x02, 0, dp, 0) <= 0:
+                shutil.rmtree(self._tempdir, ignore_errors=True)
+                raise RuntimeError("failed to initialize espeak shared library")
+            # Only clean up the tempdir on GC (keep direct shared library handle loaded).
+            weakref.finalize(self, shutil.rmtree, self._tempdir, True)
+
+    _espeak_api.EspeakAPI.__init__ = _noexec_safe_init  # type: ignore[method-assign]
 
 _PREFIX_LANG = {
     "a": "en-us",  # American English (af_*, am_*)
@@ -45,6 +81,7 @@ def get_engine() -> Kokoro:
     """Returns a cached Kokoro ONNX engine instance (loads model once per process)."""
     global _ENGINE
     if _ENGINE is None:
+        _patch_espeak_for_noexec_tmp()
         _ENGINE = Kokoro(MODEL_PATH, VOICES_PATH)
     return _ENGINE
 
