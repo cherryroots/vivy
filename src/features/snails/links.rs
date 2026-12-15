@@ -331,12 +331,24 @@ pub fn link_key(link: &str) -> Option<String> {
     if let Some(key) = post_id(site, &host, &segs, &url) {
         return Some(key);
     }
-    Some(plain_key(&url, &host, &segs, site_junk(site)))
+    let key = plain_key(&url, &host, &segs, site_junk(site));
+    // A bare homepage of a root site (`https://tiktok.com/`, `https://youtube.com/`) is not
+    // a specific post (for example a broken short-link redirect to the homepage).
+    if segs.is_empty()
+        && key.ends_with('/')
+        && !host.ends_with(".tumblr.com")
+        && !host.ends_with(".itch.io")
+    {
+        return None;
+    }
+    Some(key)
 }
 
 /// The key of an article on a site we don't know, like a news story: host + path + the
 /// query parameters that matter. Only for links Discord previewed as an article; see
-/// `collect::article_links`. None for known sites, which [`link_key`] keys.
+/// `collect::article_links`. None for known sites, which [`link_key`] keys, and None for
+/// bare site homepages (like `https://rngdle.com/`, which still preview as `article` when
+/// a site sets `og:type=article`).
 pub fn article_key(link: &str) -> Option<String> {
     let url = Url::parse(link).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -346,7 +358,12 @@ pub fn article_key(link: &str) -> Option<String> {
     if site_of_host(&host).is_some() {
         return None;
     }
-    Some(plain_key(&url, &host, &segments(&url), &[]))
+    let segs = segments(&url);
+    let key = plain_key(&url, &host, &segs, &[]);
+    if segs.is_empty() && key.ends_with('/') {
+        return None;
+    }
+    Some(key)
 }
 
 /// Whether a key saved before #156 would still be made: a known site's key. Keys of other
@@ -761,6 +778,17 @@ mod tests {
         // Known sites already have their own key.
         assert_eq!(article_key("https://x.com/a/status/1"), None);
         assert_eq!(article_key("https://tenor.com/view/cat-1"), None);
+        // Bare site homepages are never articles (even if Discord classifies their embed as
+        // `article`, as happens with daily games like rngdle.com).
+        assert_eq!(article_key("https://rngdle.com/"), None);
+        assert_eq!(article_key("https://rngdle.com/?utm_source=share"), None);
+        assert_eq!(
+            article_key("https://example.com/?p=42"),
+            Some("example.com/?p=42".to_string())
+        );
+        // Bare homepages on root known sites (e.g. broken TikTok redirects) don't count either.
+        assert_eq!(link_key("https://tiktok.com/"), None);
+        assert_eq!(link_key("https://www.youtube.com/"), None);
     }
 
     #[test]
