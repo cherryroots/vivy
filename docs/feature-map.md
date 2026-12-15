@@ -38,7 +38,7 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 | Feature | Folder | What it does | How people use it |
 |---|---|---|---|
 | Chat | `chat/` | Answers when someone @-mentions Vivy, with web search, code, files and the bot's own tools; reads along now and then and may react with an emoji; keeps her own blocklist; knows the server's emoji | @-mention, reply to an answer, ❌ and 🔁 reactions, Explain this and Translate this (right-click a message → Apps) |
-| Dashboard | `dashboard/` | Unified ephemeral Components V2 hub aggregating personal & server managers | `/dashboard [section]` (Reminders, Routines, Pages, Memory, Timezone, Help tabs) |
+| Dashboard | `dashboard/` | Unified role-tailored ephemeral Components V2 hub aggregating personal, admin, and owner managers | `/dashboard [section]` (Reminders, Routines, Pages, Memory, Timezone, Help; plus Wheel Admin & Snails Backfill for admins and Bot Status for owner) |
 | Reminders | `reminders/` | Pings you at a time you name, in plain words, with the pictures you attached, once or on repeat | `@Vivy remind me ...`, `/dashboard` (Reminders & Timezone tabs), `/timezone`, Cancel and snooze buttons, `reminders` chat tool |
 | Routines | `routines/` | Proactive scheduled agent tasks where Vivy wakes up on a schedule, runs zero-cost HTTP/RSS/Atom change pre-checks (`watch_url`), researches with web search and read-only tools, and posts updates (or stays silent on `NO_NOTIFY`) | `/dashboard` (Routines tab), Pause/Resume/Run/Cancel buttons, `routines` chat tool |
 | Cards | `cards/` | Live, SQLite-backed Discord Components V2 polls, RSVPs, checklists, counters, reveal/paged cards, and team lobbies | Interactive card buttons, `create_interactive_card` and `close_interactive_card` chat tools |
@@ -47,7 +47,7 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 | Voice | `voice/` | Vivy sends Discord voice messages in her own voice | The `send_voice_message` chat tool |
 | Drawing | `drawing/` | Vivy draws pictures, or changes ones people post, with GPT Image 2.6 | The `draw_picture` chat tool |
 | Media Studio | `media_studio/` | Transforms Discord video, audio, and image attachments (GIFs, trims, speed, meme captions, collages), transcribes voice/video clips, and renders dark-Discord-themed charts | Right-click message → `Apps → Media Studio`, plus `edit_media` and `render_chart` chat tools |
-| Snails | `snails/` | Quietly notes every link and picture, so reposts can be found and counted | "Check Snail" (right-click a message → Apps), `/snails top`, `/snails recent` (with admin Reset button), `/snails backfill` |
+| Snails | `snails/` | Quietly notes every link and picture, so reposts can be found and counted | "Check Snail" (right-click a message → Apps), `/snails [tab]` (with admin Reset button), and `/dashboard` (admin Snails Backfill tab) |
 | Control panel | `control_panel/` | A status picture kept up to date in a channel | Watching the channel |
 | TinyFish | `tinyfish/` | Vivy searches the web and reads pages (Reddit too) with TinyFish, with any chat provider | The `tinyfish_search` and `tinyfish_fetch` chat tools |
 | Games | `games/` | `/games` and its games: who said it?, Hunger Games, Jenga, and Connect 4 | `/games whosaidit`, `/games hungergames`, `/games jenga`, `/games connect4`, `/games leaderboard` (with admin Reset button) |

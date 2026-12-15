@@ -42,7 +42,11 @@ use chrono::Utc;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use crate::core::{BotCtx, Command, ComponentInteraction, Feature, Result, Stat};
+use crate::core::{
+    BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab, Feature,
+    Result, Stat,
+};
+use crate::util::discord::Draft;
 use crate::util::media;
 
 /// How long after a new message it's read again for late link previews.
@@ -102,6 +106,47 @@ impl Feature for Snails {
 
     fn commands(&self) -> Vec<Command> {
         vec![check::check_snail(), board::snails()]
+    }
+
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        let Some(guild) = req.guild else {
+            return Ok(Vec::new());
+        };
+        if !(ctx.is_admin(req.user) || ctx.is_owner(req.user)) {
+            return Ok(Vec::new());
+        }
+        let detail = backfill::dashboard_summary(ctx, guild).await?;
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "snails_backfill",
+                emoji: "🐌",
+                label: "Snails Backfill",
+                order: 58,
+            },
+            detail,
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "snails_backfill" {
+            return Ok(None);
+        }
+        let Some(guild) = req.guild else {
+            return Ok(None);
+        };
+        if !(ctx.is_admin(req.user) || ctx.is_owner(req.user)) {
+            return Ok(None);
+        }
+        Ok(Some(backfill::render_dashboard(ctx, guild, None).await?))
     }
 
     fn migrations(&self) -> &'static [&'static str] {
@@ -261,6 +306,9 @@ impl Feature for Snails {
         }
         if action == "resetno" {
             return board::handle_reset_cancel(ctx, interaction).await;
+        }
+        if let Some(bf) = action.strip_prefix("bf:") {
+            return backfill::handle_component(ctx, interaction, bf).await;
         }
         Ok(())
     }

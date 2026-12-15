@@ -304,7 +304,7 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         summary: "Repost detection leaderboard, recent catches, and checks",
         tip: Some("Right-click any message → **Apps → Check Snail** to check if it's a repost."),
         admin_tip: Some(
-            "Right-click any message → **Apps → Check Snail**, or use `/snails backfill` and the Reset button on `/snails top`.",
+            "Right-click any message → **Apps → Check Snail**, reset via `/snails`, or manage history backfill in `/dashboard`.",
         ),
     },
 ];
@@ -324,7 +324,7 @@ fn message_app_description(name: &str) -> &'static str {
 /// Whether `syntax` (a slash command or subcommand signature) requires bot admin status.
 fn is_admin_command(syntax: &str) -> bool {
     let base = syntax.split(['<', '[']).next().unwrap_or(syntax).trim();
-    matches!(base, "/snails backfill" | "/wheel admin")
+    matches!(base, "/wheel admin")
 }
 
 fn allows_in_context(def: &CommandDefinition, in_guild: bool) -> bool {
@@ -945,11 +945,12 @@ mod tests {
             .find(|c| c.key == "snails")
             .expect("snails category for regular users");
         assert!(
-            !user_snails
+            user_snails
                 .entries
                 .iter()
-                .any(|e| e.syntax.contains("backfill")),
-            "regular users should not see /snails backfill in ephemeral /help"
+                .any(|e| e.syntax == "/snails [tab]"),
+            "snails should be a single flat command: {:?}",
+            user_snails.entries
         );
         let games = cats
             .iter()

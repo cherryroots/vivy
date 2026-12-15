@@ -106,6 +106,11 @@ pub fn pictures(msg: &Message) -> Vec<Picture> {
             continue;
         }
         if let Some(image) = &embed.image {
+            if links::is_ignored(&image.url)
+                || image.proxy_url.as_deref().is_some_and(links::is_gif_url)
+            {
+                continue;
+            }
             let proxy = image.proxy_url.as_deref().unwrap_or(&image.url);
             if let (Some(w), Some(h)) = (image.width, image.height) {
                 push(&mut found, small_url(proxy, w as u32, h as u32), &image.url);
@@ -113,6 +118,11 @@ pub fn pictures(msg: &Message) -> Vec<Picture> {
         } else if let Some(thumb) = &embed.thumbnail
             && kind == "image"
         {
+            if links::is_ignored(&thumb.url)
+                || thumb.proxy_url.as_deref().is_some_and(links::is_gif_url)
+            {
+                continue;
+            }
             // Only a direct image link's thumbnail is the picture. On a picture site, a preview
             // without an image is a text post, and its thumbnail is the author's avatar or the
             // subreddit's icon.
@@ -252,6 +262,12 @@ mod tests {
                  "thumbnail": {"url": "https://styles.redditmedia.com/icon.png", "proxy_url": "https://media.discordapp.net/external/i/icon.png", "width": 256, "height": 256}},
                 {"type": "image", "url": "https://cdn.discordapp.com/emojis/123.webp?size=48",
                  "thumbnail": {"url": "https://cdn.discordapp.com/emojis/123.webp?size=48", "proxy_url": "https://media.discordapp.net/emojis/123.webp?size=48", "width": 48, "height": 48}},
+                {"type": "image", "url": "https://i.imgflip.com/b1tqux.gif",
+                 "thumbnail": {"url": "https://i.imgflip.com/b1tqux.gif", "proxy_url": "https://media.discordapp.net/external/g/b1tqux.gif", "width": 300, "height": 300}},
+                {"type": "rich", "url": "https://fxtwitter.com/a/status/2",
+                 "image": {"url": "https://gif.fxtwitter.com/tweet_video/HX_vbc6XAAAYkz5.webp", "proxy_url": "https://media.discordapp.net/external/f/HX.webp", "width": 480, "height": 480}},
+                {"type": "rich", "url": "https://vxtwitter.com/a/status/3",
+                 "image": {"url": "https://gifconvert.vxtwitter.com/convert.avif?url=x", "proxy_url": "https://media.discordapp.net/external/v/convert.avif", "width": 480, "height": 480}},
                 {"type": "image", "url": "https://example.com/meme.png",
                  "thumbnail": {"url": "https://example.com/meme.png", "proxy_url": "https://media.discordapp.net/external/m/meme.png", "width": 300, "height": 300}}
             ]

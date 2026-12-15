@@ -1,18 +1,15 @@
-//! `/snails`, with the subcommands `top` and `recent` (here) and `backfill` (in
-//! `backfill.rs`).
+//! `/snails`: unified Components V2 repost leaderboard & recent catches card.
 //!
-//! `/snails top`: the server's top snailers, this week and of all time, with an admin-only
-//! Reset button right on the card. Counts the new messages that repeated an earlier post
-//! (`snail_caught`), not what the backfill found in old history.
-//! `/snails recent`: the last snails counted, with links to each one and to what it repeated.
+//! Opens on `This Week` by default (or `All Time` / `Recent` via the optional `tab` option),
+//! with tab buttons and an admin-only `🗑 Reset` button right on the card.
+//! Backfill controls live in the admin-only `🐌 Snails Backfill` tab inside `/dashboard`.
 
 use anyhow::Context as _;
 use chrono::Utc;
 use tracing::info;
-use twilight_interactions::command::{CommandModel, CreateCommand};
+use twilight_interactions::command::{CommandModel, CommandOption, CreateCommand, CreateOption};
 use twilight_model::channel::message::component::ButtonStyle;
 
-use super::backfill::{SnailsBackfill, snail_backfill};
 use super::store::{self, RecentCatch};
 use crate::core::{
     BotCtx, Command, CommandCtx, ComponentInteraction, Respond as _, Response, Result, user_error,
@@ -58,19 +55,35 @@ const TOP: usize = 10;
 const RECENT: usize = 10;
 const WEEK_SECS: i64 = 7 * 24 * 60 * 60;
 
+#[derive(CommandOption, CreateOption, Debug, Clone, Copy)]
+pub enum SnailsTabOption {
+    #[option(name = "This Week", value = "week")]
+    Week,
+    #[option(name = "All Time", value = "all")]
+    AllTime,
+    #[option(name = "Recent", value = "recent")]
+    Recent,
+}
+
+impl From<SnailsTabOption> for BoardTab {
+    fn from(opt: SnailsTabOption) -> Self {
+        match opt {
+            SnailsTabOption::Week => Self::Week,
+            SnailsTabOption::AllTime => Self::AllTime,
+            SnailsTabOption::Recent => Self::Recent,
+        }
+    }
+}
+
 #[derive(CommandModel, CreateCommand)]
 #[command(
     name = "snails",
-    desc = "Reposted links and pictures",
+    desc = "Server repost leaderboard and recent snails",
     contexts = "guild"
 )]
-pub enum SnailsCommand {
-    #[command(name = "top")]
-    Top(SnailsTop),
-    #[command(name = "recent")]
-    Recent(SnailsRecent),
-    #[command(name = "backfill")]
-    Backfill(SnailsBackfill),
+pub struct SnailsCommand {
+    /// Which tab to open (default: This Week)
+    tab: Option<SnailsTabOption>,
 }
 
 pub fn snails() -> Command {
@@ -82,33 +95,9 @@ async fn run(ctx: CommandCtx) -> Result<()> {
         .guild_id()
         .context("server-only command without a server")?
         .get();
-    match ctx.parse::<SnailsCommand>()? {
-        SnailsCommand::Top(_) => top(ctx, guild).await,
-        SnailsCommand::Recent(_) => recent(ctx, guild).await,
-        // Admin command answers privately.
-        SnailsCommand::Backfill(args) => snail_backfill(ctx.ephemeral(), args).await,
-    }
-}
-
-#[derive(CommandModel, CreateCommand)]
-#[command(name = "top", desc = "Who reposts the most in this server")]
-pub struct SnailsTop;
-
-async fn top(ctx: CommandCtx, guild: u64) -> Result<()> {
-    let card = load_tab_card(&ctx.bot, guild, BoardTab::Week).await?;
-    ctx.send(card).await?;
-    Ok(())
-}
-
-#[derive(CommandModel, CreateCommand)]
-#[command(
-    name = "recent",
-    desc = "The last snails caught in this server, with links"
-)]
-pub struct SnailsRecent;
-
-async fn recent(ctx: CommandCtx, guild: u64) -> Result<()> {
-    let card = load_tab_card(&ctx.bot, guild, BoardTab::Recent).await?;
+    let SnailsCommand { tab } = ctx.parse()?;
+    let initial = tab.map(BoardTab::from).unwrap_or(BoardTab::Week);
+    let card = load_tab_card(&ctx.bot, guild, initial).await?;
     ctx.send(card).await?;
     Ok(())
 }
@@ -412,11 +401,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subcommands_have_short_names() {
+    fn command_is_flat_with_optional_tab() {
         let snails = snails().definition;
         let names: Vec<&str> = snails.options.iter().map(|c| c.name.as_ref()).collect();
         assert_eq!(snails.name, "snails");
-        assert_eq!(names, ["top", "recent", "backfill"]);
+        assert_eq!(names, ["tab"]);
+        assert!(twilight_validate::command::command(&snails).is_ok());
     }
 
     #[test]
