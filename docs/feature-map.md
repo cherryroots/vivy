@@ -47,7 +47,7 @@ Every feature is a folder under `src/features/`, listed in `features::all()` (`s
 | Memory | `memory/` | A folder of notes per server (and per person in DMs) that Vivy keeps herself; hybrid FTS5 + Gemini semantic recall; her own notes, mood, face, banner, nickname, and a weekly diary | The `memory`, `recall_memory` and `set_mood` chat tools, `/dashboard` (Memory browser, edit, delete, forget) |
 | Voice | `voice/` | Vivy sends Discord voice messages in her own voice | The `send_voice_message` chat tool |
 | Drawing | `drawing/` | Vivy draws pictures, or changes ones people post, with GPT Image 2.6 | The `draw_picture` chat tool |
-| Music | `music/` | Vivy composes and iteratively edits 48 kHz stereo songs with Google Lyria 4 | The `generate_music` chat tool |
+| Music | `music/` | Vivy composes and iteratively edits 48 kHz stereo songs with Google Lyria 4 | The `generate_music` and `list_music_tracks` chat tools |
 | Media Studio | `media_studio/` | Transforms Discord video, audio, and image attachments (GIFs, trims, speed, meme captions, collages), transcribes voice/video clips, and renders dark-Discord-themed charts | Right-click message → `Apps → Media Studio`, plus `edit_media` and `render_chart` chat tools |
 | Snails | `snails/` | Quietly notes every link and picture, so reposts can be found and counted | "Check Snail" (right-click a message → Apps), `/snails [tab]` (with admin Reset button), and `/dashboard` (admin Snails Backfill tab) |
 | Control panel | `control_panel/` | A status picture kept up to date in a channel | Watching the channel |

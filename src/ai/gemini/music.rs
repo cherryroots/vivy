@@ -5,11 +5,11 @@
 //! editing (inpainting, outpainting, stem edits, lyric changes, genre swaps) chains turns with
 //! `previous_interaction_id`. Instrumental WAV/MP3 references go inline as base64 up to
 //! [`MAX_INLINE_AUDIO_BYTES`] (keeping 55-day chain retention) or via the Gemini Files API
-//! when larger.
+//! when larger (48-hour chain window).
 //!
-//! Pricing: Lyria 4 is billed at a flat $0.10 per successful request (blocked requests return
-//! no audio and are not billed). Each successful track's cost is added to Gemini's [`Spend`]
-//! under the request's job ("music").
+//! Pricing: Lyria 4 is billed at a flat $0.10 per successful request (Lyria 3.5 is $0.08;
+//! blocked requests return no audio and are not billed). Each successful track's cost is
+//! added to Gemini's [`Spend`] under the request's job ("music").
 //!
 //! Docs: <https://aistudio.google.com/docs/music-generation>
 
@@ -32,6 +32,8 @@ const API_REVISION: &str = "2026-05-20";
 const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 /// Flat USD price per successful Lyria 4 generation or edit request (paid tier).
 pub const LYRIA_4_PRICE_USD: f64 = 0.10;
+/// Flat USD price per successful Lyria 3.5 request.
+pub const LYRIA_3_5_PRICE_USD: f64 = 0.08;
 
 /// An instrumental WAV or MP3 clip passed as style reference or direct arrangement base.
 #[derive(Debug, Clone)]
@@ -67,8 +69,11 @@ pub struct MusicTrack {
     pub mime_type: String,
     /// File extension: `"mp3"` or `"wav"`.
     pub format: String,
-    /// Generated lyrics and timestamped song structure, if present.
+    /// Generated lyrics and timestamped song structure (Song Plan), if present.
     pub lyrics: Option<String>,
+    /// True when an audio reference exceeded inline size and went through the Gemini Files API
+    /// (follow-up `previous_interaction_id` edits on that chain expire after 48 hours instead of 55 days).
+    pub used_files_api: bool,
     /// Estimated cost in USD.
     pub usd: f64,
 }
@@ -95,15 +100,19 @@ impl Music {
 
     /// Generates or edits one song. Full-length Lyria 4 generations can take up to a few minutes.
     pub async fn generate(&self, req: &MusicRequest<'_>) -> anyhow::Result<MusicTrack> {
-        let audio_part = match &req.audio_reference {
-            Some(audio) => Some(self.prepare_audio_part(audio).await?),
-            None => None,
+        let (audio_part, used_files_api) = match &req.audio_reference {
+            Some(audio) => {
+                let (part, uploaded) = self.prepare_audio_part(audio).await?;
+                (Some(part), uploaded)
+            }
+            None => (None, false),
         };
         let body = request_body(req, audio_part);
         let answer = self
             .post(&body, req.previous_interaction_id.is_some())
             .await?;
-        let track = read_answer(&answer, req.model, req.format)?;
+        let mut track = read_answer(&answer, req.model, req.format)?;
+        track.used_files_api = used_files_api;
         if let Some(spend) = &self.spend {
             spend
                 .add(
@@ -119,17 +128,20 @@ impl Music {
     }
 
     /// Encodes a small audio reference inline (preserving 55-day multi-turn chain retention),
-    /// or uploads a large clip via the Gemini Files API.
-    async fn prepare_audio_part(&self, audio: &AudioReference<'_>) -> anyhow::Result<Value> {
+    /// or uploads a large clip via the Gemini Files API (returns `true` for `used_files_api`).
+    async fn prepare_audio_part(
+        &self,
+        audio: &AudioReference<'_>,
+    ) -> anyhow::Result<(Value, bool)> {
         if audio.data.len() <= MAX_INLINE_AUDIO_BYTES {
-            Ok(inline_audio_part(audio.mime_type, audio.data))
+            Ok((inline_audio_part(audio.mime_type, audio.data), false))
         } else {
             let uri = self
                 .files
                 .upload(audio.name, audio.mime_type, audio.data)
                 .await
                 .context("uploading reference audio to Gemini")?;
-            Ok(uri_audio_part(audio.mime_type, &uri))
+            Ok((uri_audio_part(audio.mime_type, &uri), true))
         }
     }
 
@@ -199,8 +211,11 @@ fn request_body(req: &MusicRequest<'_>, audio_part: Option<Value>) -> Value {
 
 /// Flat estimated price in USD for one successful request.
 fn price_for(model: &str) -> f64 {
-    let _ = model;
-    LYRIA_4_PRICE_USD
+    if model.starts_with("lyria-3.5") {
+        LYRIA_3_5_PRICE_USD
+    } else {
+        LYRIA_4_PRICE_USD
+    }
 }
 
 /// Extracts the generated audio, lyrics/song plan, and interaction ID from a Lyria response.
@@ -278,6 +293,7 @@ fn read_answer(answer: &Value, model: &str, asked_format: &str) -> anyhow::Resul
         mime_type,
         format,
         lyrics,
+        used_files_api: false,
         usd: price_for(model),
     })
 }
@@ -293,10 +309,18 @@ fn map_http_error(status: reqwest::StatusCode, text: &str, has_previous: bool) -
     });
     let message = error_message(text);
 
-    if status == reqwest::StatusCode::NOT_FOUND && has_previous {
-        return user_error(
-            "that previous track ID wasn't found or has expired (Lyria keeps tracks for 55 days). Generate a fresh track instead.",
-        );
+    if has_previous {
+        let lower = message.to_ascii_lowercase();
+        if status == reqwest::StatusCode::NOT_FOUND
+            || (status == reqwest::StatusCode::BAD_REQUEST
+                && (lower.contains("expired")
+                    || lower.contains("not found")
+                    || lower.contains("previous_interaction_id")))
+        {
+            return user_error(
+                "that previous track ID wasn't found or has expired (Lyria keeps tracks for 55 days, or 48 hours when built from a >10 MB uploaded audio reference). Generate a fresh track instead.",
+            );
+        }
     }
     if status == reqwest::StatusCode::BAD_REQUEST {
         return blocked_or_bad_request(code, &message);
@@ -307,13 +331,13 @@ fn map_http_error(status: reqwest::StatusCode, text: &str, has_previous: bool) -
 fn blocked_or_bad_request(code: Option<&str>, message: &str) -> anyhow::Error {
     match code {
         Some("prohibited_content") => user_error(format!(
-            "Lyria blocked this request (prohibited_content): {message}. Note: uploaded audio references must be purely instrumental (no singing, speech, or humming), and prompts cannot imitate specific real artists or voices."
+            "Lyria blocked this request (prohibited_content): {message}. Note: uploaded audio references must be purely instrumental (no singing, speech, or humming), and prompts must describe a musical style rather than imitating a specific real artist or voice."
         )),
         Some("recitation") => user_error(format!(
-            "Lyria blocked this request (recitation): {message}. Use original lyrics rather than existing copyrighted lyrics."
+            "Lyria blocked this request (recitation): {message}. Write original lyrics rather than existing copyrighted lyrics."
         )),
         Some(block @ ("safety" | "blocklist" | "content_blocked")) => user_error(format!(
-            "Lyria blocked this request ({block}): {message}. Rephrase the prompt and try again."
+            "Lyria blocked this request ({block}): {message}. Rephrase the prompt (describe style/era, not real artists) and try again."
         )),
         _ => user_error(format!("Lyria couldn't generate that: {message}")),
     }
@@ -418,6 +442,13 @@ mod tests {
             Some("[Verse 1]\nNeon lights\n\n[Chorus]\nDrive all night")
         );
         assert_eq!(track.usd, LYRIA_4_PRICE_USD);
+        assert!(!track.used_files_api);
+    }
+
+    #[test]
+    fn prices_lyria_4_and_lyria_3_5_distinctly() {
+        assert_eq!(price_for("lyria-4"), LYRIA_4_PRICE_USD);
+        assert_eq!(price_for("lyria-3.5"), LYRIA_3_5_PRICE_USD);
     }
 
     #[test]
@@ -462,6 +493,14 @@ mod tests {
         );
         assert!(is_user_error(&err));
         assert!(err.to_string().contains("55 days"));
+
+        let err = map_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Referenced file has expired"}}"#,
+            true,
+        );
+        assert!(is_user_error(&err));
+        assert!(err.to_string().contains("48 hours"));
 
         let err = map_http_error(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,

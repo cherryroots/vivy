@@ -1,16 +1,20 @@
 # Music (Lyria 4)
 
-Vivy can compose and iteratively edit full-length 48 kHz stereo songs (~45 s to 5 min) using Google's **Lyria 4** (`lyria-4`) through the Gemini Interactions API (`v1beta`). Each generated track goes out attached to her Discord answer via `ToolReply::files` as an MP3 (default, 48 kHz 192 kbps) or WAV, along with any generated lyrics or timestamped song structure.
+Vivy can compose and iteratively edit full-length 48 kHz stereo songs (~45 s to 5 min) using Google's **Lyria 4** (`lyria-4`) through the Gemini Interactions API (`v1beta`). Each generated track goes out attached to her Discord answer via `ToolReply::files` as an MP3 (default, 48 kHz 192 kbps) or WAV, along with its short `#id`, `track_id`, and labeled Song Plan / lyrics.
 
 ## Using it
 
 There are no slash commands. In chat, ask Vivy to compose a song, write lyrics and set them to music, or iteratively refine a track she made:
 
-- **New song:** `@Vivy write a 90-second synthwave track at 112 BPM with vocals about driving through neon rain`
-- **Multi-turn editing (inpainting, outpainting, stems, lyrics, genre swaps):** reply to her track (or ask in the same channel) — e.g. `between 0:40 and 0:55 swap the synth lead for an electric guitar solo` or `extend the ending by 30 seconds with a stripped-back bridge and final chorus`. Vivy passes the returned `track_id` (or `"latest"` for the channel's most recent track) in `previous_track_id`.
-- **Instrumental audio references:** attach a purely instrumental MP3 or WAV clip (3 s to 5 min) and ask her to compose a song inspired by its groove/palette or arrange a full band/vocals around it. Raw uploaded audio must be purely instrumental (uploads containing singing, speech, or humming are blocked by Lyria 4 with `prohibited_content`).
+- **New song:** `@Vivy write a 90-second synthwave track at 112 BPM in A minor with female alto vocals about driving through neon rain`
+  - Prompting follows Google DeepMind's [Lyria prompt guide](https://deepmind.google/models/lyria/prompt-guide/) and the AI Studio [Lyria 4 prompt guide](https://aistudio.google.com/docs/lyria-prompt-guide): genre/era/hybrid, tempo (50–200 BPM), key, duration (~45 s–5 min), instruments + playing style + studio cues, section progression or timestamps, vocal register/delivery (or `"instrumental only, no vocals"` since Lyria defaults to vocals), and optional custom `lyrics` with `[Section]` tags and `(backing/echo)` parentheses.
+- **Multi-turn editing & branching:** reply directly to any Vivy track (or ask in the same channel) to inpaint a named section or 10+ second `M:SS–M:SS` window, extend the ending, prepend an intro before `0:00`, insert a bridge/breakdown, isolate/add/remove/swap a single stem per turn, rewrite/translate lyrics, or flip genres.
+  - `previous_track_id` accepts `"replied"` (matches the Vivy song being replied to by attachment filename), `"latest"` (prefers the replied-to Vivy song if any, otherwise the channel's most recent track), `#id` (e.g. `"#3"` for branching back to an earlier turn), or a raw `track_id`.
+  - If `reference_audio` is accidentally pointed at one of Vivy's own generated tracks, Vivy automatically chains via `previous_interaction_id` instead of re-uploading audio (avoiding `prohibited_content` vocal blocks and preserving Song Plan state).
+- **Song Plan inspection (`list_music_tracks`):** zero-cost read-only lookup for recent tracks in the current channel, showing `#id`, `track_id`, parent branch lineage, edit mode, and the complete saved Song Plan / timestamps / lyrics so Vivy can craft surgical edits.
+- **Instrumental audio references:** attach a purely instrumental MP3 or WAV clip (3 s to 5 min) and choose `reference_mode: "style"` (new song inspired by groove/palette, ~30 s window) or `"arrange"` (timeline-locked band/vocals/instrument swap). Raw uploaded audio must be purely instrumental (uploads containing singing, speech, or humming are blocked by Lyria 4 with `prohibited_content`).
 
-The `generate_music` tool is offered whenever `GEMINI_API_KEY` is set in `.env`, regardless of which chat provider is active, and only in normal chat answers (not chime-ins or unattended routines).
+Both `generate_music` and `list_music_tracks` are offered (deferred) whenever `GEMINI_API_KEY` is set in `.env`, regardless of which chat provider is active, and only in normal chat answers (not chime-ins or unattended routines).
 
 ## Settings
 
@@ -23,10 +27,10 @@ Under `[features.music]` in `config.toml`:
 
 ## Files
 
-- `src/ai/gemini/music.rs` — `Music` client (`POST /v1beta/interactions` with `Api-Revision: 2026-05-20` and a 300 s read timeout), inline base64 or Gemini Files API upload for large instrumental references, interleaved `model_output` step parsing, Lyria block-code mapping (`prohibited_content`, `recitation`, `safety`, `blocklist`, `content_blocked`), and Gemini spend tracking under job `"music"`.
-- `src/features/music/mod.rs` — `Music` feature, `generate_music` tool definition, in-flight quota reservations, reference audio attachment loading, upload-limit check, and control-panel `stats`.
-- `src/features/music/store.rs` — `music_tracks` SQLite table for monthly/per-user usage counts and channel-latest `interaction_id` lookup.
+- `src/ai/gemini/music.rs` — `Music` client (`POST /v1beta/interactions` with `Api-Revision: 2026-05-20` and a 300 s read timeout), inline base64 up to 10 MiB (55-day chain retention) or Gemini Files API upload above 10 MiB (48-hour chain window), interleaved `model_output` step parsing, Lyria block-code and expired-chain error mapping, and Gemini spend tracking under job `"music"` ($0.10 for `lyria-4`, $0.08 for `lyria-3.5`).
+- `src/features/music/mod.rs` — `Music` feature, `generate_music` and `list_music_tracks` tools, prompt composer (`lyrics`, `edit_mode: "prepend"`, `reference_mode`), reply-to-track & `#id` resolution, anti-reupload auto-chaining, in-flight quota reservations, upload-limit check, and control-panel `stats`.
+- `src/features/music/store.rs` — `music_tracks` SQLite table (migrations 1–2) for monthly/per-user usage counts, Song Plan storage, attachment filename matching, and channel-scoped lineage queries.
 
 ## Pricing and provenance
 
-Lyria 4 bills a flat **$0.10 per successful request** (including each edit turn; blocked requests returning no audio are not billed or recorded). Every output embeds an imperceptible SynthID watermark and C2PA provenance metadata; Vivy delivers the bytes unmodified so provenance stays intact.
+Lyria 4 bills a flat **$0.10 per successful request** (including each edit or branch turn; blocked requests returning no audio are not billed or recorded). Every output embeds an imperceptible SynthID watermark and C2PA provenance metadata; Vivy delivers the bytes unmodified so provenance stays intact.
