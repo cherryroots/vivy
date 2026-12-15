@@ -58,7 +58,7 @@ voltgpt's betting game for movie night. `/wheel status` shows the round as a pic
 
 ### Snail detection
 
-Links and pictures are remembered as they're posted. Right-click a message, then Apps, then **Check Snail** to see who posted it first. `/snails top` shows the server's top snailers this week and of all time (with an admin-only Reset button right on the card). Admins can read older history with `/snails backfill start`.
+Links and pictures are remembered as they're posted. Right-click a message, then Apps, then **Check Snail** to see who posted it first. `/snails` shows the server's top snailers (This Week / All Time / Recent) with an admin-only Reset button right on the card; admins can start or pause history backfill in `/dashboard`.
 
 ### Who said it?
 

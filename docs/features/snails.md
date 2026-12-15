@@ -5,9 +5,8 @@ Snails spots reposts. A "snail" is someone posting a link or a picture the serve
 ## Using it
 
 - **Check Snail** (right-click a message, then Apps): a private reply that lists up to 10 earlier posts of the same link or picture, oldest first, each with the date, the author and a jump link, and whether it was the same link or the same picture. If a picture could not be downloaded, the reply says so and that it will be retried.
-- **`/snails top`**: the server's top 10 snailers this week and of all time, from the snails counted as they were posted (not what the backfill found in older history). Includes an admin-only **🗑 Reset** button (with 2-step confirmation) right on the card to start the leaderboard over while keeping saved links and pictures. Names show as mentions that ping nobody.
-- **`/snails recent`**: opens the same Components V2 card on the Recent tab showing the server's last 10 snails, newest first: when, who, a jump link to the message and its channel, and a link to the first post it repeated. Names show as mentions that ping nobody. Snails counted before this command existed have no first-post link, and show "message deleted" if their message is gone.
-- **`/snails backfill start | pause | status`** (admins only): reads the server's older history so older posts count too. It never starts on its own. `start` also continues a paused crawl. `status` shows how far it got (and the channel being read right now), the pictures waiting for a retry grouped by host, and the pictures dropped after their last try (like `` `pbs.twimg.com` (50x) ``).
+- **`/snails [tab]`**: unified Components V2 card with tabs for **This Week**, **All Time**, and **Recent** (the last 10 snails with jump links), plus an admin-only **🗑 Reset** button (with 2-step confirmation) right on the card to start the leaderboard over while keeping saved links and pictures.
+- **Snails Backfill in `/dashboard`** (admins & owner only): reads the server's older history so older posts count too. It never starts on its own. Start, pause, resume, and inspect crawl progress, failed downloads by host, and dropped pictures right from `/dashboard`.
 
 Settings live under `[features.snails]`: the usual gate (`enabled`, plus the shared `guilds` / `channels` keys) and `count_within_days` (default 7); `config.example.toml` explains them. Setup is in the README.
 
@@ -23,8 +22,8 @@ All in `src/features/snails/`. The first three are pure functions (no Discord, n
 | `store/` | The migrations and every SQL query. Synchronous functions that take a `rusqlite` connection, all reached as `store::name`. `mod.rs` has the tables and saving a message; `matches.rs` finds older messages with the same links or pictures and counts snails; `failures.rs` is the retry list; `crawl.rs` is the backfill's bookkeeping. |
 | `index.rs` | Downloading, fingerprinting and saving one message (`sync_message`, `index_message`). |
 | `check.rs` | The Check Snail command, and the quiet snail count for new messages (`on_new_message`). |
-| `board.rs` | `/snails top` and `/snails recent` Components V2 tabbed leaderboard (`store::top_snailers`, `store::recent_caught`), plus the admin-only Reset button (`store::reset_caught`). |
-| `backfill.rs` | `/snails backfill`, the history crawl, and the startup catch-up. |
+| `board.rs` | Flat `/snails [tab]` Components V2 tabbed leaderboard (`store::top_snailers`, `store::recent_caught`), plus the admin-only Reset button (`store::reset_caught`). |
+| `backfill.rs` | Admin-only `/dashboard` Snails Backfill panel, the history crawl, and the startup catch-up. |
 | `retry.rs` | The loop that tries failed pictures again. |
 | `mod.rs` | The `Snails` struct and its `Feature` methods, which tie the rest together. |
 

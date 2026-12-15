@@ -198,8 +198,8 @@ fn build_overview_draft(bot_name: &str, role: ViewerRole, summaries: &[Dashboard
         children.push(v2_text(lines.join("\n")));
         children.push(v2_separator());
 
-        // Arrange buttons cleanly: up to 5 on 1 row, 6 as 3+3, 7-8 as 4+3 / 4+4.
-        let chunk_size = if summaries.len() <= 5 {
+        // Arrange buttons cleanly: <=5 on 1 row, 6 as 3+3, 7-8 as 4+3/4+4, 9-10 as 5+4/5+5.
+        let chunk_size = if summaries.len() <= 5 || summaries.len() >= 9 {
             5
         } else if summaries.len() <= 6 {
             3
@@ -299,6 +299,14 @@ mod tests {
         );
         assert_eq!(ochildren[2]["components"].as_array().unwrap().len(), 4);
         assert_eq!(ochildren[3]["components"].as_array().unwrap().len(), 4);
+
+        owner_items.push(sample("snails_backfill", "🐌", "Snails Backfill", 58));
+        let nine_draft = build_overview_draft("Vivy", ViewerRole::Owner, &owner_items);
+        let nj = serde_json::to_value(nine_draft.components.unwrap()).unwrap();
+        let nchildren = nj[0]["components"].as_array().unwrap();
+        assert_eq!(nchildren.len(), 4);
+        assert_eq!(nchildren[2]["components"].as_array().unwrap().len(), 5);
+        assert_eq!(nchildren[3]["components"].as_array().unwrap().len(), 4);
     }
 
     #[test]
