@@ -64,7 +64,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
         .await
         .map_err(|err| {
             user_error(format!(
-                "Discord didn't take the poll: {err:#}. I may lack the Create Polls permission here."
+                "Discord didn't take the poll: {err:#}. I may lack the Create Polls permission here — try `create_interactive_card(kind=\"poll\")` instead."
             ))
         })?;
     let hours = payload["poll"]["duration"]

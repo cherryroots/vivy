@@ -142,6 +142,19 @@ pub fn dropped_by_host(conn: &Connection, guild: u64) -> rusqlite::Result<Vec<(S
     .collect()
 }
 
+/// Clears the dropped-picture counters for a server.
+pub fn clear_dropped(conn: &Connection, guild: u64) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM snail_dropped WHERE guild_id = ?1", [guild])
+}
+
+/// Resets waiting failed downloads in a server so the retry loop tries them immediately.
+pub fn retry_waiting_now(conn: &Connection, guild: u64, now: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE snail_failures SET next_try = ?2, attempts = 0 WHERE guild_id = ?1",
+        params![guild, now],
+    )
+}
+
 /// Failed pictures of one host in a server, waiting for another try.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostFailures {

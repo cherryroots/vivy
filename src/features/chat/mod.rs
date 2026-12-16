@@ -119,6 +119,12 @@ impl Feature for Chat {
         defs
     }
 
+    fn tools_for_provider(&self, opens_files: bool) -> Vec<ToolDef> {
+        let mut defs = self.tools();
+        answer::apply_provider_tool_overrides(&mut defs, opens_files);
+        defs
+    }
+
     fn tool_status(&self, tool: &str, _args: &Value) -> Option<&'static str> {
         Some(match tool {
             "get_current_time" => "🕒 Checking the time…",
@@ -152,6 +158,52 @@ impl Feature for Chat {
                     Some(q) => format!("🔍 Searching messages for “{}”…", shorten(q, 50)),
                     None => "🔍 Searching messages…".to_string(),
                 })
+            }
+            "get_message" => {
+                let open_files = args
+                    .get("open_files")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let link_count = args
+                    .get("links")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if open_files {
+                    Some("📎 Opening message files…".to_string())
+                } else if link_count > 1 {
+                    Some(format!("🔗 Opening {link_count} messages…"))
+                } else {
+                    Some("🔗 Opening a message…".to_string())
+                }
+            }
+            "read_recent_messages" => {
+                let count = args.get("count").and_then(Value::as_u64);
+                Some(match count {
+                    Some(n) if n > 0 => format!("📜 Reading {n} recent messages…"),
+                    _ => "📜 Reading the chat…".to_string(),
+                })
+            }
+            "get_user_info" => {
+                let name = args
+                    .get("user")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.starts_with("<@")
+                            && !s.chars().all(|c| c.is_ascii_digit())
+                    });
+                Some(match name {
+                    Some(n) => format!("👤 Looking up “{}”…", shorten(n, 40)),
+                    None => "👤 Looking someone up…".to_string(),
+                })
+            }
+            react::TOOL => {
+                if args.get("remove").and_then(Value::as_bool).unwrap_or(false) {
+                    Some("✨ Removing reaction…".to_string())
+                } else {
+                    Some("✨ Reacting…".to_string())
+                }
             }
             blocklist::TOOL => Some(match args.get("action").and_then(Value::as_str) {
                 Some("add") => "🚫 Adding to my blocklist…".to_string(),
@@ -582,7 +634,9 @@ impl Chat {
             return Ok(());
         }
         // Show immediate retry feedback on the first message before `prepare` reloads history.
-        if let Some(&first_id) = text_messages.first() {
+        // If the previous answer was voice-only (so `text_messages` is empty), post a fresh
+        // status placeholder right away so there isn't a silent gap while regenerating.
+        let (reply, cleanup_placeholder) = if let Some(&first_id) = text_messages.first() {
             let _ = Draft::new()
                 .content(RETRYING_STATUS)
                 .allowed_mentions(ping_replied())
@@ -590,8 +644,21 @@ impl Chat {
                 .components(Vec::new())
                 .edit(&ctx.http, reaction.channel_id, first_id)
                 .await;
-        }
-        let reply = LiveReply::resume(reaction.channel_id, question_message, &text_messages);
+            (
+                LiveReply::resume(reaction.channel_id, question_message, &text_messages),
+                false,
+            )
+        } else {
+            let mut fresh = LiveReply::new(reaction.channel_id, question_message);
+            if let Err(err) = fresh.show(&ctx.http, &[RETRYING_STATUS.to_string()]).await {
+                warn!("couldn't start retry placeholder for voice reply: {err:#}");
+            }
+            *registered
+                .message_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = fresh.message_ids();
+            (fresh, true)
+        };
         info!("writing an answer again for 🔁");
         self.answer(
             ctx,
@@ -600,7 +667,7 @@ impl Chat {
             found.question_id,
             reply,
             registered,
-            false,
+            cleanup_placeholder,
         )
         .await
     }

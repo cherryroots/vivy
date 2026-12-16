@@ -31,8 +31,9 @@ use self::store::{Image, NewReminder, Reschedule, Summary};
 use self::ui::Action;
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab,
-    Feature, Mention, ModalInteraction, Respond as _, Response, Result, Stat, settings, user_error,
+    Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
+    DashboardTab, Feature, Mention, ModalInteraction, Respond as _, Response, Result, Stat,
+    settings, user_error,
 };
 use crate::util::discord::{Draft, Message, UserId, no_pings};
 use crate::util::media::download;
@@ -85,6 +86,7 @@ impl Feature for Reminders {
                     emoji: "⏰",
                     label: "Reminders",
                     order: 10,
+                    group: DashboardGroup::Personal,
                 },
                 detail: rem_detail,
             },
@@ -94,6 +96,7 @@ impl Feature for Reminders {
                     emoji: "🌍",
                     label: "Timezone",
                     order: 50,
+                    group: DashboardGroup::Personal,
                 },
                 detail: tz_detail,
             },
@@ -308,11 +311,20 @@ impl Feature for Reminders {
                     .await?;
                 Ok(())
             }
+            Some(Action::NewModal) => {
+                i.create_response(ctx, Response::Modal(ui::create_modal()))
+                    .await?;
+                Ok(())
+            }
             Some(Action::Snooze { id, minutes }) => {
                 let until = Utc::now().timestamp() + minutes * 60;
                 self.snooze(ctx, i.user.id, id, until).await?;
-                i.create_response(ctx, snoozed_update(&i.message.content, id, until))
-                    .await?;
+                let stop_next = extract_stop_repeat_next(&i.message.components, id);
+                i.create_response(
+                    ctx,
+                    snoozed_update(&i.message.content, id, until, stop_next),
+                )
+                .await?;
                 Ok(())
             }
             Some(Action::AskSnooze { id }) => {
@@ -325,6 +337,7 @@ impl Feature for Reminders {
             Some(Action::SnoozeTo { .. })
             | Some(Action::EditModal { .. })
             | Some(Action::SetTimezoneModal)
+            | Some(Action::CreateModal)
             | None => {
                 bail!("unknown action {action:?}")
             }
@@ -348,12 +361,17 @@ impl Feature for Reminders {
                     .timestamp();
                 self.snooze(ctx, i.user.id, id, until).await?;
                 let original = i.message.as_ref().map_or("", |m| m.content.as_str());
-                i.create_response(ctx, snoozed_update(original, id, until))
+                let stop_next = i
+                    .message
+                    .as_ref()
+                    .and_then(|m| extract_stop_repeat_next(&m.components, id));
+                i.create_response(ctx, snoozed_update(original, id, until, stop_next))
                     .await?;
                 Ok(())
             }
             Some(Action::EditModal { id, page }) => self.submit_edit_modal(ctx, i, id, page).await,
             Some(Action::SetTimezoneModal) => self.submit_timezone_modal(ctx, i).await,
+            Some(Action::CreateModal) => self.submit_create_modal(ctx, i).await,
             _ => bail!("unknown modal {action:?}"),
         }
     }
@@ -528,6 +546,56 @@ impl Reminders {
         Ok(())
     }
 
+    async fn submit_create_modal(&self, ctx: &BotCtx, m: &ModalInteraction) -> Result<()> {
+        let when_raw = modal_field(m, "when").trim();
+        let message_raw = modal_field(m, "message").trim();
+        if when_raw.is_empty() {
+            return Err(user_error("Enter when you'd like to be reminded."));
+        }
+        if message_raw.is_empty() {
+            return Err(user_error("Reminder message cannot be empty."));
+        }
+        if message_raw.chars().count() > ui::MAX_REMINDER_MESSAGE_CHARS {
+            return Err(user_error(format!(
+                "Reminder message is too long (max {} characters).",
+                ui::MAX_REMINDER_MESSAGE_CHARS
+            )));
+        }
+        let user_zone = settings::timezone(&ctx.db, m.user.id).await?;
+        let home = user_zone.unwrap_or(Tz::UTC);
+        let parsed = parse::parse_when(when_raw).map_err(user_error)?;
+        let now = Utc::now();
+        let fire_at = parse::resolve(&parsed, now, home)
+            .map_err(user_error)?
+            .timestamp();
+        let repeat = match &parsed {
+            When::Every(repeat) => Some(parse::describe_repeat(repeat, home)),
+            _ => None,
+        };
+        let new = NewReminder {
+            user_id: m.user.id.get(),
+            channel_id: m.channel_id.get(),
+            guild_id: m.guild_id.map(|g| g.get()),
+            message: message_raw.to_string(),
+            fire_at,
+            created_at: now.timestamp(),
+            source_message_id: None,
+            missing_images: 0,
+            images: Vec::new(),
+            repeat,
+        };
+        ctx.db
+            .call(move |conn| Ok(store::add(conn, &new)?))
+            .await
+            .context("saving the reminder")?;
+        self.wake.notify_one();
+        let note = format!("✅ Reminder set for <t:{fire_at}:f> (<t:{fire_at}:R>).");
+        let draft = render_list(ctx, m.user.id, 0, Some(&note)).await?;
+        m.create_response(ctx, Response::UpdateMessage(draft))
+            .await?;
+        Ok(())
+    }
+
     async fn delay_one_hour(
         &self,
         ctx: &BotCtx,
@@ -628,8 +696,10 @@ impl Reminders {
         let zone = parse::lookup_zone(raw.trim())
             .ok_or_else(|| user_error(format!("I don't know the timezone \"{raw}\".")))?;
         settings::set_timezone(&ctx.db, i.user.id, zone).await?;
-        let show_dash =
-            ctx.allows_with_parent("dashboard", i.guild_id, i.channel_id, i.thread_parent_id);
+        let parent = ctx
+            .resolve_thread_parent_async(i.guild_id, i.channel_id, i.thread_parent_id)
+            .await;
+        let show_dash = ctx.allows_with_parent("dashboard", i.guild_id, i.channel_id, parent);
         let note = format!("✅ Timezone set to **{zone}**.");
         let draft = ui::timezone_dashboard_draft(Some(zone), Utc::now(), Some(&note), show_dash);
         i.create_response(ctx, Response::UpdateMessage(draft))
@@ -645,8 +715,10 @@ impl Reminders {
             ))
         })?;
         settings::set_timezone(&ctx.db, m.user.id, zone).await?;
-        let show_dash =
-            ctx.allows_with_parent("dashboard", m.guild_id, m.channel_id, m.thread_parent_id);
+        let parent = ctx
+            .resolve_thread_parent_async(m.guild_id, m.channel_id, m.thread_parent_id)
+            .await;
+        let show_dash = ctx.allows_with_parent("dashboard", m.guild_id, m.channel_id, parent);
         let note = format!("✅ Timezone set to **{zone}**.");
         let draft = ui::timezone_dashboard_draft(Some(zone), Utc::now(), Some(&note), show_dash);
         m.create_response(ctx, Response::UpdateMessage(draft))
@@ -855,12 +927,36 @@ fn modal_field<'a>(m: &'a ModalInteraction, custom_id: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+/// Finds the `next` fire timestamp on an existing `🛑 Stop repeating` button in `components`
+/// so snoozing a delivered recurring reminder preserves the ability to stop future occurrences.
+fn extract_stop_repeat_next(
+    components: &[twilight_model::channel::message::component::Component],
+    reminder_id: i64,
+) -> Option<i64> {
+    use twilight_model::channel::message::component::Component;
+    for comp in components {
+        if let Component::ActionRow(row) = comp {
+            for item in &row.components {
+                if let Component::Button(btn) = item
+                    && let Some(cid) = btn.custom_id.as_deref()
+                    && let Some(rest) = cid.strip_prefix("reminders:")
+                    && let Some(Action::StopRepeat { id, next }) = Action::parse(rest)
+                    && id == reminder_id
+                {
+                    return Some(next);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The delivered reminder after a snooze: its buttons swapped for a "snoozed until" line
-/// plus `[Cancel snooze]`.
-fn snoozed_update(original: &str, id: i64, until: i64) -> Response {
+/// plus `[Cancel snooze]` (and `🛑 Stop repeating` if it was a recurring reminder).
+fn snoozed_update(original: &str, id: i64, until: i64, stop_repeat_next: Option<i64>) -> Response {
     let response = Draft::new()
         .content(ui::snoozed(original, until))
-        .components(vec![ui::cancel_snooze_button(id)])
+        .components(vec![ui::cancel_snooze_button(id, stop_repeat_next)])
         .allowed_mentions(no_pings());
     Response::UpdateMessage(response)
 }
@@ -1030,7 +1126,8 @@ mod tests {
 
     #[test]
     fn snoozed_update_attaches_cancel_snooze_button() {
-        let Response::UpdateMessage(draft) = snoozed_update("hello", 42, 1_800_000_000) else {
+        let Response::UpdateMessage(draft) = snoozed_update("hello", 42, 1_800_000_000, None)
+        else {
             panic!("expected UpdateMessage");
         };
         let json = serde_json::to_value(&draft).unwrap();
@@ -1040,8 +1137,27 @@ mod tests {
                 .unwrap()
                 .ends_with("-# 😴 Snoozed until <t:1800000000:f>")
         );
-        let btn = &json["components"][0]["components"][0];
-        assert_eq!(btn["label"].as_str(), Some("Cancel snooze"));
-        assert_eq!(btn["custom_id"].as_str(), Some("reminders:cancelsnooze:42"));
+        let btns = json["components"][0]["components"].as_array().unwrap();
+        assert_eq!(btns.len(), 1);
+        assert_eq!(btns[0]["label"].as_str(), Some("Cancel snooze"));
+        assert_eq!(
+            btns[0]["custom_id"].as_str(),
+            Some("reminders:cancelsnooze:42")
+        );
+
+        let Response::UpdateMessage(rec_draft) =
+            snoozed_update("hello", 42, 1_800_000_000, Some(1_800_086_400))
+        else {
+            panic!("expected UpdateMessage");
+        };
+        let rjson = serde_json::to_value(&rec_draft).unwrap();
+        let rbtns = rjson["components"][0]["components"].as_array().unwrap();
+        assert_eq!(rbtns.len(), 2);
+        assert_eq!(rbtns[0]["label"].as_str(), Some("Cancel snooze"));
+        assert_eq!(rbtns[1]["label"].as_str(), Some("🛑 Stop repeating"));
+        assert_eq!(
+            rbtns[1]["custom_id"].as_str(),
+            Some("reminders:stoprepeat:42:1800086400")
+        );
     }
 }

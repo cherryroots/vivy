@@ -26,6 +26,7 @@ use super::render::{
 };
 use crate::ai::{self, AdminKey, Spend, display_name};
 use crate::core::logging::error_stats;
+use crate::core::timers::TimerState;
 use crate::core::{BotCtx, GIT_COMMIT, Panel, Result, VERSION};
 use crate::util::discord::{
     ChannelId, Draft, MessageId, VIVY_TEAL, button, buttons, dashboard_back_button, emoji,
@@ -69,17 +70,17 @@ struct Status {
 
 /// Interactive admin-gated buttons on the online status message.
 pub(super) fn status_buttons(has_last_error: bool) -> Vec<Component> {
-    let mut row = vec![button(
-        "control_panel:refresh",
-        "🔄 Refresh",
-        ButtonStyle::Secondary,
-    )];
+    let mut row =
+        vec![button("control_panel:refresh", "Refresh", ButtonStyle::Secondary).emoji(emoji("🔄"))];
     if has_last_error {
-        row.push(button(
-            "control_panel:last_error",
-            "🔍 Full last error",
-            ButtonStyle::Secondary,
-        ));
+        row.push(
+            button(
+                "control_panel:last_error",
+                "Full last error",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🔍")),
+        );
     }
     vec![buttons(row)]
 }
@@ -123,7 +124,15 @@ fn build_owner_status_v2(d: &Dashboard) -> Draft {
             "**Errors:** {} (1h) · {} (24h)",
             d.errors.last_hour, d.errors.last_day
         ),
-        format!("**AI:** {}", ai_text(d.ai.as_ref()).replace('\n', " · ")),
+        format!(
+            "**AI:** {}{}",
+            if d.ai.as_ref().and_then(|a| a.fallback.as_ref()).is_some() {
+                "⚠️ FALLBACK · "
+            } else {
+                ""
+            },
+            ai_text(d.ai.as_ref()).replace('\n', " · ")
+        ),
     ];
 
     if !d.spends.is_empty() {
@@ -131,6 +140,40 @@ fn build_owner_status_v2(d: &Dashboard) -> Draft {
         for spend in &d.spends {
             let summary = spend_text(&spend.view).replace('\n', " · ");
             lines.push(format!("• **{}:** {summary}", display_name(spend.provider)));
+        }
+    }
+
+    if !d.timers.is_empty() {
+        let mut timers: Vec<&TimerState> = d.timers.iter().collect();
+        // Put running and overdue timers first so anomalies jump out immediately.
+        timers.sort_by_key(|t| match t.next {
+            None => (0, 0),
+            Some(next) if next <= d.now => (1, next.timestamp()),
+            Some(next) => (2, next.timestamp()),
+        });
+        let timer_parts: Vec<String> = timers
+            .into_iter()
+            .take(8)
+            .map(|t| {
+                let state = match t.next {
+                    None => "⏳ running".to_string(),
+                    Some(next) if next <= d.now => {
+                        format!("⚠️ overdue (<t:{}:R>)", next.timestamp())
+                    }
+                    Some(next) => format!("<t:{}:R>", next.timestamp()),
+                };
+                format!("**{}** {state}", t.name)
+            })
+            .collect();
+        lines.push(format!("\n**Timers**\n{}", timer_parts.join(" · ")));
+    }
+
+    for panel in &d.panels {
+        if !panel.rows.is_empty() {
+            lines.push(format!("\n**{}**", panel.title));
+            for row in panel.rows.iter().take(4) {
+                lines.push(format!("• **{}:** {}", row.name, shorten(&row.value, 160)));
+            }
         }
     }
 
@@ -404,19 +447,27 @@ async fn offline(ctx: &BotCtx) -> Status {
 async fn gather(ctx: &BotCtx) -> Dashboard {
     let now = Utc::now();
     let latency = ctx.gateway.latencies().into_iter().flatten().max();
+    let enabled: Vec<_> = ctx
+        .features
+        .iter()
+        .filter(|feature| ctx.gate(feature.name()).enabled)
+        .cloned()
+        .collect();
+    let results = futures::future::join_all(enabled.iter().map(|feature| async move {
+        let (stats, panels) = tokio::join!(feature.stats(ctx), feature.panels(ctx));
+        (feature.name(), stats, panels)
+    }))
+    .await;
     let mut features = Vec::new();
     let mut panels: Vec<Panel> = Vec::new();
-    for feature in ctx.features.iter() {
-        if !ctx.gate(feature.name()).enabled {
-            continue;
-        }
+    for (name, stats, panel_res) in results {
         features.push(FeatureView {
-            name: feature.name(),
-            stats: feature.stats(ctx).await.map_err(|err| format!("{err:#}")),
+            name,
+            stats: stats.map_err(|err| format!("{err:#}")),
         });
-        match feature.panels(ctx).await {
+        match panel_res {
             Ok(new) => merge_panels(&mut panels, new),
-            Err(err) => warn!("couldn't load {}'s status box: {err:#}", feature.name()),
+            Err(err) => warn!("couldn't load {name}'s status box: {err:#}"),
         }
     }
     Dashboard {
@@ -952,7 +1003,8 @@ mod tests {
             .iter()
             .map(|b| b["label"].as_str().unwrap())
             .collect();
-        assert_eq!(labels0, ["🔄 Refresh"]);
+        assert_eq!(labels0, ["Refresh"]);
+        assert_eq!(json0[0]["components"][0]["emoji"]["name"], "🔄");
 
         let with_err = status_buttons(true);
         let json1 = serde_json::to_value(&with_err).unwrap();
@@ -962,7 +1014,8 @@ mod tests {
             .iter()
             .map(|b| b["label"].as_str().unwrap())
             .collect();
-        assert_eq!(labels1, ["🔄 Refresh", "🔍 Full last error"]);
+        assert_eq!(labels1, ["Refresh", "Full last error"]);
+        assert_eq!(json1[0]["components"][1]["emoji"]["name"], "🔍");
 
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let err_draft = format_full_last_error(Some(&(now, "full error ```trace```".into())));

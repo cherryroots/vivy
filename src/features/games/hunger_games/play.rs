@@ -25,6 +25,7 @@ use super::pictures::{self, Easel};
 use super::{Settings, ui, writer};
 use super::{areas, looks, notes, stats, voice};
 use crate::ai::ChatProvider;
+use crate::core::events::BotEvent;
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
 };
@@ -279,14 +280,24 @@ impl Running {
                     .components(Vec::new());
                 (LobbyReply::Update(Box::new(message)), true)
             }
-            ui::Action::Prize(_, _) | ui::Action::NextRound | ui::Action::EndGame => {
-                unreachable!("active-game actions are handled before apply_lobby")
+            ui::Action::Prize(_, _)
+            | ui::Action::NextRound
+            | ui::Action::EndGame
+            | ui::Action::EndConfirm(_)
+            | ui::Action::EndKeep
+            | ui::Action::CancelConfirm(_)
+            | ui::Action::CancelKeep
+            | ui::Action::Replay => {
+                unreachable!("active-game and confirmation actions are handled before apply_lobby")
             }
         }
     }
 }
 
 static GAMES: LazyLock<Mutex<HashMap<ChannelId, Arc<Running>>>> = LazyLock::new(Mutex::default);
+
+/// Remembers the last Reaping toggles (`Extras`) per channel for `🔁 Play Again`.
+static LAST_EXTRAS: LazyLock<Mutex<HashMap<ChannelId, ui::Extras>>> = LazyLock::new(Mutex::default);
 
 /// Takes the channel off [`GAMES`] when dropped, however the game ends.
 struct Leave(ChannelId);
@@ -485,6 +496,10 @@ async fn run(
         let lobby = running.lobby.lock().unwrap();
         (lobby.tributes(running.max), lobby.extras)
     };
+    LAST_EXTRAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(setup.channel, extras);
     info!(
         tributes = tributes.len(),
         memories = extras.memories,
@@ -854,34 +869,56 @@ async fn play(
                 let title = "The last of the fallen";
                 post_cannons(bot, channel, &game, cannons_from, title, &mut words).await;
             }
-            // The victor's picture goes with the message's last part.
+            // The victor's picture and `Play Again` button go with the message's last part.
             let parts = ui::victor(&game, victory.as_deref());
             let count = parts.len();
             for (i, part) in parts.into_iter().enumerate() {
-                let picture = if i + 1 == count {
-                    drawn.victor.take()
-                } else {
-                    None
-                };
-                post(bot, channel, part, picture.into_iter().collect()).await;
+                let is_last = i + 1 == count;
+                let picture = if is_last { drawn.victor.take() } else { None };
+                let controls = is_last.then(|| ui::replay_controls(running.id));
+                post_with_controls(bot, channel, part, picture.into_iter().collect(), controls)
+                    .await;
             }
             if let Some(line) = victory {
                 speak(line).await;
             }
-            let winners: Vec<u64> = game
-                .winners()
-                .into_iter()
-                .map(|i| game.tributes[i].id)
+            let winner_indices = game.winners();
+            let winners: Vec<u64> = winner_indices
+                .iter()
+                .map(|&i| game.tributes[i].id)
                 .collect();
-            info!(?winners, rounds = game.rounds.len(), "Hunger Games ended");
+            let winner_names: Vec<String> = winner_indices
+                .iter()
+                .map(|&i| game.tributes[i].name.clone())
+                .collect();
+            let total_tributes = game.tributes.len();
+            let rounds_count = game.rounds.len();
+            let top_kills = winner_indices
+                .iter()
+                .map(|&i| game.tributes[i].kills)
+                .sum::<u32>();
+            info!(?winners, rounds = rounds_count, "Hunger Games ended");
             // For `/games leaderboard`.
             let (guild, finished, places) = (stage.guild.get(), game.clone(), links.clone());
             let saved = bot
                 .db
                 .call(move |conn| stats::record(conn, guild, channel.get(), &finished, &places))
                 .await;
-            if let Err(err) = saved {
-                warn!("couldn't save the Hunger Games stats: {err:#}");
+            match saved {
+                Ok(()) => {
+                    if !winner_names.is_empty() {
+                        let summary = format!(
+                            "{} won the Hunger Games ({total_tributes} tributes, {rounds_count} rounds, {top_kills} kills)",
+                            winner_names.join(" & "),
+                        );
+                        bot.publish(BotEvent::GameFinished {
+                            guild_id: stage.guild,
+                            game: "Hunger Games",
+                            summary,
+                        });
+                    }
+                }
+                Err(err) => warn!("couldn't save the Hunger Games stats: {err:#}"),
             }
             return;
         }
@@ -1316,6 +1353,103 @@ fn resolved_picks(
         .collect()
 }
 
+/// Starts a fresh Hunger Games Reaping in `interaction.channel_id` from `🔁 Play Again`.
+async fn start_replay(bot: &BotCtx, interaction: &ComponentInteraction) -> Result<()> {
+    let Some(guild) = interaction.guild_id else {
+        return Err(user_error("The Hunger Games only work in a server."));
+    };
+    let channel = interaction.channel_id;
+    let crate::features::games::Settings {
+        who_said_it,
+        hunger_games: settings,
+        ..
+    } = bot.config.feature("games")?;
+    let quote_rules = who_said_it.quote_rules();
+    let provider = bot
+        .ai
+        .provider(settings.provider)
+        .or_else(|| bot.ai.chat())
+        .ok_or_else(|| {
+            user_error("The Hunger Games need an AI model to write them, and none is set up.")
+        })?;
+    let (sources, arena) = arena(bot, guild, channel)?;
+
+    let max = settings.max_tributes.clamp(2, MOST_TRIBUTES);
+    let closes_at = Utc::now().timestamp() + settings.lobby_minutes.max(1) as i64 * 60;
+    let extras = LAST_EXTRAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&channel)
+        .copied()
+        .unwrap_or_default();
+    let running = Arc::new(Running {
+        id: fastrand::u32(..),
+        host: interaction.user.id,
+        max,
+        closes_at,
+        lobby: Mutex::new(Lobby {
+            picked: Vec::new(),
+            volunteers: Vec::new(),
+            state: State::Open,
+            extras,
+        }),
+        wake: Notify::new(),
+        advance: Notify::new(),
+        ended: CancellationToken::new(),
+        ended_by: Mutex::new(None),
+        vote: AsyncMutex::new(None),
+    });
+    {
+        let mut games = GAMES.lock().unwrap();
+        if games.contains_key(&channel) {
+            return Err(user_error(
+                "A Hunger Games is already running in this channel.",
+            ));
+        }
+        games.insert(channel, running.clone());
+    }
+    let leave = Leave(channel);
+
+    // Strip the Play Again button from the previous victor message so it can't be double-clicked.
+    interaction
+        .create_response(
+            bot,
+            Response::UpdateMessage(Draft::new().components(Vec::new())),
+        )
+        .await?;
+
+    let (embed, components) = ui::lobby(
+        running.id,
+        running.host.get(),
+        &[],
+        &[],
+        max,
+        closes_at,
+        extras,
+    );
+    let lobby_message = Draft::new()
+        .embed(embed)
+        .components(components)
+        .send(&bot.http, channel)
+        .await?;
+    info!(max, "Hunger Games Reaping reopened via Play Again");
+
+    let bot = bot.clone();
+    bot.tasks.clone().spawn(async move {
+        let setup = Setup {
+            guild,
+            channel,
+            provider,
+            arena,
+            sources,
+            quote_rules,
+        };
+        run(&bot, setup, &running, lobby_message, &settings).await;
+        drop(leave);
+    });
+    Ok(())
+}
+
 /// A press in the Reaping or an Octagon prize vote.
 pub async fn on_component(
     bot: &BotCtx,
@@ -1325,6 +1459,33 @@ pub async fn on_component(
     let Some((id, action)) = ui::parse_id(action) else {
         return Ok(());
     };
+    if action == ui::Action::Replay {
+        return start_replay(bot, interaction).await;
+    }
+    if action == ui::Action::CancelKeep {
+        return interaction
+            .create_response(
+                bot,
+                Response::UpdateMessage(
+                    Draft::new()
+                        .content("Reaping stays open!")
+                        .components(Vec::new()),
+                ),
+            )
+            .await;
+    }
+    if action == ui::Action::EndKeep {
+        return interaction
+            .create_response(
+                bot,
+                Response::UpdateMessage(
+                    Draft::new()
+                        .content("The Games continue!")
+                        .components(Vec::new()),
+                ),
+            )
+            .await;
+    }
     let running = GAMES
         .lock()
         .unwrap()
@@ -1337,8 +1498,77 @@ pub async fn on_component(
     let user = interaction.user.id;
     let in_charge = user == running.host || bot.can_admin(user);
 
-    // Host/admin active-round controls (`Next Round` and `End Game`).
-    if matches!(action, ui::Action::NextRound | ui::Action::EndGame) {
+    // 2-step confirmation for Cancel in Reaping.
+    if action == ui::Action::Cancel {
+        if !in_charge {
+            return tell(
+                bot,
+                interaction,
+                "Only the host can start or cancel the Games.",
+            )
+            .await;
+        }
+        if running.lobby.lock().unwrap().state != State::Open {
+            return tell(bot, interaction, "The Reaping is over.").await;
+        }
+        return interaction
+            .create_response(
+                bot,
+                Response::Message(ui::cancel_confirm_card(id, interaction.message.id.get())),
+            )
+            .await;
+    }
+    if let ui::Action::CancelConfirm(lobby_msg_id) = action {
+        if !in_charge {
+            return interaction
+                .create_response(
+                    bot,
+                    Response::UpdateMessage(
+                        Draft::new()
+                            .content("Only the host or an admin can cancel the Games.")
+                            .components(Vec::new()),
+                    ),
+                )
+                .await;
+        }
+        let (reply, wake) = running.apply_lobby(ui::Action::Cancel, user, in_charge, None, None);
+        if wake {
+            running.wake.notify_one();
+        }
+        match reply {
+            LobbyReply::Update(message) => {
+                interaction
+                    .create_response(
+                        bot,
+                        Response::UpdateMessage(
+                            Draft::new()
+                                .content("🛑 Cancelled the Hunger Games Reaping.")
+                                .components(Vec::new()),
+                        ),
+                    )
+                    .await?;
+                let _ = message
+                    .edit(
+                        &bot.http,
+                        interaction.channel_id,
+                        MessageId::new(lobby_msg_id),
+                    )
+                    .await;
+            }
+            LobbyReply::Tell(text) => {
+                interaction
+                    .create_response(
+                        bot,
+                        Response::UpdateMessage(Draft::new().content(text).components(Vec::new())),
+                    )
+                    .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Host/admin active-round controls (`Next Round` and 2-step `End Game`).
+    if action == ui::Action::NextRound {
         if !in_charge {
             return tell(
                 bot,
@@ -1347,18 +1577,63 @@ pub async fn on_component(
             )
             .await;
         }
-        if action == ui::Action::EndGame {
-            running.request_end(user.get());
-        } else {
-            running.advance.notify_one();
-        }
-        // Strip buttons from the round message immediately so it can't be clicked twice.
+        running.advance.notify_one();
         interaction
             .create_response(
                 bot,
                 Response::UpdateMessage(Draft::new().components(Vec::new())),
             )
             .await?;
+        return Ok(());
+    }
+    if action == ui::Action::EndGame {
+        if !in_charge {
+            return tell(
+                bot,
+                interaction,
+                "Only the host or an admin can advance or end the Games.",
+            )
+            .await;
+        }
+        return interaction
+            .create_response(
+                bot,
+                Response::Message(ui::end_confirm_card(id, interaction.message.id.get())),
+            )
+            .await;
+    }
+    if let ui::Action::EndConfirm(round_msg_id) = action {
+        if !in_charge {
+            return interaction
+                .create_response(
+                    bot,
+                    Response::UpdateMessage(
+                        Draft::new()
+                            .content("Only the host or an admin can end the Games.")
+                            .components(Vec::new()),
+                    ),
+                )
+                .await;
+        }
+        running.request_end(user.get());
+        interaction
+            .create_response(
+                bot,
+                Response::UpdateMessage(
+                    Draft::new()
+                        .content("🛑 Ending the Hunger Games…")
+                        .components(Vec::new()),
+                ),
+            )
+            .await?;
+        let _ = Draft::new()
+            .components(Vec::new())
+            .edit(
+                &bot.http,
+                interaction.channel_id,
+                MessageId::new(round_msg_id),
+            )
+            .await;
         return Ok(());
     }
 

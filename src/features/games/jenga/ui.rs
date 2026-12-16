@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use twilight_model::channel::message::component::ButtonStyle;
 
 use crate::util::discord::{
-    Draft, button, buttons, emoji, menu, menu_option, menu_row, v2_container, v2_media,
+    Draft, button, buttons, emoji, menu, menu_option, menu_row, no_pings, v2_container, v2_media,
     v2_separator, v2_text,
 };
 
@@ -168,6 +168,15 @@ impl GameState {
 
     pub fn is_solo(&self) -> bool {
         self.players.len() == 1
+    }
+
+    /// Lets a second player join an active solo Jenga tower as Player 2.
+    pub fn join_as_player2(&mut self, user_id: u64) -> bool {
+        if !self.is_solo() || self.is_finished() || self.is_player(user_id) {
+            return false;
+        }
+        self.players.push(user_id);
+        true
     }
 
     pub fn is_finished(&self) -> bool {
@@ -370,6 +379,7 @@ pub enum Action {
     ToggleStyle,
     ToggleDirection,
     Rotate,
+    Join,
     Resign,
     ConfirmResign(u64),
     CancelResign,
@@ -387,6 +397,7 @@ pub fn action_id(game_id: u32, action: Action) -> String {
         Action::ToggleStyle => format!("games:jenga:{game_id}:style"),
         Action::ToggleDirection => format!("games:jenga:{game_id}:dir"),
         Action::Rotate => format!("games:jenga:{game_id}:rotate"),
+        Action::Join => format!("games:jenga:{game_id}:join"),
         Action::Resign => format!("games:jenga:{game_id}:resign"),
         Action::ConfirmResign(msg_id) => format!("games:jenga:{game_id}:resign_ok:{msg_id}"),
         Action::CancelResign => format!("games:jenga:{game_id}:resign_no"),
@@ -411,6 +422,7 @@ pub fn parse_action(action: &str) -> Option<(u32, Action)> {
         "style" => Action::ToggleStyle,
         "dir" => Action::ToggleDirection,
         "rotate" => Action::Rotate,
+        "join" => Action::Join,
         "resign" => Action::Resign,
         "resign_no" => Action::CancelResign,
         "next" => Action::NextTurn,
@@ -504,7 +516,7 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
         .disabled(!game.is_valid_pull(row, right_slot)),
     ]);
 
-    let utility_row = buttons([
+    let mut util_btns = vec![
         button(
             action_id(game.game_id, Action::ToggleStyle),
             style_label,
@@ -523,13 +535,26 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
             ButtonStyle::Secondary,
         )
         .emoji(emoji("🔄")),
+    ];
+    if game.is_solo() {
+        util_btns.push(
+            button(
+                action_id(game.game_id, Action::Join),
+                "Join as Player 2",
+                ButtonStyle::Success,
+            )
+            .emoji(emoji("🤝")),
+        );
+    }
+    util_btns.push(
         button(
             action_id(game.game_id, Action::Resign),
             "Resign",
             ButtonStyle::Danger,
         )
         .emoji(emoji("🏳️")),
-    ]);
+    );
+    let utility_row = buttons(util_btns);
 
     let card = v2_container(
         Some(ACCENT_PLAYING),
@@ -551,6 +576,7 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
     Draft::new()
         .v2()
         .components(vec![card])
+        .allowed_mentions(no_pings())
         .remove_all_files()
         .file("jenga_tower.png", preview_png)
 }
@@ -585,7 +611,10 @@ pub fn updating_tower_card(game: &GameState, status_line: &str) -> Draft {
         ],
     );
 
-    Draft::new().v2().components(vec![card])
+    Draft::new()
+        .v2()
+        .components(vec![card])
+        .allowed_mentions(no_pings())
 }
 
 /// Ephemeral 2-step confirmation shown when a player or admin clicks Resign on a Jenga card.
@@ -617,6 +646,7 @@ pub fn resign_confirm_card(game_id: u32, board_msg_id: u64, is_admin_cancel: boo
     Draft::new()
         .content(prompt)
         .components(vec![row])
+        .allowed_mentions(no_pings())
         .ephemeral()
 }
 
@@ -644,7 +674,11 @@ pub fn rendering_card(game: &GameState, status_line: &str) -> Draft {
         vec![v2_text(header), v2_separator(), locked],
     );
 
-    Draft::new().v2().components(vec![card]).remove_all_files()
+    Draft::new()
+        .v2()
+        .components(vec![card])
+        .allowed_mentions(no_pings())
+        .remove_all_files()
 }
 
 /// Renders the Components V2 card after a pull succeeds, showing the pull MP4 and a
@@ -701,6 +735,7 @@ pub fn pull_survived_card(
     Draft::new()
         .v2()
         .components(vec![card])
+        .allowed_mentions(no_pings())
         .remove_all_files()
         .file("jenga_move.mp4", video_mp4)
 }
@@ -760,6 +795,7 @@ pub fn collapse_card(
     Draft::new()
         .v2()
         .components(vec![card])
+        .allowed_mentions(no_pings())
         .remove_all_files()
         .file("jenga_move.mp4", video_mp4)
 }
@@ -794,7 +830,11 @@ pub fn resigned_card(game: &GameState, loser: u64, winner: Option<u64>) -> Draft
         vec![v2_text(header), v2_separator(), controls],
     );
 
-    Draft::new().v2().components(vec![card]).remove_all_files()
+    Draft::new()
+        .v2()
+        .components(vec![card])
+        .allowed_mentions(no_pings())
+        .remove_all_files()
 }
 
 /// Renders the Components V2 card when a non-player admin cancels/voids a Jenga match.
@@ -817,7 +857,11 @@ pub fn cancelled_card(game: &GameState, admin_id: u64) -> Draft {
         vec![v2_text(header), v2_separator(), controls],
     );
 
-    Draft::new().v2().components(vec![card]).remove_all_files()
+    Draft::new()
+        .v2()
+        .components(vec![card])
+        .allowed_mentions(no_pings())
+        .remove_all_files()
 }
 
 /// Renders a finished card without re-attaching a video, used to restore the `New Tower`
@@ -857,7 +901,11 @@ pub fn finished_recovery_card(game: &GameState) -> Draft {
                 Some(ACCENT_COLLAPSED),
                 vec![v2_text(header), v2_separator(), controls],
             );
-            Draft::new().v2().components(vec![card]).remove_all_files()
+            Draft::new()
+                .v2()
+                .components(vec![card])
+                .allowed_mentions(no_pings())
+                .remove_all_files()
         }
         GameStatus::Resigned { loser, winner } => resigned_card(game, loser, winner),
         GameStatus::Playing | GameStatus::ShowingPull { .. } => rendering_card(game, "Tower ready"),

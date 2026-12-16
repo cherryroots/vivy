@@ -7,6 +7,8 @@
 //! - ActionRow (type 1): <= 5 buttons, or 1 select menu with 1..=25 options.
 //! - All `custom_id`s: 1..=100 chars and unique within the message.
 //! - Button labels <= 80 chars; select option labels/values/descriptions <= 100 chars.
+//! - Component Unicode emojis must be Discord-valid emojis (rejects non-emoji arrows like `"←"`
+//!   and bare text-presentation symbols missing VS16 that trigger Discord HTTP 50035).
 
 use std::collections::HashSet;
 
@@ -117,6 +119,9 @@ fn walk_component(
                     "[{label}] button label exceeds 80 chars ({len}): {lbl:?}"
                 );
             }
+            if let Some(em) = comp.get("emoji") {
+                validate_component_emoji(em, label);
+            }
         }
         // StringSelect
         3 => {
@@ -147,6 +152,9 @@ fn walk_component(
                             desc.chars().count() <= 100,
                             "[{label}] select option description exceeds 100 chars: {desc:?}"
                         );
+                    }
+                    if let Some(em) = opt.get("emoji") {
+                        validate_component_emoji(em, label);
                     }
                 }
             }
@@ -201,4 +209,43 @@ fn walk_component(
         }
         _ => {}
     }
+}
+
+/// Validates a component `emoji` object against Discord's strict `50035` component emoji rules.
+/// Rejects non-emoji Unicode arrows (like `"←"`, `"→"`) and bare text-presentation symbols
+/// (like `"🗑"`, `"▶"`, `"⏸"`, `"↩"`, `"🏷"`, `"⚙"`) that lack U+FE0F.
+fn validate_component_emoji(em: &Value, label: &str) {
+    if em.is_null() {
+        return;
+    }
+    // Custom guild emoji has a non-null `id`.
+    if em.get("id").is_some_and(|id| !id.is_null()) {
+        return;
+    }
+    let Some(name) = em.get("name").and_then(Value::as_str) else {
+        panic!("[{label}] Unicode component emoji missing `name`: {em}");
+    };
+    assert!(
+        !name.is_empty(),
+        "[{label}] Unicode component emoji has empty `name`"
+    );
+    // Reject plain Unicode arrows U+2190..=U+2193 (`←`, `↑`, `→`, `↓`) which Discord rejects with 50035.
+    const NON_EMOJI_ARROWS: &[&str] = &["←", "→", "↑", "↓", "⇐", "⇒", "⇑", "⇓", "•", "·", "—", "–"];
+    assert!(
+        !NON_EMOJI_ARROWS.contains(&name),
+        "[{label}] non-Discord component emoji {name:?} triggers HTTP 50035; use a real emoji like ⬅️/➡️"
+    );
+    // Reject bare text-default Unicode codepoints that Discord rejects unless paired with U+FE0F.
+    const NEEDS_VS16: &[&str] = &[
+        "🗑", "🏷", "▶", "⏸", "⏹", "↩", "↪", "⚙", "✏", "✂", "ℹ", "⚠", "♻", "☀", "☁", "❤", "✈", "✉",
+        "◀", "⏮", "⏭", "⏯", "✖",
+    ];
+    assert!(
+        !NEEDS_VS16.contains(&name),
+        "[{label}] component emoji {name:?} is missing U+FE0F variation selector (use emoji presentation)"
+    );
+    assert!(
+        !name.is_ascii(),
+        "[{label}] plain ASCII string {name:?} is not a valid Discord Unicode emoji"
+    );
 }

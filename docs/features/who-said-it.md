@@ -6,7 +6,7 @@ A game in plain Discord messages. `/games whosaidit` digs up messages from the c
 
 `/games whosaidit` in any channel or thread starts a game there (`questions` picks how many, 1 to 20, default `rounds`; `channel` and `whole_server` pick where quotes come from, see below; `years`, 1 to 20, how far back they can go, default `lookback_days`). Vivy posts one question at a time: the quote, when it was said, a live countdown, and four name buttons. Anyone can play by pressing one. Only your first press counts, and only you see the "Locked in" reply. When the time is up, the same message shows the answer: the author's button turns green, a link goes to the original message, and it lists who got it (with points) and who didn't. The next question follows 5 seconds later (`pause_seconds`).
 
-A right answer is worth 100 points plus up to 100 more for speed (all 100 at once, none at the buzzer). A channel has one game at a time. If nobody answers two questions in a row, the game stops there. Nothing is saved, so a restart ends the game.
+A right answer is worth 100 points plus up to 100 more for speed (all 100 at once, none at the buzzer). A channel has one game at a time. If nobody answers two questions in a row, the game stops there. The host or an admin can click `⏹️ Stop` (with a 2-step ephemeral confirmation) to end early and tally completed rounds. Finished games are saved to SQLite (`games_who_said_it_matches` / `games_who_said_it_players`, `games` migration 7), appear on `/games leaderboard` (`Who Said It?` tab & `My Stats`), and publish `BotEvent::GameFinished` into `/memories/server/game-highlights.md`.
 
 ## Where the quotes come from
 
@@ -43,6 +43,7 @@ Under `src/features/games/who_said_it/` (with shared `sources.rs` and `quotes.rs
 | `../quotes.rs` | Shared with Hunger Games: `Person`, `Quote`, `QuoteRules`, reading sources at random moments, `quote_text`, `clean` (Discord markup to text), and server nicknames. |
 | `ui.rs` | The question, answer and score messages, and the button IDs (`games:who_said_it:pick:<game>:<round>:<person>`). Pure. |
 | `play.rs` | The `whosaidit` subcommand, the task that runs a game (post, wait, show the answer, pause, next — resetting the per-round `asked_at` timer before sending each question so fast answers on rounds 2+ keep their speed bonus), and button presses. Running games are kept in `GAMES` by channel, so a press finds its game. |
+| `stats.rs` | SQLite persistence (`games` migration 7: `games_who_said_it_matches`, `games_who_said_it_players`), tie-aware ranking, server leaderboard, member stats, and reset. |
 | `mod.rs` | Its settings (`Settings::quote_rules` feeds the shared `games::quotes`). |
 
 ## Why not a Discord Activity

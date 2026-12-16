@@ -19,8 +19,8 @@ use super::actions::{Game, active_game, redraw_last, remember_status, status_mes
 use super::ledger::{self, Bet, Rules, Season, ledger};
 use super::{names, store, ui};
 use crate::core::{
-    BotCtx, CommandCtx, ComponentInteraction, ModalInteraction, Respond as _, Response, Result,
-    user_error,
+    BotCtx, BotEvent, CommandCtx, ComponentInteraction, ModalInteraction, Respond as _, Response,
+    Result, user_error,
 };
 use crate::util::discord::{
     Draft, GuildId, Modal, UserId, VIVY_TEAL, button, buttons, dashboard_back_button, emoji, menu,
@@ -67,13 +67,14 @@ pub async fn open_command(ctx: CommandCtx) -> Result<()> {
     let guild = ctx
         .guild_id()
         .context("guild_only command without a server")?;
-    let show_dash = ctx.bot.allows_with_parent(
-        "dashboard",
-        ctx.guild_id(),
-        ctx.channel_id(),
-        ctx.thread_parent_id(),
-    );
     ctx.defer().await?;
+    let parent = ctx
+        .bot
+        .resolve_thread_parent_async(ctx.guild_id(), ctx.channel_id(), ctx.thread_parent_id())
+        .await;
+    let show_dash =
+        ctx.bot
+            .allows_with_parent("dashboard", ctx.guild_id(), ctx.channel_id(), parent);
     let draft = render_home(&ctx.bot, guild, None, show_dash).await?;
     ctx.send(draft).await?;
     Ok(())
@@ -86,9 +87,11 @@ pub async fn open_from_button(
     guild: GuildId,
 ) -> Result<()> {
     require_admin(ctx, i.user.id)?;
-    let show_dash =
-        ctx.allows_with_parent("dashboard", Some(guild), i.channel_id, i.thread_parent_id);
     i.defer_ephemeral(ctx).await?;
+    let parent = ctx
+        .resolve_thread_parent_async(Some(guild), i.channel_id, i.thread_parent_id)
+        .await;
+    let show_dash = ctx.allows_with_parent("dashboard", Some(guild), i.channel_id, parent);
     let draft = render_home(ctx, guild, None, show_dash).await?;
     i.edit_response(ctx, draft).await?;
     Ok(())
@@ -105,30 +108,44 @@ pub async fn on_component(
     let parts: Vec<&str> = action.split(':').collect();
     match parts.as_slice() {
         ["home"] => {
-            let show_dash =
-                ctx.allows_with_parent("dashboard", Some(guild), i.channel_id, i.thread_parent_id);
             i.defer(ctx).await?;
+            let parent = ctx
+                .resolve_thread_parent_async(Some(guild), i.channel_id, i.thread_parent_id)
+                .await;
+            let show_dash = ctx.allows_with_parent("dashboard", Some(guild), i.channel_id, parent);
             let draft = render_home(ctx, guild, None, show_dash).await?;
             i.edit_response(ctx, draft).await?;
         }
         ["players"] => {
             i.defer(ctx).await?;
-            let draft = render_players(ctx, guild, None).await?;
+            let draft = render_players(ctx, guild, 0, None).await?;
             i.edit_response(ctx, draft).await?;
         }
         ["addplayers"] => {
             handle_add_players(ctx, i, guild).await?;
         }
         ["rmplayer"] => {
-            handle_remove_player(ctx, i, guild).await?;
+            if let Some(page) = parse_menu_page(&i.values) {
+                i.defer(ctx).await?;
+                let draft = render_players(ctx, guild, page, None).await?;
+                i.edit_response(ctx, draft).await?;
+            } else {
+                handle_remove_player(ctx, i, guild).await?;
+            }
         }
         ["movies"] => {
             i.defer(ctx).await?;
-            let draft = render_movies(ctx, guild, None).await?;
+            let draft = render_movies(ctx, guild, 0, None).await?;
             i.edit_response(ctx, draft).await?;
         }
         ["movpick"] => {
-            handle_movie_pick(ctx, i, guild).await?;
+            if let Some(page) = parse_menu_page(&i.values) {
+                i.defer(ctx).await?;
+                let draft = render_movies(ctx, guild, page, None).await?;
+                i.edit_response(ctx, draft).await?;
+            } else {
+                handle_movie_pick(ctx, i, guild).await?;
+            }
         }
         ["movbulk"] => {
             handle_movie_bulk_open(ctx, i, guild).await?;
@@ -138,14 +155,20 @@ pub async fn on_component(
                 .parse()
                 .map_err(|_| user_error("Invalid round number."))?;
             i.defer(ctx).await?;
-            let draft = render_bets(ctx, guild, round_num, None).await?;
+            let draft = render_bets(ctx, guild, round_num, 0, None).await?;
             i.edit_response(ctx, draft).await?;
         }
         ["betpick", round_str] => {
             let round_num: i64 = round_str
                 .parse()
                 .map_err(|_| user_error("Invalid round number."))?;
-            handle_bet_pick_existing(ctx, i, guild, round_num).await?;
+            if let Some(page) = parse_menu_page(&i.values) {
+                i.defer(ctx).await?;
+                let draft = render_bets(ctx, guild, round_num, page, None).await?;
+                i.edit_response(ctx, draft).await?;
+            } else {
+                handle_bet_pick_existing(ctx, i, guild, round_num).await?;
+            }
         }
         ["betadd", round_str] => {
             let round_num: i64 = round_str
@@ -161,7 +184,7 @@ pub async fn on_component(
                 .map_err(|_| user_error("Invalid round number."))?;
             let by_id = parse_selected_user_id(&i.values)?;
             i.defer(ctx).await?;
-            let draft = render_bet_add_on(ctx, guild, round_num, by_id).await?;
+            let draft = render_bet_add_on(ctx, guild, round_num, by_id, 0).await?;
             i.edit_response(ctx, draft).await?;
         }
         ["beton", round_str, by_str] => {
@@ -169,8 +192,49 @@ pub async fn on_component(
                 .parse()
                 .map_err(|_| user_error("Invalid round number."))?;
             let by_id = parse_nonzero_u64(by_str)?;
-            let on_id = parse_selected_user_id(&i.values)?;
-            open_bet_amount_modal(ctx, i, guild, round_num, by_id, on_id).await?;
+            if let Some(page) = parse_menu_page(&i.values) {
+                i.defer(ctx).await?;
+                let draft = render_bet_add_on(ctx, guild, round_num, by_id, page).await?;
+                i.edit_response(ctx, draft).await?;
+            } else {
+                let on_id = parse_selected_user_id(&i.values)?;
+                open_bet_amount_modal(ctx, i, guild, round_num, by_id, on_id).await?;
+            }
+        }
+        ["winpick"] => {
+            i.defer(ctx).await?;
+            let draft = render_pick_winner(ctx, guild, 0).await?;
+            i.edit_response(ctx, draft).await?;
+        }
+        ["winsel"] => {
+            if let Some(page) = parse_menu_page(&i.values) {
+                i.defer(ctx).await?;
+                let draft = render_pick_winner(ctx, guild, page).await?;
+                i.edit_response(ctx, draft).await?;
+            } else {
+                let uid = parse_selected_user_id(&i.values)?;
+                i.defer(ctx).await?;
+                let draft = render_pick_winner_confirm(ctx, guild, uid).await?;
+                i.edit_response(ctx, draft).await?;
+            }
+        }
+        ["winok", round_str, uid_str] => {
+            let round_id: i64 = round_str
+                .parse()
+                .map_err(|_| user_error("Invalid round ID."))?;
+            let uid = parse_nonzero_u64(uid_str)?;
+            handle_admin_commit_winner(ctx, i, guild, round_id, uid).await?;
+        }
+        ["undoask"] => {
+            i.defer(ctx).await?;
+            let draft = render_undo_winner_confirm(ctx, guild).await?;
+            i.edit_response(ctx, draft).await?;
+        }
+        ["undook", round_str] => {
+            let round_id: i64 = round_str
+                .parse()
+                .map_err(|_| user_error("Invalid round ID."))?;
+            handle_admin_undo_winner(ctx, i, guild, round_id).await?;
         }
         ["season"] => {
             i.defer(ctx).await?;
@@ -294,6 +358,75 @@ fn parse_selected_user_id(values: &[String]) -> Result<u64> {
     parse_nonzero_u64(raw)
 }
 
+fn parse_menu_page(values: &[String]) -> Option<usize> {
+    values
+        .first()?
+        .strip_prefix("__page:")?
+        .parse::<usize>()
+        .ok()
+}
+
+/// Paginates an arbitrary list of `(label, value, description)` menu items so no option is
+/// ever silently dropped past Discord's 25-option select menu cap.
+fn paginate_menu_options(
+    items: Vec<(String, String, Option<String>)>,
+    page: usize,
+    base_placeholder: &str,
+) -> (
+    Vec<twilight_util::builder::message::SelectMenuOptionBuilder>,
+    String,
+) {
+    let total = items.len();
+    if total <= MAX_MENU_OPTIONS {
+        let opts = items
+            .into_iter()
+            .map(|(label, value, desc)| {
+                let opt = menu_option(shorten(&label, 100), value);
+                match desc {
+                    Some(d) => opt.description(shorten(&d, 100)),
+                    None => opt,
+                }
+            })
+            .collect();
+        return (opts, base_placeholder.to_string());
+    }
+    const PAGE_SIZE: usize = MAX_MENU_OPTIONS - 2; // 23 items + up to 2 nav options
+    let total_pages = total.div_ceil(PAGE_SIZE);
+    let page = page.min(total_pages - 1);
+    let start = page * PAGE_SIZE;
+    let end = (start + PAGE_SIZE).min(total);
+
+    let mut opts = Vec::with_capacity(MAX_MENU_OPTIONS);
+    if page > 0 {
+        opts.push(
+            menu_option(
+                format!("Earlier options (page {}/{total_pages})", page),
+                format!("__page:{}", page - 1),
+            )
+            .emoji(emoji("⬅️")),
+        );
+    }
+    for (label, value, desc) in &items[start..end] {
+        let opt = menu_option(shorten(label, 100), value.clone());
+        opts.push(match desc {
+            Some(d) => opt.description(shorten(d, 100)),
+            None => opt,
+        });
+    }
+    if page + 1 < total_pages {
+        opts.push(
+            menu_option(
+                format!("More options (page {}/{total_pages})", page + 2),
+                format!("__page:{}", page + 1),
+            )
+            .emoji(emoji("➡️"))
+            .description(format!("{} more available", total - end)),
+        );
+    }
+    let placeholder = format!("{base_placeholder} ({}–{} of {total})", start + 1, end);
+    (opts, placeholder)
+}
+
 async fn redraw_suffix(ctx: &BotCtx, guild: GuildId) -> &'static str {
     match redraw_last(ctx, guild).await {
         Some(true) => " (public wheel updated)",
@@ -401,6 +534,8 @@ fn build_home_draft(
         count(round_bets, "bet")
     ));
 
+    let undo_ready = season.rounds.len() >= 2 && ledger::can_undo(season, season.rounds.len() - 2);
+
     let row = buttons([
         button("wheel:adm:players", "Players", ButtonStyle::Primary).emoji(emoji("👥")),
         button("wheel:adm:movies", "Movies", ButtonStyle::Primary)
@@ -416,10 +551,25 @@ fn build_home_draft(
         button("wheel:adm:poststatus", "Post Status", ButtonStyle::Success).emoji(emoji("📣")),
     ]);
 
-    let mut children = vec![v2_text(lines.join("\n")), v2_separator(), row];
+    let mut row2 = vec![
+        button("wheel:adm:winpick", "Pick Winner", ButtonStyle::Primary)
+            .emoji(emoji("✨"))
+            .disabled(remaining == 0 || ledger::is_season_over(season)),
+        button("wheel:adm:undoask", "Undo Winner", ButtonStyle::Danger)
+            .emoji(emoji("⏪"))
+            .disabled(!undo_ready),
+        button("wheel:adm:home", "Refresh", ButtonStyle::Secondary).emoji(emoji("🔄")),
+    ];
     if show_dashboard_back {
-        children.push(buttons([dashboard_back_button()]));
+        row2.push(dashboard_back_button());
     }
+
+    let children = vec![
+        v2_text(lines.join("\n")),
+        v2_separator(),
+        row,
+        buttons(row2),
+    ];
 
     Draft::new()
         .v2()
@@ -428,13 +578,23 @@ fn build_home_draft(
         .components(vec![v2_container(Some(ACCENT), children)])
 }
 
-async fn render_players(ctx: &BotCtx, guild: GuildId, notice: Option<&str>) -> Result<Draft> {
+async fn render_players(
+    ctx: &BotCtx,
+    guild: GuildId,
+    page: usize,
+    notice: Option<&str>,
+) -> Result<Draft> {
     let season = ensure_loaded_season(ctx, guild).await?;
     let names = names::lookup(ctx, guild, &season.options).await;
-    Ok(build_players_draft(&season, &names, notice))
+    Ok(build_players_draft(&season, &names, page, notice))
 }
 
-fn build_players_draft(season: &Season, names: &ui::Names, notice: Option<&str>) -> Draft {
+fn build_players_draft(
+    season: &Season,
+    names: &ui::Names,
+    page: usize,
+    notice: Option<&str>,
+) -> Draft {
     let won_set: Vec<u64> = season.rounds.iter().filter_map(|r| r.winner).collect();
     let mut lines = vec![format!(
         "## 👥 Wheel Players — Season {} ({})",
@@ -476,25 +636,23 @@ fn build_players_draft(season: &Season, names: &ui::Names, notice: Option<&str>)
     if !season.options.is_empty() {
         let mut sorted = season.options.clone();
         sorted.sort_by(|a, b| ui::name(names, *a).cmp(ui::name(names, *b)));
-        let rm_options: Vec<_> = sorted
+        let items: Vec<(String, String, Option<String>)> = sorted
             .into_iter()
-            .take(MAX_MENU_OPTIONS)
             .map(|uid| {
-                let label = shorten(ui::name(names, uid), 100);
-                let opt = menu_option(label, uid.to_string());
+                let label = ui::name(names, uid).to_string();
                 let won = won_set.contains(&uid);
-                match (won, season.movies.get(&uid)) {
-                    (true, Some(movie)) => {
-                        opt.description(shorten(&format!("Already won · {movie}"), 100))
-                    }
-                    (true, None) => opt.description("Already won a round this season"),
-                    (false, Some(movie)) => opt.description(shorten(movie, 100)),
-                    (false, None) => opt,
-                }
+                let desc = match (won, season.movies.get(&uid)) {
+                    (true, Some(movie)) => Some(format!("Already won · {movie}")),
+                    (true, None) => Some("Already won a round this season".to_string()),
+                    (false, Some(movie)) => Some(movie.clone()),
+                    (false, None) => None,
+                };
+                (label, uid.to_string(), desc)
             })
             .collect();
-        let rm_menu =
-            menu("wheel:adm:rmplayer", rm_options).placeholder("Remove a player from the wheel…");
+        let (rm_options, placeholder) =
+            paginate_menu_options(items, page, "Remove a player from the wheel…");
+        let rm_menu = menu("wheel:adm:rmplayer", rm_options).placeholder(placeholder);
         children.push(menu_row(rm_menu));
     }
 
@@ -514,13 +672,23 @@ fn build_players_draft(season: &Season, names: &ui::Names, notice: Option<&str>)
         .components(vec![v2_container(Some(ACCENT), children)])
 }
 
-async fn render_movies(ctx: &BotCtx, guild: GuildId, notice: Option<&str>) -> Result<Draft> {
+async fn render_movies(
+    ctx: &BotCtx,
+    guild: GuildId,
+    page: usize,
+    notice: Option<&str>,
+) -> Result<Draft> {
     let season = ensure_loaded_season(ctx, guild).await?;
     let names = names::lookup(ctx, guild, &season.options).await;
-    Ok(build_movies_draft(&season, &names, notice))
+    Ok(build_movies_draft(&season, &names, page, notice))
 }
 
-fn build_movies_draft(season: &Season, names: &ui::Names, notice: Option<&str>) -> Draft {
+fn build_movies_draft(
+    season: &Season,
+    names: &ui::Names,
+    page: usize,
+    notice: Option<&str>,
+) -> Draft {
     let mut lines = vec![format!("## 🎬 Wheel Movies — Season {}", season.number)];
     if let Some(n) = notice {
         lines.push(n.to_string());
@@ -551,20 +719,23 @@ fn build_movies_draft(season: &Season, names: &ui::Names, notice: Option<&str>) 
     if !season.options.is_empty() {
         let mut sorted = season.options.clone();
         sorted.sort_by(|a, b| ui::name(names, *a).cmp(ui::name(names, *b)));
-        let opts: Vec<_> = sorted
+        let items: Vec<(String, String, Option<String>)> = sorted
             .into_iter()
-            .take(MAX_MENU_OPTIONS)
             .map(|uid| {
-                let label = shorten(ui::name(names, uid), 100);
-                let opt = menu_option(label, uid.to_string());
-                match season.movies.get(&uid) {
-                    Some(movie) => opt.description(shorten(movie, 100)),
-                    None => opt.description("(no movie set)"),
-                }
+                let label = ui::name(names, uid).to_string();
+                let desc = Some(
+                    season
+                        .movies
+                        .get(&uid)
+                        .cloned()
+                        .unwrap_or_else(|| "(no movie set)".to_string()),
+                );
+                (label, uid.to_string(), desc)
             })
             .collect();
-        let select = menu("wheel:adm:movpick", opts)
-            .placeholder("Pick a player to edit or clear their movie…");
+        let (opts, placeholder) =
+            paginate_menu_options(items, page, "Pick a player to edit or clear their movie…");
+        let select = menu("wheel:adm:movpick", opts).placeholder(placeholder);
         children.push(menu_row(select));
     }
 
@@ -593,18 +764,26 @@ async fn render_bets(
     ctx: &BotCtx,
     guild: GuildId,
     requested_round: i64,
+    page: usize,
     notice: Option<&str>,
 ) -> Result<Draft> {
     let season = ensure_loaded_season(ctx, guild).await?;
     let user_ids = ledger::users(&season);
     let names = names::lookup(ctx, guild, &user_ids).await;
-    Ok(build_bets_draft(&season, &names, requested_round, notice))
+    Ok(build_bets_draft(
+        &season,
+        &names,
+        requested_round,
+        page,
+        notice,
+    ))
 }
 
 fn build_bets_draft(
     season: &Season,
     names: &ui::Names,
     requested_round: i64,
+    page: usize,
     notice: Option<&str>,
 ) -> Draft {
     let total_rounds = season.rounds.len();
@@ -671,21 +850,22 @@ fn build_bets_draft(
     let mut children = vec![v2_text(lines.join("\n")), v2_separator()];
 
     if !round.bets.is_empty() {
-        let bet_opts: Vec<_> = round
+        let items: Vec<(String, String, Option<String>)> = round
             .bets
             .iter()
-            .take(MAX_MENU_OPTIONS)
             .map(|b| {
-                let label = shorten(
-                    &format!("{} → {}", ui::name(names, b.by), ui::name(names, b.on)),
-                    100,
-                );
-                menu_option(label, format!("{}:{}", b.by, b.on))
-                    .description(format!("Current bet: {} (enter 0 to remove)", b.amount))
+                let label = format!("{} → {}", ui::name(names, b.by), ui::name(names, b.on));
+                (
+                    label,
+                    format!("{}:{}", b.by, b.on),
+                    Some(format!("Current bet: {} (enter 0 to remove)", b.amount)),
+                )
             })
             .collect();
-        let select = menu(format!("wheel:adm:betpick:{round_num}"), bet_opts)
-            .placeholder("Edit or remove an existing bet…");
+        let (bet_opts, placeholder) =
+            paginate_menu_options(items, page, "Edit or remove an existing bet…");
+        let select =
+            menu(format!("wheel:adm:betpick:{round_num}"), bet_opts).placeholder(placeholder);
         children.push(menu_row(select));
     }
 
@@ -761,6 +941,7 @@ async fn render_bet_add_on(
     guild: GuildId,
     round_num: i64,
     by_id: u64,
+    page: usize,
 ) -> Result<Draft> {
     let season = ensure_loaded_season(ctx, guild).await?;
     if season.options.is_empty() {
@@ -775,20 +956,23 @@ async fn render_bet_add_on(
 
     let mut sorted = season.options.clone();
     sorted.sort_by(|a, b| ui::name(&names, *a).cmp(ui::name(&names, *b)));
-    let opts: Vec<_> = sorted
+    let items: Vec<(String, String, Option<String>)> = sorted
         .into_iter()
-        .take(MAX_MENU_OPTIONS)
         .map(|uid| {
-            let label = shorten(ui::name(&names, uid), 100);
-            let opt = menu_option(label, uid.to_string());
-            match season.movies.get(&uid) {
-                Some(movie) => opt.description(shorten(movie, 100)),
-                None => opt,
-            }
+            (
+                ui::name(&names, uid).to_string(),
+                uid.to_string(),
+                season.movies.get(&uid).cloned(),
+            )
         })
         .collect();
-    let select = menu(format!("wheel:adm:beton:{round_num}:{by_id}"), opts)
-        .placeholder(format!("Step 2/2: Who is {by_name} betting on?"));
+    let (opts, placeholder) = paginate_menu_options(
+        items,
+        page,
+        &format!("Step 2/2: Who is {by_name} betting on?"),
+    );
+    let select =
+        menu(format!("wheel:adm:beton:{round_num}:{by_id}"), opts).placeholder(placeholder);
     let back = buttons([button(
         format!("wheel:adm:bets:{round_num}"),
         format!("Back to Round {round_num}"),
@@ -811,6 +995,235 @@ async fn render_bet_add_on(
                 back,
             ],
         )]))
+}
+
+async fn render_pick_winner(ctx: &BotCtx, guild: GuildId, page: usize) -> Result<Draft> {
+    let season = ensure_loaded_season(ctx, guild).await?;
+    let numbers = ledger(&season);
+    let current = numbers.last().context("a season has rounds")?;
+    if current.options_left.is_empty() {
+        return Err(user_error("No options are left on the wheel to pick."));
+    }
+    let round_num = season.rounds.last().map_or(1, |r| r.number);
+    let names = names::lookup(ctx, guild, &current.options_left).await;
+    let mut sorted = current.options_left.clone();
+    sorted.sort_by(|a, b| ui::name(&names, *a).cmp(ui::name(&names, *b)));
+    let items: Vec<(String, String, Option<String>)> = sorted
+        .into_iter()
+        .map(|uid| {
+            (
+                ui::name(&names, uid).to_string(),
+                uid.to_string(),
+                season.movies.get(&uid).cloned(),
+            )
+        })
+        .collect();
+    let (opts, placeholder) =
+        paginate_menu_options(items, page, &format!("Pick winner for Round {round_num}…"));
+    let select = menu("wheel:adm:winsel", opts).placeholder(placeholder);
+    Ok(Draft::new()
+        .v2()
+        .ephemeral()
+        .allowed_mentions(no_pings())
+        .components(vec![v2_container(
+            Some(ACCENT),
+            vec![
+                v2_text(format!(
+                    "## ✨ Pick Winner — Season {} · Round {round_num}\nSelect who won the wheel spin.",
+                    season.number
+                )),
+                v2_separator(),
+                menu_row(select),
+                buttons([
+                    button("wheel:adm:home", "Admin Home", ButtonStyle::Secondary)
+                        .emoji(emoji("⬅️")),
+                ]),
+            ],
+        )]))
+}
+
+async fn render_pick_winner_confirm(ctx: &BotCtx, guild: GuildId, uid: u64) -> Result<Draft> {
+    let season = ensure_loaded_season(ctx, guild).await?;
+    let numbers = ledger(&season);
+    let current = numbers.last().context("a season has rounds")?;
+    if !current.options_left.contains(&uid) {
+        return Err(user_error("That option is no longer left on the wheel."));
+    }
+    let latest = season.rounds.last().context("a season has rounds")?;
+    let names = names::lookup(ctx, guild, &[uid]).await;
+    let label = ui::with_movie(
+        ui::name(&names, uid),
+        season.movies.get(&uid).map(String::as_str),
+    );
+    Ok(Draft::new()
+        .v2()
+        .ephemeral()
+        .allowed_mentions(no_pings())
+        .components(vec![v2_container(
+            Some(ACCENT),
+            vec![
+                v2_text(format!(
+                    "## ✨ Confirm Winner — Round {}\nSet **{label}** as the winner of Round {}?\n-# This settles bets, updates balances, and logs the watched movie.",
+                    latest.number, latest.number
+                )),
+                v2_separator(),
+                buttons([
+                    button(
+                        format!("wheel:adm:winok:{}:{uid}", latest.id),
+                        "Confirm Winner",
+                        ButtonStyle::Success,
+                    )
+                    .emoji(emoji("✅")),
+                    button("wheel:adm:winpick", "Back", ButtonStyle::Secondary)
+                        .emoji(emoji("⬅️")),
+                ]),
+            ],
+        )]))
+}
+
+async fn handle_admin_commit_winner(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    guild: GuildId,
+    round_id: i64,
+    uid: u64,
+) -> Result<()> {
+    i.defer(ctx).await?;
+    let g = guild.get();
+    let now = Utc::now().timestamp();
+    let (season_num, round_num, movie) = ctx
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let game = active_game(&tx, g)?;
+            let latest = game.season.rounds.last().context("a season has rounds")?;
+            if latest.id != round_id || latest.winner.is_some() {
+                return Err(user_error("That round is no longer open."));
+            }
+            let numbers = ledger(&game.season);
+            if !numbers
+                .last()
+                .is_some_and(|n| n.options_left.contains(&uid))
+            {
+                return Err(user_error("That option isn't on the wheel any more."));
+            }
+            let rnum = latest.number;
+            let snum = game.season.number;
+            let movie = game.season.movies.get(&uid).cloned();
+            store::set_winner(&tx, round_id, uid, now)?;
+            tx.commit()?;
+            Ok((snum, rnum, movie))
+        })
+        .await?;
+    let names = names::lookup(ctx, guild, &[uid]).await;
+    let winner_name = ui::name(&names, uid).to_string();
+    ctx.publish(BotEvent::WheelRoundResolved {
+        guild_id: guild,
+        season: season_num,
+        round: round_num,
+        winner: UserId::new(uid),
+        winner_name: winner_name.clone(),
+        movie: movie.clone(),
+    });
+    let suffix = redraw_suffix(ctx, guild).await;
+    let label = ui::with_movie(&winner_name, movie.as_deref());
+    let note = format!("✅ Set **{label}** as winner of Round {round_num}{suffix}.");
+    let parent = ctx
+        .resolve_thread_parent_async(Some(guild), i.channel_id, i.thread_parent_id)
+        .await;
+    let show_dash = ctx.allows_with_parent("dashboard", Some(guild), i.channel_id, parent);
+    let draft = render_home(ctx, guild, Some(&note), show_dash).await?;
+    i.edit_response(ctx, draft).await?;
+    Ok(())
+}
+
+async fn render_undo_winner_confirm(ctx: &BotCtx, guild: GuildId) -> Result<Draft> {
+    let season = ensure_loaded_season(ctx, guild).await?;
+    let Some(prev_idx) = season.rounds.len().checked_sub(2) else {
+        return Err(user_error("There is no resolved round to undo."));
+    };
+    if !ledger::can_undo(&season, prev_idx) {
+        return Err(user_error(
+            "Only the latest winner can be undone, and only while nobody has bet in the new round.",
+        ));
+    }
+    let prev = &season.rounds[prev_idx];
+    let winner_id = prev.winner.unwrap_or(0);
+    let names = names::lookup(ctx, guild, &[winner_id]).await;
+    let label = ui::with_movie(
+        ui::name(&names, winner_id),
+        season.movies.get(&winner_id).map(String::as_str),
+    );
+    Ok(Draft::new()
+        .v2()
+        .ephemeral()
+        .allowed_mentions(no_pings())
+        .components(vec![v2_container(
+            Some(0xED4245),
+            vec![
+                v2_text(format!(
+                    "## ⏪ Undo Round {} Winner?\nThis reopens **Round {}** (currently won by **{label}**) and retracts its entry from server memory.",
+                    prev.number, prev.number
+                )),
+                v2_separator(),
+                buttons([
+                    button(
+                        format!("wheel:adm:undook:{}", prev.id),
+                        "Confirm Undo",
+                        ButtonStyle::Danger,
+                    )
+                    .emoji(emoji("⏪")),
+                    button("wheel:adm:home", "Cancel", ButtonStyle::Secondary),
+                ]),
+            ],
+        )]))
+}
+
+async fn handle_admin_undo_winner(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    guild: GuildId,
+    round_id: i64,
+) -> Result<()> {
+    i.defer(ctx).await?;
+    let g = guild.get();
+    let (season_num, round_num) = ctx
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let game = active_game(&tx, g)?;
+            let idx = game
+                .season
+                .rounds
+                .iter()
+                .position(|r| r.id == round_id)
+                .ok_or_else(|| user_error("That round is no longer in the active season."))?;
+            if !ledger::can_undo(&game.season, idx) {
+                return Err(user_error(
+                    "Only the latest winner can be undone, and only while nobody has bet in the new round.",
+                ));
+            }
+            let rnum = game.season.rounds[idx].number;
+            let snum = game.season.number;
+            store::undo_winner(&tx, round_id)?;
+            tx.commit()?;
+            Ok((snum, rnum))
+        })
+        .await?;
+    ctx.publish(BotEvent::WheelRoundUndone {
+        guild_id: guild,
+        season: season_num,
+        round: round_num,
+    });
+    let suffix = redraw_suffix(ctx, guild).await;
+    let note = format!("⏪ Undid winner of Round {round_num}{suffix}.");
+    let parent = ctx
+        .resolve_thread_parent_async(Some(guild), i.channel_id, i.thread_parent_id)
+        .await;
+    let show_dash = ctx.allows_with_parent("dashboard", Some(guild), i.channel_id, parent);
+    let draft = render_home(ctx, guild, Some(&note), show_dash).await?;
+    i.edit_response(ctx, draft).await?;
+    Ok(())
 }
 
 async fn render_season_setup(ctx: &BotCtx, guild: GuildId, notice: Option<&str>) -> Result<Draft> {
@@ -982,7 +1395,7 @@ async fn handle_add_players(ctx: &BotCtx, i: &ComponentInteraction, guild: Guild
     } else {
         "ℹ️ Everyone you picked is already on the wheel.".to_string()
     };
-    let draft = render_players(ctx, guild, Some(&note)).await?;
+    let draft = render_players(ctx, guild, 0, Some(&note)).await?;
     i.edit_response(ctx, draft).await?;
     Ok(())
 }
@@ -1015,11 +1428,11 @@ async fn handle_remove_player(
             "wheel player removed via admin panel"
         );
         let suffix = redraw_suffix(ctx, guild).await;
-        format!("🗑 Removed **{name}** from the wheel{suffix}.")
+        format!("🗑️ Removed **{name}** from the wheel{suffix}.")
     } else {
         format!("ℹ️ **{name}** wasn't on the wheel.")
     };
-    let draft = render_players(ctx, guild, Some(&note)).await?;
+    let draft = render_players(ctx, guild, 0, Some(&note)).await?;
     i.edit_response(ctx, draft).await?;
     Ok(())
 }
@@ -1094,7 +1507,7 @@ async fn handle_movie_set(
             format!("✅ Cleared **{name}**'s movie{suffix}.")
         }
     };
-    let draft = render_movies(ctx, guild, Some(&note)).await?;
+    let draft = render_movies(ctx, guild, 0, Some(&note)).await?;
     m.edit_response(ctx, draft).await?;
     Ok(())
 }
@@ -1191,7 +1604,7 @@ async fn handle_movie_bulk_submit(
             shown.join(", ")
         ));
     }
-    let draft = render_movies(ctx, guild, Some(&note)).await?;
+    let draft = render_movies(ctx, guild, 0, Some(&note)).await?;
     m.edit_response(ctx, draft).await?;
     Ok(())
 }
@@ -1469,7 +1882,7 @@ async fn handle_bet_set(
             )
         }
     };
-    let draft = render_bets(ctx, guild, round_num, Some(&note)).await?;
+    let draft = render_bets(ctx, guild, round_num, 0, Some(&note)).await?;
     m.edit_response(ctx, draft).await?;
     Ok(())
 }
@@ -1691,9 +2104,9 @@ mod tests {
         for draft in [
             build_home_draft(&season, &names, None, true),
             build_home_draft(&season, &names, None, false),
-            build_players_draft(&season, &names, None),
-            build_movies_draft(&season, &names, None),
-            build_bets_draft(&season, &names, 1, None),
+            build_players_draft(&season, &names, 0, None),
+            build_movies_draft(&season, &names, 0, None),
+            build_bets_draft(&season, &names, 1, 0, None),
             build_season_setup_draft(&season, None),
             render_bet_add_by(1),
         ] {

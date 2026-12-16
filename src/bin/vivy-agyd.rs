@@ -1200,10 +1200,10 @@ fn build_worker_prompt(
         ));
     }
     if staged_names.is_empty() {
-        header.push_str("- Staged Discord attachments: none\n");
+        header.push_str("- Staged input files: none\n");
     } else {
         header.push_str(&format!(
-            "- Staged Discord attachments in `{}`: {}\n",
+            "- Staged input files (Discord attachments & workspace files) in `{}`: {}\n",
             inputs_dir.display(),
             staged_names.join(", ")
         ));

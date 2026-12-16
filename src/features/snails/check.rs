@@ -28,7 +28,8 @@ struct CachedCallout {
     user_id: UserId,
     channel_id: ChannelId,
     target_message: MessageId,
-    text: String,
+    public_text: String,
+    ephemeral_text: String,
     shared: bool,
     seq: u64,
 }
@@ -45,7 +46,8 @@ impl CalloutCache {
         user_id: UserId,
         channel_id: ChannelId,
         target_message: MessageId,
-        text: String,
+        public_text: String,
+        ephemeral_text: String,
     ) -> u32 {
         while self.entries.len() >= MAX_CACHED_CALLOUTS {
             let Some(&oldest_key) = self
@@ -72,7 +74,8 @@ impl CalloutCache {
                 user_id,
                 channel_id,
                 target_message,
-                text,
+                public_text,
+                ephemeral_text,
                 shared: false,
                 seq,
             },
@@ -116,17 +119,12 @@ async fn run(ctx: CommandCtx) -> Result<()> {
             None,
         ),
         Some((snails, unchecked, failed)) => {
-            let mut text = match (snails.is_empty(), failed) {
+            let public_text = match (snails.is_empty(), failed) {
                 (true, 0) => "No snails: this hasn't been posted here before.".to_string(),
                 (true, _) => "No snails among what could be checked.".to_string(),
                 (false, _) => describe(guild, msg.author.id.get(), &snails, unchecked),
             };
-            let tok = if !snails.is_empty() {
-                let mut cache = CALLOUTS.lock().unwrap_or_else(|e| e.into_inner());
-                Some(cache.insert(ctx.author_id(), ctx.channel_id(), msg.id, text.clone()))
-            } else {
-                None
-            };
+            let mut text = public_text.clone();
             if failed > 0 {
                 text.push_str(&format!(
                     "\n-# {} couldn't be downloaded, so {} not checked. Try again in a few minutes.",
@@ -134,6 +132,18 @@ async fn run(ctx: CommandCtx) -> Result<()> {
                     if failed == 1 { "it was" } else { "they were" }
                 ));
             }
+            let tok = if !snails.is_empty() {
+                let mut cache = CALLOUTS.lock().unwrap_or_else(|e| e.into_inner());
+                Some(cache.insert(
+                    ctx.author_id(),
+                    ctx.channel_id(),
+                    msg.id,
+                    public_text,
+                    text.clone(),
+                ))
+            } else {
+                None
+            };
             (text, tok)
         }
     };
@@ -189,7 +199,11 @@ pub async fn handle_callout(ctx: &BotCtx, i: &ComponentInteraction, token_str: &
             return Err(user_error("Already called out in this channel!"));
         }
         item.shared = true;
-        (item.target_message, item.text.clone())
+        (
+            item.target_message,
+            item.public_text.clone(),
+            item.ephemeral_text.clone(),
+        )
     };
 
     if let Err(err) = i.defer(ctx).await {
@@ -197,15 +211,32 @@ pub async fn handle_callout(ctx: &BotCtx, i: &ComponentInteraction, token_str: &
         return Err(err);
     }
 
-    let (target_msg, text) = entry;
-    let public_body = format!("{text}\n-# Called out by <@{}>", i.user.id);
-    if let Err(err) = Draft::new()
-        .content(public_body)
+    let (target_msg, public_text, ephemeral_text) = entry;
+    let public_body = format!("{public_text}\n-# Called out by <@{}>", i.user.id);
+    let sent = Draft::new()
+        .content(public_body.clone())
         .reply_to(target_msg)
         .allowed_mentions(no_pings())
         .send(&ctx.http, i.channel_id)
-        .await
-    {
+        .await;
+    // If the original message was deleted before Call Out was clicked, Discord rejects `reply_to`
+    // with 400/404; fall back to posting cleanly in the channel without a reply reference.
+    let final_send = match sent {
+        Ok(msg) => Ok(msg),
+        Err(err) if matches!(error_status(&err), Some(400 | 404)) => {
+            let fallback_body = format!(
+                "{public_text}\n-# Called out by <@{}> (original message was deleted)",
+                i.user.id
+            );
+            Draft::new()
+                .content(fallback_body)
+                .allowed_mentions(no_pings())
+                .send(&ctx.http, i.channel_id)
+                .await
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = final_send {
         warn!("couldn't post snail callout to channel: {err:#}");
         rollback_callout(token);
         let _ = i
@@ -222,7 +253,7 @@ pub async fn handle_callout(ctx: &BotCtx, i: &ComponentInteraction, token_str: &
     i.edit_response(
         ctx,
         Draft::new()
-            .content(text)
+            .content(ephemeral_text)
             .components(callout_buttons(token, true))
             .allowed_mentions(no_pings()),
     )

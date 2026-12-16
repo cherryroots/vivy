@@ -66,8 +66,8 @@ pub struct Game {
     /// Whether the current round still takes answers.
     open: bool,
     answer_ms: u64,
-    /// Every player's name and score, in the order they first answered.
-    players: Vec<(u64, String, u32)>,
+    /// Every player's `(user_id, name, score, correct_answers)`, in the order they first answered.
+    players: Vec<(u64, String, u32, u32)>,
 }
 
 impl Game {
@@ -108,7 +108,7 @@ impl Game {
         round.picks.insert(player, (choice, took));
         match self.players.iter_mut().find(|p| p.0 == player) {
             Some(p) => p.1 = name.to_string(),
-            None => self.players.push((player, name.to_string(), 0)),
+            None => self.players.push((player, name.to_string(), 0, 0)),
         }
         Pick::Locked
     }
@@ -143,6 +143,7 @@ impl Game {
             if choice == round.quote.author {
                 let gained = points(took, self.answer_ms);
                 entry.2 += gained;
+                entry.3 += 1;
                 right.push((entry.1.clone(), gained));
             } else {
                 wrong.push(entry.1.clone());
@@ -163,10 +164,22 @@ impl Game {
         let mut players: Vec<(String, u32)> = self
             .players
             .iter()
-            .map(|(_, name, score)| (name.clone(), *score))
+            .map(|(_, name, score, _)| (name.clone(), *score))
             .collect();
         players.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
         players
+    }
+
+    /// Everyone who played, best score first: `(user_id, name, score, correct_answers)`.
+    pub fn player_results(&self) -> Vec<(u64, String, u32, u32)> {
+        let mut players = self.players.clone();
+        players.sort_by_key(|&(_, _, score, _)| std::cmp::Reverse(score));
+        players
+    }
+
+    /// How many rounds were closed in this game so far.
+    pub fn rounds_played(&self) -> usize {
+        self.current.min(self.rounds.len())
     }
 }
 

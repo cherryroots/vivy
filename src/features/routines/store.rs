@@ -170,6 +170,7 @@ pub struct RoutineRun {
 pub struct Stats {
     pub active: usize,
     pub paused: usize,
+    pub failing: usize,
     pub next_run_at: Option<i64>,
     pub runs_today: usize,
 }
@@ -805,14 +806,16 @@ pub fn purge_old_runs(conn: &Connection, before: i64) -> rusqlite::Result<usize>
 
 /// Control panel statistics.
 pub fn stats(conn: &Connection, day_start: i64) -> rusqlite::Result<Stats> {
-    let (active, paused, next_run_at): (usize, usize, Option<i64>) = conn.query_row(
-        "SELECT count(*) FILTER (WHERE paused = 0),
-                count(*) FILTER (WHERE paused != 0),
-                min(next_run_at) FILTER (WHERE paused = 0)
-         FROM routines_tasks",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+    let (active, paused, failing, next_run_at): (usize, usize, usize, Option<i64>) = conn
+        .query_row(
+            "SELECT count(*) FILTER (WHERE paused = 0),
+                    count(*) FILTER (WHERE paused != 0),
+                    count(*) FILTER (WHERE consecutive_failures > 0),
+                    min(next_run_at) FILTER (WHERE paused = 0)
+             FROM routines_tasks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
     let runs_today: usize = conn.query_row(
         "SELECT count(*) FROM routines_runs WHERE ran_at >= ?1",
         [day_start],
@@ -821,6 +824,7 @@ pub fn stats(conn: &Connection, day_start: i64) -> rusqlite::Result<Stats> {
     Ok(Stats {
         active,
         paused,
+        failing,
         next_run_at,
         runs_today,
     })
@@ -1173,6 +1177,7 @@ mod tests {
             Stats {
                 active: 1,
                 paused: 1,
+                failing: 0,
                 next_run_at: Some(5_000),
                 runs_today: 1,
             }

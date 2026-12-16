@@ -29,8 +29,9 @@ pub mod commands;
 mod diary;
 mod face;
 pub mod folder;
+pub mod games;
 mod mood;
-mod movies;
+pub mod movies;
 mod name;
 mod recall;
 mod reflect;
@@ -46,8 +47,8 @@ use serde_json::Value;
 
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, BotEvent, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab,
-    Feature, ModalInteraction, Panel, Result, Stat,
+    Asker, BotCtx, BotEvent, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
+    DashboardTab, Feature, ModalInteraction, Panel, Result, Stat,
 };
 use crate::util::discord::Draft;
 
@@ -72,6 +73,7 @@ impl Feature for Memory {
                 emoji: "🧠",
                 label: "Memory",
                 order: 40,
+                group: DashboardGroup::Personal,
             },
             detail,
         }])
@@ -119,37 +121,76 @@ impl Feature for Memory {
     }
 
     async fn on_bot_event(&self, ctx: &BotCtx, event: &BotEvent) -> Result<()> {
-        if let BotEvent::WheelRoundResolved {
-            guild_id,
-            season,
-            round,
-            winner,
-            winner_name,
-            movie,
-        } = event
-        {
-            movies::record(
-                ctx,
-                *guild_id,
-                *season,
-                *round,
-                *winner,
+        match event {
+            BotEvent::WheelRoundResolved {
+                guild_id,
+                season,
+                round,
+                winner,
                 winner_name,
-                movie.as_deref(),
-            )
-            .await?;
+                movie,
+            } => {
+                movies::record(
+                    ctx,
+                    *guild_id,
+                    *season,
+                    *round,
+                    *winner,
+                    winner_name,
+                    movie.as_deref(),
+                )
+                .await?;
+            }
+            BotEvent::WheelRoundUndone {
+                guild_id,
+                season,
+                round,
+            } => {
+                movies::retract(ctx, *guild_id, *season, *round).await?;
+            }
+            BotEvent::GameFinished {
+                guild_id,
+                game,
+                summary,
+            } => {
+                games::record(ctx, *guild_id, game, summary).await?;
+            }
+            BotEvent::ReminderFired { .. } => {}
         }
         Ok(())
     }
 
     fn tool_status(&self, tool: &str, args: &Value) -> Option<&'static str> {
-        // Reading her notes isn't saving anything about the asker, so it says so.
-        let reading = args.get("command").and_then(Value::as_str) == Some("view");
+        let cmd = args.get("command").and_then(Value::as_str);
         match tool {
-            set_mood::NAME => Some("💭 Thinking…"),
+            set_mood::NAME => Some("💭 Updating my mood…"),
             recall::NAME => Some("🔎 Searching my memories…"),
-            _ if reading => Some("📖 Checking my notes…"),
-            _ => Some("📝 Remembering…"),
+            _ => match cmd {
+                Some("view") => Some("📖 Checking my notes…"),
+                Some("delete") => Some("🗑️ Deleting memory…"),
+                Some("rename") => Some("📝 Renaming memory…"),
+                _ => Some("📝 Remembering…"),
+            },
+        }
+    }
+
+    fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
+        match tool {
+            recall::NAME => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match query {
+                    Some(q) => format!(
+                        "🔎 Searching memories for “{}”…",
+                        crate::util::shorten(q, 50)
+                    ),
+                    None => "🔎 Searching my memories…".to_string(),
+                })
+            }
+            _ => self.tool_status(tool, args).map(str::to_string),
         }
     }
 

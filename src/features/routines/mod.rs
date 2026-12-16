@@ -32,8 +32,9 @@ use self::ui::Action;
 use self::watch::WatchCheck;
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab, Feature,
-    ModalInteraction, Respond as _, Response, Result, Stat, settings as user_settings, user_error,
+    Asker, BotCtx, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
+    DashboardTab, Feature, ModalInteraction, Respond as _, Response, Result, Stat,
+    settings as user_settings, user_error,
 };
 use crate::util::discord::{Draft, GuildId, UserId, no_pings};
 use crate::util::shorten;
@@ -156,6 +157,7 @@ impl Feature for Routines {
                 emoji: "🗓️",
                 label: "Routines",
                 order: 20,
+                group: DashboardGroup::Personal,
             },
             detail,
         }])
@@ -227,6 +229,9 @@ impl Feature for Routines {
             Stat::new("Active", stats.active),
             Stat::new("Paused", stats.paused),
         ];
+        if stats.failing > 0 {
+            lines.push(Stat::new("Failing", stats.failing));
+        }
         if let Some(next) = stats.next_run_at {
             lines.push(Stat::new("Next run", format!("<t:{next}:R>")));
         }
@@ -248,8 +253,43 @@ impl Feature for Routines {
         match Action::parse(action) {
             Some(Action::Pause { id }) => self.pause_button(ctx, i, id, None).await,
             Some(Action::Resume { id }) => self.resume_button(ctx, i, id, None).await,
-            Some(Action::Cancel { id }) => self.cancel_button(ctx, i, id, None).await,
+            Some(Action::Cancel { id }) => {
+                if is_ephemeral_list(i) {
+                    self.cancel_button(ctx, i, id, None).await
+                } else {
+                    let task =
+                        load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Control)
+                            .await?;
+                    i.create_response(
+                        ctx,
+                        Response::Message(ui::channel_cancel_confirm_draft(&task)),
+                    )
+                    .await?;
+                    Ok(())
+                }
+            }
+            Some(Action::CancelConfirm { id }) => self.confirm_channel_cancel(ctx, i, id).await,
+            Some(Action::CancelKeep { id }) => {
+                let draft = Draft::new()
+                    .v2()
+                    .ephemeral()
+                    .components(vec![crate::util::discord::v2_container(
+                        Some(crate::util::discord::VIVY_TEAL),
+                        vec![crate::util::discord::v2_text(format!(
+                            "Kept routine **#{id}**."
+                        ))],
+                    )])
+                    .allowed_mentions(no_pings());
+                i.create_response(ctx, Response::UpdateMessage(draft))
+                    .await?;
+                Ok(())
+            }
             Some(Action::Run { id }) => self.run_button(ctx, i, id, None).await,
+            Some(Action::NewModal) => {
+                i.create_response(ctx, Response::Modal(ui::create_modal()))
+                    .await?;
+                Ok(())
+            }
             Some(Action::Page { page }) => {
                 let draft =
                     render_list(ctx, i.user.id, i.guild_id, &self.in_flight, page, None).await?;
@@ -278,6 +318,25 @@ impl Feature for Routines {
             }
             Some(Action::DetailRun { id, page }) => self.run_button(ctx, i, id, Some(page)).await,
             Some(Action::DetailEdit { id, page }) => self.open_edit_modal(ctx, i, id, page).await,
+            Some(Action::DetailPrompt { id, page: _ }) => {
+                let task = load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Control)
+                    .await?;
+                let body = format!(
+                    "### 📄 Routine #{} Prompt\n{}",
+                    task.id,
+                    shorten(&task.prompt, 3800)
+                );
+                let draft = Draft::new()
+                    .v2()
+                    .ephemeral()
+                    .components(vec![crate::util::discord::v2_container(
+                        Some(crate::util::discord::VIVY_TEAL),
+                        vec![crate::util::discord::v2_text(body)],
+                    )])
+                    .allowed_mentions(no_pings());
+                i.create_response(ctx, Response::Message(draft)).await?;
+                Ok(())
+            }
             Some(Action::DetailCancelAsk { id, page }) => {
                 self.show_detail(ctx, i, id, page, None, true).await
             }
@@ -289,6 +348,9 @@ impl Feature for Routines {
     }
 
     async fn on_modal(&self, ctx: &BotCtx, m: &ModalInteraction, action: &str) -> Result<()> {
+        if action == "create" {
+            return self.submit_create_modal(ctx, m).await;
+        }
         let Some((id, page)) = ui::parse_edit_modal(action) else {
             bail!("unknown routines modal {action:?}");
         };
@@ -513,6 +575,146 @@ impl Routines {
         Ok(())
     }
 
+    async fn confirm_channel_cancel(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        id: i64,
+    ) -> Result<()> {
+        let _task =
+            load_managed_task(ctx, i.user.id, i.guild_id, id, ManageAction::Control).await?;
+        ctx.db
+            .call(move |conn| Ok(store::delete(conn, id)?))
+            .await?;
+        self.wake.notify_one();
+        info!(routine = id, user = %i.user.id, "routine cancelled from channel confirmation");
+        let draft = Draft::new()
+            .v2()
+            .ephemeral()
+            .components(vec![crate::util::discord::v2_container(
+                Some(crate::util::discord::VIVY_TEAL),
+                vec![crate::util::discord::v2_text(format!(
+                    "🗑️ Routine **#{id}** cancelled."
+                ))],
+            )])
+            .allowed_mentions(no_pings());
+        i.create_response(ctx, Response::UpdateMessage(draft))
+            .await?;
+        Ok(())
+    }
+
+    async fn submit_create_modal(&self, ctx: &BotCtx, m: &ModalInteraction) -> Result<()> {
+        let when_raw = modal_field(m, "when").trim();
+        let prompt_raw = modal_field(m, "prompt").trim();
+        let watch_raw = modal_field(m, "watch_url").trim();
+        let max_runs_raw = modal_field(m, "max_runs").trim();
+        let quiet_raw = modal_field(m, "quiet").trim();
+
+        if prompt_raw.is_empty() {
+            return Err(user_error("Prompt cannot be empty."));
+        }
+        if prompt_raw.chars().count() > tools::MAX_PROMPT_CHARS {
+            return Err(user_error(format!(
+                "Prompt is too long (max {} characters).",
+                tools::MAX_PROMPT_CHARS
+            )));
+        }
+        if when_raw.is_empty() {
+            return Err(user_error("Schedule (`when`) cannot be empty."));
+        }
+        let max_runs = if max_runs_raw.is_empty() {
+            None
+        } else {
+            let parsed: i64 = max_runs_raw
+                .parse()
+                .map_err(|_| user_error("Max runs must be 0 (unlimited) or a positive integer."))?;
+            if parsed < 0 || parsed > i64::from(u32::MAX) {
+                return Err(user_error(
+                    "Max runs must be 0 (unlimited) or a positive integer.",
+                ));
+            }
+            (parsed > 0).then_some(parsed as u32)
+        };
+        let only_if_triggered = parse_quiet_flag(quiet_raw)?.unwrap_or(false);
+        if !watch_raw.is_empty() {
+            watch::validate_watch_url(watch_raw).map_err(user_error)?;
+        }
+
+        let user_zone = user_settings::timezone(&ctx.db, m.user.id).await?;
+        let home = user_zone.unwrap_or(Tz::UTC);
+        let cfg = settings(ctx);
+        let parsed = tools::parse_schedule(when_raw, Utc::now(), home, cfg.min_interval_minutes)?;
+
+        m.defer(ctx).await?;
+
+        let (watch_url, watch_etag, watch_last_modified, watch_hash, watch_snippet) =
+            if watch_raw.is_empty() {
+                (None, None, None, None, None)
+            } else {
+                match watch::check_url(watch_raw, None, None, None, watch::SEED_TIMEOUT).await {
+                    Ok(WatchCheck::Changed(snap)) => (
+                        Some(watch_raw.to_string()),
+                        snap.etag,
+                        snap.last_modified,
+                        Some(snap.hash),
+                        Some(snap.snippet),
+                    ),
+                    Ok(WatchCheck::Unchanged { .. }) | Err(_) => {
+                        (Some(watch_raw.to_string()), None, None, None, None)
+                    }
+                }
+            };
+
+        let max_active = cfg.max_active_per_user;
+        let max_total = max_active.saturating_mul(2).max(10);
+        let new = store::NewTask {
+            guild_id: m.guild_id.map(|g| g.get()),
+            channel_id: m.channel_id.get(),
+            user_id: m.user.id.get(),
+            prompt: prompt_raw.to_string(),
+            only_if_triggered,
+            schedule_text: parsed.schedule_text,
+            repeat_rule: parsed.repeat_rule,
+            tz: home.name().to_string(),
+            next_run_at: parsed.next_run_at,
+            max_runs,
+            created_at: Utc::now().timestamp(),
+            watch_url,
+            watch_etag,
+            watch_last_modified,
+            watch_hash,
+            watch_snippet,
+        };
+        let note = match ctx
+            .db
+            .call(move |conn| {
+                Ok(store::add_if_under_limit(
+                    conn, &new, max_active, max_total,
+                )?)
+            })
+            .await?
+        {
+            store::AddOutcome::Added(id) => {
+                self.wake.notify_one();
+                info!(routine = id, user = %m.user.id, "routine created via modal");
+                format!(
+                    "✅ Routine **#{id}** scheduled — next run <t:{}:R> (<t:{}:f>).",
+                    parsed.next_run_at, parsed.next_run_at
+                )
+            }
+            store::AddOutcome::ActiveLimitReached(active) => format!(
+                "⚠️ You already have {active} active routines (limit: {max_active}). Pause or cancel one first."
+            ),
+            store::AddOutcome::TotalLimitReached(total) => format!(
+                "⚠️ You already have {total} routines including paused ones (limit: {max_total}). Cancel one first."
+            ),
+        };
+        let draft =
+            render_list(ctx, m.user.id, m.guild_id, &self.in_flight, 0, Some(&note)).await?;
+        m.edit_response(ctx, draft).await?;
+        Ok(())
+    }
+
     async fn open_edit_modal(
         &self,
         ctx: &BotCtx,
@@ -552,6 +754,8 @@ impl Routines {
         let prompt_raw = modal_field(m, "prompt").trim();
         let watch_raw = modal_field(m, "watch_url").trim();
         let max_runs_raw = modal_field(m, "max_runs").trim();
+        let quiet_raw = modal_field(m, "quiet").trim();
+        let only_if_triggered = parse_quiet_flag(quiet_raw)?;
 
         if prompt_raw.is_empty() {
             return Err(user_error("Prompt cannot be empty."));
@@ -649,7 +853,7 @@ impl Routines {
 
         let patch = TaskPatch {
             prompt: Some(prompt_raw.to_string()),
-            only_if_triggered: None,
+            only_if_triggered,
             schedule,
             max_runs,
             watch: watch_patch,
@@ -873,6 +1077,17 @@ fn modal_field<'a>(m: &'a ModalInteraction, custom_id: &str) -> &'a str {
         .find(|(k, _)| k == custom_id)
         .map(|(_, v)| v.as_str())
         .unwrap_or_default()
+}
+
+fn parse_quiet_flag(raw: &str) -> Result<Option<bool>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "yes" | "y" | "true" | "1" | "on" | "quiet" => Ok(Some(true)),
+        "no" | "n" | "false" | "0" | "off" | "always" => Ok(Some(false)),
+        _ => Err(user_error(
+            "Quiet watcher must be `yes` or `no` (or leave blank to keep current setting).",
+        )),
+    }
 }
 
 fn format_run_result(id: i64, elapsed: &str, result: Result<RunOutcome>) -> String {

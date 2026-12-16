@@ -56,17 +56,7 @@ pub async fn faces_note(ctx: &BotCtx) -> Option<String> {
     })
 }
 
-fn require_owner(is_owner: bool) -> Result<()> {
-    if !is_owner {
-        return Err(user_error(
-            "only Vivy's owner can change her mood or status from chat",
-        ));
-    }
-    Ok(())
-}
-
 pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
-    require_owner(ctx.is_owner(asker.user))?;
     let Some(guild) = asker.guild else {
         return Err(user_error(
             "your mood belongs to a server; in DMs it stays as it is",
@@ -251,12 +241,5 @@ mod tests {
             reflect::mood_line(&loaded[reflect::MOOD_FILE], "mood"),
             Some("happy".into())
         );
-    }
-
-    #[test]
-    fn set_mood_requires_owner() {
-        assert!(require_owner(true).is_ok());
-        let err = require_owner(false).unwrap_err();
-        assert!(crate::core::errors::is_user_error(&err));
     }
 }

@@ -22,7 +22,8 @@ use self::store::{CardKind, CloseOutcome, ReopenOutcome, RevealNav, ToggleOutcom
 use self::ui::Action;
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, ComponentInteraction, Feature, Respond as _, Response, Result, Stat,
+    Asker, BotCtx, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
+    DashboardTab, Feature, Respond as _, Response, Result, Stat,
 };
 use crate::util::discord::{ChannelId, Draft, MessageId, member_name, no_pings};
 
@@ -62,10 +63,104 @@ impl Feature for Cards {
 
     fn tool_status(&self, tool: &str, _args: &serde_json::Value) -> Option<&'static str> {
         match tool {
-            tools::CREATE_TOOL => Some("🗂️ Creating an interactive card…"),
+            tools::CREATE_TOOL => Some("🃏 Creating an interactive card…"),
             tools::CLOSE_TOOL => Some("🔒 Closing the interactive card…"),
+            tools::REOPEN_TOOL => Some("🔓 Reopening the interactive card…"),
+            tools::LIST_TOOL => Some("🃏 Checking interactive cards…"),
             _ => None,
         }
+    }
+
+    fn dynamic_tool_status(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
+        match tool {
+            tools::CREATE_TOOL => {
+                let kind = args
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match kind {
+                    Some(k) => format!("🃏 Creating {k} card…"),
+                    None => "🃏 Creating an interactive card…".to_string(),
+                })
+            }
+            tools::CLOSE_TOOL => {
+                let id = args
+                    .get("card_id")
+                    .and_then(serde_json::Value::as_i64)
+                    .filter(|&n| n > 0);
+                Some(match id {
+                    Some(n) => format!("🔒 Closing card #{n}…"),
+                    None => "🔒 Closing the interactive card…".to_string(),
+                })
+            }
+            tools::REOPEN_TOOL => {
+                let id = args
+                    .get("card_id")
+                    .and_then(serde_json::Value::as_i64)
+                    .filter(|&n| n > 0);
+                Some(match id {
+                    Some(n) => format!("🔓 Reopening card #{n}…"),
+                    None => "🔓 Reopening the interactive card…".to_string(),
+                })
+            }
+            _ => self.tool_status(tool, args).map(str::to_string),
+        }
+    }
+
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        let guild_id = req.guild.map(|g| g.get());
+        let channel_id = req.channel.get();
+        let (open, total) = ctx
+            .db
+            .call(move |conn| Ok(store::scope_counts(conn, guild_id, channel_id)?))
+            .await?;
+        let detail = if total == 0 {
+            "No cards yet".to_string()
+        } else if open == total {
+            format!("{open} open")
+        } else {
+            format!("{open} open · {total} total")
+        };
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "cards",
+                emoji: "🃏",
+                label: "Cards",
+                order: 45,
+                group: DashboardGroup::Personal,
+            },
+            detail,
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "cards" {
+            return Ok(None);
+        }
+        let guild_id = req.guild.map(|g| g.get());
+        let channel_id = req.channel.get();
+        let cards = ctx
+            .db
+            .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+            .await?;
+        Ok(Some(ui::render_dashboard_list(
+            &cards,
+            0,
+            None,
+            req.user.get(),
+            ctx.can_admin(req.user),
+            None,
+        )))
     }
 
     async fn run_tool(
@@ -103,8 +198,11 @@ impl Feature for Cards {
         let is_admin = ctx.can_admin(i.user.id);
         let now = Utc::now().timestamp();
 
-        let lock = card_lock(parsed.card_id());
-        let _card_guard = lock.lock().await;
+        let lock = parsed.card_id().map(card_lock);
+        let _card_guard = match &lock {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
 
         match parsed {
             Action::Option { card_id, idx } => {
@@ -291,6 +389,182 @@ impl Feature for Cards {
                     })
                     .await?;
                 respond_toggle_outcome(ctx, i, outcome).await?;
+            }
+            Action::JumpPage { card_id } => {
+                let Some(page_idx) = i.values.first().and_then(|v| v.parse::<usize>().ok()) else {
+                    tell_ephemeral(ctx, i, "Pick a valid page number.").await?;
+                    return Ok(());
+                };
+                let outcome = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::apply_reveal_nav(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                            RevealNav::GoToPage(page_idx),
+                        )?)
+                    })
+                    .await?;
+                respond_toggle_outcome(ctx, i, outcome).await?;
+            }
+            Action::Peek { card_id } => {
+                let view = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::get_card_view_in_scope(
+                            conn,
+                            card_id,
+                            guild_id,
+                            channel_id,
+                            Some(message_id),
+                        )?)
+                    })
+                    .await?;
+                match view {
+                    Some(v) if v.card.kind == CardKind::Reveal => {
+                        i.create_response(
+                            ctx,
+                            Response::Message(ui::render_peek_ephemeral(&v.card)),
+                        )
+                        .await?;
+                    }
+                    _ => {
+                        tell_ephemeral(ctx, i, "This card no longer exists.").await?;
+                    }
+                }
+            }
+            Action::DashPage { page } => {
+                let cards = ctx
+                    .db
+                    .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+                    .await?;
+                let draft = ui::render_dashboard_list(&cards, page, None, user_id, is_admin, None);
+                i.create_response(ctx, Response::UpdateMessage(draft))
+                    .await?;
+            }
+            Action::DashSelect { page } => {
+                let selected_id = i.values.first().and_then(|v| v.parse::<i64>().ok());
+                let cards = ctx
+                    .db
+                    .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+                    .await?;
+                let selected = selected_id.and_then(|id| cards.iter().find(|c| c.id == id));
+                let draft =
+                    ui::render_dashboard_list(&cards, page, selected, user_id, is_admin, None);
+                i.create_response(ctx, Response::UpdateMessage(draft))
+                    .await?;
+            }
+            Action::DashClose { card_id, page } => {
+                let scope_channel = if guild_id.is_some() {
+                    None
+                } else {
+                    Some(channel_id)
+                };
+                let outcome = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::close_card_in_scope(
+                            conn,
+                            card_id,
+                            guild_id,
+                            scope_channel,
+                            user_id,
+                            is_admin,
+                            now,
+                        )?)
+                    })
+                    .await?;
+                let note = match outcome {
+                    CloseOutcome::Closed(view) => {
+                        if let Some(mid) = view.card.message_id {
+                            let _ = ui::render_card(&view)
+                                .edit(
+                                    &ctx.http,
+                                    ChannelId::new(view.card.channel_id),
+                                    MessageId::new(mid),
+                                )
+                                .await;
+                        }
+                        format!("🔒 Closed card #{card_id}.")
+                    }
+                    CloseOutcome::AlreadyClosed => format!("Card #{card_id} is already closed."),
+                    CloseOutcome::NotAuthorized { creator_id } => {
+                        format!("Only <@{creator_id}> or a bot admin can close card #{card_id}.")
+                    }
+                    CloseOutcome::NotFound => format!("Card #{card_id} no longer exists."),
+                };
+                let cards = ctx
+                    .db
+                    .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+                    .await?;
+                let selected = cards.iter().find(|c| c.id == card_id);
+                let draft = ui::render_dashboard_list(
+                    &cards,
+                    page,
+                    selected,
+                    user_id,
+                    is_admin,
+                    Some(&note),
+                );
+                i.create_response(ctx, Response::UpdateMessage(draft))
+                    .await?;
+            }
+            Action::DashReopen { card_id, page } => {
+                let scope_channel = if guild_id.is_some() {
+                    None
+                } else {
+                    Some(channel_id)
+                };
+                let outcome = ctx
+                    .db
+                    .call(move |conn| {
+                        Ok(store::reopen_card_in_scope(
+                            conn,
+                            card_id,
+                            guild_id,
+                            scope_channel,
+                            user_id,
+                            is_admin,
+                        )?)
+                    })
+                    .await?;
+                let note = match outcome {
+                    ReopenOutcome::Reopened(view) => {
+                        if let Some(mid) = view.card.message_id {
+                            let _ = ui::render_card(&view)
+                                .edit(
+                                    &ctx.http,
+                                    ChannelId::new(view.card.channel_id),
+                                    MessageId::new(mid),
+                                )
+                                .await;
+                        }
+                        format!("🔓 Reopened card #{card_id}.")
+                    }
+                    ReopenOutcome::AlreadyOpen => format!("Card #{card_id} is already open."),
+                    ReopenOutcome::NotAuthorized { creator_id } => {
+                        format!("Only <@{creator_id}> or a bot admin can reopen card #{card_id}.")
+                    }
+                    ReopenOutcome::NotFound => format!("Card #{card_id} no longer exists."),
+                };
+                let cards = ctx
+                    .db
+                    .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+                    .await?;
+                let selected = cards.iter().find(|c| c.id == card_id);
+                let draft = ui::render_dashboard_list(
+                    &cards,
+                    page,
+                    selected,
+                    user_id,
+                    is_admin,
+                    Some(&note),
+                );
+                i.create_response(ctx, Response::UpdateMessage(draft))
+                    .await?;
             }
             Action::Close { card_id } => {
                 let outcome = ctx

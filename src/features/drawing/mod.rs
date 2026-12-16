@@ -284,12 +284,45 @@ enum Source {
     EmojiName(String),
     /// A picture's own link, like `https://example.com/cat.png`.
     Web(String),
+    /// A file stored in the sandbox `/workspace`, written as `"workspace:<rel_path>"`.
+    Workspace(String),
     /// Someone's profile picture: a mention, user ID, name or "me".
     Profile(String),
 }
 
+/// Normalizes and validates a `save_to_workspace` path for generated images before billing.
+fn normalize_workspace_image_path(raw: &str, format: &str) -> Result<String> {
+    let clean = crate::util::sandbox::sanitize_rel_path(raw)
+        .map_err(|err| user_error(format!("invalid `save_to_workspace` path `{raw}`: {err}")))?
+        .to_string_lossy()
+        .into_owned();
+    let ext = match format {
+        "jpeg" | "jpg" => "jpg",
+        "webp" => "webp",
+        _ => "png",
+    };
+    let lower = clean.to_ascii_lowercase();
+    let with_ext = if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+    {
+        clean
+    } else {
+        format!("{clean}.{ext}")
+    };
+    Ok(crate::util::sandbox::sanitize_rel_path(&with_ext)
+        .map_err(|err| {
+            user_error(format!(
+                "invalid `save_to_workspace` path `{with_ext}`: {err}"
+            ))
+        })?
+        .to_string_lossy()
+        .into_owned())
+}
+
 /// The sources in `pictures`, in order, each once. Which kind each is comes from how it's
-/// written: a message link, an emoji code, a web link; anything else is a person.
+/// written: a message link, an emoji code, a web link, `workspace:<path>`; anything else is a person.
 fn sources(args: &Value) -> Vec<Source> {
     let mut sources = Vec::new();
     let names = args["pictures"].as_array().into_iter().flatten();
@@ -298,6 +331,13 @@ fn sources(args: &Value) -> Vec<Source> {
             continue;
         } else if name.eq_ignore_ascii_case(FROM_MESSAGE) {
             Source::Message
+        } else if let Some(rel) = name
+            .strip_prefix("workspace:")
+            .or_else(|| name.strip_prefix("WORKSPACE:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Source::Workspace(rel.to_string())
         } else if parse_link(name).is_some() {
             Source::Link(name.to_string())
         } else if let Some(id) = emoji_id(name) {
@@ -445,6 +485,37 @@ async fn load_pictures(ctx: &BotCtx, asker: &Asker, source: &Source) -> Result<V
             picture_at(&emoji_url(id)).await
         }
         Source::Web(url) => picture_at(url).await,
+        Source::Workspace(rel) => {
+            if !ctx
+                .allows_async("sandbox", asker.guild, asker.channel)
+                .await
+            {
+                return Err(user_error(
+                    "reading `workspace:` images isn't allowed here because the sandbox feature is disabled in this channel.",
+                ));
+            }
+            let clean = crate::util::sandbox::sanitize_rel_path(rel)
+                .map_err(|err| user_error(format!("invalid workspace image path `{rel}`: {err}")))?
+                .to_string_lossy()
+                .into_owned();
+            let ws_id = crate::util::sandbox::workspace_id_for(
+                asker.guild.map(|g| g.get()),
+                asker.user.get(),
+            );
+            let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+            let bytes = client
+                .read_workspace_bytes(&ws_id, &clean, 20 * 1024 * 1024)
+                .await
+                .map_err(|err| {
+                    user_error(format!("couldn't read `/workspace/{clean}`: {err:#}"))
+                })?;
+            let img = media::decode_or_convert_image(bytes).await.map_err(|err| {
+                user_error(format!(
+                    "`/workspace/{clean}` isn't a supported image: {err:#}"
+                ))
+            })?;
+            Ok(vec![img])
+        }
     }
 }
 
@@ -535,7 +606,7 @@ impl Feature for Drawing {
         }
         vec![ToolDef {
             name: TOOL,
-            description: "Generate or edit a real image and attach it to your reply (only when asked; don't draw with code instead; keep caption to <=1 short line). \
+            description: "Generate or edit a real image and attach it to your reply (or save straight to `/workspace` via `save_to_workspace` for `sandbox_run`/video/PDF/web pages). \
 Write `prompt` in English describing subject, action, style, colors, lighting, framing, and any in-image text in quotes. \
 To edit or combine reference images, pass them in `pictures` (first = base) and state what to do with each in `prompt`. You can also call `look_at_profile_picture` first and describe someone in `prompt`.",
             parameters: json!({
@@ -546,7 +617,15 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
                     "pictures": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Reference images in order (<=4; first = base). Each: \"message\" (asker's + replied-to message), user mention/ID/name or \"me\" (avatar), Discord message link, custom emoji `<:name:id>`, or https image URL. Omit for new image."
+                        "description": "Reference images in order (<=4; first = base). Each: \"message\" (asker's + replied-to message), \"workspace:<rel_path>\" (file under sandbox `/workspace`), user mention/ID/name or \"me\" (avatar), Discord message link, custom emoji `<:name:id>`, or https image URL. Omit for new image."
+                    },
+                    "save_to_workspace": {
+                        "type": "string",
+                        "description": "Optional relative path under `/workspace` (e.g. `\"art/hero.png\"`) to save the generated image for `sandbox_run` or `antigravity_task`. When set, `attach` defaults to false so intermediate assets don't spam Discord."
+                    },
+                    "attach": {
+                        "type": "boolean",
+                        "description": "Whether to attach the image to your Discord reply (defaults to true, or false when `save_to_workspace` is set)."
                     },
                     "spoiler": {
                         "type": "boolean",
@@ -594,6 +673,30 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             .filter(|s| !s.is_empty())
             .ok_or_else(|| user_error("give a prompt: what to draw"))?
             .to_string();
+        let save_workspace_path = match args
+            .get("save_to_workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                if !ctx
+                    .allows_async("sandbox", asker.guild, asker.channel)
+                    .await
+                {
+                    return Err(user_error(
+                        "saving generated images to `/workspace` isn't allowed here because the sandbox feature is disabled in this channel.",
+                    ));
+                }
+                Some(normalize_workspace_image_path(raw, &settings.format)?)
+            }
+            None => None,
+        };
+        let attach = args
+            .get("attach")
+            .and_then(Value::as_bool)
+            .unwrap_or(save_workspace_path.is_none());
+
         let now = Utc::now();
         let since = month_start(now);
         let reset_at = next_month_start(now);
@@ -655,6 +758,24 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             by_asker.saturating_add(1),
             reset_at,
         );
+        let mut saved_ws_note: Option<String> = None;
+        if let Some(rel) = save_workspace_path.as_deref() {
+            let ws_id = crate::util::sandbox::workspace_id_for(
+                asker.guild.map(|g| g.get()),
+                asker.user.get(),
+            );
+            let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+            client
+                .write_workspace_file(&ws_id, rel, &picture.data)
+                .await
+                .map_err(|err| {
+                    user_error(format!(
+                        "drew the picture, but couldn't save it to `/workspace/{rel}`: {err:#}"
+                    ))
+                })?;
+            saved_ws_note = Some(format!("/workspace/{rel}"));
+        }
+
         let reply = if handed_back {
             let mime = match picture.format.as_str() {
                 "jpeg" => "image/jpeg",
@@ -670,11 +791,26 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
                 files: Vec::new(),
                 opened: Vec::new(),
             }
-        } else {
-            let filename = output_filename(&prompt, &picture.format, spoiler);
+        } else if !attach {
+            let saved = saved_ws_note.as_deref().unwrap_or("/workspace");
             ToolReply {
                 text: format!(
-                    "The picture is drawn and goes out attached to your answer. It is your answer: write at most a short line with it, and don't describe it.{allowance}"
+                    "Saved the generated image to `{saved}` ({:.1} KiB) without posting to Discord; pass it to `sandbox_run` or `antigravity_task` (`workspace_files`).{allowance}",
+                    picture.data.len() as f64 / 1024.0
+                ),
+                images: Vec::new(),
+                files: Vec::new(),
+                opened: Vec::new(),
+            }
+        } else {
+            let filename = output_filename(&prompt, &picture.format, spoiler);
+            let ws_extra = saved_ws_note
+                .as_deref()
+                .map(|p| format!(" Also saved to `{p}`."))
+                .unwrap_or_default();
+            ToolReply {
+                text: format!(
+                    "The picture is drawn and goes out attached to your answer.{ws_extra} It is your answer: write at most a short line with it, and don't describe it.{allowance}"
                 ),
                 images: Vec::new(),
                 files: vec![ReplyFile {

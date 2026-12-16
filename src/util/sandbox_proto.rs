@@ -158,6 +158,11 @@ pub enum WorkspaceAction {
         #[serde(default)]
         max_bytes: Option<u64>,
     },
+    /// Metadata lookup for a single file or directory under `/workspace/<path>` without
+    /// walking the parent directory (avoids the 500-entry `List` cap on large workspaces).
+    Stat {
+        path: String,
+    },
     Usage,
 }
 

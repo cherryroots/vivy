@@ -70,6 +70,69 @@ pub async fn record(
     Ok(())
 }
 
+/// Retracts a previously recorded `S<season> R<round>` entry from `/memories/server/movies-watched.md`
+/// when an admin undoes a movie wheel round winner.
+pub async fn retract(ctx: &BotCtx, guild_id: GuildId, season: i64, round: i64) -> Result<()> {
+    if !ctx.gate("memory").allows_guild(guild_id) {
+        return Ok(());
+    }
+    let scope = store::scope(Some(guild_id.get()), ctx.bot_id.get());
+    let recall_scope = scope.clone();
+    let bot_id = ctx.bot_id.get();
+    let timestamp = Utc::now().timestamp();
+
+    let changed = ctx
+        .db
+        .call(move |conn| retract_in_db(conn, &scope, bot_id, timestamp, season, round))
+        .await?;
+
+    if changed {
+        recall::refresh_paths_bg(ctx, recall_scope, vec![PATH.to_string()]);
+        info!(
+            guild = guild_id.get(),
+            season, round, "retracted undone wheel round from {PATH}"
+        );
+    }
+    Ok(())
+}
+
+fn retract_in_db(
+    conn: &mut Connection,
+    scope: &str,
+    bot_id: u64,
+    now: i64,
+    season: i64,
+    round: i64,
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let before = store::load(&tx, scope)?;
+    let Some(existing) = before.get(PATH) else {
+        return Ok(false);
+    };
+    let Some(updated) = retract_content(existing, season, round) else {
+        return Ok(false);
+    };
+    let mut after = before.clone();
+    after.insert(PATH.to_string(), updated);
+    store::save(&tx, scope, &before, &after, bot_id, now)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Removes the `S<season> R<round>` line from `existing`, returning `None` if no matching line exists.
+pub(crate) fn retract_content(existing: &str, season: i64, round: i64) -> Option<String> {
+    let lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    let before_len = lines.len();
+    let kept: Vec<String> = lines
+        .into_iter()
+        .filter(|line| !is_same_round(line, season, round))
+        .collect();
+    if kept.len() == before_len {
+        return None;
+    }
+    Some(render(&kept))
+}
+
 /// Loads the folder, updates [`PATH`], checks folder limits, and saves inside one SQLite
 /// transaction. Returns `false` if the folder's size or file-count limit prevented saving.
 #[allow(clippy::too_many_arguments)]

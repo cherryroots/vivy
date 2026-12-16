@@ -127,7 +127,9 @@ struct CachedEdit {
     out_name: String,
     data: Vec<u8>,
     last_inputs: HashMap<String, String>,
+    tweakable: bool,
     shared: bool,
+    saved_ws_path: Option<String>,
     seq: u64,
 }
 
@@ -149,6 +151,7 @@ impl EditCache {
         out_name: String,
         data: Vec<u8>,
         last_inputs: HashMap<String, String>,
+        tweakable: bool,
     ) -> u32 {
         let new_bytes = data.len();
         while self.entries.len() >= MAX_CACHED_EDITS
@@ -186,7 +189,9 @@ impl EditCache {
                 out_name,
                 data,
                 last_inputs,
+                tweakable,
                 shared: false,
+                saved_ws_path: None,
                 seq,
             },
         );
@@ -250,7 +255,9 @@ pub enum AppAction {
     GifCaptionModal(u64),
     VideoEditModal(u64),
     MuteVideo(u64),
+    ExtractAudio(u64),
     Transcribe(u64),
+    ReadAloud(u64),
     AudioSpeed15(u64),
     AudioSpeed20(u64),
     AudioEditModal(u64),
@@ -261,6 +268,7 @@ pub enum AppAction {
     Collage(u64),
     ShareTranscript(u32),
     ShareEdit(u32),
+    SaveEditWorkspace(u32),
     TweakEdit(u32),
     BackToMenu(u64),
 }
@@ -272,7 +280,9 @@ impl AppAction {
             Self::GifCaptionModal(m) => format!("media_studio:gif_cap:{m}"),
             Self::VideoEditModal(m) => format!("media_studio:vid_edit:{m}"),
             Self::MuteVideo(m) => format!("media_studio:mute:{m}"),
+            Self::ExtractAudio(m) => format!("media_studio:ext_aud:{m}"),
             Self::Transcribe(m) => format!("media_studio:tx:{m}"),
+            Self::ReadAloud(m) => format!("media_studio:tts:{m}"),
             Self::AudioSpeed15(m) => format!("media_studio:aud15:{m}"),
             Self::AudioSpeed20(m) => format!("media_studio:aud20:{m}"),
             Self::AudioEditModal(m) => format!("media_studio:aud_edit:{m}"),
@@ -283,6 +293,7 @@ impl AppAction {
             Self::Collage(m) => format!("media_studio:collage:{m}"),
             Self::ShareTranscript(tok) => format!("media_studio:share_tx:{tok}"),
             Self::ShareEdit(tok) => format!("media_studio:share_ed:{tok}"),
+            Self::SaveEditWorkspace(tok) => format!("media_studio:ws_ed:{tok}"),
             Self::TweakEdit(tok) => format!("media_studio:tweak_ed:{tok}"),
             Self::BackToMenu(m) => format!("media_studio:menu:{m}"),
         }
@@ -296,6 +307,9 @@ impl AppAction {
         if kind == "share_ed" {
             return Some(Self::ShareEdit(raw_id.parse().ok()?));
         }
+        if kind == "ws_ed" {
+            return Some(Self::SaveEditWorkspace(raw_id.parse().ok()?));
+        }
         if kind == "tweak_ed" {
             return Some(Self::TweakEdit(raw_id.parse().ok()?));
         }
@@ -305,7 +319,9 @@ impl AppAction {
             "gif_cap" => Some(Self::GifCaptionModal(msg_id)),
             "vid_edit" => Some(Self::VideoEditModal(msg_id)),
             "mute" => Some(Self::MuteVideo(msg_id)),
+            "ext_aud" => Some(Self::ExtractAudio(msg_id)),
             "tx" => Some(Self::Transcribe(msg_id)),
+            "tts" => Some(Self::ReadAloud(msg_id)),
             "aud15" => Some(Self::AudioSpeed15(msg_id)),
             "aud20" => Some(Self::AudioSpeed20(msg_id)),
             "aud_edit" => Some(Self::AudioEditModal(msg_id)),
@@ -355,9 +371,11 @@ impl MediaSummary {
 #[derive(Debug, Clone, PartialEq)]
 struct DetectedMedia {
     videos: usize,
+    has_real_video: bool,
     audio: usize,
     can_transcribe: bool,
     images: usize,
+    has_text: bool,
     items: Vec<MediaSummary>,
     primary_duration_secs: Option<f64>,
 }
@@ -368,6 +386,15 @@ impl DetectedMedia {
         let audio_urls = message_media_urls(msg, MediaOp::EditAudio);
         let image_urls = message_media_urls(msg, MediaOp::EditImage);
         let video_set: HashSet<&str> = video_urls.iter().map(|(u, _)| u.as_str()).collect();
+        let has_real_video = video_urls
+            .iter()
+            .any(|(_, ext)| !ext.eq_ignore_ascii_case("gif"));
+        // Exclude animated GIFs already counted under video/GIF so a single `.gif` never
+        // double-renders both Video and Image rows.
+        let still_images = image_urls
+            .iter()
+            .filter(|(u, ext)| !ext.eq_ignore_ascii_case("gif") && !video_set.contains(u.as_str()))
+            .count();
         // Count audio-only clips separately from videos (since EditAudio also accepts videos for
         // track extraction), while tracking whether any transcribable audio/video source exists.
         let dedicated_audio = audio_urls
@@ -403,9 +430,11 @@ impl DetectedMedia {
 
         Self {
             videos: video_urls.len(),
+            has_real_video,
             audio: dedicated_audio,
             can_transcribe: !audio_urls.is_empty(),
-            images: image_urls.len(),
+            images: still_images,
+            has_text: !msg.content.trim().is_empty(),
             items,
             primary_duration_secs,
         }
@@ -451,27 +480,50 @@ async fn open_menu(ctx: CommandCtx) -> Result<()> {
         .context("Media Studio used without a target message")?
         .clone();
     let detected = DetectedMedia::from_message(&msg);
-    if detected.is_empty() {
+    let settings: Settings = ctx.bot.config.feature("media_studio")?;
+    let sandbox_allowed = ctx
+        .bot
+        .allows_async("sandbox", ctx.guild_id(), ctx.channel_id())
+        .await;
+    if detected.is_empty() && !(detected.has_text && sandbox_allowed) {
         return Err(user_error(
             "This message has no video, GIF, audio/voice note, or image attachment for Media Studio.",
         ));
     }
     remember_media_meta(msg.id.get(), detected.primary_duration_secs);
-    let card = build_menu_card(msg.id.get(), &detected);
+    let card = build_menu_card(
+        msg.id.get(),
+        &detected,
+        settings.use_sandbox,
+        sandbox_allowed,
+    );
     ctx.send(card).await?;
     Ok(())
 }
 
-fn build_menu_card(msg_id: u64, detected: &DetectedMedia) -> Draft {
+fn build_menu_card(
+    msg_id: u64,
+    detected: &DetectedMedia,
+    use_sandbox: bool,
+    sandbox_allowed: bool,
+) -> Draft {
     let mut kinds = Vec::new();
     if detected.videos > 0 {
-        kinds.push(format!("🎬 {}", count(detected.videos, "video/GIF")));
+        let label = if detected.has_real_video {
+            "video/GIF"
+        } else {
+            "GIF"
+        };
+        kinds.push(format!("🎬 {}", count(detected.videos, label)));
     }
     if detected.audio > 0 {
         kinds.push(format!("🎵 {}", count(detected.audio, "audio clip")));
     }
     if detected.images > 0 {
         kinds.push(format!("🖼️ {}", count(detected.images, "image")));
+    }
+    if kinds.is_empty() && detected.has_text {
+        kinds.push("💬 text message".to_string());
     }
 
     let mut meta_lines = Vec::new();
@@ -487,18 +539,20 @@ fn build_menu_card(msg_id: u64, detected: &DetectedMedia) -> Draft {
         format!("\n{}", meta_lines.join("\n"))
     };
 
+    let runner_label = if use_sandbox {
+        "gVisor sandbox"
+    } else {
+        "local runner"
+    };
     let header = format!(
         "## 🎬 Media Studio\n\
          Detected {} on that message — pick a quick action below.{meta_block}\n\
-         -# Edits run in the VPS sandbox ($0 AI cost) with a private preview before sharing. Transcribe replies privately with a Share button.",
+         -# Edits run in the {runner_label} ($0 AI cost) with a private preview before sharing. Transcribe replies privately with a Share button.",
         kinds.join(" · "),
     );
 
     let mut children = vec![v2_text(header), v2_separator()];
 
-    // At most 3 action rows (video, audio, image), well within Discord's 5-row limit.
-    // Put Transcribe on the audio row whenever audio controls are shown so custom_ids never collide;
-    // otherwise put Transcribe on the video row only when a transcribable source exists (not .gif).
     if detected.videos > 0 {
         let mut video_row = vec![
             button(
@@ -519,24 +573,45 @@ fn build_menu_card(msg_id: u64, detected: &DetectedMedia) -> Draft {
                 ButtonStyle::Secondary,
             )
             .emoji(emoji("✂️")),
-            button(
-                AppAction::MuteVideo(msg_id).custom_id(),
-                "Mute",
-                ButtonStyle::Secondary,
-            )
-            .emoji(emoji("🔇")),
         ];
-        if detected.can_transcribe && detected.audio == 0 {
+        if detected.has_real_video {
             video_row.push(
                 button(
-                    AppAction::Transcribe(msg_id).custom_id(),
-                    "Transcribe",
-                    ButtonStyle::Success,
+                    AppAction::MuteVideo(msg_id).custom_id(),
+                    "Mute",
+                    ButtonStyle::Secondary,
                 )
-                .emoji(emoji("📝")),
+                .emoji(emoji("🔇")),
             );
+            if detected.can_transcribe && detected.audio == 0 {
+                video_row.push(
+                    button(
+                        AppAction::Transcribe(msg_id).custom_id(),
+                        "Transcribe",
+                        ButtonStyle::Success,
+                    )
+                    .emoji(emoji("📝")),
+                );
+            } else {
+                video_row.push(
+                    button(
+                        AppAction::ExtractAudio(msg_id).custom_id(),
+                        "Extract MP3",
+                        ButtonStyle::Secondary,
+                    )
+                    .emoji(emoji("🎵")),
+                );
+            }
         }
         children.push(buttons(video_row));
+        if detected.has_real_video && detected.can_transcribe && detected.audio == 0 {
+            children.push(buttons([button(
+                AppAction::ExtractAudio(msg_id).custom_id(),
+                "Extract MP3",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🎵"))]));
+        }
     }
 
     if detected.audio > 0 {
@@ -614,6 +689,15 @@ fn build_menu_card(msg_id: u64, detected: &DetectedMedia) -> Draft {
         children.push(buttons(row));
     }
 
+    if detected.is_empty() && detected.has_text && sandbox_allowed {
+        children.push(buttons([button(
+            AppAction::ReadAloud(msg_id).custom_id(),
+            "Read Aloud (Kokoro TTS)",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("🗣️"))]));
+    }
+
     Draft::new()
         .v2()
         .ephemeral()
@@ -669,15 +753,28 @@ fn preview_media_component(out_name: &str) -> Component {
     }
 }
 
-fn preview_card(msg_id: u64, token: u32, out_name: &str, data: Vec<u8>, shared: bool) -> Draft {
+#[allow(clippy::too_many_arguments)]
+fn preview_card(
+    msg_id: u64,
+    token: u32,
+    out_name: &str,
+    data: Vec<u8>,
+    shared: bool,
+    tweakable: bool,
+    can_save_workspace: bool,
+    saved_ws_path: Option<&str>,
+) -> Draft {
     let size_label = format_human_bytes(data.len() as u64);
+    let ws_line = saved_ws_path
+        .map(|p| format!("\n-# 💾 Saved to `{p}`"))
+        .unwrap_or_default();
     let header = if shared {
         format!(
-            "## ✅ Shared to Channel\n`{out_name}` · {size_label}\n-# Posted publicly to this channel. You can still tweak or return to the menu."
+            "## ✅ Shared to Channel\n`{out_name}` · {size_label}{ws_line}\n-# Posted publicly to this channel."
         )
     } else {
         format!(
-            "## 🎬 Preview Ready\n`{out_name}` · {size_label}\n-# Only you can see this preview. Share it to the channel or tweak your settings."
+            "## 🎬 Preview Ready\n`{out_name}` · {size_label}{ws_line}\n-# Only you can see this preview. Share it to the channel or return to the menu."
         )
     };
 
@@ -697,24 +794,50 @@ fn preview_card(msg_id: u64, token: u32, out_name: &str, data: Vec<u8>, shared: 
         )
         .emoji(emoji("📢"))
     };
-    let tweak_btn = button(
-        AppAction::TweakEdit(token).custom_id(),
-        "Tweak / Re-edit",
-        ButtonStyle::Secondary,
-    )
-    .emoji(emoji("✏️"));
-    let menu_btn = button(
-        AppAction::BackToMenu(msg_id).custom_id(),
-        "Menu",
-        ButtonStyle::Secondary,
-    )
-    .emoji(emoji("↩️"));
+    let mut row = vec![share_btn];
+    if tweakable {
+        row.push(
+            button(
+                AppAction::TweakEdit(token).custom_id(),
+                "Tweak / Re-edit",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("✏️")),
+        );
+    }
+    if can_save_workspace {
+        let ws_btn = if saved_ws_path.is_some() {
+            button(
+                AppAction::SaveEditWorkspace(token).custom_id(),
+                "Saved to /workspace",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("✅"))
+            .disabled(true)
+        } else {
+            button(
+                AppAction::SaveEditWorkspace(token).custom_id(),
+                "Save to /workspace",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("💾"))
+        };
+        row.push(ws_btn);
+    }
+    row.push(
+        button(
+            AppAction::BackToMenu(msg_id).custom_id(),
+            "Menu",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("↩️")),
+    );
 
     let children = vec![
         v2_text(header),
         preview_media_component(out_name),
         v2_separator(),
-        buttons([share_btn, tweak_btn, menu_btn]),
+        buttons(row),
     ];
 
     Draft::new()
@@ -816,6 +939,13 @@ fn build_modal_for_op(
             if let Some(v) = default_duration(15.0) {
                 dur = dur.value(v);
             }
+            let mut quality = TextBox::short("fps_width")
+                .placeholder("e.g. 12, 480 (optional)")
+                .max_length(24)
+                .required(false);
+            if let Some(v) = pre("fps_width") {
+                quality = quality.value(v);
+            }
             Modal::new(
                 AppAction::GifCaptionModal(msg_id).custom_id(),
                 "GIF + Caption",
@@ -824,6 +954,7 @@ fn build_modal_for_op(
             .input("Bottom text (optional)", bot)
             .input("Start time (seconds or mm:ss)", start)
             .input("Duration (seconds or mm:ss, max 15s)", dur)
+            .input("FPS, Width (optional, e.g. 12, 480)", quality)
         }
         MediaOp::EditVideo => {
             let start = TextBox::short("start")
@@ -888,11 +1019,19 @@ fn build_modal_for_op(
             if let Some(v) = pre("volume_db") {
                 vol = vol.value(v);
             }
+            let mut fades = TextBox::short("fades")
+                .placeholder("e.g. 1, 2 (fade in, fade out secs)")
+                .max_length(24)
+                .required(false);
+            if let Some(v) = pre("fades") {
+                fades = fades.value(v);
+            }
             Modal::new(AppAction::AudioEditModal(msg_id).custom_id(), "Edit Audio")
                 .input("Start time (seconds or mm:ss)", start)
                 .input("Duration (seconds or mm:ss, max 180s)", dur)
                 .input("Speed (optional, 0.5 to 3.0)", speed)
                 .input("Volume dB (optional, -24 to +18)", vol)
+                .input("Fade in, out secs (optional, e.g. 1, 2)", fades)
         }
         MediaOp::EditImage => {
             let mut top = TextBox::short("top_text")
@@ -943,8 +1082,24 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
         }
         AppAction::ShareTranscript(token) => handle_share_transcript(ctx, i, token).await,
         AppAction::ShareEdit(token) => handle_share_edit(ctx, i, token).await,
+        AppAction::SaveEditWorkspace(token) => handle_save_edit_workspace(ctx, i, token).await,
         AppAction::TweakEdit(token) => handle_tweak_edit(ctx, i, token).await,
         AppAction::BackToMenu(msg_id) => handle_back_to_menu(ctx, i, msg_id).await,
+        AppAction::ReadAloud(msg_id) => handle_read_aloud(ctx, i, msg_id).await,
+        AppAction::ExtractAudio(msg_id) => {
+            run_quick_edit_component(
+                ctx,
+                i,
+                msg_id,
+                MediaOp::EditAudio,
+                json!({ "op": "edit_audio", "format": "mp3" }),
+                HashMap::new(),
+                "🎵 Extracting MP3 audio…",
+                false,
+                true,
+            )
+            .await
+        }
         AppAction::Transcribe(msg_id) => {
             i.create_response(
                 ctx,
@@ -985,6 +1140,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 HashMap::new(),
                 "🎞️ Making GIF…",
                 false,
+                true,
             )
             .await
         }
@@ -998,6 +1154,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 HashMap::from([("mute".to_string(), "yes".to_string())]),
                 "🔇 Muting video…",
                 false,
+                true,
             )
             .await
         }
@@ -1011,6 +1168,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 HashMap::from([("speed".to_string(), "1.5".to_string())]),
                 "⏩ Speeding up audio (1.5×)…",
                 false,
+                true,
             )
             .await
         }
@@ -1024,6 +1182,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 HashMap::from([("speed".to_string(), "2.0".to_string())]),
                 "⚡ Speeding up audio (2×)…",
                 false,
+                true,
             )
             .await
         }
@@ -1036,6 +1195,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 json!({ "op": "edit_image", "rotate_deg": 90 }),
                 HashMap::new(),
                 "🔄 Rotating image 90°…",
+                false,
                 false,
             )
             .await
@@ -1050,6 +1210,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 HashMap::new(),
                 "🪞 Flipping image…",
                 false,
+                false,
             )
             .await
         }
@@ -1062,6 +1223,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 json!({ "op": "edit_image", "grayscale": true }),
                 HashMap::new(),
                 "🖤 Applying grayscale…",
+                false,
                 false,
             )
             .await
@@ -1076,6 +1238,7 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 HashMap::new(),
                 "🧩 Building collage…",
                 true,
+                false,
             )
             .await
         }
@@ -1105,6 +1268,25 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
             insert_opt_str(&inputs, "bottom_text", &mut obj);
             insert_opt_f64(&inputs, "start", &mut obj)?;
             insert_opt_f64(&inputs, "duration", &mut obj)?;
+            if let Some(raw) = inputs.get("fps_width").copied().filter(|s| !s.is_empty()) {
+                let nums: Vec<&str> = raw
+                    .split([',', ' ', 'x', 'X'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if let Some(first) = nums.first() {
+                    let fps: u64 = first
+                        .parse()
+                        .map_err(|_| user_error("FPS must be a whole number (e.g. `12, 480`)."))?;
+                    obj.insert("fps".into(), json!(fps));
+                }
+                if let Some(second) = nums.get(1) {
+                    let width: u64 = second.parse().map_err(|_| {
+                        user_error("Width must be a whole number (e.g. `12, 480`).")
+                    })?;
+                    obj.insert("width".into(), json!(width));
+                }
+            }
             (msg_id, MediaOp::VideoToGif, Value::Object(obj), "GIF")
         }
         AppAction::VideoEditModal(msg_id) => {
@@ -1126,6 +1308,25 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
             insert_opt_f64(&inputs, "duration", &mut obj)?;
             insert_opt_f64(&inputs, "speed", &mut obj)?;
             insert_opt_f64(&inputs, "volume_db", &mut obj)?;
+            if let Some(raw) = inputs.get("fades").copied().filter(|s| !s.is_empty()) {
+                let nums: Vec<&str> = raw
+                    .split([',', ' '])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if let Some(first) = nums.first() {
+                    let fin: f64 = first.parse().map_err(|_| {
+                        user_error("Fade in must be a number of seconds (e.g. `1, 2`).")
+                    })?;
+                    obj.insert("fade_in".into(), json!(fin));
+                }
+                if let Some(second) = nums.get(1) {
+                    let fout: f64 = second.parse().map_err(|_| {
+                        user_error("Fade out must be a number of seconds (e.g. `1, 2`).")
+                    })?;
+                    obj.insert("fade_out".into(), json!(fout));
+                }
+            }
             (msg_id, MediaOp::EditAudio, Value::Object(obj), "audio")
         }
         AppAction::ImageCaptionModal(msg_id) => {
@@ -1143,7 +1344,10 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
 
     // Validate parameters synchronously before deferring so bad numbers return an instant error.
     let (payload_map, out_ext) = validate_edit_media_params(op, &args).map_err(user_error)?;
-    i.defer_ephemeral(ctx).await?;
+    // Update the existing ephemeral menu/preview message in place instead of stacking messages.
+    i.defer(ctx).await?;
+    let can_save_ws =
+        ctx.can_admin(i.user.id) && ctx.allows_async("sandbox", i.guild_id, i.channel_id).await;
 
     match run_edit_for_preview(
         ctx,
@@ -1166,10 +1370,20 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
                 processed.out_name.clone(),
                 processed.data.clone(),
                 owned_inputs,
+                true,
             );
             i.edit_response(
                 ctx,
-                preview_card(msg_id, token, &processed.out_name, processed.data, false),
+                preview_card(
+                    msg_id,
+                    token,
+                    &processed.out_name,
+                    processed.data,
+                    false,
+                    true,
+                    can_save_ws,
+                    None,
+                ),
             )
             .await?;
         }
@@ -1198,13 +1412,22 @@ async fn run_quick_edit_component(
     last_inputs: HashMap<String, String>,
     working_title: &str,
     want_multiple: bool,
+    tweakable: bool,
 ) -> Result<()> {
     let (payload_map, out_ext) = validate_edit_media_params(op, &args).map_err(user_error)?;
+    let settings: Settings = ctx.config.feature("media_studio")?;
+    let runner_msg = if settings.use_sandbox {
+        "Processing in gVisor sandbox…"
+    } else {
+        "Processing locally…"
+    };
     i.create_response(
         ctx,
-        Response::UpdateMessage(status_card(working_title, "Processing in VPS sandbox…")),
+        Response::UpdateMessage(status_card(working_title, runner_msg)),
     )
     .await?;
+    let can_save_ws =
+        ctx.can_admin(i.user.id) && ctx.allows_async("sandbox", i.guild_id, i.channel_id).await;
 
     match run_edit_for_preview(
         ctx,
@@ -1227,10 +1450,20 @@ async fn run_quick_edit_component(
                 processed.out_name.clone(),
                 processed.data.clone(),
                 last_inputs,
+                tweakable,
             );
             i.edit_response(
                 ctx,
-                preview_card(msg_id, token, &processed.out_name, processed.data, false),
+                preview_card(
+                    msg_id,
+                    token,
+                    &processed.out_name,
+                    processed.data,
+                    false,
+                    tweakable,
+                    can_save_ws,
+                    None,
+                ),
             )
             .await?;
         }
@@ -1304,7 +1537,9 @@ async fn handle_back_to_menu(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64
         }
     };
     let detected = DetectedMedia::from_message(&msg);
-    if detected.is_empty() {
+    let settings: Settings = ctx.config.feature("media_studio")?;
+    let sandbox_allowed = ctx.allows_async("sandbox", i.guild_id, i.channel_id).await;
+    if detected.is_empty() && !(detected.has_text && sandbox_allowed) {
         i.edit_response(
             ctx,
             status_card(
@@ -1316,8 +1551,12 @@ async fn handle_back_to_menu(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64
         return Ok(());
     }
     remember_media_meta(msg_id, detected.primary_duration_secs);
-    i.edit_response(ctx, build_menu_card(msg_id, &detected).remove_all_files())
-        .await?;
+    i.edit_response(
+        ctx,
+        build_menu_card(msg_id, &detected, settings.use_sandbox, sandbox_allowed)
+            .remove_all_files(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1331,6 +1570,11 @@ async fn handle_tweak_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -
         };
         if item.user_id != i.user.id || item.channel_id != i.channel_id {
             return Err(user_error("You can only tweak your own Media Studio edit."));
+        }
+        if !item.tweakable {
+            return Err(user_error(
+                "This quick transform doesn't have tweakable modal parameters — use Menu to pick another edit.",
+            ));
         }
         (item.target_message.get(), item.op, item.last_inputs.clone())
     };
@@ -1358,6 +1602,8 @@ async fn handle_share_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -
             item.target_message,
             item.out_name.clone(),
             item.data.clone(),
+            item.tweakable,
+            item.saved_ws_path.clone(),
         )
     };
 
@@ -1366,7 +1612,7 @@ async fn handle_share_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -
         return Err(err);
     }
 
-    let (target_msg, out_name, data) = entry;
+    let (target_msg, out_name, data, tweakable, saved_ws) = entry;
     let caption = format!("-# Made by <@{}> via Media Studio", i.user.id);
     if let Err(err) = Draft::new()
         .content(caption)
@@ -1389,11 +1635,218 @@ async fn handle_share_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -
         return Ok(());
     }
 
+    let can_save_ws =
+        ctx.can_admin(i.user.id) && ctx.allows_async("sandbox", i.guild_id, i.channel_id).await;
     i.edit_response(
         ctx,
-        preview_card(target_msg.get(), token, &out_name, data, true),
+        preview_card(
+            target_msg.get(),
+            token,
+            &out_name,
+            data,
+            true,
+            tweakable,
+            can_save_ws,
+            saved_ws.as_deref(),
+        ),
     )
     .await?;
+    Ok(())
+}
+
+async fn handle_save_edit_workspace(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    token: u32,
+) -> Result<()> {
+    if !ctx.can_admin(i.user.id) {
+        return Err(user_error(
+            "Only bot admins can save previews to `/workspace`.",
+        ));
+    }
+    if !ctx.allows_async("sandbox", i.guild_id, i.channel_id).await {
+        return Err(user_error(
+            "The sandbox feature is disabled in this channel.",
+        ));
+    }
+    let entry = {
+        let cache = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(item) = cache.entries.get(&token) else {
+            return Err(user_error(
+                "That preview expired — open `Apps → Media Studio` on the message again.",
+            ));
+        };
+        if item.user_id != i.user.id || item.channel_id != i.channel_id {
+            return Err(user_error("You can only save your own Media Studio edit."));
+        }
+        (
+            item.target_message,
+            item.out_name.clone(),
+            item.data.clone(),
+            item.shared,
+            item.tweakable,
+        )
+    };
+    i.defer(ctx).await?;
+    let (target_msg, out_name, data, shared, tweakable) = entry;
+    let rel = format!("media/{out_name}");
+    let clean_rel = crate::util::sandbox::sanitize_rel_path(&rel)
+        .map_err(|err| user_error(format!("Invalid output filename `{out_name}`: {err}")))?
+        .to_string_lossy()
+        .into_owned();
+    let ws_id =
+        crate::util::sandbox::workspace_id_for(i.guild_id.map(|g| g.get()), i.user.id.get());
+    let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+    client
+        .write_workspace_file(&ws_id, &clean_rel, &data)
+        .await
+        .map_err(|err| {
+            user_error(format!(
+                "Couldn't save to `/workspace/{clean_rel}`: {err:#}"
+            ))
+        })?;
+    let saved_path = format!("/workspace/{clean_rel}");
+    {
+        let mut cache = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = cache.entries.get_mut(&token) {
+            item.saved_ws_path = Some(saved_path.clone());
+        }
+    }
+    i.edit_response(
+        ctx,
+        preview_card(
+            target_msg.get(),
+            token,
+            &out_name,
+            data,
+            shared,
+            tweakable,
+            true,
+            Some(&saved_path),
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn handle_read_aloud(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) -> Result<()> {
+    if !ctx.allows_async("sandbox", i.guild_id, i.channel_id).await {
+        return Err(user_error(
+            "Offline Kokoro TTS requires the sandbox feature to be enabled here.",
+        ));
+    }
+    i.create_response(
+        ctx,
+        Response::UpdateMessage(status_card(
+            "🗣️ Synthesizing Speech…",
+            "Running offline Kokoro-82M TTS in gVisor sandbox ($0 AI cost)…",
+        )),
+    )
+    .await?;
+
+    let msg = match get_message(&ctx.http, i.channel_id, MessageId::new(msg_id)).await {
+        Ok(m) => m,
+        Err(err) => {
+            i.edit_response(
+                ctx,
+                error_card("⚠️ Message Unavailable", &format!("{err:#}"), msg_id),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let text = msg.content.trim();
+    if text.is_empty() {
+        i.edit_response(
+            ctx,
+            error_card(
+                "⚠️ Nothing to Read",
+                "That message has no text content.",
+                msg_id,
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+    let clipped = shorten(text, 1500);
+    let script = format!(
+        "import json, vivy_tts\n\
+         text = {}\n\
+         vivy_tts.speak(text, '/work/out/read_aloud.mp3', voice='af_heart')\n",
+        serde_json::to_string(&clipped).unwrap_or_else(|_| "\"\"".into())
+    );
+    let ws_id =
+        crate::util::sandbox::workspace_id_for(i.guild_id.map(|g| g.get()), i.user.id.get());
+    let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+    let req = crate::util::sandbox::RunRequest {
+        workspace_id: Some(ws_id),
+        user_id: i.user.id.get().to_string(),
+        language: crate::util::sandbox::Language::Python,
+        code: script,
+        stdin_text: None,
+        network: false,
+        timeout_secs: 60,
+        inputs: Vec::new(),
+        fetch_outputs: vec!["read_aloud.mp3".to_string()],
+        expect_page: false,
+    };
+    match client.run(req, Vec::new()).await {
+        Ok(res) if res.meta.exit_code == 0 => {
+            if let Some(file) = res.files.into_iter().find(|f| f.path.ends_with(".mp3")) {
+                let token = store_edit(
+                    i.user.id,
+                    i.channel_id,
+                    MessageId::new(msg_id),
+                    MediaOp::EditAudio,
+                    "read_aloud.mp3".to_string(),
+                    file.data.clone(),
+                    HashMap::new(),
+                    false,
+                );
+                let can_save_ws = ctx.can_admin(i.user.id);
+                i.edit_response(
+                    ctx,
+                    preview_card(
+                        msg_id,
+                        token,
+                        "read_aloud.mp3",
+                        file.data,
+                        false,
+                        false,
+                        can_save_ws,
+                        None,
+                    ),
+                )
+                .await?;
+            } else {
+                i.edit_response(
+                    ctx,
+                    error_card(
+                        "⚠️ TTS Failed",
+                        "Kokoro TTS did not produce an MP3 file.",
+                        msg_id,
+                    ),
+                )
+                .await?;
+            }
+        }
+        Ok(res) => {
+            let err_txt = if !res.meta.stderr.trim().is_empty() {
+                shorten(res.meta.stderr.trim(), 300)
+            } else {
+                format!("Sandbox exited with code {}", res.meta.exit_code)
+            };
+            i.edit_response(ctx, error_card("⚠️ TTS Failed", &err_txt, msg_id))
+                .await?;
+        }
+        Err(err) => {
+            i.edit_response(
+                ctx,
+                error_card("⚠️ TTS Failed", &format!("{err:#}"), msg_id),
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1413,6 +1866,7 @@ fn store_edit(
     out_name: String,
     data: Vec<u8>,
     last_inputs: HashMap<String, String>,
+    tweakable: bool,
 ) -> u32 {
     let mut cache = EDITS.lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(
@@ -1423,6 +1877,7 @@ fn store_edit(
         out_name,
         data,
         last_inputs,
+        tweakable,
     )
 }
 
@@ -1749,14 +2204,16 @@ mod tests {
 
     #[test]
     fn menu_card_adapts_rows_to_detected_media_and_satisfies_v2() {
-        // Pure video (can transcribe, no separate audio clip): 1 video row with 5 buttons.
+        // Pure video (can transcribe, no separate audio clip): video row (5) + Extract MP3 row (1).
         let video_card = build_menu_card(
             555,
             &DetectedMedia {
                 videos: 1,
+                has_real_video: true,
                 audio: 0,
                 can_transcribe: true,
                 images: 0,
+                has_text: false,
                 items: vec![MediaSummary {
                     filename: "clip.mp4".into(),
                     width: Some(1920),
@@ -1766,6 +2223,8 @@ mod tests {
                 }],
                 primary_duration_secs: Some(42.0),
             },
+            true,
+            true,
         );
         assert!(video_card.content.is_none());
         assert!(video_card.embeds.is_none());
@@ -1782,36 +2241,45 @@ mod tests {
         assert!(header.content.contains("1920×1080"), "{}", header.content);
         assert!(header.content.contains("0:42"), "{}", header.content);
         assert!(header.content.contains("4.2 MB"), "{}", header.content);
-        assert!(header.content.contains("VPS sandbox"), "{}", header.content);
-        assert_eq!(c.components.len(), 3);
+        assert!(
+            header.content.contains("gVisor sandbox"),
+            "{}",
+            header.content
+        );
+        assert_eq!(c.components.len(), 4);
         let Component::ActionRow(row) = &c.components[2] else {
             panic!("expected ActionRow");
         };
         assert_eq!(row.components.len(), 5);
 
-        // Pure GIF (cannot transcribe): 4 video buttons (no Transcribe) + image row.
+        // Pure GIF (no real video, no audio): 3 GIF buttons (no Mute, no Transcribe, no duplicate Image row).
         let gif_card = build_menu_card(
             555,
             &DetectedMedia {
                 videos: 1,
+                has_real_video: false,
                 audio: 0,
                 can_transcribe: false,
-                images: 1,
+                images: 0,
+                has_text: false,
                 items: Vec::new(),
                 primary_duration_secs: None,
             },
+            true,
+            true,
         );
         let Component::Container(gc) = &gif_card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 Container");
         };
-        assert_eq!(gc.components.len(), 4);
+        assert_eq!(gc.components.len(), 3);
         let Component::ActionRow(grow) = &gc.components[2] else {
             panic!("expected video ActionRow");
         };
-        assert_eq!(grow.components.len(), 4);
+        assert_eq!(grow.components.len(), 3);
         for btn in &grow.components {
             if let Component::Button(b) = btn {
                 assert_ne!(b.custom_id.as_deref(), Some("media_studio:tx:555"));
+                assert_ne!(b.custom_id.as_deref(), Some("media_studio:mute:555"));
             }
         }
 
@@ -1820,12 +2288,16 @@ mod tests {
             555,
             &DetectedMedia {
                 videos: 1,
+                has_real_video: true,
                 audio: 1,
                 can_transcribe: true,
                 images: 2,
+                has_text: false,
                 items: Vec::new(),
                 primary_duration_secs: None,
             },
+            true,
+            true,
         );
         let Component::Container(mc) = &mixed_card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 Container");
@@ -1845,18 +2317,23 @@ mod tests {
         }
         assert!(seen_ids.contains("media_studio:tx:555"));
         assert!(seen_ids.contains("media_studio:aud15:555"));
+        assert!(seen_ids.contains("media_studio:ext_aud:555"));
 
         // Multi-image message includes Collage button (5 buttons).
         let collage_card = build_menu_card(
             555,
             &DetectedMedia {
                 videos: 0,
+                has_real_video: false,
                 audio: 0,
                 can_transcribe: false,
                 images: 3,
+                has_text: false,
                 items: Vec::new(),
                 primary_duration_secs: None,
             },
+            false,
+            false,
         );
         let Component::Container(ic) = &collage_card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 Container");
@@ -1915,6 +2392,7 @@ mod tests {
                 format!("clip_{i}.gif"),
                 vec![0u8; 32],
                 HashMap::new(),
+                true,
             ));
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_EDITS);
@@ -1926,13 +2404,23 @@ mod tests {
             "newest.gif".into(),
             vec![0u8; 32],
             HashMap::new(),
+            true,
         );
         assert_eq!(cache.entries.len(), MAX_CACHED_EDITS);
         assert!(!cache.entries.contains_key(&tokens[0]));
         assert!(cache.entries.contains_key(&tokens[1]));
         assert!(cache.entries.contains_key(&newest));
 
-        let card = preview_card(3, newest, "newest.gif", vec![1, 2, 3], false);
+        let card = preview_card(
+            3,
+            newest,
+            "newest.gif",
+            vec![1, 2, 3],
+            false,
+            true,
+            true,
+            None,
+        );
         assert_eq!(card.files.len(), 1);
         let Component::Container(container) = &card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 container");
@@ -1944,13 +2432,28 @@ mod tests {
         let Component::ActionRow(row) = &container.components[3] else {
             panic!("expected button row");
         };
-        assert_eq!(row.components.len(), 3);
+        // Share + Tweak + Save to /workspace + Menu = 4 buttons.
+        assert_eq!(row.components.len(), 4);
 
-        let audio_card = preview_card(3, newest, "edited.mp3", vec![1, 2, 3], false);
+        // Non-tweakable quick edit omits Tweak / Re-edit (Share + Menu = 2 buttons).
+        let audio_card = preview_card(
+            3,
+            newest,
+            "edited.mp3",
+            vec![1, 2, 3],
+            false,
+            false,
+            false,
+            None,
+        );
         let Component::Container(ac) = &audio_card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 container");
         };
         assert!(matches!(ac.components[1], Component::File(_)));
+        let Component::ActionRow(arow) = &ac.components[3] else {
+            panic!("expected audio button row");
+        };
+        assert_eq!(arow.components.len(), 2);
 
         let err = error_card("Oops", "failed", 3);
         let Component::Container(ec) = &err.components.as_ref().unwrap()[0] else {

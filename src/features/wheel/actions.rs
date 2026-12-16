@@ -159,7 +159,7 @@ async fn post_history(
     };
     Draft::new()
         .content(content)
-        .file("wheel-history.png", png)
+        .file("SPOILER_wheel-history.png", png)
         .allowed_mentions(no_pings())
         .send(&ctx.http, channel)
         .await?;
@@ -471,7 +471,13 @@ async fn handle_component(
             on,
             message,
             percent,
-        }) => stake(ctx, i, guild, round, on, message, percent).await,
+        }) => stake(ctx, i, guild, round, on, message, format!("{percent}%")).await,
+        Some(Action::StakeExact {
+            round,
+            on,
+            message,
+            amount,
+        }) => stake(ctx, i, guild, round, on, message, amount.to_string()).await,
         Some(Action::Other { round, on, message }) => {
             other_amount(ctx, i, guild, round, on, message).await
         }
@@ -543,7 +549,7 @@ async fn amount_entered(
     Ok(())
 }
 
-/// A bet slip button: bets a share of the player's money.
+/// A bet slip button: bets a percentage or exact amount of the player's money.
 async fn stake(
     ctx: &BotCtx,
     i: &ComponentInteraction,
@@ -551,9 +557,8 @@ async fn stake(
     round: i64,
     on: u64,
     message: u64,
-    percent: i64,
+    input: String,
 ) -> Result<()> {
-    let input = format!("{percent}%");
     let (game, amount) = place_bet(ctx, guild, round, i.user.id.get(), on, input).await?;
     i.defer(ctx).await?;
     let note = format!("✅ Bet {amount}.");
@@ -1110,6 +1115,11 @@ async fn undo(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId, round: i64
         .await?;
     let round_num = game.season.rounds[game.latest()].number;
     info!("undid the winner of round {round_num}");
+    ctx.publish(BotEvent::WheelRoundUndone {
+        guild_id: guild,
+        season: game.season.number,
+        round: round_num,
+    });
 
     // Looking up names and drawing can take longer than Discord waits for an answer.
     i.defer(ctx).await?;

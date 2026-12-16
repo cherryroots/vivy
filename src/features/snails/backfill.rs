@@ -15,6 +15,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
 use twilight_model::channel::message::component::ButtonStyle;
@@ -23,6 +24,7 @@ use super::index;
 use super::store::{self, CrawlStatus, HostFailures};
 use super::{check, collect};
 use crate::core::{BotCtx, ComponentInteraction, Respond as _, Result, user_error};
+use crate::util::count;
 use crate::util::discord::{
     Channel, ChannelId, ChannelType, Draft, GuildId, MessageId, Page, VIVY_TEAL, button, buttons,
     dashboard_back_button, emoji, error_status, get_messages, no_pings, v2_container, v2_separator,
@@ -110,12 +112,13 @@ pub async fn dashboard_summary(ctx: &BotCtx, guild: GuildId) -> Result<String> {
 /// Renders the ephemeral Components V2 Backfill panel for `/dashboard`.
 pub async fn render_dashboard(ctx: &BotCtx, guild: GuildId, notice: Option<&str>) -> Result<Draft> {
     let g = guild.get();
-    let (status, unfinished, failures, dropped) = ctx
+    let (status, unfinished, failed_channels, failures, dropped) = ctx
         .db
         .call(move |conn| {
             Ok((
                 store::crawl_status(conn, g)?,
                 store::unfinished_crawl_channels(conn, g)?,
+                store::failed_crawl_channels(conn, g)?,
                 store::failures_by_host(conn, g)?,
                 store::dropped_by_host(conn, g)?,
             ))
@@ -134,6 +137,7 @@ pub async fn render_dashboard(ctx: &BotCtx, guild: GuildId, notice: Option<&str>
     Ok(build_backfill_v2_draft(
         &status,
         next.map(|(ch, _)| ch),
+        &failed_channels,
         &failures,
         &dropped,
         notice,
@@ -143,11 +147,12 @@ pub async fn render_dashboard(ctx: &BotCtx, guild: GuildId, notice: Option<&str>
 fn build_backfill_v2_draft(
     status: &CrawlStatus,
     current_channel: Option<u64>,
+    failed_channels: &[(u64, String)],
     failures: &[HostFailures],
     dropped: &[(String, u64)],
     notice: Option<&str>,
 ) -> Draft {
-    let mut text = String::from("## 🐌 Snails Backfill\n");
+    let mut text = String::from("## 🐌 Snails Backfill & Admin\n");
     if let Some(n) = notice {
         text.push_str(n);
         text.push_str("\n\n");
@@ -156,24 +161,43 @@ fn build_backfill_v2_draft(
     if let (true, Some(channel)) = (status.running, current_channel) {
         text.push_str(&format!("\nReading <#{channel}> now."));
     }
+    text.push_str(&describe_failed_channels(failed_channels));
     text.push_str(&describe_failures(failures));
     text.push_str(&describe_dropped(dropped));
 
     let toggle = if status.running {
-        button("snails:bf:pause", "Pause Backfill", ButtonStyle::Danger).emoji(emoji("⏸"))
+        button("snails:bf:pause", "Pause Backfill", ButtonStyle::Danger).emoji(emoji("⏸️"))
+    } else if status.channels == 0 {
+        button("snails:bf:start", "Start Backfill", ButtonStyle::Success).emoji(emoji("▶️"))
+    } else if status.finished == status.channels {
+        button(
+            "snails:bf:start",
+            "Check New Channels",
+            ButtonStyle::Success,
+        )
+        .emoji(emoji("🔍"))
     } else {
-        let label = if status.channels == 0 || status.finished == status.channels {
-            "Start Backfill"
-        } else {
-            "Resume Backfill"
-        };
-        button("snails:bf:start", label, ButtonStyle::Success).emoji(emoji("▶"))
+        button("snails:bf:start", "Resume Backfill", ButtonStyle::Success).emoji(emoji("▶️"))
     };
-    let row = buttons([
+    let mut btns = vec![
         toggle,
         button("snails:bf:refresh", "Refresh", ButtonStyle::Secondary).emoji(emoji("🔄")),
-        dashboard_back_button(),
-    ]);
+    ];
+    if !failures.is_empty() || !dropped.is_empty() || !failed_channels.is_empty() {
+        btns.push(
+            button("snails:bf:retry", "Retry Dropped", ButtonStyle::Secondary).emoji(emoji("🔁")),
+        );
+    }
+    btns.push(
+        button(
+            "snails:bf:reset_ask",
+            "Reset Leaderboard",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🗑️")),
+    );
+    btns.push(dashboard_back_button());
+    let row = buttons(btns);
 
     Draft::new()
         .v2()
@@ -185,7 +209,7 @@ fn build_backfill_v2_draft(
         )])
 }
 
-/// Handles `snails:bf:<start|pause|refresh>` buttons inside `/dashboard`.
+/// Handles `snails:bf:<start|pause|refresh|retry|reset_ask|reset_ok>` buttons inside `/dashboard`.
 pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &str) -> Result<()> {
     if !(ctx.is_admin(i.user.id) || ctx.is_owner(i.user.id)) {
         return Err(user_error("Only admins can manage snails backfill."));
@@ -195,6 +219,33 @@ pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &s
     };
     let g = guild.get();
     i.defer(ctx).await?;
+    if action == "reset_ask" {
+        let confirm = Draft::new()
+            .v2()
+            .ephemeral()
+            .allowed_mentions(no_pings())
+            .components(vec![v2_container(
+                Some(0xED4245),
+                vec![
+                    v2_text(
+                        "### ⚠️ Reset Snail Leaderboard?\n\
+                         Everyone's snail counts in this server will start from zero. Saved links and pictures stay, so reposts of older posts still count.",
+                    ),
+                    v2_separator(),
+                    buttons([
+                        button(
+                            "snails:bf:reset_ok",
+                            "Confirm Reset",
+                            ButtonStyle::Danger,
+                        )
+                        .emoji(emoji("🗑️")),
+                        button("snails:bf:refresh", "Cancel", ButtonStyle::Secondary),
+                    ]),
+                ],
+            )]);
+        i.edit_response(ctx, confirm).await?;
+        return Ok(());
+    }
     let notice = match action {
         "start" => {
             let channels = list_channels(ctx, guild).await?;
@@ -212,7 +263,7 @@ pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &s
             info!(guild = g, channels = total, added, "snail backfill started");
             spawn_worker(ctx, guild);
             Some(format!(
-                "▶ Started backfill across {total} channels & threads ({added} new). Keeps running after restarts."
+                "▶️ Started backfill across {total} channels & threads ({added} new). Keeps running after restarts."
             ))
         }
         "pause" => {
@@ -221,9 +272,68 @@ pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &s
                 .await?;
             info!(guild = g, "snail backfill paused");
             Some(
-                "⏸ Paused after the current page. Press **Resume Backfill** to continue later."
+                "⏸️ Paused after the current page. Press **Resume Backfill** to continue later."
                     .to_string(),
             )
+        }
+        "retry" => {
+            let now = Utc::now().timestamp();
+            let (requeued_channels, requeued_pics, cleared_dropped) = ctx
+                .db
+                .call(move |conn| {
+                    let tx = conn.transaction()?;
+                    let ch = store::retry_failed_crawl_channels(&tx, g)?;
+                    let pics = store::retry_waiting_now(&tx, g, now)?;
+                    let dropped = store::clear_dropped(&tx, g)?;
+                    if ch > 0 {
+                        store::set_running(&tx, g, true)?;
+                    }
+                    tx.commit()?;
+                    Ok((ch, pics, dropped))
+                })
+                .await?;
+            if requeued_channels > 0 {
+                spawn_worker(ctx, guild);
+            }
+            info!(
+                guild = g,
+                requeued_channels, requeued_pics, cleared_dropped, "snail backfill retry requested"
+            );
+            let mut parts = Vec::new();
+            if requeued_channels > 0 {
+                parts.push(format!(
+                    "re-queued {} unreadable channel(s)",
+                    requeued_channels
+                ));
+            }
+            if requeued_pics > 0 {
+                parts.push(format!(
+                    "scheduled {} picture(s) for immediate retry",
+                    requeued_pics
+                ));
+            }
+            if cleared_dropped > 0 {
+                parts.push(format!(
+                    "cleared {} dropped host counter(s)",
+                    cleared_dropped
+                ));
+            }
+            if parts.is_empty() {
+                Some("🔁 Nothing failed or dropped to retry.".to_string())
+            } else {
+                Some(format!("🔁 Retry triggered: {}.", parts.join(", ")))
+            }
+        }
+        "reset_ok" => {
+            let cleared = ctx
+                .db
+                .call(move |conn| Ok(store::reset_caught(conn, g)?))
+                .await?;
+            info!(guild = g, cleared, admin = %i.user.id, "snail leaderboard reset from dashboard");
+            Some(format!(
+                "✅ Reset the snail leaderboard (cleared {}). Saved links and pictures stay.",
+                count(cleared, "snail")
+            ))
         }
         "refresh" => None,
         _ => return Err(user_error("That backfill button is out of date.")),
@@ -231,6 +341,29 @@ pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &s
     let draft = render_dashboard(ctx, guild, notice.as_deref()).await?;
     i.edit_response(ctx, draft).await?;
     Ok(())
+}
+
+/// Lists channels that couldn't be read due to missing access (up to 10 shown).
+fn describe_failed_channels(channels: &[(u64, String)]) -> String {
+    if channels.is_empty() {
+        return String::new();
+    }
+    const MAX_CHANNELS: usize = 10;
+    let mut items: Vec<String> = channels
+        .iter()
+        .take(MAX_CHANNELS)
+        .map(|(id, name)| {
+            if name.is_empty() {
+                format!("<#{id}>")
+            } else {
+                format!("<#{id}> (`#{name}`)")
+            }
+        })
+        .collect();
+    if channels.len() > MAX_CHANNELS {
+        items.push(format!("…and {} more", channels.len() - MAX_CHANNELS));
+    }
+    format!("\n\n**Unreadable channels:** {}", items.join(", "))
 }
 
 fn describe(s: &CrawlStatus) -> String {
@@ -771,7 +904,7 @@ mod tests {
             messages: 0,
             pictures: 0,
         };
-        let d_idle = build_backfill_v2_draft(&idle, None, &[], &[], None);
+        let d_idle = build_backfill_v2_draft(&idle, None, &[], &[], &[], None);
         assert!(
             d_idle
                 .flags
@@ -779,11 +912,44 @@ mod tests {
         );
         let j_idle = serde_json::to_value(d_idle.components.unwrap()).unwrap();
         let btns = j_idle[0]["components"][2]["components"].as_array().unwrap();
-        assert_eq!(btns.len(), 3);
+        assert_eq!(btns.len(), 4);
         assert_eq!(btns[0]["custom_id"], "snails:bf:start");
         assert_eq!(btns[0]["label"], "Start Backfill");
         assert_eq!(btns[1]["custom_id"], "snails:bf:refresh");
-        assert_eq!(btns[2]["custom_id"], "dashboard:home");
+        assert_eq!(btns[2]["custom_id"], "snails:bf:reset_ask");
+        assert_eq!(btns[3]["custom_id"], "dashboard:home");
+
+        let finished = CrawlStatus {
+            running: false,
+            channels: 10,
+            finished: 10,
+            failed: 1,
+            messages: 2000,
+            pictures: 500,
+        };
+        let j_done = serde_json::to_value(
+            build_backfill_v2_draft(
+                &finished,
+                None,
+                &[(42, "mod-only".into())],
+                &[],
+                &[("pbs.twimg.com".into(), 3)],
+                None,
+            )
+            .components
+            .unwrap(),
+        )
+        .unwrap();
+        let done_btns = j_done[0]["components"][2]["components"].as_array().unwrap();
+        assert_eq!(done_btns.len(), 5);
+        assert_eq!(done_btns[0]["label"], "Check New Channels");
+        assert_eq!(done_btns[2]["custom_id"], "snails:bf:retry");
+        assert!(
+            j_done[0]["components"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("mod-only")
+        );
 
         let paused = CrawlStatus {
             running: false,
@@ -794,7 +960,7 @@ mod tests {
             pictures: 200,
         };
         let j_paused = serde_json::to_value(
-            build_backfill_v2_draft(&paused, None, &[], &[], None)
+            build_backfill_v2_draft(&paused, None, &[], &[], &[], None)
                 .components
                 .unwrap(),
         )
@@ -809,7 +975,7 @@ mod tests {
             ..paused
         };
         let j_run = serde_json::to_value(
-            build_backfill_v2_draft(&running, Some(42), &[], &[], None)
+            build_backfill_v2_draft(&running, Some(42), &[], &[], &[], None)
                 .components
                 .unwrap(),
         )

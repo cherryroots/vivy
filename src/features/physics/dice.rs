@@ -1,20 +1,25 @@
 //! 3D Physics Dice Tray: `/roll` slash command and `roll_physics_dice` chat tool.
 //!
-//! Parses standard dice notation (`d20`, `4d6`, `2d6+3`, `1d8-1`, `coin`, `3 coins`,
-//! `d6 + d20`), drops physical 3D dice into a MuJoCo wooden tray via `scripts/mujoco_dice.py`,
-//! reads each die's actual resting face, and attaches the rendered MP4 video.
+//! Parses standard dice notation (`d20`, `4d6`, `4d6kh3`, `2d6+3`, `d20 adv + 5`, `d100`,
+//! `coin`, `3 coins`, `d6 + d20`), drops physical 3D dice into a MuJoCo wooden tray via
+//! `scripts/mujoco_dice.py`, reads each die's actual resting face, and attaches the rendered MP4 video.
+
+use std::collections::HashSet;
 
 use anyhow::Context as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::warn;
 use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::channel::message::component::{ButtonStyle, Component};
 use twilight_model::http::interaction::{InteractionResponse, InteractionResponseType};
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
-use crate::core::interaction::{ComponentInteraction, Respond as _, Response, create_response};
+use crate::core::interaction::{
+    ComponentInteraction, ModalInteraction, Respond as _, Response, create_response,
+};
 use crate::core::{BotCtx, Command, CommandCtx, Result, user_error};
-use crate::util::discord::{Draft, button, buttons, emoji};
+use crate::util::discord::{Draft, Modal, TextBox, button, buttons, emoji};
 use crate::util::mujoco::{Runner, run_script};
 
 pub const TOOL_NAME: &str = "roll_physics_dice";
@@ -31,22 +36,26 @@ pub enum KeepMode {
     /// Sum every rolled die (default).
     #[default]
     All,
-    /// Advantage: keep the highest rolled die.
-    Highest,
-    /// Disadvantage: keep the lowest rolled die.
-    Lowest,
+    /// Keep the highest `n` dice (`1` = advantage, `3` = `4d6kh3`).
+    KeepHighest(usize),
+    /// Keep the lowest `n` dice (`1` = disadvantage, `2` = `4d6kl2`).
+    KeepLowest(usize),
 }
 
-/// Parsed dice roll specification: individual dice (by side count), keep mode, plus a flat modifier.
+/// Parsed dice roll specification: individual dice (by side count), percentile pairs,
+/// keep mode, plus a flat modifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiceSpec {
-    /// Cleaned input expression (e.g. `"2d6+3"` or `"2d20 adv"`).
+    /// Cleaned input expression (e.g. `"2d6+3"`, `"d20 adv + 5"`, `"4d6kh3"`, `"d100"`).
     pub expr: String,
-    /// Side count for each die to drop into the tray (`2` is a coin flip).
+    /// Side count for each physical die to drop into the tray (`2` is a coin flip;
+    /// each `d100` drops two `10`-sided dice starting at the indices in `percentile_starts`).
     pub dice: Vec<u32>,
+    /// Starting index in `dice` of each two-d10 percentile pair (`d100` / `d%`).
+    pub percentile_starts: Vec<usize>,
     /// Flat bonus or penalty added to the numeric total.
     pub modifier: i32,
-    /// Whether to sum all dice or keep highest/lowest (`adv` / `dis`).
+    /// Whether to sum all dice or keep highest/lowest (`adv` / `dis` / `kh` / `kl` / `dh` / `dl`).
     pub keep: KeepMode,
 }
 
@@ -77,18 +86,19 @@ struct ScriptOutput {
 /// Parses dice notation into a [`DiceSpec`].
 ///
 /// Supported forms (case-insensitive, spaces ignored around `+`/`-`):
-/// - `"d20"`, `"2d20"`, `"4d6"`
+/// - `"d20"`, `"2d20"`, `"4d6"`, `"d100"` / `"d%"` (rolled as two physical d10s)
 /// - `"2d6+3"`, `"1d8-1"`
-/// - `"d20 adv"`, `"2d20 adv"`, `"d20+5 dis"`, `"adv"`, `"dis"`
+/// - `"d20 adv"`, `"d20 adv + 5"`, `"2d20+5 dis"`, `"adv"`, `"dis"`
+/// - `"4d6kh3"`, `"4d6dl1"`, `"2d20kl1"`, `"2d20dh1"` (keep/drop highest/lowest)
 /// - `"coin"`, `"3 coins"`, `"flip"`
 /// - `"d6 + d20"`, `"d20 + 2d6 + coin + 4"`
 ///
-/// Enforces at most [`MAX_DICE`] (8) dice total and valid sides (`2, 4, 6, 8, 10, 12, 20`).
+/// Enforces at most [`MAX_DICE`] (8) physical dice total and valid sides (`2, 4, 6, 8, 10, 12, 20`, plus `100` / `%`).
 pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return Err(
-            "Give a dice expression like `d20`, `2d6+3`, `2d20 adv`, `coin`, or `d6 + d20`."
+            "Give a dice expression like `d20`, `2d6+3`, `d20 adv + 5`, `4d6kh3`, `d100`, or `coin`."
                 .to_string(),
         );
     }
@@ -96,6 +106,7 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
     let (body, mut keep) = strip_keep_suffix(trimmed);
     let terms = split_signed_terms(body)?;
     let mut dice: Vec<u32> = Vec::new();
+    let mut percentile_starts: Vec<usize> = Vec::new();
     let mut modifier: i64 = 0;
 
     for (sign, raw_term) in terms {
@@ -103,7 +114,12 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
         if term.is_empty() {
             return Err(format!("Incomplete dice expression: `{trimmed}`."));
         }
-        let lower = term.to_ascii_lowercase();
+        // Support infix `adv` / `dis` attached to a dice term, e.g. `d20 adv + 5`.
+        let (term_head, inline_keep) = strip_keep_suffix(term);
+        if inline_keep != KeepMode::All {
+            merge_keep(&mut keep, inline_keep)?;
+        }
+        let lower = term_head.trim().to_ascii_lowercase();
 
         // Standalone advantage/disadvantage terms (e.g. "adv", "adv+3", "dis-1")
         if let Some(mode) = parse_keep_keyword(&lower) {
@@ -113,12 +129,7 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
                         .to_string(),
                 );
             }
-            if keep != KeepMode::All && keep != mode {
-                return Err(
-                    "Pick either advantage (`adv`) or disadvantage (`dis`), not both.".to_string(),
-                );
-            }
-            keep = mode;
+            merge_keep(&mut keep, mode)?;
             push_dice(&mut dice, 2, 20)?;
             continue;
         }
@@ -135,8 +146,8 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
             continue;
         }
 
-        // Standard NdS / dS terms
-        if let Some((count_str, sides_str)) = lower.split_once('d') {
+        // Standard NdS / dS / d100 / d% / NdSkhM / NdSdlM terms
+        if let Some((count_str, sides_and_op)) = lower.split_once('d') {
             if sign < 0 {
                 return Err(
                     "Subtracting dice isn't supported — use `+` between dice and `+/-` for flat modifiers (like `2d6-1`)."
@@ -153,24 +164,44 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
             if count == 0 {
                 return Err(format!("You need at least 1 die in `{term}`."));
             }
-            let sides: u32 = sides_str.trim().parse::<u32>().map_err(|_| {
+            let (sides_str, keep_op) = split_keep_drop_op(sides_and_op.trim())?;
+            if let Some(op) = keep_op {
+                let mode = op.to_keep_mode(count, term)?;
+                merge_keep(&mut keep, mode)?;
+            }
+
+            if sides_str == "100" || sides_str == "%" {
+                for _ in 0..count {
+                    let start_idx = dice.len();
+                    push_dice(&mut dice, 2, 10)?;
+                    percentile_starts.push(start_idx);
+                }
+                continue;
+            }
+
+            let sides: u32 = sides_str.parse::<u32>().map_err(|_| {
                 format!(
-                    "Couldn't read the die size in `{term}`. Valid dice: d2 (coin), d4, d6, d8, d10, d12, d20."
+                    "Couldn't read the die size in `{term}`. Valid dice: d2 (coin), d4, d6, d8, d10, d12, d20, d100."
                 )
             })?;
             if !VALID_SIDES.contains(&sides) {
                 return Err(format!(
-                    "Unsupported die `d{sides}`. Valid dice are d2 (coin), d4, d6, d8, d10, d12, and d20."
+                    "Unsupported die `d{sides}`. Valid dice are d2 (coin), d4, d6, d8, d10, d12, d20, and d100."
                 ));
             }
             push_dice(&mut dice, count, sides)?;
             continue;
         }
 
-        // Flat integer modifier
+        // Flat integer modifier (cannot carry an inline `adv`/`dis` like `5 adv`).
+        if inline_keep != KeepMode::All {
+            return Err(format!(
+                "Apply `adv`/`dis` to dice rather than a flat number in `{trimmed}`."
+            ));
+        }
         let value: i64 = lower.parse::<i64>().map_err(|_| {
             format!(
-                "Couldn't understand `{term}` in `{trimmed}`. Try `d20`, `2d6+3`, `2d20 adv`, `3 coins`, or `d6 + d20`."
+                "Couldn't understand `{term}` in `{trimmed}`. Try `d20`, `2d6+3`, `d20 adv + 5`, `4d6kh3`, `d100`, or `3 coins`."
             )
         })?;
         let signed = value.checked_mul(i64::from(sign)).ok_or_else(|| {
@@ -183,15 +214,34 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
 
     if dice.is_empty() {
         return Err(
-            "Include at least one die or coin to roll (for example `d20`, `2d6+3`, or `coin`)."
+            "Include at least one die or coin to roll (for example `d20`, `2d6+3`, `4d6kh3`, or `coin`)."
                 .to_string(),
         );
     }
 
-    // `d20 adv` / `d20 dis` with a single die automatically rolls 2 of that die.
-    if keep != KeepMode::All && dice.len() == 1 {
-        let sides = dice[0];
-        push_dice(&mut dice, 1, sides)?;
+    // `d20 adv` / `d20 adv + 5` / `d100 dis` with a single logical die automatically rolls 2 of that die.
+    let logical_dice = dice.len() - percentile_starts.len();
+    if matches!(keep, KeepMode::KeepHighest(1) | KeepMode::KeepLowest(1)) && logical_dice == 1 {
+        if percentile_starts.len() == 1 {
+            let start_idx = dice.len();
+            push_dice(&mut dice, 2, 10)?;
+            percentile_starts.push(start_idx);
+        } else {
+            let sides = dice[0];
+            push_dice(&mut dice, 1, sides)?;
+        }
+    }
+
+    let final_logical = dice.len() - percentile_starts.len();
+    match keep {
+        KeepMode::All => {}
+        KeepMode::KeepHighest(n) | KeepMode::KeepLowest(n) => {
+            if n == 0 || n > final_logical {
+                return Err(format!(
+                    "Cannot keep {n} dice when only {final_logical} are rolled."
+                ));
+            }
+        }
     }
 
     if !(-i64::from(MAX_MODIFIER)..=i64::from(MAX_MODIFIER)).contains(&modifier) {
@@ -203,15 +253,99 @@ pub fn parse_dice_expr(expr: &str) -> std::result::Result<DiceSpec, String> {
     Ok(DiceSpec {
         expr: trimmed.to_string(),
         dice,
+        percentile_starts,
         modifier: modifier as i32,
         keep,
     })
 }
 
+fn merge_keep(current: &mut KeepMode, next: KeepMode) -> std::result::Result<(), String> {
+    if next == KeepMode::All {
+        return Ok(());
+    }
+    if *current != KeepMode::All && *current != next {
+        return Err(
+            "Use only one keep/drop rule (`adv`, `dis`, `kh`, `kl`, `dh`, or `dl`) per roll."
+                .to_string(),
+        );
+    }
+    *current = next;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KeepDropOp {
+    KeepHighest(usize),
+    KeepLowest(usize),
+    DropHighest(usize),
+    DropLowest(usize),
+}
+
+impl KeepDropOp {
+    fn to_keep_mode(self, count: usize, term: &str) -> std::result::Result<KeepMode, String> {
+        match self {
+            Self::KeepHighest(k) => {
+                if k == 0 || k > count {
+                    return Err(format!("`{term}` must keep between 1 and {count} dice."));
+                }
+                Ok(KeepMode::KeepHighest(k))
+            }
+            Self::KeepLowest(k) => {
+                if k == 0 || k > count {
+                    return Err(format!("`{term}` must keep between 1 and {count} dice."));
+                }
+                Ok(KeepMode::KeepLowest(k))
+            }
+            Self::DropHighest(d) => {
+                if d == 0 || d >= count {
+                    return Err(format!(
+                        "`{term}` must drop between 1 and {} dice.",
+                        count.saturating_sub(1)
+                    ));
+                }
+                Ok(KeepMode::KeepLowest(count - d))
+            }
+            Self::DropLowest(d) => {
+                if d == 0 || d >= count {
+                    return Err(format!(
+                        "`{term}` must drop between 1 and {} dice.",
+                        count.saturating_sub(1)
+                    ));
+                }
+                Ok(KeepMode::KeepHighest(count - d))
+            }
+        }
+    }
+}
+
+/// Splits an optional `khN` / `klN` / `dhN` / `dlN` suffix from a die-sides token (e.g. `"6kh3"`).
+fn split_keep_drop_op(s: &str) -> std::result::Result<(&str, Option<KeepDropOp>), String> {
+    for tag in ["kh", "kl", "dh", "dl"] {
+        if let Some((sides, num_str)) = s.split_once(tag) {
+            let n: usize = if num_str.is_empty() {
+                1
+            } else {
+                num_str.parse::<usize>().map_err(|_| {
+                    format!("Couldn't read keep/drop count in `{s}` (expected e.g. `4d6kh3` or `2d20dl1`).")
+                })?
+            };
+            let op = match tag {
+                "kh" => KeepDropOp::KeepHighest(n),
+                "kl" => KeepDropOp::KeepLowest(n),
+                "dh" => KeepDropOp::DropHighest(n),
+                "dl" => KeepDropOp::DropLowest(n),
+                _ => unreachable!(),
+            };
+            return Ok((sides, Some(op)));
+        }
+    }
+    Ok((s, None))
+}
+
 fn parse_keep_keyword(lower: &str) -> Option<KeepMode> {
     match lower {
-        "adv" | "advantage" => Some(KeepMode::Highest),
-        "dis" | "disadv" | "disadvantage" => Some(KeepMode::Lowest),
+        "adv" | "advantage" => Some(KeepMode::KeepHighest(1)),
+        "dis" | "disadv" | "disadvantage" => Some(KeepMode::KeepLowest(1)),
         _ => None,
     }
 }
@@ -300,14 +434,55 @@ fn push_dice(dice: &mut Vec<u32>, count: usize, sides: u32) -> std::result::Resu
     Ok(())
 }
 
+/// Combines two d10 faces (`1..=10`) into a tabletop percentile roll (`1..=100`).
+pub fn percentile_value(tens: u32, ones: u32) -> u32 {
+    let t = tens % 10;
+    let o = ones % 10;
+    let v = t * 10 + o;
+    if v == 0 { 100 } else { v }
+}
+
+fn collapse_percentiles(spec: &DiceSpec, rolls: &[DieResult]) -> Vec<DieResult> {
+    if spec.percentile_starts.is_empty() {
+        return rolls.to_vec();
+    }
+    let starts: HashSet<usize> = spec.percentile_starts.iter().copied().collect();
+    let mut out = Vec::with_capacity(rolls.len().saturating_sub(spec.percentile_starts.len()));
+    let mut i = 0;
+    while i < rolls.len() {
+        if starts.contains(&i) && i + 1 < rolls.len() {
+            let tens = rolls[i].value;
+            let ones = rolls[i + 1].value;
+            let val = percentile_value(tens, ones);
+            let t_lbl = if tens.is_multiple_of(10) {
+                "00".to_string()
+            } else {
+                format!("{}0", tens % 10)
+            };
+            let o_lbl = (ones % 10).to_string();
+            out.push(DieResult {
+                sides: 100,
+                value: val,
+                label: format!("{val} ({t_lbl}+{o_lbl})"),
+            });
+            i += 2;
+        } else {
+            out.push(rolls[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Formats settled dice results into a concise Discord message with individual rolls,
 /// modifier, total, and natural 20 / natural 1 callouts.
-pub fn format_roll_result(spec: &DiceSpec, rolls: &[DieResult]) -> String {
-    if rolls.is_empty() {
+pub fn format_roll_result(spec: &DiceSpec, raw_rolls: &[DieResult]) -> String {
+    if raw_rolls.is_empty() {
         return format!("Rolled `{}` — no dice landed.", spec.expr);
     }
+    let rolls = collapse_percentiles(spec, raw_rolls);
 
-    // Pure coin flips (only when not keeping highest/lowest via adv/dis)
+    // Pure coin flips (only when not keeping highest/lowest via adv/dis/kh/kl)
     let all_coins = rolls.iter().all(|r| r.sides == 2);
     if all_coins && spec.modifier == 0 && spec.keep == KeepMode::All {
         if rolls.len() == 1 {
@@ -322,30 +497,35 @@ pub fn format_roll_result(spec: &DiceSpec, rolls: &[DieResult]) -> String {
         );
     }
 
-    // Advantage / Disadvantage: keep the single highest or lowest die.
+    // Keep highest / keep lowest (advantage, disadvantage, kh, kl, dh, dl).
     if spec.keep != KeepMode::All {
-        let kept_idx = match spec.keep {
-            KeepMode::Highest => rolls
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, r)| r.value)
-                .map(|(i, _)| i)
-                .unwrap_or(0),
-            KeepMode::Lowest => rolls
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, r)| r.value)
-                .map(|(i, _)| i)
-                .unwrap_or(0),
+        let mut order: Vec<usize> = (0..rolls.len()).collect();
+        let keep_n = match spec.keep {
+            KeepMode::KeepHighest(n) => {
+                order.sort_by(|&a, &b| rolls[b].value.cmp(&rolls[a].value).then(a.cmp(&b)));
+                n.min(rolls.len())
+            }
+            KeepMode::KeepLowest(n) => {
+                order.sort_by(|&a, &b| rolls[a].value.cmp(&rolls[b].value).then(a.cmp(&b)));
+                n.min(rolls.len())
+            }
             KeepMode::All => unreachable!(),
         };
-        let kept = &rolls[kept_idx];
-        let total = i64::from(kept.value)
+        let kept_set: HashSet<usize> = order.into_iter().take(keep_n).collect();
+        let sum: i64 = rolls
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| kept_set.contains(i))
+            .map(|(_, r)| i64::from(r.value))
+            .sum();
+        let total = sum
             .checked_add(i64::from(spec.modifier))
-            .unwrap_or_else(|| i64::from(kept.value).saturating_add(i64::from(spec.modifier)));
+            .unwrap_or_else(|| sum.saturating_add(i64::from(spec.modifier)));
         let mode_label = match spec.keep {
-            KeepMode::Highest => "Advantage",
-            KeepMode::Lowest => "Disadvantage",
+            KeepMode::KeepHighest(1) if rolls.len() == 2 => "Advantage".to_string(),
+            KeepMode::KeepLowest(1) if rolls.len() == 2 => "Disadvantage".to_string(),
+            KeepMode::KeepHighest(k) => format!("Keep highest {k}"),
+            KeepMode::KeepLowest(k) => format!("Keep lowest {k}"),
             KeepMode::All => unreachable!(),
         };
         let parts: Vec<String> = rolls
@@ -357,7 +537,7 @@ pub fn format_roll_result(spec: &DiceSpec, rolls: &[DieResult]) -> String {
                 } else {
                     format!("d{}: {}", r.sides, r.label)
                 };
-                if i == kept_idx {
+                if kept_set.contains(&i) {
                     format!("**{text}**")
                 } else {
                     format!("~~{text}~~")
@@ -371,9 +551,18 @@ pub fn format_roll_result(spec: &DiceSpec, rolls: &[DieResult]) -> String {
             breakdown.push_str(&format!(" - {}", spec.modifier.unsigned_abs()));
         }
         let mut line = format!("🎲 Rolled `{}` → **{}** ({breakdown})", spec.expr, total);
-        if kept.sides == 20 && kept.value == 20 {
+        let kept_nat20 = rolls
+            .iter()
+            .enumerate()
+            .any(|(i, r)| kept_set.contains(&i) && r.sides == 20 && r.value == 20);
+        let kept_nat1 = rolls
+            .iter()
+            .enumerate()
+            .any(|(i, r)| kept_set.contains(&i) && r.sides == 20 && r.value == 1);
+        if kept_nat20 {
             line.push_str(" ✨ **NATURAL 20!**");
-        } else if kept.sides == 20 && kept.value == 1 {
+        }
+        if kept_nat1 {
             line.push_str(" 💀 **Natural 1!**");
         }
         return line;
@@ -408,7 +597,7 @@ pub fn format_roll_result(spec: &DiceSpec, rolls: &[DieResult]) -> String {
         breakdown.push_str(&format!(" - {}", spec.modifier.unsigned_abs()));
     }
 
-    let mut line = if rolls.len() == 1 && spec.modifier == 0 {
+    let mut line = if rolls.len() == 1 && spec.modifier == 0 && rolls[0].sides != 100 {
         format!("🎲 Rolled `{}` → **{}**", spec.expr, total)
     } else {
         format!("🎲 Rolled `{}` → **{}** ({breakdown})", spec.expr, total)
@@ -500,8 +689,7 @@ async fn run_dice_spec(
 /// Interactive follow-up buttons attached to `/roll` replies.
 ///
 /// Uses `physics:roll:reroll:<expr>` for the Reroll button so its `custom_id` never collides
-/// with the quick-preset buttons (`physics:roll:d20`, `physics:roll:2d6`, `physics:roll:coin`,
-/// `physics:roll:2d20 adv`).
+/// with the quick-preset buttons (`d20`, `2d6`, `coin`, `2d20 adv`, `2d20 dis`, `custom`).
 pub fn roll_buttons(spec: &DiceSpec) -> Vec<Component> {
     let mut row = Vec::new();
     let reroll_id = format!("physics:roll:reroll:{}", spec.expr);
@@ -509,22 +697,63 @@ pub fn roll_buttons(spec: &DiceSpec) -> Vec<Component> {
         row.push(button(reroll_id, "Reroll", ButtonStyle::Primary).emoji(emoji("🔄")));
     }
     row.push(button("physics:roll:d20", "d20", ButtonStyle::Secondary).emoji(emoji("🎲")));
-    row.push(button("physics:roll:2d6", "2d6", ButtonStyle::Secondary).emoji(emoji("🎲")));
-    row.push(button("physics:roll:coin", "Coin", ButtonStyle::Secondary).emoji(emoji("🪙")));
-    if spec.dice.contains(&20) && row.len() < 5 {
+    if spec.dice.contains(&20) {
         row.push(
             button("physics:roll:2d20 adv", "2d20 Adv", ButtonStyle::Secondary).emoji(emoji("✨")),
+        );
+        row.push(
+            button("physics:roll:2d20 dis", "2d20 Dis", ButtonStyle::Secondary).emoji(emoji("💀")),
+        );
+    } else {
+        row.push(button("physics:roll:2d6", "2d6", ButtonStyle::Secondary).emoji(emoji("🎲")));
+        row.push(button("physics:roll:coin", "Coin", ButtonStyle::Secondary).emoji(emoji("🪙")));
+    }
+    if row.len() < 5 {
+        row.push(
+            button("physics:roll:custom", "Custom…", ButtonStyle::Secondary).emoji(emoji("✏️")),
         );
     }
     vec![buttons(row)]
 }
 
-/// Handles clicks on `physics:roll:<expr>` (and `physics:roll:reroll:<expr>`) buttons.
+fn custom_roll_modal() -> Modal {
+    Modal::new("physics:roll_modal", "Roll Custom 3D Dice").input(
+        "Dice Expression",
+        TextBox::short("expr")
+            .placeholder("e.g. d20 adv + 5, 4d6kh3, d100, 3 coins")
+            .max_length(80)
+            .required(true),
+    )
+}
+
+fn retry_error_draft(spec: &DiceSpec) -> Draft {
+    let mut draft = Draft::new().content(format!(
+        "⚠️ Couldn't render the 3D dice roll for `{}` right now. Please try again in a moment.",
+        spec.expr
+    ));
+    let retry_id = format!("physics:roll:reroll:{}", spec.expr);
+    if retry_id.len() <= MAX_CUSTOM_ID_LEN {
+        draft = draft.components(vec![buttons([button(
+            retry_id,
+            "Retry",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("🔄"))])]);
+    }
+    draft
+}
+
+/// Handles clicks on `physics:roll:<expr>` (including `reroll:<expr>` and `custom`).
 pub async fn handle_component(
     ctx: &BotCtx,
     interaction: &ComponentInteraction,
     raw_expr: &str,
 ) -> Result<()> {
+    if raw_expr == "custom" {
+        return interaction
+            .create_response(ctx, Response::Modal(custom_roll_modal()))
+            .await;
+    }
     let expr = raw_expr.strip_prefix("reroll:").unwrap_or(raw_expr);
     let spec = match parse_dice_expr(expr) {
         Ok(s) => s,
@@ -563,12 +792,61 @@ pub async fn handle_component(
             interaction.edit_response(ctx, draft).await?;
         }
         Err(err) => {
+            warn!(expr = %spec.expr, "3D dice button roll failed: {err:#}");
             interaction
-                .edit_response(
+                .edit_response(ctx, retry_error_draft(&spec))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Handles submission of the `physics:roll_modal` custom dice form.
+pub async fn handle_modal(ctx: &BotCtx, modal: &ModalInteraction) -> Result<()> {
+    let expr = modal
+        .inputs
+        .iter()
+        .find(|(k, _)| k == "expr")
+        .map(|(_, v)| v.trim())
+        .unwrap_or_default();
+    let spec = match parse_dice_expr(expr) {
+        Ok(s) => s,
+        Err(err) => {
+            modal
+                .create_response(
                     ctx,
-                    Draft::new().content(format!("Couldn't roll `{}`: {err}", spec.expr)),
+                    Response::Message(Draft::new().content(err).ephemeral()),
                 )
                 .await?;
+            return Ok(());
+        }
+    };
+    let settings: super::Settings = ctx.config.feature("physics")?;
+    let max_video_bytes = ctx.upload_limit(modal.guild_id);
+
+    create_response(
+        ctx,
+        modal.id,
+        &modal.token,
+        &InteractionResponse {
+            kind: InteractionResponseType::DeferredChannelMessageWithSource,
+            data: None,
+        },
+    )
+    .await?;
+
+    let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
+    match run_dice_spec(&runner, &spec, max_video_bytes).await {
+        Ok(outcome) => {
+            let draft = Draft::new()
+                .content(outcome.summary)
+                .file("dice-roll.mp4", outcome.video_mp4)
+                .components(roll_buttons(&spec));
+            modal.edit_response(ctx, draft).await?;
+        }
+        Err(err) => {
+            warn!(expr = %spec.expr, "3D dice modal roll failed: {err:#}");
+            modal.edit_response(ctx, retry_error_draft(&spec)).await?;
         }
     }
     Ok(())
@@ -581,10 +859,10 @@ pub async fn handle_component(
 #[derive(CommandModel, CreateCommand)]
 #[command(
     name = "roll",
-    desc = "Roll 3D physics dice in a tray (e.g. d20, 2d6+3, 3 coins)"
+    desc = "Roll 3D physics dice (e.g. d20, d20 adv + 5, 4d6kh3, d100, 3 coins)"
 )]
 pub struct RollCommand {
-    /// Dice expression like d20, 4d6, 2d6+3, coin, or d6 + d20 (default: d20)
+    /// Expression like d20, d20 adv + 5, 2d20 dis, 4d6kh3, d100, or coin (default: d20)
     expr: Option<String>,
 }
 
@@ -634,13 +912,13 @@ impl PhysicsConfigExt for CommandCtx {
 pub fn tool_def() -> ToolDef {
     ToolDef {
         name: TOOL_NAME,
-        description: "Roll real 3D physics dice (or flip coins) in a wooden MuJoCo dice tray and attach the MP4 video to your reply. Supports d2 (coin), d4, d6, d8, d10, d12, d20, modifiers, and combinations up to 8 dice total (e.g. \"d20\", \"4d6\", \"2d6+3\", \"3 coins\", \"d6 + d20\").",
+        description: "Roll real 3D physics dice (or flip coins) in a wooden MuJoCo dice tray and attach the MP4 video to your reply. Supports d2 (coin), d4, d6, d8, d10, d12, d20, d100 (percentile), advantage/disadvantage (`adv`/`dis`), keep/drop (`kh`/`kl`/`dh`/`dl`, e.g. `4d6kh3`), modifiers, and combinations up to 8 physical dice total.",
         parameters: json!({
             "type": "object",
             "properties": {
                 "expr": {
                     "type": "string",
-                    "description": "Dice expression to roll, e.g. \"d20\", \"2d6+3\", \"coin\", \"3 coins\", or \"d6 + d20\"."
+                    "description": "Dice expression to roll, e.g. \"d20\", \"d20 adv + 5\", \"4d6kh3\", \"d100\", \"2d6+3\", or \"3 coins\"."
                 }
             },
             "required": ["expr"]
@@ -678,6 +956,7 @@ mod tests {
             DiceSpec {
                 expr: "d20".into(),
                 dice: vec![20],
+                percentile_starts: vec![],
                 modifier: 0,
                 keep: KeepMode::All,
             }
@@ -687,6 +966,7 @@ mod tests {
             DiceSpec {
                 expr: "2d20".into(),
                 dice: vec![20, 20],
+                percentile_starts: vec![],
                 modifier: 0,
                 keep: KeepMode::All,
             }
@@ -696,6 +976,7 @@ mod tests {
             DiceSpec {
                 expr: "4d6".into(),
                 dice: vec![6, 6, 6, 6],
+                percentile_starts: vec![],
                 modifier: 0,
                 keep: KeepMode::All,
             }
@@ -705,6 +986,7 @@ mod tests {
             DiceSpec {
                 expr: "2d6+3".into(),
                 dice: vec![6, 6],
+                percentile_starts: vec![],
                 modifier: 3,
                 keep: KeepMode::All,
             }
@@ -714,6 +996,7 @@ mod tests {
             DiceSpec {
                 expr: "1d8-1".into(),
                 dice: vec![8],
+                percentile_starts: vec![],
                 modifier: -1,
                 keep: KeepMode::All,
             }
@@ -721,14 +1004,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_advantage_and_disadvantage() {
+    fn parses_advantage_disadvantage_keep_drop_and_percentile() {
         assert_eq!(
             parse_dice_expr("adv").unwrap(),
             DiceSpec {
                 expr: "adv".into(),
                 dice: vec![20, 20],
+                percentile_starts: vec![],
                 modifier: 0,
-                keep: KeepMode::Highest,
+                keep: KeepMode::KeepHighest(1),
             }
         );
         assert_eq!(
@@ -736,8 +1020,9 @@ mod tests {
             DiceSpec {
                 expr: "dis+4".into(),
                 dice: vec![20, 20],
+                percentile_starts: vec![],
                 modifier: 4,
-                keep: KeepMode::Lowest,
+                keep: KeepMode::KeepLowest(1),
             }
         );
         assert_eq!(
@@ -745,8 +1030,19 @@ mod tests {
             DiceSpec {
                 expr: "d20 adv".into(),
                 dice: vec![20, 20],
+                percentile_starts: vec![],
                 modifier: 0,
-                keep: KeepMode::Highest,
+                keep: KeepMode::KeepHighest(1),
+            }
+        );
+        assert_eq!(
+            parse_dice_expr("d20 adv + 5").unwrap(),
+            DiceSpec {
+                expr: "d20 adv + 5".into(),
+                dice: vec![20, 20],
+                percentile_starts: vec![],
+                modifier: 5,
+                keep: KeepMode::KeepHighest(1),
             }
         );
         assert_eq!(
@@ -754,11 +1050,91 @@ mod tests {
             DiceSpec {
                 expr: "2d20+5 dis".into(),
                 dice: vec![20, 20],
+                percentile_starts: vec![],
                 modifier: 5,
-                keep: KeepMode::Lowest,
+                keep: KeepMode::KeepLowest(1),
+            }
+        );
+        assert_eq!(
+            parse_dice_expr("4d6kh3").unwrap(),
+            DiceSpec {
+                expr: "4d6kh3".into(),
+                dice: vec![6, 6, 6, 6],
+                percentile_starts: vec![],
+                modifier: 0,
+                keep: KeepMode::KeepHighest(3),
+            }
+        );
+        assert_eq!(
+            parse_dice_expr("4d6dl1").unwrap(),
+            DiceSpec {
+                expr: "4d6dl1".into(),
+                dice: vec![6, 6, 6, 6],
+                percentile_starts: vec![],
+                modifier: 0,
+                keep: KeepMode::KeepHighest(3),
+            }
+        );
+        assert_eq!(
+            parse_dice_expr("d100").unwrap(),
+            DiceSpec {
+                expr: "d100".into(),
+                dice: vec![10, 10],
+                percentile_starts: vec![0],
+                modifier: 0,
+                keep: KeepMode::All,
             }
         );
         assert!(parse_dice_expr("adv dis").is_err());
+        assert!(parse_dice_expr("4d6kh5").is_err());
+        assert!(parse_dice_expr("4d6dl4").is_err());
+
+        let kh_out = format_roll_result(
+            &parse_dice_expr("4d6kh3").unwrap(),
+            &[
+                DieResult {
+                    sides: 6,
+                    value: 2,
+                    label: "2".into(),
+                },
+                DieResult {
+                    sides: 6,
+                    value: 6,
+                    label: "6".into(),
+                },
+                DieResult {
+                    sides: 6,
+                    value: 5,
+                    label: "5".into(),
+                },
+                DieResult {
+                    sides: 6,
+                    value: 4,
+                    label: "4".into(),
+                },
+            ],
+        );
+        assert!(kh_out.contains("**15**"), "{kh_out}");
+        assert!(kh_out.contains("Keep highest 3"), "{kh_out}");
+        assert!(kh_out.contains("~~d6: 2~~"), "{kh_out}");
+
+        let pct_out = format_roll_result(
+            &parse_dice_expr("d100").unwrap(),
+            &[
+                DieResult {
+                    sides: 10,
+                    value: 10,
+                    label: "10".into(),
+                },
+                DieResult {
+                    sides: 10,
+                    value: 10,
+                    label: "10".into(),
+                },
+            ],
+        );
+        assert!(pct_out.contains("**100**"), "{pct_out}");
+        assert!(pct_out.contains("00+0"), "{pct_out}");
 
         let adv_out = format_roll_result(
             &parse_dice_expr("2d20+3 adv").unwrap(),
@@ -804,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn roll_buttons_have_unique_ids_and_include_adv_for_d20() {
+    fn roll_buttons_have_unique_ids_and_include_adv_dis_and_custom() {
         let check_unique = |spec: &DiceSpec| -> Vec<String> {
             let rows = roll_buttons(spec);
             assert_eq!(rows.len(), 1);
@@ -827,10 +1203,13 @@ mod tests {
         let d20_ids = check_unique(&parse_dice_expr("d20").unwrap());
         assert_eq!(d20_ids.len(), 5);
         assert!(d20_ids.contains(&"physics:roll:2d20 adv".to_string()));
+        assert!(d20_ids.contains(&"physics:roll:2d20 dis".to_string()));
+        assert!(d20_ids.contains(&"physics:roll:custom".to_string()));
 
         let d6_ids = check_unique(&parse_dice_expr("2d6").unwrap());
-        assert_eq!(d6_ids.len(), 4);
+        assert_eq!(d6_ids.len(), 5);
         assert!(!d6_ids.contains(&"physics:roll:2d20 adv".to_string()));
+        assert!(d6_ids.contains(&"physics:roll:custom".to_string()));
     }
 
     #[test]
@@ -840,6 +1219,7 @@ mod tests {
             DiceSpec {
                 expr: "coin".into(),
                 dice: vec![2],
+                percentile_starts: vec![],
                 modifier: 0,
                 keep: KeepMode::All,
             }
@@ -849,6 +1229,7 @@ mod tests {
             DiceSpec {
                 expr: "3 coins".into(),
                 dice: vec![2, 2, 2],
+                percentile_starts: vec![],
                 modifier: 0,
                 keep: KeepMode::All,
             }
@@ -858,6 +1239,7 @@ mod tests {
             DiceSpec {
                 expr: "d6 + d20".into(),
                 dice: vec![6, 20],
+                percentile_starts: vec![],
                 modifier: 0,
                 keep: KeepMode::All,
             }
@@ -867,6 +1249,7 @@ mod tests {
             DiceSpec {
                 expr: "D20 + 2D6 + coin + 4 - 1".into(),
                 dice: vec![20, 6, 6, 2],
+                percentile_starts: vec![],
                 modifier: 3,
                 keep: KeepMode::All,
             }
@@ -879,8 +1262,8 @@ mod tests {
         assert!(parse_dice_expr("   ").is_err());
         assert!(parse_dice_expr("9d6").is_err());
         assert!(parse_dice_expr("5d6 + 4d6").is_err());
+        assert!(parse_dice_expr("5d100").is_err());
         assert!(parse_dice_expr("d7").is_err());
-        assert!(parse_dice_expr("d100").is_err());
         assert!(parse_dice_expr("0d20").is_err());
         assert!(parse_dice_expr("+5").is_err());
         assert!(parse_dice_expr("2d6 - d4").is_err());
@@ -905,6 +1288,7 @@ mod tests {
         let min_spec = DiceSpec {
             expr: "d20 - 2147483648".into(),
             dice: vec![20],
+            percentile_starts: vec![],
             modifier: i32::MIN,
             keep: KeepMode::All,
         };
@@ -915,6 +1299,7 @@ mod tests {
         let max_spec = DiceSpec {
             expr: "d20 + 2147483647".into(),
             dice: vec![20],
+            percentile_starts: vec![],
             modifier: i32::MAX,
             keep: KeepMode::All,
         };

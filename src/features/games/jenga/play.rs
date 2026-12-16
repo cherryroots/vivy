@@ -21,10 +21,11 @@ use super::ui::{
     cancelled_card, collapse_card, finished_recovery_card, parse_action, pull_survived_card,
     rendering_card, resign_confirm_card, resigned_card, tower_card, updating_tower_card,
 };
+use crate::core::events::BotEvent;
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
 };
-use crate::util::discord::{ChannelId, Draft, MessageId};
+use crate::util::discord::{ChannelId, Draft, MessageId, no_pings};
 use crate::util::mujoco::{Runner, run_script};
 
 const JENGA_SCRIPT: &str = "scripts/mujoco_jenga.py";
@@ -288,6 +289,7 @@ pub async fn on_component(
             handle_toggle_direction(bot, interaction, &active, user_id.get()).await
         }
         Action::Rotate => handle_rotate(bot, interaction, &active, user_id.get()).await,
+        Action::Join => handle_join(bot, interaction, &active, user_id.get()).await,
         Action::Pull(slot) => handle_pull(bot, interaction, &active, user_id.get(), slot).await,
         Action::NextTurn => handle_next_turn(bot, interaction, &active, user_id.get()).await,
         Action::ConfirmResign(board_msg_id) => {
@@ -301,7 +303,9 @@ pub async fn on_component(
             )
             .await
         }
-        Action::NewTower => handle_new_tower(bot, interaction, &active, user_id.get()).await,
+        Action::NewTower => {
+            handle_new_tower(bot, interaction, &active, user_id.get(), is_admin).await
+        }
         Action::Resign | Action::CancelResign => unreachable!(),
     }
 }
@@ -451,8 +455,11 @@ async fn handle_rotate(
         let prev_angle = state.angle_index;
         if state.status != GameStatus::Playing {
             Err("That tower isn't ready to rotate right now.".to_string())
-        } else if !state.is_player(user_id) {
-            Err("Only players in this game can rotate the camera.".to_string())
+        } else if state.current_player() != user_id {
+            Err(format!(
+                "It's <@{}>'s turn to rotate the camera!",
+                state.current_player()
+            ))
         } else {
             state.rotate();
             let angle = state.angle_deg();
@@ -666,6 +673,38 @@ async fn handle_pull(
     Ok(())
 }
 
+async fn handle_join(
+    bot: &BotCtx,
+    interaction: &ComponentInteraction,
+    active: &ActiveGame,
+    user_id: u64,
+) -> Result<()> {
+    let joined = {
+        let mut state = active.state.lock().unwrap();
+        if state.is_finished() {
+            Err("This Jenga game has already ended.".to_string())
+        } else if !state.is_solo() {
+            Err("This tower already has two players.".to_string())
+        } else if state.is_player(user_id) {
+            Err("You're already Player 1! Wait for someone else to join.".to_string())
+        } else if state.join_as_player2(user_id) {
+            let preview_png = active.preview_png.lock().unwrap().clone();
+            Ok(tower_card(&state, preview_png))
+        } else {
+            Err("Couldn't join this Jenga tower right now.".to_string())
+        }
+    };
+    let card = match joined {
+        Ok(card) => card,
+        Err(msg) => return tell_ephemeral(bot, interaction, &msg).await,
+    };
+
+    interaction
+        .create_response(bot, Response::UpdateMessage(card))
+        .await?;
+    Ok(())
+}
+
 async fn handle_next_turn(
     bot: &BotCtx,
     interaction: &ComponentInteraction,
@@ -676,8 +715,11 @@ async fn handle_next_turn(
         let mut state = active.state.lock().unwrap();
         if !matches!(state.status, GameStatus::ShowingPull { .. }) {
             Err("Already showing the tower preview.".to_string())
-        } else if !state.is_player(user_id) {
-            Err("Only players in this game can advance turns.".to_string())
+        } else if state.current_player() != user_id {
+            Err(format!(
+                "Waiting for <@{}> to start the next turn!",
+                state.current_player()
+            ))
         } else {
             state.begin_next_turn();
             let preview_png = active.preview_png.lock().unwrap().clone();
@@ -768,14 +810,15 @@ async fn handle_new_tower(
     interaction: &ComponentInteraction,
     active: &Arc<ActiveGame>,
     user_id: u64,
+    is_admin: bool,
 ) -> Result<()> {
     let check = {
         let state = active.state.lock().unwrap();
         if !state.is_finished() {
             Err("This tower is still standing!".to_string())
-        } else if !state.is_player(user_id) {
+        } else if !state.is_player(user_id) && !is_admin {
             Err(
-                "Only players from this match can start a rematch here (or run `/games jenga`)."
+                "Only players from this match or an admin can start a rematch here (or run `/games jenga`)."
                     .to_string(),
             )
         } else {
@@ -967,12 +1010,61 @@ async fn record_finished(bot: &BotCtx, interaction: &ComponentInteraction, state
     };
     let guild_id = guild.get();
     let channel_id = interaction.channel_id.get();
-    if let Err(err) = bot
+    let summary = format_highlight(&state);
+    let saved = bot
         .db
         .call(move |conn| Ok(stats::record(conn, guild_id, channel_id, &state)?))
-        .await
-    {
-        warn!("failed to save Jenga match stats: {err:#}");
+        .await;
+    match saved {
+        Ok(true) => {
+            if let Some(summary) = summary {
+                bot.publish(BotEvent::GameFinished {
+                    guild_id: guild,
+                    game: "Jenga",
+                    summary,
+                });
+            }
+        }
+        Ok(false) => {}
+        Err(err) => warn!("failed to save Jenga match stats: {err:#}"),
+    }
+}
+
+fn format_highlight(state: &GameState) -> Option<String> {
+    match state.status {
+        GameStatus::Collapsed {
+            loser,
+            winner: Some(winner),
+            fell_count,
+            ..
+        } => Some(format!(
+            "<@{winner}> beat <@{loser}> in Jenga after {} pulls ({fell_count} blocks fell)",
+            state.pulls_completed
+        )),
+        GameStatus::Collapsed {
+            loser,
+            winner: None,
+            fell_count,
+            ..
+        } => Some(format!(
+            "<@{loser}> survived {} solo Jenga pulls before toppling {fell_count} blocks",
+            state.pulls_completed
+        )),
+        GameStatus::Resigned {
+            loser,
+            winner: Some(winner),
+        } => Some(format!(
+            "<@{winner}> won a Jenga duel after <@{loser}> resigned ({} pulls)",
+            state.pulls_completed
+        )),
+        GameStatus::Resigned {
+            loser,
+            winner: None,
+        } => Some(format!(
+            "<@{loser}> finished a solo Jenga tower after {} pulls",
+            state.pulls_completed
+        )),
+        GameStatus::Playing | GameStatus::ShowingPull { .. } => None,
     }
 }
 
@@ -984,7 +1076,12 @@ async fn tell_ephemeral(
     interaction
         .create_response(
             bot,
-            Response::Message(Draft::new().content(text).ephemeral()),
+            Response::Message(
+                Draft::new()
+                    .content(text)
+                    .allowed_mentions(no_pings())
+                    .ephemeral(),
+            ),
         )
         .await
 }

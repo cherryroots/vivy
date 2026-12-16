@@ -10,13 +10,14 @@ use tracing::{info, warn};
 use twilight_interactions::command::{CommandModel, CommandOption, CreateCommand, CreateOption};
 use twilight_model::user::User;
 
-use super::game::{Difficulty, GameState, GameStatus};
+use super::game::{Difficulty, GameState, GameStatus, Piece};
 use super::render::render_board_png;
 use super::stats;
 use super::ui::{
     Action, board_card, can_join_open_table, cancelled_card, next_difficulty, parse_action,
     resign_confirm_card,
 };
+use crate::core::events::BotEvent;
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
 };
@@ -587,12 +588,48 @@ async fn record_finished(bot: &BotCtx, interaction: &ComponentInteraction, state
     };
     let guild_id = guild.get();
     let channel_id = interaction.channel_id.get();
-    if let Err(err) = bot
+    let summary = format_highlight(&state);
+    let saved = bot
         .db
         .call(move |conn| Ok(stats::record(conn, guild_id, channel_id, &state)?))
-        .await
-    {
-        warn!("failed to save Connect 4 match stats: {err:#}");
+        .await;
+    match saved {
+        Ok(true) => {
+            if let Some(summary) = summary {
+                bot.publish(BotEvent::GameFinished {
+                    guild_id: guild,
+                    game: "Connect 4",
+                    summary,
+                });
+            }
+        }
+        Ok(false) => {}
+        Err(err) => warn!("failed to save Connect 4 match stats: {err:#}"),
+    }
+}
+
+fn format_highlight(state: &GameState) -> Option<String> {
+    let moves = state.board.move_count();
+    let name_of = |piece| match piece {
+        Piece::Red => state.red_name.as_str(),
+        Piece::Yellow => state.yellow_name.as_str(),
+    };
+    match state.status {
+        GameStatus::Won { winner, .. } => Some(format!(
+            "{} beat {} in Connect 4 ({moves} moves)",
+            name_of(winner),
+            name_of(winner.other()),
+        )),
+        GameStatus::Draw => Some(format!(
+            "{} and {} drew in Connect 4 ({moves} moves)",
+            state.red_name, state.yellow_name,
+        )),
+        GameStatus::Resigned { loser } => Some(format!(
+            "{} won Connect 4 after {} resigned ({moves} moves)",
+            name_of(loser.other()),
+            name_of(loser),
+        )),
+        GameStatus::Playing => None,
     }
 }
 

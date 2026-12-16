@@ -121,6 +121,13 @@ pub enum Action {
         message: u64,
         percent: i64,
     },
+    /// A bet slip button: bet an exact `amount` (e.g. "Max remaining") on `on`.
+    StakeExact {
+        round: i64,
+        on: u64,
+        message: u64,
+        amount: i64,
+    },
     /// The bet slip's "Other amount" button, which opens the amount modal.
     Other {
         round: i64,
@@ -194,6 +201,12 @@ impl Action {
                 message,
                 percent,
             } => format!("wheel:stake:{round}:{on}:{message}:{percent}"),
+            Action::StakeExact {
+                round,
+                on,
+                message,
+                amount,
+            } => format!("wheel:exact:{round}:{on}:{message}:{amount}"),
             Action::Other { round, on, message } => format!("wheel:other:{round}:{on}:{message}"),
             Action::Amount { round, on, message } => {
                 format!("wheel:amount:{round}:{on}:{message}")
@@ -276,6 +289,12 @@ impl Action {
                 on: parse_nonzero_u64(on)?,
                 message: parse_nonzero_u64(message)?,
                 percent: percent.parse().ok()?,
+            },
+            ["exact", round, on, message, amount] => Action::StakeExact {
+                round: round.parse().ok()?,
+                on: parse_nonzero_u64(on)?,
+                message: parse_nonzero_u64(message)?,
+                amount: amount.parse().ok().filter(|&a| a > 0)?,
             },
             ["other", round, on, message] => Action::Other {
                 round: round.parse().ok()?,
@@ -380,52 +399,55 @@ pub fn status_buttons(view: &View) -> Vec<Component> {
     let next_index = (view.index + 1).min(total_rounds.saturating_sub(1));
 
     if !view.active {
-        // Past seasons are read-only, but still allow paging through rounds and viewing the graph.
-        if !has_nav {
-            return Vec::new();
+        // Past seasons are read-only, but still allow paging through rounds and viewing the graph
+        // (even on 1-round archived seasons).
+        let mut nav = Vec::new();
+        if has_nav {
+            nav.push(
+                make_btn(
+                    Action::Nav {
+                        season: view.season.id,
+                        index: prev_index,
+                    },
+                    "Prev",
+                    "◀️",
+                    ButtonStyle::Secondary,
+                )
+                .disabled(view.index == 0),
+            );
+            nav.push(
+                make_btn(
+                    Action::Nav {
+                        season: view.season.id,
+                        index: next_index,
+                    },
+                    "Next",
+                    "▶️",
+                    ButtonStyle::Secondary,
+                )
+                .disabled(view.is_latest()),
+            );
         }
-        let nav = vec![
-            make_btn(
-                Action::Nav {
-                    season: view.season.id,
-                    index: prev_index,
-                },
-                "Prev",
-                "◀️",
-                ButtonStyle::Secondary,
-            )
-            .disabled(view.index == 0),
-            make_btn(
-                Action::Nav {
-                    season: view.season.id,
-                    index: next_index,
-                },
-                "Next",
-                "▶️",
-                ButtonStyle::Secondary,
-            )
-            .disabled(view.is_latest()),
-            make_btn(
-                Action::Graph {
-                    season: view.season.id,
-                },
-                "Balance Graph",
-                "📈",
-                ButtonStyle::Secondary,
-            ),
-        ];
+        nav.push(make_btn(
+            Action::Graph {
+                season: view.season.id,
+            },
+            "Balance Graph",
+            "📈",
+            ButtonStyle::Secondary,
+        ));
         return vec![buttons(nav)];
     }
 
     let round = view.season.rounds[view.index].id;
     let first = if view.is_latest() {
         vec![
-            make_btn(Action::Claim { round }, "Claim", "📈", ButtonStyle::Primary),
+            make_btn(Action::Claim { round }, "Claim", "🪙", ButtonStyle::Primary),
             make_btn(Action::Bet { round }, "Bet", "💸", ButtonStyle::Secondary),
             make_btn(
                 Action::Unbet { round },
                 "Remove bet",
-                "↩",
+                "↩️",
                 ButtonStyle::Secondary,
             ),
             make_btn(
@@ -499,7 +521,7 @@ pub fn status_buttons(view: &View) -> Vec<Component> {
     more.push(make_btn(
         Action::Rename { round },
         "Change Name",
-        "🏷",
+        "🏷️",
         ButtonStyle::Secondary,
     ));
     more.push(make_btn(
@@ -696,17 +718,35 @@ pub fn bet_slip(
         lines.push("-# The odds change as others bet, until the winner is set.".to_string());
     }
 
+    let user_bets_count = season
+        .rounds
+        .last()
+        .map_or(0, |r| r.bets.iter().filter(|b| b.by == user).count());
+    let at_max_bets = mine.is_none() && user_bets_count >= numbers.max_bets();
+    if at_max_bets {
+        lines.push(format!(
+            "-# You've reached the max of {} bets this round — remove another bet first.",
+            numbers.max_bets()
+        ));
+    }
+
     let percents: &[i64] = match numbers.rules {
         Rules::Pool => &[TAX_THRESHOLD, 25, BET_CAP],
         Rules::Classic => &[TAX_THRESHOLD, 25, 50, 100],
     };
+    let mut fixed_amounts = Vec::with_capacity(percents.len());
+    let mut any_fixed_locked = false;
     let mut row: Vec<_> = percents
         .iter()
         .map(|&percent| {
             let amount = ((i128::from(money) * i128::from(percent) + 99) / 100)
                 .clamp(0, i128::from(i64::MAX)) as i64;
+            fixed_amounts.push(amount);
             let current = mine.is_some_and(|b| b.amount == amount);
             let allowed = check_bet(season, user, on, &amount.to_string()).is_ok();
+            if !allowed {
+                any_fixed_locked = true;
+            }
             let style = if current {
                 ButtonStyle::Success
             } else {
@@ -722,11 +762,34 @@ pub fn bet_slip(
                 .disabled(current || !allowed)
         })
         .collect();
-    row.push(button(
-        Action::Other { round, on, message }.custom_id(),
-        "Other amount…",
-        ButtonStyle::Secondary,
-    ));
+    if any_fixed_locked
+        && !at_max_bets
+        && cap > 0
+        && !fixed_amounts.contains(&cap)
+        && mine.is_none_or(|b| b.amount != cap)
+        && check_bet(season, user, on, &cap.to_string()).is_ok()
+        && row.len() < 4
+    {
+        row.push(button(
+            Action::StakeExact {
+                round,
+                on,
+                message,
+                amount: cap,
+            }
+            .custom_id(),
+            format!("Max · {cap}"),
+            ButtonStyle::Primary,
+        ));
+    }
+    row.push(
+        button(
+            Action::Other { round, on, message }.custom_id(),
+            "Other amount…",
+            ButtonStyle::Secondary,
+        )
+        .disabled(at_max_bets),
+    );
 
     let mut nav_row = vec![
         button(
@@ -1200,7 +1263,7 @@ mod tests {
             .collect();
         assert_eq!(nav_labels, ["Another Option", "Remove Bet"]);
 
-        // On Dana, Alice can add at most 60 more.
+        // On Dana, Alice can add at most 60 more (50% = 100 is locked, so dynamic Max · 60 appears).
         let (text, rows) = bet_slip(&season, &numbers[0], 1, 4, "Dana", 99, None);
         assert!(
             text.contains("60 is on it, which pays ×1.7 right now."),
@@ -1208,13 +1271,29 @@ mod tests {
         );
         assert!(!text.contains("Your bet on"));
         let rows = serde_json::to_value(rows).unwrap();
+        let dana_labels: Vec<&str> = rows[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            dana_labels,
+            [
+                "10% · 20",
+                "25% · 50",
+                "50% · 100",
+                "Max · 60",
+                "Other amount…"
+            ]
+        );
         let disabled: Vec<bool> = rows[0]["components"]
             .as_array()
             .unwrap()
             .iter()
             .map(|b| b["disabled"].as_bool().unwrap_or(false))
             .collect();
-        assert_eq!(disabled, [false, false, true, false]);
+        assert_eq!(disabled, [false, false, true, false, false]);
         // Without a bet on Dana, second row has only Another Option.
         let nav_labels: Vec<&str> = rows[1]["components"]
             .as_array()

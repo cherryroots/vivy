@@ -355,6 +355,7 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
         .context("server-only command without a server")?
         .get();
     let caller = ctx.author_id().get();
+    let show_reset = ctx.bot.can_admin(ctx.author_id());
     let card = match member {
         Some(member) => {
             let user = member.get();
@@ -367,6 +368,7 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
                 LeaderboardTab::MyStats,
                 member_text(user, record.as_ref()),
                 None,
+                show_reset,
             )
         }
         None => {
@@ -387,7 +389,12 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
                 })
                 .await?;
             let footer = format_footer(games, best, rank, total);
-            leaderboard_v2_card(LeaderboardTab::HungerGames, board(&ranked), Some(footer))
+            leaderboard_v2_card(
+                LeaderboardTab::HungerGames,
+                board(&ranked),
+                Some(footer),
+                show_reset,
+            )
         }
     };
     ctx.send(card).await?;

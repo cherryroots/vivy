@@ -12,11 +12,12 @@ use crate::core::{Asker, BotCtx, Result, user_error};
 pub fn defs() -> Vec<ToolDef> {
     vec![ToolDef {
         name: "get_wheel_status",
-        description: "The movie wheel betting game of this server: a round's state, the options left on the wheel with the movies they picked, past winners, every player's money, the claims and bets, and how a resolved round paid out. Read only.",
+        description: "The movie wheel betting game of this server: any season's or round's state, the options left on the wheel with the movies they picked, past winners, every player's money, the claims and bets, and how a resolved round paid out. Read only.",
         parameters: json!({
             "type": "object",
             "properties": {
-                "round": {"type": "integer", "description": "Which round. Default: the current one."}
+                "season": {"type": "integer", "description": "Optional season number (1-based). Default: the current active season."},
+                "round": {"type": "integer", "description": "Which round. Default: the latest round of that season."}
             },
         }),
     }]
@@ -26,16 +27,45 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     let Some(guild) = asker.guild else {
         return Err(user_error("The wheel only exists in servers."));
     };
-    let game: Option<Game> = ctx
+    let requested_season = args.get("season").and_then(Value::as_i64);
+    let (game, total_seasons): (Option<Game>, usize) = ctx
         .db
         .call(move |conn| {
-            let Some(id) = store::active_season(conn, guild.get())? else {
-                return Ok(None);
+            let list = store::seasons(conn, guild.get())?;
+            let total = list.len();
+            if total == 0 {
+                return Ok((None, 0));
+            }
+            let (id, active) = match requested_season {
+                Some(number) => {
+                    let found = usize::try_from(number.saturating_sub(1))
+                        .ok()
+                        .filter(|_| number >= 1)
+                        .and_then(|n| list.get(n))
+                        .ok_or_else(|| {
+                            user_error(format!(
+                                "This server has {} {} (pick 1 to {total}).",
+                                total,
+                                if total == 1 { "season" } else { "seasons" }
+                            ))
+                        })?;
+                    (found.id, found.ended_at.is_none())
+                }
+                None => match store::active_season(conn, guild.get())? {
+                    Some(id) => (id, true),
+                    None => {
+                        let last = list.last().expect("non-empty seasons list");
+                        (last.id, false)
+                    }
+                },
             };
-            Ok(Some(Game {
-                season: store::load_season(conn, id)?,
-                active: true,
-            }))
+            Ok((
+                Some(Game {
+                    season: store::load_season(conn, id)?,
+                    active,
+                }),
+                total,
+            ))
         })
         .await?;
     let Some(game) = game else {
@@ -53,7 +83,15 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
             .ok_or_else(|| user_error(format!("The rounds are 1 to {count}.")))?,
     };
     let names = names::lookup(ctx, guild, &ledger::users(&game.season)).await;
-    Ok(describe(&game.season, index, &names, asker.user.get()))
+    let mut text = describe(&game.season, index, &names, asker.user.get());
+    if total_seasons > 1 {
+        let status = if game.active { "active" } else { "archived" };
+        text = format!(
+            "Season {} of {total_seasons} ({status}).\n{text}",
+            game.season.number
+        );
+    }
+    Ok(text)
 }
 
 /// The round as plain text for the model.

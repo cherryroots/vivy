@@ -24,7 +24,8 @@ use twilight_util::builder::message::ButtonBuilder;
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
 use crate::core::interaction::{ComponentInteraction, Respond as _};
 use crate::core::{
-    Asker, BotCtx, DashboardCtx, DashboardSummary, DashboardTab, Feature, Result, Stat, user_error,
+    Asker, BotCtx, DashboardCtx, DashboardGroup, DashboardSummary, DashboardTab, Feature, Result,
+    Stat, user_error,
 };
 use crate::util::count;
 use crate::util::discord::{
@@ -139,6 +140,7 @@ impl Feature for Sandbox {
                 emoji: "🌐",
                 label: "Pages",
                 order: 30,
+                group: DashboardGroup::Personal,
             },
             detail,
         }];
@@ -148,7 +150,8 @@ impl Feature for Sandbox {
                     key: "workspace",
                     emoji: "📁",
                     label: "Workspace",
-                    order: 65,
+                    order: 80,
+                    group: DashboardGroup::Admin,
                 },
                 detail: workspace_ui::dashboard_summary(ctx, req).await,
             });
@@ -196,17 +199,24 @@ impl Feature for Sandbox {
             ),
             Err(_) => "offline".to_string(),
         };
-        Ok(vec![Stat {
-            name: "Sandbox".to_string(),
-            value,
-        }])
+        let mut stats = vec![Stat::new("Sandbox", value)];
+        if ctx.config.has_pages() {
+            let store = PageStore::from_config(&ctx.config);
+            if let Ok(Ok(total)) = tokio::task::spawn_blocking(move || store.total_count()).await {
+                stats.push(Stat::new(
+                    "Published pages",
+                    format!("{total} / {}", crate::util::pages::MAX_TOTAL_PAGES),
+                ));
+            }
+        }
+        Ok(stats)
     }
 
     fn tools(&self) -> Vec<ToolDef> {
         vec![
             ToolDef {
                 name: TOOL_RUN,
-                description: "Run Python, Bash, or Node.js in a hardened gVisor sandbox (ephemeral `/work`, outputs in `/work/out/`, staged attachments in `/work/inputs/`, persistent server dir `/workspace` 4 GiB). \
+                description: "Run Python, Bash, or Node.js in a hardened gVisor sandbox for charts, PDFs, ffmpeg video/audio editing, Playwright screenshots/browsing, offline Kokoro TTS, data analysis, and persistent `/workspace` files (ephemeral `/work`, outputs in `/work/out/`, staged attachments in `/work/inputs/`, persistent server dir `/workspace` 4 GiB). \
 Preinstalled: numpy, pandas, duckdb, scipy, matplotlib, seaborn, pillow, openpyxl, pypdf, pymupdf, pdfplumber, python-docx, python-pptx, qrcode, beautifulsoup4, lxml, httpx, requests, sympy, cairosvg, typst (Python), yt-dlp, ffmpeg, ImageMagick (convert), sox, graphviz, pandoc, sqlite3, jq, rg, node, Playwright Chromium (`import vivy_browse; vivy_browse.fetch_text(url, screenshot='/work/out/shot.png')` / `open_page(url)`), offline Kokoro-82M TTS (`import vivy_tts; vivy_tts.speak(text, '/work/out/a.mp3', voice='af_heart')` / `speak_dialogue(...)` / `voices()`), audio DSP & MIDI (`pedalboard`, `librosa`, `pydub`, `soundfile`, `pyloudnorm`, `noisereduce`, `mutagen`, `pretty_midi`, `mido`, `fluidsynth` with `$SOUNDFONT_PATH`), creative video/art (`cv2`/opencv-headless, `imageio`, `moviepy`, `skimage`, `opensimplex`). \
 Offline by default (`network: true` enables SSRF-filtered HTTP/HTTPS). Write `/work/out/page/index.html` (+ optional assets) with `publish_page_title` or `update_page_id` to publish/update on `pages.kirei.moe` in one call.",
                 parameters: json!({
@@ -353,7 +363,26 @@ matter.min.js, panzoom.min.js, confetti.browser.min.js, marked.min.js, katex.min
     fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
         match tool {
             TOOL_RUN => {
-                let lang = match args.get("language").and_then(Value::as_str).map(str::trim) {
+                let trimmed = |key: &str| {
+                    args.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                if let Some(id) = trimmed("update_page_id") {
+                    let label = trimmed("publish_page_title").unwrap_or(id);
+                    return Some(format!(
+                        "🌐 Sandbox updating “{}”…",
+                        crate::util::shorten(label, 45)
+                    ));
+                }
+                if let Some(title) = trimmed("publish_page_title") {
+                    return Some(format!(
+                        "🌐 Sandbox building “{}”…",
+                        crate::util::shorten(title, 45)
+                    ));
+                }
+                let lang = match trimmed("language") {
                     Some(raw)
                         if raw.eq_ignore_ascii_case("bash") || raw.eq_ignore_ascii_case("sh") =>
                     {
@@ -373,6 +402,31 @@ matter.min.js, panzoom.min.js, confetti.browser.min.js, marked.min.js, katex.min
                     format!("🧪 Running {lang} in sandbox (network)…")
                 } else {
                     format!("🧪 Running {lang} in sandbox…")
+                })
+            }
+            TOOL_WORKSPACE => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("list");
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match (action, path) {
+                    ("read", Some(p)) => {
+                        format!("📄 Reading `/workspace/{}`…", crate::util::shorten(p, 40))
+                    }
+                    ("delete", Some(p)) => {
+                        format!("🗑️ Deleting `/workspace/{}`…", crate::util::shorten(p, 40))
+                    }
+                    ("usage", _) => "📊 Checking workspace storage usage…".to_string(),
+                    ("list", Some(p)) => {
+                        format!("📁 Listing `/workspace/{}`…", crate::util::shorten(p, 40))
+                    }
+                    _ => "📁 Listing sandbox workspace…".to_string(),
                 })
             }
             TOOL_PUBLISH_PAGE => {
@@ -1150,6 +1204,16 @@ enum PagesAction {
         page: usize,
         id: String,
     },
+    Share {
+        page: usize,
+        id: String,
+    },
+}
+
+fn escape_md_link_label(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
 }
 
 fn parse_pages_action(action: &str) -> Option<PagesAction> {
@@ -1182,6 +1246,10 @@ fn parse_pages_action(action: &str) -> Option<PagesAction> {
             id: parts.next()?.to_string(),
         }),
         "delok" => Some(PagesAction::DeleteConfirm {
+            page: parts.next()?.parse().ok()?,
+            id: parts.next()?.to_string(),
+        }),
+        "share" => Some(PagesAction::Share {
             page: parts.next()?.parse().ok()?,
             id: parts.next()?.to_string(),
         }),
@@ -1227,15 +1295,19 @@ async fn handle_pages_component(
         }
         PagesAction::View { page, id } => {
             let list = load_pages(&store, &caller).await?;
-            match list.iter().find(|m| m.id == id) {
-                Some(meta) => render_page_detail(&store, &caller, meta, page, false, None),
-                None => render_pages_list(
-                    &store,
-                    &caller,
-                    &list,
-                    page,
-                    Some("That page no longer exists."),
-                ),
+            if list.len() == 1 && list[0].id == id {
+                render_pages_list(&store, &caller, &list, 0, None)
+            } else {
+                match list.iter().find(|m| m.id == id) {
+                    Some(meta) => render_page_detail(&store, &caller, meta, page, false, None),
+                    None => render_pages_list(
+                        &store,
+                        &caller,
+                        &list,
+                        page,
+                        Some("That page no longer exists."),
+                    ),
+                }
             }
         }
         PagesAction::Pin { page, id, pinned } => {
@@ -1302,13 +1374,47 @@ async fn handle_pages_component(
             let list = load_pages(&store, &caller).await?;
             match res {
                 Ok(meta) => {
-                    let note = format!("🗑 Deleted **{}** (`{}`).", meta.title, meta.id);
+                    let note = format!("🗑️ Deleted **{}** (`{}`).", meta.title, meta.id);
                     render_pages_list(&store, &caller, &list, page, Some(&note))
                 }
                 Err(err) => {
                     let msg = format!("⚠️ {err:#}");
                     render_pages_list(&store, &caller, &list, page, Some(&msg))
                 }
+            }
+        }
+        PagesAction::Share { page, id } => {
+            let list = load_pages(&store, &caller).await?;
+            match list.iter().find(|m| m.id == id) {
+                Some(meta) => {
+                    let url = store.url_for(&meta.id);
+                    let safe_title = escape_md_link_label(&meta.title);
+                    let post = format!(
+                        "🌐 **[{safe_title}]({url})**\n-# Shared by <@{}> · `{url}`",
+                        i.user.id
+                    );
+                    let note = match Draft::new()
+                        .content(post)
+                        .allowed_mentions(no_pings())
+                        .send(&ctx.http, i.channel_id)
+                        .await
+                    {
+                        Ok(_) => "✅ Shared link to this channel.".to_string(),
+                        Err(err) => format!("⚠️ Couldn't share to channel: {err:#}"),
+                    };
+                    if list.len() == 1 {
+                        render_pages_list(&store, &caller, &list, 0, Some(&note))
+                    } else {
+                        render_page_detail(&store, &caller, meta, page, false, Some(&note))
+                    }
+                }
+                None => render_pages_list(
+                    &store,
+                    &caller,
+                    &list,
+                    page,
+                    Some("That page no longer exists."),
+                ),
             }
         }
     };
@@ -1366,11 +1472,16 @@ fn render_pages_list(
     if list.len() == 1 {
         let meta = &list[0];
         let url = store.url_for(&meta.id);
+        let safe_title = escape_md_link_label(&meta.title);
         let can_edit = PageStore::can_mutate(meta, caller);
         let status = pages::format_expiry_discord(meta);
+        let cap = if caller.guild_id.is_some() {
+            pages::MAX_PAGES_PER_GUILD
+        } else {
+            pages::MAX_PAGES_PER_USER
+        };
         let mut body = format!(
-            "### 🌐 {scope_title} (1)\n**[{}]({url})**\n`{}` · {} · {} file(s) · {status}\n-# Created <t:{}:R> by <@{}>",
-            meta.title,
+            "## 🌐 {scope_title} (1 / {cap})\n**[{safe_title}]({url})**\n`{url}`\n`{}` · {} · {} file(s) · {status}\n-# Created <t:{}:R> by <@{}>",
             meta.id,
             pages::format_bytes(meta.bytes as u64),
             meta.files.len(),
@@ -1384,6 +1495,12 @@ fn render_pages_list(
             ButtonBuilder::new(ButtonStyle::Link)
                 .url(url)
                 .label("Open Page"),
+            button(
+                format!("sandbox:pages:share:0:{}", meta.id),
+                "Share",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("📢")),
         ];
         if can_edit {
             let pin_btn = if meta.pinned {
@@ -1406,16 +1523,20 @@ fn render_pages_list(
                 "Delete",
                 ButtonStyle::Danger,
             )
-            .emoji(emoji("🗑"));
+            .emoji(emoji("🗑️"));
             row.push(pin_btn);
             row.push(del_btn);
         }
-        row.push(
-            button("sandbox:pages:list:0", "Refresh", ButtonStyle::Secondary).emoji(emoji("🔄")),
-        );
-        row.push(dashboard_back_button());
-
-        let children = vec![v2_text(body), v2_separator(), buttons(row)];
+        let children = vec![
+            v2_text(body),
+            v2_separator(),
+            buttons(row),
+            buttons([
+                button("sandbox:pages:list:0", "Refresh", ButtonStyle::Secondary)
+                    .emoji(emoji("🔄")),
+                dashboard_back_button(),
+            ]),
+        ];
         return Draft::new()
             .v2()
             .ephemeral()
@@ -1427,17 +1548,22 @@ fn render_pages_list(
     let page = requested_page.min(total_pages - 1);
     let start = page * PAGES_PER_VIEW;
     let slice = &list[start..(start + PAGES_PER_VIEW).min(list.len())];
+    let cap = if caller.guild_id.is_some() {
+        pages::MAX_PAGES_PER_GUILD
+    } else {
+        pages::MAX_PAGES_PER_USER
+    };
 
-    let mut lines = vec![format!("### 🌐 {scope_title} ({})", list.len())];
+    let mut lines = vec![format!("## 🌐 {scope_title} ({} / {cap})", list.len())];
     if let Some(n) = notice {
         lines.push(n.to_string());
     }
     for m in slice {
         let url = store.url_for(&m.id);
+        let safe_title = escape_md_link_label(&m.title);
         let status = pages::format_expiry_discord(m);
         lines.push(format!(
-            "- **[{}]({url})** · {} · {status} · by <@{}>\n  -# ID: `{}`",
-            m.title,
+            "- **[{safe_title}]({url})** · {} · {status} · by <@{}>\n  -# ID: `{}`",
             pages::format_bytes(m.bytes as u64),
             m.author_id,
             m.id,
@@ -1518,12 +1644,28 @@ fn render_page_detail(
     notice: Option<&str>,
 ) -> Draft {
     let url = store.url_for(&meta.id);
+    let safe_title = escape_md_link_label(&meta.title);
     let can_edit = PageStore::can_mutate(meta, caller);
     let status = pages::format_expiry_discord(meta);
+    let files_list = if meta.files.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<String> = meta
+            .files
+            .iter()
+            .take(8)
+            .map(|f| format!("`{f}`"))
+            .collect();
+        let more = meta.files.len().saturating_sub(shown.len());
+        if more > 0 {
+            format!("\n**Files:** {} *(+{more} more)*", shown.join(", "))
+        } else {
+            format!("\n**Files:** {}", shown.join(", "))
+        }
+    };
 
     let mut body = format!(
-        "### 🌐 {}\n**Link:** [Open on pages.kirei.moe]({url})\n**ID:** `{}`\n**Status:** {status}\n**Size:** {} across {} file(s)\n**Author:** <@{}> · created <t:{}:R>",
-        meta.title,
+        "## 🌐 {safe_title}\n**Link:** [Open on pages.kirei.moe]({url})\n`{url}`\n**ID:** `{}`\n**Status:** {status}\n**Size:** {} across {} file(s){files_list}\n**Author:** <@{}> · created <t:{}:R>",
         meta.id,
         pages::format_bytes(meta.bytes as u64),
         meta.files.len(),
@@ -1563,6 +1705,12 @@ fn render_page_detail(
             ButtonBuilder::new(ButtonStyle::Link)
                 .url(url)
                 .label("Open Page"),
+            button(
+                format!("sandbox:pages:share:{return_page}:{}", meta.id),
+                "Share",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("📢")),
         ];
         if can_edit {
             let pin_btn = if meta.pinned {
@@ -1585,7 +1733,7 @@ fn render_page_detail(
                 "Delete",
                 ButtonStyle::Danger,
             )
-            .emoji(emoji("🗑"));
+            .emoji(emoji("🗑️"));
             row.push(pin_btn);
             row.push(del_btn);
         }
@@ -1595,7 +1743,7 @@ fn render_page_detail(
                 "Back",
                 ButtonStyle::Secondary,
             )
-            .emoji(emoji("←")),
+            .emoji(emoji("⬅️")),
         );
         buttons(row)
     };
@@ -1864,7 +2012,14 @@ mod tests {
         );
         assert_eq!(
             Sandbox.dynamic_tool_status(TOOL_WORKSPACE, &json!({})),
-            Some("📁 Checking sandbox workspace…".to_string())
+            Some("📁 Listing sandbox workspace…".to_string())
+        );
+        assert_eq!(
+            Sandbox.dynamic_tool_status(
+                TOOL_WORKSPACE,
+                &json!({"action": "delete", "path": "tmp/old.mp3"})
+            ),
+            Some("🗑️ Deleting `/workspace/tmp/old.mp3`…".to_string())
         );
         assert_eq!(
             Sandbox.dynamic_tool_status(

@@ -248,6 +248,30 @@ fn with_notes(text: &str, notes: &[String]) -> String {
     parts.join("\n\n")
 }
 
+/// Extracts the latest section of a streaming progress note. Gemini accumulates multiple
+/// `**Heading**\n\nBody` sections into one growing thought summary; taking the last
+/// heading (or last non-empty paragraph when a multi-paragraph note exceeds `NOTE_LENGTH`)
+/// keeps `-# 💬 …` live instead of freezing on the first 190 characters, while keeping
+/// short multi-line progress updates intact.
+fn latest_progress_snippet(note: &str) -> &str {
+    let trimmed = note.trim();
+    if let Some(idx) = trimmed.rfind("\n**") {
+        let candidate = trimmed[idx + 1..].trim();
+        if !candidate.is_empty() {
+            return candidate;
+        }
+    }
+    if trimmed.chars().count() > NOTE_LENGTH
+        && let Some((_, last)) = trimmed.rsplit_once("\n\n")
+    {
+        let last = last.trim();
+        if !last.is_empty() {
+            return last;
+        }
+    }
+    trimmed
+}
+
 /// The messages to show: the text split to fit, with the note and the status as the last
 /// lines.
 fn render(text: &str, note: Option<&str>, status: Option<&str>) -> Vec<String> {
@@ -261,8 +285,11 @@ fn render(text: &str, note: Option<&str>, status: Option<&str>) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(note) = note {
         // One line: a note's own line breaks would end the small `-#` text.
-        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
-        lines.push(format!("-# 💬 {}", shorten(&note, NOTE_LENGTH)));
+        let latest = latest_progress_snippet(note);
+        let note = latest.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !note.is_empty() {
+            lines.push(format!("-# 💬 {}", shorten(&note, NOTE_LENGTH)));
+        }
     }
     if let Some(status) = status {
         for status_line in status.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -294,6 +321,26 @@ fn activity_status(activity: &Activity) -> String {
         Activity::RunningCode => "🐍 Running code…".to_string(),
         Activity::Writing => "✍️ Writing…".to_string(),
     }
+}
+
+/// Formats an activity status line, appending elapsed time + `(❌ to stop)` once a
+/// non-writing activity (thinking, web search, reading, code execution) runs for >= 5s.
+fn format_activity_status(activity: &Activity, elapsed: Option<Duration>) -> String {
+    let base = activity_status(activity);
+    if matches!(activity, Activity::Writing) {
+        return base;
+    }
+    let suffix = match elapsed {
+        Some(d) if d >= Duration::from_secs(5) => {
+            format!(" · {} (❌ to stop)", format_elapsed(d))
+        }
+        _ => String::new(),
+    };
+    if suffix.is_empty() {
+        return base;
+    }
+    let max_base = STATUS_LENGTH.saturating_sub(suffix.chars().count()).max(12);
+    format!("{}{suffix}", shorten(&base, max_base))
 }
 
 /// The status line when the answer failed: what happened in plain words and what to do,
@@ -541,11 +588,24 @@ async fn stream_answer(
 
         // A new round of text starts a new paragraph.
         let mut first_delta = true;
+        let mut current_activity = Activity::Thinking;
+        let mut activity_started = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let done = loop {
             tokio::select! {
                 () = cancel.cancelled() => return Ok(None),
-                _ = tick.tick() => screen.show(ctx).await?,
+                _ = tick.tick() => {
+                    if !matches!(current_activity, Activity::Writing) {
+                        let elapsed = activity_started.elapsed();
+                        if elapsed >= Duration::from_secs(5) {
+                            screen.status = Some(format_activity_status(
+                                &current_activity,
+                                Some(elapsed),
+                            ));
+                        }
+                    }
+                    screen.show(ctx).await?;
+                }
                 event = events.recv() => match event {
                     None => return Err(anyhow!("the model's stream closed early")),
                     Some(Err(err)) => return Err(err),
@@ -558,6 +618,7 @@ async fn stream_answer(
                         // The text itself now says what's going on.
                         screen.note = None;
                         screen.unanswered.clear();
+                        current_activity = Activity::Writing;
                         screen.status = Some(activity_status(&Activity::Writing));
                     }
                     Some(Ok(ChatEvent::Activity(activity))) => {
@@ -575,7 +636,14 @@ async fn stream_answer(
                         } else if activity != Activity::Writing {
                             first_delta = true;
                         }
-                        screen.status = Some(activity_status(&activity));
+                        if current_activity != activity {
+                            current_activity = activity.clone();
+                            activity_started = tokio::time::Instant::now();
+                        }
+                        screen.status = Some(format_activity_status(
+                            &current_activity,
+                            Some(activity_started.elapsed()),
+                        ));
                     }
                     Some(Ok(ChatEvent::Progress(note))) => {
                         if keeps_unanswered_notes(provider.name()) {
@@ -669,7 +737,7 @@ pub(super) fn has_voice_tool(ctx: &BotCtx, asker: &Asker) -> bool {
 
 /// Applies provider-specific tool overrides: only a model that opens files itself (Gemini)
 /// gets `get_message` with `open_files`.
-fn apply_provider_tool_overrides(tools: &mut [ToolDef], opens_files: bool) {
+pub(crate) fn apply_provider_tool_overrides(tools: &mut [ToolDef], opens_files: bool) {
     if let Some(tool) = tools.iter_mut().find(|t| t.name == "get_message") {
         *tool = super::tools::get_message_def(opens_files);
     }

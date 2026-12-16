@@ -127,10 +127,10 @@ impl Feature for Antigravity {
     fn tools(&self) -> Vec<ToolDef> {
         vec![ToolDef {
             name: TOOL_TASK,
-            description: "Owner-only Antigravity worker (`agy` on an isolated worker VM with its own multi-step loop, Python 3.12 data/chart venv, web research, persistent workspace, and skills). \
+            description: "Owner-only Antigravity worker (`agy` on an isolated worker VM with its own multi-step loop, Python 3.12 data/chart venv, web research, own worker cache, and skills). \
 Requires `owner=\"true\"` (or an owner-authored routine); non-owners are refused (use `sandbox_run` for them). \
 Prefer delegating heavy owner tasks in ONE call: building/updating `pages.kirei.moe` dashboards, analyzing Sheets/CSVs/PDFs, charts, deep web research, or data pipelines. \
-Files written to `out/` attach to Discord automatically; `out/page/index.html` auto-publishes/updates when `publish_page_title` or `update_page_id` is set.",
+Files written to `out/` attach to Discord automatically (or persist into sandbox `/workspace` via `save_outputs_to_workspace`); `out/page/index.html` auto-publishes/updates when `publish_page_title` or `update_page_id` is set.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -150,11 +150,19 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
                     "workspace_files": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Relative paths under sandbox `/workspace` (e.g. `\"voice/narration.mp3\"` from `send_voice_message`) to stage into `inputs/`."
+                        "description": "Relative paths under sandbox `/workspace` (e.g. `\"voice/narration.mp3\"`, `\"music/song.mp3\"`, `\"art/hero.png\"`) to stage into `inputs/`."
+                    },
+                    "save_outputs_to_workspace": {
+                        "type": "string",
+                        "description": "Optional relative directory under sandbox `/workspace` (e.g. `\"agy/report\"`) where all `out/` files are also saved (preserves files larger than Discord's upload limit)."
                     },
                     "publish_page_title": {
                         "type": "string",
                         "description": "Publish `out/page/` (needs `index.html`) as a new `pages.kirei.moe` page with this title."
+                    },
+                    "publish_page_slug": {
+                        "type": "string",
+                        "description": "Optional short URL slug prefix when creating a new page with `publish_page_title`."
                     },
                     "update_page_id": {
                         "type": "string",
@@ -431,14 +439,74 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
             user_error(format!("Antigravity worker unavailable or failed: {err:#}"))
         })?;
 
+        let save_outputs_dir = match args
+            .get("save_outputs_to_workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                if !ctx
+                    .allows_async("sandbox", asker.guild, asker.channel)
+                    .await
+                {
+                    return Err(user_error(
+                        "saving outputs to `/workspace` isn't allowed here because the sandbox feature is disabled in this channel.",
+                    ));
+                }
+                Some(
+                    crate::util::sandbox::sanitize_rel_path(raw)
+                        .map_err(|err| {
+                            user_error(format!("invalid `save_outputs_to_workspace`: {err}"))
+                        })?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+            None => None,
+        };
+        let publish_page_slug = args
+            .get("publish_page_slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         let meta = &result.meta;
         let upload_limit = ctx.upload_limit(asker.guild);
         let mut reply_files = Vec::new();
         let mut attached_names = Vec::new();
         let mut skipped_files = Vec::new();
+        let mut saved_ws_files = Vec::new();
         let mut images = Vec::new();
 
+        let ws_client = save_outputs_dir
+            .as_ref()
+            .map(|_| crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config));
+        let ws_id =
+            crate::util::sandbox::workspace_id_for(asker.guild.map(|g| g.get()), asker.user.get());
+
         for file in result.output_files {
+            if let (Some(dir), Some(client)) = (&save_outputs_dir, &ws_client) {
+                let filename = Path::new(&file.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file.path);
+                let dest = format!("{dir}/{filename}");
+                if let Ok(clean_pb) = crate::util::sandbox::sanitize_rel_path(&dest) {
+                    let clean_dest = clean_pb.to_string_lossy().into_owned();
+                    match client
+                        .write_workspace_file(&ws_id, &clean_dest, &file.data)
+                        .await
+                    {
+                        Ok(_) => saved_ws_files.push(format!("/workspace/{clean_dest}")),
+                        Err(err) => warn!(
+                            path = %clean_dest,
+                            "couldn't save antigravity output to workspace: {err:#}"
+                        ),
+                    }
+                }
+            }
             if reply_files.len() >= MAX_OUTPUT_FILES {
                 skipped_files.push(format!("{} (max {MAX_OUTPUT_FILES} files)", file.path));
                 continue;
@@ -524,8 +592,9 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
             } else if let Some(title) = publish_page_title {
                 let pinned = pin_page.unwrap_or(false);
                 let store_c = store.clone();
+                let slug = publish_page_slug.clone();
                 let published = tokio::task::spawn_blocking(move || {
-                    store_c.publish(&title, None, &caller, pinned, files)
+                    store_c.publish(&title, slug.as_deref(), &caller, pinned, files)
                 })
                 .await
                 .context("publish page task panicked")?;
@@ -589,6 +658,12 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
             summary.push_str(&format!(
                 "\nAttached to Discord reply: {}",
                 attached_names.join(", ")
+            ));
+        }
+        if !saved_ws_files.is_empty() {
+            summary.push_str(&format!(
+                "\nSaved to sandbox `/workspace`: {}",
+                saved_ws_files.join(", ")
             ));
         }
         if !skipped_files.is_empty() {
