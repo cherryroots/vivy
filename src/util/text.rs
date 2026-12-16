@@ -70,6 +70,10 @@ fn break_tags(text: &str, extra: &[&str]) -> String {
             after
                 .get(..tag.len())
                 .is_some_and(|word| word.eq_ignore_ascii_case(tag))
+                && matches!(
+                    after.as_bytes().get(tag.len()),
+                    None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+                )
         });
         out.push_str(if is_boundary { "&lt;" } else { "<" });
         rest = &rest[at + 1..];
@@ -221,6 +225,54 @@ mod tests {
             break_boundary_tags("a < b <b> <@123> <https://example.com>"),
             "a < b <b> <@123> <https://example.com>"
         );
+    }
+
+    #[test]
+    fn break_tags_requires_xml_tag_name_boundary() {
+        // Legitimate Rust generics, comparisons, and non-boundary HTML tags stay untouched.
+        let untouched = [
+            "Vec<UserProfile>",
+            "Option<Value>",
+            "i < user_count",
+            "a < value",
+            "<textarea>hello</textarea>",
+            "<user_id>123</user_id>",
+            "<filename>a.txt</filename>",
+        ];
+        for sample in untouched {
+            assert_eq!(
+                break_boundary_tags(sample),
+                sample,
+                "break_boundary_tags mangled {sample:?}"
+            );
+        }
+        for sample in [
+            "Vec<UserProfile>",
+            "i < user_count",
+            "<textarea>hello</textarea>",
+            "<user_id>123</user_id>",
+            "<filename>a.txt</filename>",
+        ] {
+            assert_eq!(
+                break_inner_tags(sample),
+                sample,
+                "break_inner_tags mangled {sample:?}"
+            );
+        }
+
+        // Actual boundary and inner tags (including whitespace/slash variants) remain escaped.
+        assert_eq!(break_boundary_tags("<user>"), "&lt;user>");
+        assert_eq!(
+            break_boundary_tags("<user name=\"alice\">"),
+            "&lt;user name=\"alice\">"
+        );
+        assert_eq!(break_boundary_tags("</user>"), "&lt;/user>");
+        assert_eq!(break_boundary_tags("<user/>"), "&lt;user/>");
+        assert_eq!(break_boundary_tags("<user\t>"), "&lt;user\t>");
+        assert_eq!(break_boundary_tags("<user\n>"), "&lt;user\n>");
+        assert_eq!(break_boundary_tags("<user\r>"), "&lt;user\r>");
+        assert_eq!(break_inner_tags("< value >"), "&lt; value >");
+        assert_eq!(break_inner_tags("</ value >"), "&lt;/ value >");
     }
 
     #[test]

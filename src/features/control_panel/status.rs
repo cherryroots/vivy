@@ -9,7 +9,7 @@
 //! the graphs' samples are read back then; between those, the same samples are drawn.
 //! If the picture can't be drawn, the message shows the same information as an embed.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -25,6 +25,7 @@ use super::render::{
     self, AiView, Dashboard, FeatureView, ProviderSpend, SpendView, human_duration,
 };
 use crate::ai::{self, AdminKey, Spend, display_name};
+use crate::core::db::DbHealth;
 use crate::core::logging::error_stats;
 use crate::core::timers::TimerState;
 use crate::core::{BotCtx, GIT_COMMIT, Panel, Result, VERSION};
@@ -92,13 +93,44 @@ pub(super) fn owner_summary_line(ctx: &BotCtx) -> String {
     format!("Up {uptime} · {} errors (1h)", errors.last_hour)
 }
 
+/// Persistent `sysinfo::System` handle so process memory refreshes don't re-probe all of
+/// `/proc` every refresh tick.
+static SYS: LazyLock<Mutex<sysinfo::System>> = LazyLock::new(|| Mutex::new(sysinfo::System::new()));
+
 /// Renders the ephemeral Components V2 Owner Bot Status screen for `/dashboard`.
 pub(super) async fn render_owner_status_v2(ctx: &BotCtx) -> Draft {
-    let d = gather(ctx).await;
-    build_owner_status_v2(&d)
+    render_owner_status_v2_with_notice(ctx, None).await
 }
 
-fn build_owner_status_v2(d: &Dashboard) -> Draft {
+/// Renders the Owner Bot Status screen with an optional status notice banner (e.g. after
+/// running online DB checkpoint & optimize).
+pub(super) async fn render_owner_status_v2_with_notice(
+    ctx: &BotCtx,
+    notice: Option<&str>,
+) -> Draft {
+    let (d, db_health) = gather_owner(ctx).await;
+    build_owner_status_v2(&d, db_health.as_ref(), notice)
+}
+
+async fn gather_owner(ctx: &BotCtx) -> (Dashboard, Option<DbHealth>) {
+    tokio::join!(gather(ctx), async {
+        ctx.db.health_snapshot(ctx.db.path()).await.ok()
+    })
+}
+
+fn format_footprint_size(bytes: u64) -> String {
+    if bytes >= 102_400 {
+        format!("{:.1} MB", megabytes(bytes))
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+fn build_owner_status_v2(
+    d: &Dashboard,
+    db_health: Option<&DbHealth>,
+    notice: Option<&str>,
+) -> Draft {
     let latency = d
         .latency_ms
         .filter(|ms| ms.is_finite())
@@ -107,8 +139,11 @@ fn build_owner_status_v2(d: &Dashboard) -> Draft {
         .memory_mb
         .filter(|mb| mb.is_finite())
         .map_or("–".to_string(), |mb| format!("{mb:.1} MB"));
-    let mut lines = vec![
-        format!("## 👑 {} Status", d.bot_name),
+    let mut lines = vec![format!("## 👑 {} Status", d.bot_name)];
+    if let Some(notice) = notice {
+        lines.push(format!("> ✅ {notice}"));
+    }
+    lines.extend([
         format!(
             "**Uptime:** {} · **Version:** `{}` (`{}`) · **Servers:** {}",
             human_duration(d.uptime),
@@ -133,7 +168,47 @@ fn build_owner_status_v2(d: &Dashboard) -> Draft {
             },
             ai_text(d.ai.as_ref()).replace('\n', " · ")
         ),
-    ];
+    ]);
+
+    if let Some(h) = db_health {
+        let free_pct = if h.page_count > 0 {
+            (h.freelist_count as f64 / h.page_count as f64) * 100.0
+        } else {
+            0.0
+        };
+        let vacuum_mode = match h.auto_vacuum {
+            0 => "NONE",
+            1 => "FULL",
+            2 => "INCREMENTAL",
+            _ => "OTHER",
+        };
+        let p50_ms = h.latency.p50_us as f64 / 1000.0;
+        let p95_ms = h.latency.p95_us as f64 / 1000.0;
+        let max_ms = h.latency.max_us as f64 / 1000.0;
+        lines.push("\n**Database Health**".to_string());
+        lines.push(format!(
+            "• DB: {:.1} MB · WAL: {:.1} MB",
+            megabytes(h.main_bytes),
+            megabytes(h.wal_bytes)
+        ));
+        lines.push(format!(
+            "• Free: {:.1} MB ({free_pct:.1}%) · auto_vacuum={vacuum_mode}",
+            megabytes(h.freelist_bytes)
+        ));
+        lines.push(format!(
+            "• Reads: {} · Writes: {} · p50/p95/max: {p50_ms:.1}/{p95_ms:.1}/{max_ms:.1} ms · slow: {}",
+            h.latency.reads, h.latency.writes, h.latency.slow_queries
+        ));
+        if !h.top_tables.is_empty() {
+            let tables: Vec<String> = h
+                .top_tables
+                .iter()
+                .take(5)
+                .map(|t| format!("`{}` ({})", t.name, format_footprint_size(t.bytes)))
+                .collect();
+            lines.push(format!("• Top tables: {}", tables.join(", ")));
+        }
+    }
 
     if !d.spends.is_empty() {
         lines.push("\n**Monthly Spend**".to_string());
@@ -214,6 +289,12 @@ fn build_owner_status_v2(d: &Dashboard) -> Draft {
             ButtonStyle::Primary,
         )
         .emoji(emoji("🔄")),
+        button(
+            "control_panel:db_maintain",
+            "Checkpoint & Optimize",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🧹")),
     ];
     if d.errors.last.is_some() {
         row.push(
@@ -386,11 +467,11 @@ async fn show(
 async fn online(dashboard: Dashboard) -> Status {
     let content = format!("-# Updated <t:{}:R>", dashboard.now.timestamp());
     let components = status_buttons(dashboard.errors.last.is_some());
-    // Built first, so it's there however drawing fails (even a panic).
-    let embed = online_embed(&dashboard);
+    let dashboard = Arc::new(dashboard);
+    let for_draw = Arc::clone(&dashboard);
     // Drawing takes some CPU and can read font files, so it runs on tokio's blocking threads.
     let drawn =
-        tokio::task::spawn_blocking(move || svg::to_png(|| render::online_svg(&dashboard))).await;
+        tokio::task::spawn_blocking(move || svg::to_png(|| render::online_svg(&for_draw))).await;
     match drawn {
         Ok(Ok(png)) => Status {
             content,
@@ -403,7 +484,7 @@ async fn online(dashboard: Dashboard) -> Status {
             Status {
                 content,
                 picture: None,
-                embed: Some(embed),
+                embed: Some(online_embed(&dashboard)),
                 components,
             }
         }
@@ -412,7 +493,7 @@ async fn online(dashboard: Dashboard) -> Status {
             Status {
                 content,
                 picture: None,
-                embed: Some(embed),
+                embed: Some(online_embed(&dashboard)),
                 components,
             }
         }
@@ -453,11 +534,15 @@ async fn gather(ctx: &BotCtx) -> Dashboard {
         .filter(|feature| ctx.gate(feature.name()).enabled)
         .cloned()
         .collect();
-    let results = futures::future::join_all(enabled.iter().map(|feature| async move {
-        let (stats, panels) = tokio::join!(feature.stats(ctx), feature.panels(ctx));
-        (feature.name(), stats, panels)
-    }))
-    .await;
+    let (memory_bytes, db_bytes, spends, results) = tokio::join!(
+        memory_used(),
+        database_size(ctx),
+        spend_views(ctx),
+        futures::future::join_all(enabled.iter().map(|feature| async move {
+            let (stats, panels) = tokio::join!(feature.stats(ctx), feature.panels(ctx));
+            (feature.name(), stats, panels)
+        })),
+    );
     let mut features = Vec::new();
     let mut panels: Vec<Panel> = Vec::new();
     for (name, stats, panel_res) in results {
@@ -477,11 +562,11 @@ async fn gather(ctx: &BotCtx) -> Dashboard {
         uptime: now - ctx.started_at,
         servers: ctx.guild_ids().len(),
         latency_ms: latency.map(|l| l.as_secs_f64() * 1000.0),
-        memory_mb: memory_used().map(megabytes),
-        database_mb: megabytes(database_size(ctx)),
+        memory_mb: memory_bytes.map(megabytes),
+        database_mb: megabytes(db_bytes),
         errors: error_stats(),
         ai: ai_view(ctx),
-        spends: spend_views(ctx).await,
+        spends,
         features,
         panels,
         timers: ctx.timers.list(),
@@ -842,27 +927,31 @@ fn megabytes(bytes: u64) -> f64 {
     bytes as f64 / 1_048_576.0
 }
 
-/// Memory used by this process.
-fn memory_used() -> Option<u64> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
-    let pid = get_current_pid().ok()?;
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing().with_memory(),
-    );
-    Some(system.process(pid)?.memory())
+/// Memory used by this process, refreshed on a blocking thread via the persistent `SYS`
+/// handle so only this process's memory is probed.
+async fn memory_used() -> Option<u64> {
+    tokio::task::spawn_blocking(|| {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, get_current_pid};
+        let pid = get_current_pid().ok()?;
+        let mut system = SYS.lock().unwrap_or_else(|e| e.into_inner());
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        Some(system.process(pid)?.memory())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The database file plus its write-ahead log.
-fn database_size(ctx: &BotCtx) -> u64 {
+async fn database_size(ctx: &BotCtx) -> u64 {
     let path = &ctx.config.database;
-    [path.clone(), format!("{path}-wal")]
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum()
+    let wal = format!("{path}-wal");
+    let (main, wal) = tokio::join!(tokio::fs::metadata(path), tokio::fs::metadata(&wal));
+    main.map_or(0, |m| m.len()) + wal.map_or(0, |m| m.len())
 }
 
 /// The saved status message, if it's in the configured channel.
@@ -1032,5 +1121,100 @@ mod tests {
                 .unwrap()
                 .contains("No errors")
         );
+    }
+
+    #[test]
+    fn owner_status_v2_renders_db_health_notice_and_maintain_button() {
+        use crate::core::db::{DbLatencySummary, TableFootprint};
+        use crate::core::logging::ErrorStats;
+        use chrono::TimeDelta;
+
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let dashboard = Dashboard {
+            now,
+            bot_name: "Vivy".into(),
+            version: "0.2.0 · abc1234".into(),
+            uptime: TimeDelta::hours(2),
+            servers: 3,
+            latency_ms: Some(42.0),
+            memory_mb: Some(128.5),
+            database_mb: 12.0,
+            errors: ErrorStats {
+                last_hour: 0,
+                last_day: 1,
+                per_hour: [0; 24],
+                last: None,
+            },
+            ai: None,
+            spends: Vec::new(),
+            features: Vec::new(),
+            panels: Vec::new(),
+            timers: Vec::new(),
+            history: History::new(),
+        };
+        let health = DbHealth {
+            main_bytes: 10 * 1_048_576,
+            wal_bytes: 2 * 1_048_576,
+            page_size: 16_384,
+            page_count: 640,
+            freelist_count: 32,
+            freelist_bytes: 32 * 16_384,
+            auto_vacuum: 2,
+            journal_mode: "wal".to_string(),
+            latency: DbLatencySummary {
+                reads: 120,
+                writes: 45,
+                slow_queries: 1,
+                p50_us: 1_500,
+                p95_us: 8_200,
+                max_us: 105_000,
+                sample_count: 165,
+            },
+            top_tables: vec![
+                TableFootprint {
+                    name: "snail_pictures".to_string(),
+                    bytes: 6 * 1_048_576,
+                },
+                TableFootprint {
+                    name: "chat_turns".to_string(),
+                    bytes: 3 * 1_048_576,
+                },
+            ],
+        };
+        let notice = "Report: checkpointed 12 pages, vacuumed=true, optimized=true";
+        let draft = build_owner_status_v2(&dashboard, Some(&health), Some(notice));
+
+        let json = serde_json::to_value(&draft).unwrap();
+        let children = json["components"][0]["components"].as_array().unwrap();
+        let text = children[0]["content"].as_str().unwrap();
+        assert!(text.chars().count() <= 4000);
+        assert!(text.contains(notice));
+        assert!(text.contains("**Database Health**"));
+        assert!(text.contains("DB: 10.0 MB · WAL: 2.0 MB"));
+        assert!(text.contains("Free: 0.5 MB (5.0%) · auto_vacuum=INCREMENTAL"));
+        assert!(text.contains("Reads: 120 · Writes: 45 · p50/p95/max: 1.5/8.2/105.0 ms · slow: 1"));
+        assert!(text.contains("`snail_pictures` (6.0 MB)"));
+        assert!(text.contains("`chat_turns` (3.0 MB)"));
+
+        let btns = children[2]["components"].as_array().unwrap();
+        assert!(btns.len() <= 5);
+        assert_eq!(btns[0]["custom_id"], "control_panel:dash_refresh");
+        assert_eq!(btns[1]["custom_id"], "control_panel:db_maintain");
+        assert_eq!(btns[1]["label"], "Checkpoint & Optimize");
+        assert_eq!(btns[1]["emoji"]["name"], "🧹");
+        assert_eq!(btns[2]["custom_id"], "dashboard:home");
+
+        let without_health = build_owner_status_v2(&dashboard, None, None);
+        let j2 = serde_json::to_value(&without_health).unwrap();
+        let t2 = j2["components"][0]["components"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(!t2.contains("**Database Health**"));
+    }
+
+    #[tokio::test]
+    async fn memory_used_reads_current_process_via_persistent_sys() {
+        let bytes = memory_used().await;
+        assert!(bytes.is_some_and(|b| b > 0));
     }
 }

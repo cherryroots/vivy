@@ -179,26 +179,25 @@ impl Gate {
         channel: ChannelId,
         parent: Option<ChannelId>,
     ) -> bool {
-        let guild = guild.map(|g| g.get());
-        // The thread itself, then its parent channel.
-        let ids: Vec<u64> = [Some(channel), parent]
-            .into_iter()
-            .flatten()
-            .map(|c| c.get())
-            .collect();
         if !self.enabled {
             return false;
         }
+        let guild = guild.map(|g| g.get());
         if !self.guilds.is_empty() && !guild.is_some_and(|g| self.guilds.contains(&g)) {
             return false;
         }
         if guild.is_some_and(|g| self.deny_guilds.contains(&g)) {
             return false;
         }
-        if !self.channels.is_empty() && !ids.iter().any(|id| self.channels.contains(id)) {
+        let ch = channel.get();
+        let par = parent.map(|p| p.get());
+        if !self.channels.is_empty()
+            && !self.channels.contains(&ch)
+            && !par.is_some_and(|p| self.channels.contains(&p))
+        {
             return false;
         }
-        !ids.iter().any(|id| self.deny_channels.contains(id))
+        !self.deny_channels.contains(&ch) && !par.is_some_and(|p| self.deny_channels.contains(&p))
     }
 }
 

@@ -13,7 +13,7 @@
 //! `Share to Channel` button.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -125,7 +125,7 @@ struct CachedEdit {
     target_message: MessageId,
     op: MediaOp,
     out_name: String,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     last_inputs: HashMap<String, String>,
     tweakable: bool,
     shared: bool,
@@ -149,7 +149,7 @@ impl EditCache {
         target_message: MessageId,
         op: MediaOp,
         out_name: String,
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
         last_inputs: HashMap<String, String>,
         tweakable: bool,
     ) -> u32 {
@@ -758,13 +758,14 @@ fn preview_card(
     msg_id: u64,
     token: u32,
     out_name: &str,
-    data: Vec<u8>,
+    byte_len: usize,
+    attach_data: Option<&[u8]>,
     shared: bool,
     tweakable: bool,
     can_save_workspace: bool,
     saved_ws_path: Option<&str>,
 ) -> Draft {
-    let size_label = format_human_bytes(data.len() as u64);
+    let size_label = format_human_bytes(byte_len as u64);
     let ws_line = saved_ws_path
         .map(|p| format!("\n-# 💾 Saved to `{p}`"))
         .unwrap_or_default();
@@ -833,19 +834,24 @@ fn preview_card(
         .emoji(emoji("↩️")),
     );
 
-    let children = vec![
-        v2_text(header),
-        preview_media_component(out_name),
-        v2_separator(),
-        buttons(row),
-    ];
+    let mut children = vec![v2_text(header)];
+    if attach_data.is_some() {
+        children.push(preview_media_component(out_name));
+    }
+    children.push(v2_separator());
+    children.push(buttons(row));
 
-    Draft::new()
+    let mut draft = Draft::new()
         .v2()
         .ephemeral()
-        .file(out_name, data)
         .components(vec![v2_container(Some(ACCENT), children)])
-        .allowed_mentions(no_pings())
+        .allowed_mentions(no_pings());
+    if let Some(bytes) = attach_data {
+        draft = draft.file(out_name, bytes.to_vec());
+    } else {
+        draft = draft.remove_all_files();
+    }
+    draft
 }
 
 fn transcript_card(text: &str, msg_id: u64, share_token: Option<u32>, shared: bool) -> Draft {
@@ -1362,13 +1368,14 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
     .await
     {
         Ok(processed) => {
+            let data = Arc::new(processed.data);
             let token = store_edit(
                 i.user.id,
                 i.channel_id,
                 MessageId::new(msg_id),
                 op,
                 processed.out_name.clone(),
-                processed.data.clone(),
+                Arc::clone(&data),
                 owned_inputs,
                 true,
             );
@@ -1378,7 +1385,8 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
                     msg_id,
                     token,
                     &processed.out_name,
-                    processed.data,
+                    data.len(),
+                    Some(data.as_slice()),
                     false,
                     true,
                     can_save_ws,
@@ -1442,13 +1450,14 @@ async fn run_quick_edit_component(
     .await
     {
         Ok(processed) => {
+            let data = Arc::new(processed.data);
             let token = store_edit(
                 i.user.id,
                 i.channel_id,
                 MessageId::new(msg_id),
                 op,
                 processed.out_name.clone(),
-                processed.data.clone(),
+                Arc::clone(&data),
                 last_inputs,
                 tweakable,
             );
@@ -1458,7 +1467,8 @@ async fn run_quick_edit_component(
                     msg_id,
                     token,
                     &processed.out_name,
-                    processed.data,
+                    data.len(),
+                    Some(data.as_slice()),
                     false,
                     tweakable,
                     can_save_ws,
@@ -1601,7 +1611,7 @@ async fn handle_share_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -
         (
             item.target_message,
             item.out_name.clone(),
-            item.data.clone(),
+            Arc::clone(&item.data),
             item.tweakable,
             item.saved_ws_path.clone(),
         )
@@ -1613,12 +1623,13 @@ async fn handle_share_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -
     }
 
     let (target_msg, out_name, data, tweakable, saved_ws) = entry;
+    let byte_len = data.len();
     let caption = format!("-# Made by <@{}> via Media Studio", i.user.id);
     if let Err(err) = Draft::new()
         .content(caption)
         .reply_to(target_msg)
         .allowed_mentions(no_pings())
-        .file(&out_name, data.clone())
+        .file(&out_name, (*data).clone())
         .send(&ctx.http, i.channel_id)
         .await
     {
@@ -1643,7 +1654,8 @@ async fn handle_share_edit(ctx: &BotCtx, i: &ComponentInteraction, token: u32) -
             target_msg.get(),
             token,
             &out_name,
-            data,
+            byte_len,
+            None,
             true,
             tweakable,
             can_save_ws,
@@ -1682,7 +1694,7 @@ async fn handle_save_edit_workspace(
         (
             item.target_message,
             item.out_name.clone(),
-            item.data.clone(),
+            Arc::clone(&item.data),
             item.shared,
             item.tweakable,
         )
@@ -1718,7 +1730,8 @@ async fn handle_save_edit_workspace(
             target_msg.get(),
             token,
             &out_name,
-            data,
+            data.len(),
+            (!shared).then_some(data.as_slice()),
             shared,
             tweakable,
             true,
@@ -1793,13 +1806,14 @@ async fn handle_read_aloud(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) 
     match client.run(req, Vec::new()).await {
         Ok(res) if res.meta.exit_code == 0 => {
             if let Some(file) = res.files.into_iter().find(|f| f.path.ends_with(".mp3")) {
+                let data = Arc::new(file.data);
                 let token = store_edit(
                     i.user.id,
                     i.channel_id,
                     MessageId::new(msg_id),
                     MediaOp::EditAudio,
                     "read_aloud.mp3".to_string(),
-                    file.data.clone(),
+                    Arc::clone(&data),
                     HashMap::new(),
                     false,
                 );
@@ -1810,7 +1824,8 @@ async fn handle_read_aloud(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) 
                         msg_id,
                         token,
                         "read_aloud.mp3",
-                        file.data,
+                        data.len(),
+                        Some(data.as_slice()),
                         false,
                         false,
                         can_save_ws,
@@ -1864,7 +1879,7 @@ fn store_edit(
     target_message: MessageId,
     op: MediaOp,
     out_name: String,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     last_inputs: HashMap<String, String>,
     tweakable: bool,
 ) -> u32 {
@@ -1953,7 +1968,7 @@ async fn run_transcribe(
                 Part::Audio(ModelFile {
                     name: audio_name,
                     mime: audio_mime,
-                    data: audio_bytes,
+                    data: std::sync::Arc::new(audio_bytes),
                 }),
                 Part::Text("Please transcribe this audio.".to_string()),
             ],
@@ -2390,19 +2405,20 @@ mod tests {
                 m,
                 MediaOp::VideoToGif,
                 format!("clip_{i}.gif"),
-                vec![0u8; 32],
+                Arc::new(vec![0u8; 32]),
                 HashMap::new(),
                 true,
             ));
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_EDITS);
+        let newest_bytes = Arc::new(vec![0u8; 32]);
         let newest = cache.insert(
             u,
             c,
             m,
             MediaOp::VideoToGif,
             "newest.gif".into(),
-            vec![0u8; 32],
+            Arc::clone(&newest_bytes),
             HashMap::new(),
             true,
         );
@@ -2410,12 +2426,14 @@ mod tests {
         assert!(!cache.entries.contains_key(&tokens[0]));
         assert!(cache.entries.contains_key(&tokens[1]));
         assert!(cache.entries.contains_key(&newest));
+        assert!(Arc::ptr_eq(&cache.entries[&newest].data, &newest_bytes));
 
         let card = preview_card(
             3,
             newest,
             "newest.gif",
-            vec![1, 2, 3],
+            3,
+            Some(&[1, 2, 3]),
             false,
             true,
             true,
@@ -2435,12 +2453,25 @@ mod tests {
         // Share + Tweak + Save to /workspace + Menu = 4 buttons.
         assert_eq!(row.components.len(), 4);
 
+        // Shared confirmation card omits the attachment + preview media component and sets remove_all_files.
+        let shared_card = preview_card(3, newest, "newest.gif", 3, None, true, true, true, None);
+        assert!(shared_card.files.is_empty());
+        assert_eq!(shared_card.keep_files, Some(Vec::new()));
+        let Component::Container(sc) = &shared_card.components.as_ref().unwrap()[0] else {
+            panic!("expected V2 container");
+        };
+        assert_eq!(sc.components.len(), 3);
+        assert!(matches!(sc.components[0], Component::TextDisplay(_)));
+        assert!(matches!(sc.components[1], Component::Separator(_)));
+        assert!(matches!(sc.components[2], Component::ActionRow(_)));
+
         // Non-tweakable quick edit omits Tweak / Re-edit (Share + Menu = 2 buttons).
         let audio_card = preview_card(
             3,
             newest,
             "edited.mp3",
-            vec![1, 2, 3],
+            3,
+            Some(&[1, 2, 3]),
             false,
             false,
             false,

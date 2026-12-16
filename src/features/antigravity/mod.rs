@@ -524,10 +524,7 @@ Files written to `out/` attach to Discord automatically (or persist into sandbox
                 && images.len() < MAX_INSPECT_IMAGES
                 && let Some(mime) = image_mime_for(&file.path)
             {
-                images.push(ModelImage {
-                    mime,
-                    data: file.data.clone(),
-                });
+                images.push(ModelImage::new(mime, file.data.clone()));
             }
             let filename = Path::new(&file.path)
                 .file_name()

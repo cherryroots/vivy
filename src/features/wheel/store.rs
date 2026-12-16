@@ -73,6 +73,8 @@ pub const MIGRATIONS: &[&str] = &[
         channel_id INTEGER NOT NULL,
         message_id INTEGER NOT NULL
     );",
+    // 7: index seasons by guild_id for season listing and numbering
+    "CREATE INDEX IF NOT EXISTS wheel_seasons_guild ON wheel_seasons (guild_id);",
 ];
 
 /// Remembers the server's newest status message (the one `/wheel status` or a new round
@@ -215,25 +217,51 @@ pub fn load_season(conn: &Connection, season: i64) -> rusqlite::Result<Season> {
         })?
         .collect::<rusqlite::Result<Vec<Round>>>()?;
 
-    let mut claims =
-        conn.prepare("SELECT user_id FROM wheel_claims WHERE round_id = ?1 ORDER BY rowid")?;
-    // Updating a bet keeps its row, so a changed bet stays in its place, like in voltgpt.
-    let mut bets = conn.prepare(
-        "SELECT by_id, on_id, amount FROM wheel_bets WHERE round_id = ?1 ORDER BY rowid",
+    let mut claims_stmt = conn.prepare(
+        "SELECT c.round_id, c.user_id
+         FROM wheel_claims c
+         JOIN wheel_rounds r ON r.id = c.round_id
+         WHERE r.season_id = ?1
+         ORDER BY c.round_id, c.rowid",
     )?;
+    let mut claims_by_round: HashMap<i64, Vec<u64>> = HashMap::new();
+    for row in claims_stmt.query_map([season], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, u64>(1)?))
+    })? {
+        let (round_id, user_id) = row?;
+        claims_by_round.entry(round_id).or_default().push(user_id);
+    }
+
+    // Updating a bet keeps its row, so a changed bet stays in its place, like in voltgpt.
+    let mut bets_stmt = conn.prepare(
+        "SELECT b.round_id, b.by_id, b.on_id, b.amount
+         FROM wheel_bets b
+         JOIN wheel_rounds r ON r.id = b.round_id
+         WHERE r.season_id = ?1
+         ORDER BY b.round_id, b.rowid",
+    )?;
+    let mut bets_by_round: HashMap<i64, Vec<Bet>> = HashMap::new();
+    for row in bets_stmt.query_map([season], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            Bet {
+                by: row.get(1)?,
+                on: row.get(2)?,
+                amount: row.get(3)?,
+            },
+        ))
+    })? {
+        let (round_id, bet) = row?;
+        bets_by_round.entry(round_id).or_default().push(bet);
+    }
+
     for round in &mut rounds {
-        round.claims = claims
-            .query_map([round.id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        round.bets = bets
-            .query_map([round.id], |row| {
-                Ok(Bet {
-                    by: row.get(0)?,
-                    on: row.get(1)?,
-                    amount: row.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        if let Some(claims) = claims_by_round.remove(&round.id) {
+            round.claims = claims;
+        }
+        if let Some(bets) = bets_by_round.remove(&round.id) {
+            round.bets = bets;
+        }
     }
     let number = conn.query_row(
         "SELECT count(*) FROM wheel_seasons s, wheel_seasons me
@@ -599,6 +627,81 @@ mod tests {
         assert_eq!(
             (stats.games, stats.open_bets, stats.rounds_played),
             (2, 0, 0)
+        );
+    }
+
+    #[test]
+    fn load_season_groups_claims_and_bets_across_multiple_rounds_in_order() {
+        let conn = db();
+        let season = start_season(&conn, GUILD, &[7, 8], 100).unwrap();
+        let r1 = load_season(&conn, season).unwrap().rounds[0].id;
+        claim(&conn, r1, 2).unwrap();
+        claim(&conn, r1, 1).unwrap();
+        place_bet(
+            &conn,
+            r1,
+            &Bet {
+                by: 2,
+                on: 8,
+                amount: 15,
+            },
+        )
+        .unwrap();
+        place_bet(
+            &conn,
+            r1,
+            &Bet {
+                by: 1,
+                on: 7,
+                amount: 25,
+            },
+        )
+        .unwrap();
+
+        let r2 = set_winner(&conn, r1, 7, 200).unwrap();
+        claim(&conn, r2, 3).unwrap();
+        place_bet(
+            &conn,
+            r2,
+            &Bet {
+                by: 3,
+                on: 8,
+                amount: 50,
+            },
+        )
+        .unwrap();
+
+        // Another season's data must not bleed into `season`.
+        let other = start_season(&conn, GUILD + 1, &[9], 300).unwrap();
+        let other_r1 = load_season(&conn, other).unwrap().rounds[0].id;
+        claim(&conn, other_r1, 99).unwrap();
+
+        let loaded = load_season(&conn, season).unwrap();
+        assert_eq!(loaded.rounds.len(), 2);
+        assert_eq!(loaded.rounds[0].claims, vec![2, 1]);
+        assert_eq!(
+            loaded.rounds[0].bets,
+            vec![
+                Bet {
+                    by: 2,
+                    on: 8,
+                    amount: 15
+                },
+                Bet {
+                    by: 1,
+                    on: 7,
+                    amount: 25
+                },
+            ]
+        );
+        assert_eq!(loaded.rounds[1].claims, vec![3]);
+        assert_eq!(
+            loaded.rounds[1].bets,
+            vec![Bet {
+                by: 3,
+                on: 8,
+                amount: 50
+            }]
         );
     }
 }

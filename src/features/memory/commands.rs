@@ -66,20 +66,39 @@ fn decode_path_ref(raw: &str) -> Option<String> {
 
 /// Returns a short one-line summary for `/dashboard`'s overview card.
 pub async fn dashboard_summary(bot: &BotCtx, guild: Option<u64>, user: u64) -> Result<String> {
-    let folder = load_in(bot, guild, user).await?;
-    if folder.is_empty() {
+    let scope = store::scope(guild, user);
+    let own = own_area_for(guild, user);
+    let in_guild = guild.is_some();
+    let (total, own_files) = bot
+        .db
+        .read(move |conn| {
+            let total = store::count_files(conn, &scope)?;
+            let own_files = if in_guild && total > 0 {
+                let prefix = format!("{own}/");
+                let n: i64 = conn.query_row(
+                    "SELECT count(*) FROM memory_files
+                     WHERE scope = ?1 AND (path = ?2 OR substr(path, 1, length(?3)) = ?3)",
+                    rusqlite::params![scope, own, prefix],
+                    |row| row.get(0),
+                )?;
+                n as usize
+            } else {
+                0
+            };
+            Ok((total, own_files))
+        })
+        .await?;
+    if total == 0 {
         return Ok("No notes saved yet".to_string());
     }
-    let own = own_area_for(guild, user);
-    let own_files = matching_count(&folder, &own);
-    if guild.is_some() {
+    if in_guild {
         Ok(format!(
             "{} ({} about you)",
-            count(folder.len(), "note"),
+            count(total, "note"),
             own_files
         ))
     } else {
-        Ok(count(folder.len(), "private note"))
+        Ok(count(total, "private note"))
     }
 }
 
@@ -1165,7 +1184,7 @@ fn can_edit_path(
 async fn load_in(bot: &BotCtx, guild: Option<u64>, user: u64) -> Result<Folder> {
     let scope = store::scope(guild, user);
     bot.db
-        .call(move |conn| Ok(store::load(conn, &scope)?))
+        .read(move |conn| Ok(store::load(conn, &scope)?))
         .await
 }
 

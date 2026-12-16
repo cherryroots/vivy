@@ -46,6 +46,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::ai::ToolDef;
+use crate::core::feature::EventInterests;
 use crate::core::{
     Asker, BotCtx, BotEvent, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
     DashboardTab, Feature, ModalInteraction, Panel, Result, Stat,
@@ -54,10 +55,28 @@ use crate::util::discord::Draft;
 
 pub struct Memory;
 
+fn memory_tab() -> DashboardTab {
+    DashboardTab {
+        key: "memory",
+        emoji: "🧠",
+        label: "Memory",
+        order: 40,
+        group: DashboardGroup::Personal,
+    }
+}
+
 #[async_trait]
 impl Feature for Memory {
     fn name(&self) -> &'static str {
         "memory"
+    }
+
+    fn interests(&self) -> EventInterests {
+        EventInterests::BOT_EVENTS
+    }
+
+    fn dashboard_tabs(&self, _ctx: &BotCtx, _req: &DashboardCtx) -> Vec<DashboardTab> {
+        vec![memory_tab()]
     }
 
     async fn dashboard_summaries(
@@ -68,13 +87,7 @@ impl Feature for Memory {
         let detail =
             commands::dashboard_summary(ctx, req.guild.map(|g| g.get()), req.user.get()).await?;
         Ok(vec![DashboardSummary {
-            tab: DashboardTab {
-                key: "memory",
-                emoji: "🧠",
-                label: "Memory",
-                order: 40,
-                group: DashboardGroup::Personal,
-            },
+            tab: memory_tab(),
             detail,
         }])
     }
@@ -268,7 +281,7 @@ impl Feature for Memory {
         let day_ago = Utc::now().timestamp() - 86_400;
         let ((files, folders), (changes, reflected)) = ctx
             .db
-            .call(move |conn| Ok((store::stats(conn)?, store::activity(conn, day_ago)?)))
+            .read(move |conn| Ok((store::stats(conn)?, store::activity(conn, day_ago)?)))
             .await?;
         let mut stats = vec![
             Stat::new("Files", files),
@@ -327,4 +340,18 @@ pub(super) fn check_settings(config: &crate::core::config::Config) -> anyhow::Re
         ],
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declares_bot_event_interest_and_memory_tab() {
+        assert_eq!(Memory.interests(), EventInterests::BOT_EVENTS);
+        let tab = memory_tab();
+        assert_eq!(tab.key, "memory");
+        assert_eq!(tab.label, "Memory");
+        assert_eq!(tab.group, DashboardGroup::Personal);
+    }
 }

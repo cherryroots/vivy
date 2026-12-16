@@ -72,6 +72,10 @@ pub const MIGRATIONS: &[&str] = &[
     "ALTER TABLE ai_blocklist ADD COLUMN features TEXT;",
     // 7: a short gloss for each server emoji, used in lean chime-ins.
     "ALTER TABLE chat_emoji ADD COLUMN short_description TEXT NOT NULL DEFAULT '';",
+    // 8: indexes for global recent answers, native_json age pruning, and per-guild emoji lookup.
+    "CREATE INDEX IF NOT EXISTS chat_turns_role_id ON chat_turns (role, id);
+    CREATE INDEX IF NOT EXISTS chat_turns_native_age ON chat_turns (created_at) WHERE native_json IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS chat_emoji_guild ON chat_emoji (guild_id);",
 ];
 
 /// One piece of a stored turn. Media is kept as a link and downloaded again when an old
@@ -179,6 +183,64 @@ pub struct Turn {
     pub created_at: i64,
 }
 
+/// Lightweight turn metadata for [`recent_answer_summaries`] (omits `native_json`, `model`,
+/// and `continuation_id` so scanning across channels avoids loading large blobs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnswerSummary {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub author_id: u64,
+    pub channel_id: u64,
+    pub parts: Vec<StoredPart>,
+    pub provider: Option<String>,
+    pub started_at: Option<i64>,
+    pub error: Option<String>,
+    pub created_at: i64,
+}
+
+const MAX_NATIVE_DATA_BYTES: usize = 4096;
+const OMITTED_MEDIA_BYTES: &str = "[omitted media bytes]";
+
+/// Replaces oversized inline `"data"` strings (> 4 KiB, e.g. base64 tool-result images)
+/// with `"[omitted media bytes]"` before persisting `native_json` so history stays compact
+/// while preserving tool calls, text outputs, and thinking signatures.
+fn strip_large_media_blobs(raw: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    if redact_large_data(&mut value) {
+        serde_json::to_string(&value).unwrap_or_else(|_| raw.to_string())
+    } else {
+        raw.to_string()
+    }
+}
+
+fn redact_large_data(value: &mut serde_json::Value) -> bool {
+    let mut changed = false;
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                changed |= redact_large_data(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if key == "data"
+                    && let serde_json::Value::String(s) = val
+                    && s.len() > MAX_NATIVE_DATA_BYTES
+                {
+                    *s = OMITTED_MEDIA_BYTES.to_string();
+                    changed = true;
+                    continue;
+                }
+                changed |= redact_large_data(val);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
 /// Adds a turn and links its Discord messages to it. Linking a message that already
 /// belongs to a turn moves it (a regenerated answer reuses the old answer's messages).
 pub fn add_turn(conn: &mut Connection, turn: &NewTurn, messages: &[u64]) -> anyhow::Result<i64> {
@@ -187,34 +249,45 @@ pub fn add_turn(conn: &mut Connection, turn: &NewTurn, messages: &[u64]) -> anyh
         Role::User => "user",
         Role::Assistant => "assistant",
     };
-    let written = turn.written.clone().unwrap_or_default();
-    let optional = |s: String| (!s.is_empty()).then_some(s);
-    tx.execute(
-        "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json,
-                                 native_json, provider, model, continuation_id, created_at,
-                                 started_at, error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        params![
+    let written = turn.written.as_ref();
+    let native_json = written
+        .and_then(|w| w.native_json.as_deref())
+        .map(strip_large_media_blobs);
+    let provider = written
+        .map(|w| w.provider.as_str())
+        .filter(|s| !s.is_empty());
+    let model = written.map(|w| w.model.as_str()).filter(|s| !s.is_empty());
+    let continuation_id = written.and_then(|w| w.continuation_id.as_deref());
+    {
+        let mut insert_turn = tx.prepare_cached(
+            "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json,
+                                     native_json, provider, model, continuation_id, created_at,
+                                     started_at, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        insert_turn.execute(params![
             turn.parent_id,
             role,
             turn.author_id,
             turn.channel_id,
             serde_json::to_string(&turn.parts)?,
-            written.native_json,
-            optional(written.provider),
-            optional(written.model),
-            written.continuation_id,
+            native_json,
+            provider,
+            model,
+            continuation_id,
             turn.created_at,
             turn.started_at,
             turn.error,
-        ],
-    )?;
+        ])?;
+    }
     let id = tx.last_insert_rowid();
-    for message in messages {
-        tx.execute(
+    {
+        let mut insert_msg = tx.prepare_cached(
             "INSERT OR REPLACE INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
-            params![message, id],
         )?;
+        for message in messages {
+            insert_msg.execute(params![message, id])?;
+        }
     }
     tx.commit()?;
     Ok(id)
@@ -238,13 +311,9 @@ pub fn add_parts(conn: &Connection, turn_id: i64, parts: &[StoredPart]) -> anyho
 
 /// The turn a Discord message belongs to.
 pub fn turn_for_message(conn: &Connection, message_id: u64) -> anyhow::Result<Option<Turn>> {
-    let turn_id: Option<i64> = conn
-        .query_row(
-            "SELECT turn_id FROM chat_messages WHERE message_id = ?1",
-            [message_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let mut stmt =
+        conn.prepare_cached("SELECT turn_id FROM chat_messages WHERE message_id = ?1")?;
+    let turn_id: Option<i64> = stmt.query_row([message_id], |row| row.get(0)).optional()?;
     match turn_id {
         Some(id) => get_turn(conn, id),
         None => Ok(None),
@@ -252,54 +321,209 @@ pub fn turn_for_message(conn: &Connection, message_id: u64) -> anyhow::Result<Op
 }
 
 pub fn get_turn(conn: &Connection, id: i64) -> anyhow::Result<Option<Turn>> {
-    let row = conn
-        .query_row(
-            &format!("SELECT {TURN_COLUMNS} FROM chat_turns WHERE id = ?1"),
-            [id],
-            read_row,
-        )
-        .optional()?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, parent_id, role, author_id, content_json, provider, model,
+                continuation_id, native_json, channel_id, started_at, error, created_at
+         FROM chat_turns WHERE id = ?1",
+    )?;
+    let row = stmt.query_row([id], read_row).optional()?;
     row.map(into_turn).transpose()
+}
+
+/// Fetches multiple turns in batched `WHERE id IN (...)` queries, keyed by turn ID.
+pub fn turns_by_ids(
+    conn: &Connection,
+    ids: &[i64],
+) -> anyhow::Result<std::collections::HashMap<i64, Turn>> {
+    let mut found = std::collections::HashMap::new();
+    let mut unique: Vec<i64> = ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(found);
+    }
+    for chunk in unique.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!("SELECT {TURN_COLUMNS} FROM chat_turns WHERE id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), read_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in rows {
+            let turn = into_turn(row)?;
+            found.insert(turn.id, turn);
+        }
+    }
+    Ok(found)
+}
+
+/// Fetches `native_json` for a small set of turn IDs in batched `WHERE id IN (...)` queries.
+pub fn native_jsons_by_ids(
+    conn: &Connection,
+    ids: &[i64],
+) -> anyhow::Result<std::collections::HashMap<i64, String>> {
+    let mut found = std::collections::HashMap::new();
+    let mut unique: Vec<i64> = ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(found);
+    }
+    for chunk in unique.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT id, native_json FROM chat_turns WHERE id IN ({placeholders}) AND native_json IS NOT NULL"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, native) = row?;
+            found.insert(id, native);
+        }
+    }
+    Ok(found)
 }
 
 /// Her answers, newest first: in one channel or everywhere, and only those older than
 /// answer `before` when it's given.
+#[cfg(test)]
 pub fn recent_answers(
     conn: &Connection,
     channel: Option<u64>,
     before: Option<i64>,
     limit: usize,
 ) -> anyhow::Result<Vec<Turn>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {TURN_COLUMNS} FROM chat_turns
-         WHERE role = 'assistant' AND (?1 IS NULL OR channel_id = ?1) AND (?2 IS NULL OR id < ?2)
-         ORDER BY id DESC LIMIT ?3"
-    ))?;
-    let rows = stmt
-        .query_map(params![channel, before, limit as i64], read_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = match (channel, before) {
+        (Some(ch), Some(before_id)) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, role, author_id, content_json, provider, model,
+                        continuation_id, native_json, channel_id, started_at, error, created_at
+                 FROM chat_turns
+                 WHERE channel_id = ?1 AND role = 'assistant' AND id < ?2
+                 ORDER BY id DESC LIMIT ?3",
+            )?;
+            stmt.query_map(params![ch, before_id, limit as i64], read_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (Some(ch), None) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, role, author_id, content_json, provider, model,
+                        continuation_id, native_json, channel_id, started_at, error, created_at
+                 FROM chat_turns
+                 WHERE channel_id = ?1 AND role = 'assistant'
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            stmt.query_map(params![ch, limit as i64], read_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (None, Some(before_id)) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, role, author_id, content_json, provider, model,
+                        continuation_id, native_json, channel_id, started_at, error, created_at
+                 FROM chat_turns
+                 WHERE role = 'assistant' AND id < ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            stmt.query_map(params![before_id, limit as i64], read_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (None, None) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, role, author_id, content_json, provider, model,
+                        continuation_id, native_json, channel_id, started_at, error, created_at
+                 FROM chat_turns
+                 WHERE role = 'assistant'
+                 ORDER BY id DESC LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit as i64], read_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
     rows.into_iter().map(into_turn).collect()
+}
+
+/// Lightweight version of [`recent_answers`] for `look_back_at_answers` listings, skipping
+/// `native_json`, `model`, and `continuation_id` for discarded rows.
+pub fn recent_answer_summaries(
+    conn: &Connection,
+    channel: Option<u64>,
+    before: Option<i64>,
+    limit: usize,
+) -> anyhow::Result<Vec<AnswerSummary>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = match (channel, before) {
+        (Some(ch), Some(before_id)) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, author_id, channel_id, content_json, provider,
+                        started_at, error, created_at
+                 FROM chat_turns
+                 WHERE channel_id = ?1 AND role = 'assistant' AND id < ?2
+                 ORDER BY id DESC LIMIT ?3",
+            )?;
+            stmt.query_map(params![ch, before_id, limit as i64], read_summary_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (Some(ch), None) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, author_id, channel_id, content_json, provider,
+                        started_at, error, created_at
+                 FROM chat_turns
+                 WHERE channel_id = ?1 AND role = 'assistant'
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            stmt.query_map(params![ch, limit as i64], read_summary_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (None, Some(before_id)) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, author_id, channel_id, content_json, provider,
+                        started_at, error, created_at
+                 FROM chat_turns
+                 WHERE role = 'assistant' AND id < ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            stmt.query_map(params![before_id, limit as i64], read_summary_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (None, None) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, author_id, channel_id, content_json, provider,
+                        started_at, error, created_at
+                 FROM chat_turns
+                 WHERE role = 'assistant'
+                 ORDER BY id DESC LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit as i64], read_summary_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
+    rows.into_iter().map(into_summary).collect()
 }
 
 /// The newest answer to a question turn.
 pub fn answer_to(conn: &Connection, question_id: i64) -> anyhow::Result<Option<Turn>> {
-    let row = conn
-        .query_row(
-            &format!(
-                "SELECT {TURN_COLUMNS} FROM chat_turns
-                 WHERE parent_id = ?1 AND role = 'assistant' ORDER BY id DESC LIMIT 1"
-            ),
-            [question_id],
-            read_row,
-        )
-        .optional()?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, parent_id, role, author_id, content_json, provider, model,
+                continuation_id, native_json, channel_id, started_at, error, created_at
+         FROM chat_turns
+         WHERE parent_id = ?1 AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+    )?;
+    let row = stmt.query_row([question_id], read_row).optional()?;
     row.map(into_turn).transpose()
 }
 
 /// The Discord messages of a turn, in order.
 pub fn messages_of(conn: &Connection, turn_id: i64) -> anyhow::Result<Vec<u64>> {
-    let mut stmt = conn
-        .prepare("SELECT message_id FROM chat_messages WHERE turn_id = ?1 ORDER BY message_id")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT message_id FROM chat_messages WHERE turn_id = ?1 ORDER BY message_id",
+    )?;
     let ids = stmt
         .query_map([turn_id], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
@@ -308,20 +532,30 @@ pub fn messages_of(conn: &Connection, turn_id: i64) -> anyhow::Result<Vec<u64>> 
 
 /// A turn and the turns above it, oldest first, at most `limit` long.
 pub fn chain(conn: &Connection, turn_id: i64, limit: usize) -> anyhow::Result<Vec<Turn>> {
-    let mut turns = Vec::new();
-    let mut next = Some(turn_id);
-    while let Some(id) = next {
-        if turns.len() >= limit {
-            break;
-        }
-        let Some(turn) = get_turn(conn, id)? else {
-            break;
-        };
-        next = turn.parent_id;
-        turns.push(turn);
+    if limit == 0 {
+        return Ok(Vec::new());
     }
-    turns.reverse();
-    Ok(turns)
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE chain_ids(id, parent_id, depth) AS (
+             SELECT id, parent_id, 0
+             FROM chat_turns
+             WHERE id = ?1
+             UNION ALL
+             SELECT t.id, t.parent_id, c.depth + 1
+             FROM chat_turns t
+             JOIN chain_ids c ON t.id = c.parent_id
+             WHERE c.depth + 1 < ?2
+         )
+         SELECT t.id, t.parent_id, t.role, t.author_id, t.content_json, t.provider, t.model,
+                t.continuation_id, t.native_json, t.channel_id, t.started_at, t.error, t.created_at
+         FROM chain_ids c
+         JOIN chat_turns t ON t.id = c.id
+         ORDER BY c.depth DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![turn_id, limit as i64], read_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(into_turn).collect()
 }
 
 /// How long an answer's raw provider output (`native_json`) is kept.
@@ -374,13 +608,30 @@ fn into_turn((mut turn, content): (Turn, String)) -> anyhow::Result<Turn> {
     Ok(turn)
 }
 
+fn read_summary_row(row: &Row) -> rusqlite::Result<(AnswerSummary, String)> {
+    let summary = AnswerSummary {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        author_id: row.get(2)?,
+        channel_id: row.get(3)?,
+        parts: Vec::new(),
+        provider: row.get(5)?,
+        started_at: row.get(6)?,
+        error: row.get(7)?,
+        created_at: row.get(8)?,
+    };
+    Ok((summary, row.get(4)?))
+}
+
+fn into_summary((mut summary, content): (AnswerSummary, String)) -> anyhow::Result<AnswerSummary> {
+    summary.parts = serde_json::from_str(&content)?;
+    Ok(summary)
+}
+
 /// For the control panel: answers given so far.
 pub fn answers(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.query_row(
-        "SELECT count(*) FROM chat_turns WHERE role = 'assistant'",
-        [],
-        |row| row.get(0),
-    )
+    conn.prepare_cached("SELECT count(*) FROM chat_turns WHERE role = 'assistant'")?
+        .query_row([], |row| row.get(0))
 }
 
 /// What a server's custom emoji looks like: a full sentence and a short gloss.
@@ -395,7 +646,7 @@ pub fn emoji_descriptions(
     conn: &Connection,
     guild: u64,
 ) -> rusqlite::Result<std::collections::HashMap<u64, EmojiDescription>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT emoji_id, description, short_description FROM chat_emoji WHERE guild_id = ?1",
     )?;
     let rows = stmt.query_map([guild], |row| {
@@ -650,5 +901,91 @@ mod tests {
         add_parts(&conn, id, std::slice::from_ref(&context)).unwrap();
         turn.parts.push(context);
         assert_eq!(get_turn(&conn, id).unwrap().unwrap().parts, turn.parts);
+    }
+
+    #[test]
+    fn add_turn_strips_oversized_media_data_and_preserves_native_round_parsing() {
+        let mut conn = test_connection("chat", MIGRATIONS);
+        let big = "A".repeat(5000);
+        let small = "AQID";
+        let native = serde_json::json!([
+            {
+                "output": [
+                    {"type": "tool_use", "id": "t1", "name": "look_at_profile_picture", "input": {}},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big}},
+                    {"type": "text", "text": "Here you go."}
+                ],
+                "results": [
+                    {
+                        "call_id": "t1",
+                        "output": "ok",
+                        "images": [
+                            {"mime": "image/png", "data": big},
+                            {"mime": "image/jpeg", "data": small}
+                        ]
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
+        let mut turn = new_turn(None, Role::Assistant, "Here you go.");
+        turn.written = Some(Written {
+            provider: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            continuation_id: None,
+            native_json: Some(native),
+        });
+        let id = add_turn(&mut conn, &turn, &[99]).unwrap();
+        let saved = get_turn(&conn, id).unwrap().unwrap();
+        let persisted = saved.native_json.as_deref().unwrap();
+        assert!(!persisted.contains(&"A".repeat(5000)));
+        assert!(persisted.contains(OMITTED_MEDIA_BYTES));
+
+        let rounds = crate::ai::NativeRound::parse_list(persisted)
+            .expect("NativeRound::parse_list must succeed on stripped native_json");
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].results.len(), 1);
+        assert_eq!(rounds[0].results[0].images.len(), 1);
+        assert_eq!(rounds[0].results[0].images[0].mime, "image/jpeg");
+        assert_eq!(&*rounds[0].results[0].images[0].data, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn chain_handles_zero_limit_and_out_of_order_ids() {
+        let conn = test_connection("chat", MIGRATIONS);
+        // Insert with explicit out-of-order IDs (child ID < parent ID).
+        conn.execute(
+            "INSERT INTO chat_turns (id, parent_id, role, author_id, channel_id, content_json, created_at)
+             VALUES (100, NULL, 'user', 1, 2, '[{\"type\":\"text\",\"text\":\"root\"}]', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_turns (id, parent_id, role, author_id, channel_id, content_json, created_at)
+             VALUES (50, 100, 'assistant', 2, 2, '[{\"type\":\"text\",\"text\":\"mid\"}]', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_turns (id, parent_id, role, author_id, channel_id, content_json, created_at)
+             VALUES (75, 50, 'user', 1, 2, '[{\"type\":\"text\",\"text\":\"leaf\"}]', 3)",
+            [],
+        )
+        .unwrap();
+
+        assert!(chain(&conn, 75, 0).unwrap().is_empty());
+        let full: Vec<i64> = chain(&conn, 75, 10)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(full, [100, 50, 75]);
+        let capped: Vec<i64> = chain(&conn, 75, 2)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(capped, [50, 75]);
     }
 }

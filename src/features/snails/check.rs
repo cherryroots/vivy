@@ -5,13 +5,14 @@ use std::sync::{LazyLock, Mutex};
 
 use anyhow::Context as _;
 use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use image::DynamicImage;
 use tracing::{debug, warn};
 use twilight_model::channel::message::component::ButtonStyle;
 
 use super::fingerprint::{self, Fingerprint};
 use super::index::{self, LoadedPicture};
-use super::store::{self, Candidate, Catch, Failure, Indexed, Posted};
+use super::store::{self, Candidate, CandidateMatch, Catch, Failure, Indexed, Posted};
 use super::{backfill, collect};
 use crate::core::{
     BotCtx, Command, CommandCtx, ComponentInteraction, Respond as _, Result, user_error,
@@ -89,6 +90,8 @@ static CALLOUTS: LazyLock<Mutex<CalloutCache>> =
 
 /// At most this many close pictures get the detail check (each needs a download).
 const MAX_CANDIDATES: usize = 12;
+/// Maximum concurrent Discord/image checks during `still_there` / `same_picture`.
+const CHECK_CONCURRENCY: usize = 4;
 /// At most this many snails are listed.
 const MAX_LISTED: usize = 10;
 /// Only messages posted this recently are counted as snails. Edits, late pictures and the
@@ -340,7 +343,7 @@ async fn count_if_snail(
     let id = msg.id.get();
     if ctx
         .db
-        .call(move |conn| Ok(store::is_caught(conn, id)?))
+        .read(move |conn| Ok(store::is_caught(conn, id)?))
         .await?
     {
         return Ok(());
@@ -385,7 +388,7 @@ async fn earlier_posts(
     let keys = keys.to_vec();
     let same_links = ctx
         .db
-        .call(move |conn| Ok(store::same_links(conn, g, &keys, before)?))
+        .read(move |conn| Ok(store::same_links(conn, g, &keys, before)?))
         .await?;
     let mut allowed_cache = HashMap::<u64, bool>::new();
     for posted in &same_links {
@@ -399,36 +402,65 @@ async fn earlier_posts(
     let same_links = filter_allowed_posts(same_links, |channel| {
         allowed_cache.get(&channel.get()).copied().unwrap_or(false)
     });
-    let mut unchecked = 0;
-    for posted in same_links {
-        if snails.len() >= limit {
-            unchecked += 1;
-        } else if still_there(ctx, &posted).await?.is_some() {
-            snails.push(Snail {
-                posted,
-                same_link: true,
-            });
+    let mut link_idx = 0usize;
+    while link_idx < same_links.len() && snails.len() < limit {
+        let batch_len = (limit - snails.len()).min(CHECK_CONCURRENCY);
+        let end = (link_idx + batch_len).min(same_links.len());
+        let futs: Vec<_> = same_links[link_idx..end]
+            .iter()
+            .map(|posted| async move {
+                let live = still_there(ctx, posted).await?.is_some();
+                Ok::<_, anyhow::Error>((posted.clone(), live))
+            })
+            .collect();
+        let mut results = stream::iter(futs).buffered(CHECK_CONCURRENCY);
+        while let Some(res) = results.next().await {
+            let (posted, live) = res?;
+            if live {
+                snails.push(Snail {
+                    posted,
+                    same_link: true,
+                });
+            }
         }
+        link_idx = end;
     }
+    let unchecked = same_links.len().saturating_sub(link_idx);
     if snails.len() >= limit {
         return Ok((snails, unchecked));
     }
 
     let checked: Vec<Fingerprint> = pictures.iter().map(|p| p.fp.clone()).collect();
-    for candidate in close_pictures(ctx, guild, checked, before).await? {
-        if snails.iter().any(|s| s.posted == candidate.posted) {
-            continue;
-        }
-        let image = &pictures[candidate.checked].image;
-        if same_picture(ctx, &candidate, image).await? {
-            snails.push(Snail {
-                posted: candidate.posted,
-                same_link: false,
-            });
-            if snails.len() >= limit {
-                break;
+    let candidates: Vec<Candidate> = close_pictures(ctx, guild, checked, before)
+        .await?
+        .into_iter()
+        .filter(|c| !snails.iter().any(|s| s.posted == c.posted))
+        .collect();
+    let mut cand_idx = 0usize;
+    while cand_idx < candidates.len() && snails.len() < limit {
+        let batch_len = (limit - snails.len()).min(CHECK_CONCURRENCY);
+        let end = (cand_idx + batch_len).min(candidates.len());
+        let futs: Vec<_> = candidates[cand_idx..end]
+            .iter()
+            .map(|candidate| {
+                let image = &pictures[candidate.checked].image;
+                async move {
+                    let matched = same_picture(ctx, candidate, image).await?;
+                    Ok::<_, anyhow::Error>((candidate.posted.clone(), matched))
+                }
+            })
+            .collect();
+        let mut results = stream::iter(futs).buffered(CHECK_CONCURRENCY);
+        while let Some(res) = results.next().await {
+            let (posted, matched) = res?;
+            if matched && !snails.iter().any(|s| s.posted == posted) {
+                snails.push(Snail {
+                    posted,
+                    same_link: false,
+                });
             }
         }
+        cand_idx = end;
     }
     snails.sort_by_key(|s| s.posted.message);
     Ok((snails, unchecked))
@@ -489,51 +521,80 @@ async fn close_pictures(
         return Ok(Vec::new());
     }
     let g = guild.get();
+    let aspects: Vec<f32> = checked.iter().map(|fp| fp.aspect).collect();
+    let intervals = fingerprint::merge_aspect_intervals(&aspects);
+    if intervals.is_empty() {
+        return Ok(Vec::new());
+    }
     let checked = std::sync::Arc::new(checked);
-    let mut found: Vec<Candidate> = Vec::new();
-    let mut after = 0;
-    loop {
-        // The database thread only reads; comparing a chunk takes a moment of CPU, so it
-        // runs on a blocking thread and other features' queries don't wait for it.
-        let (rows, next) = ctx
-            .db
-            .call(move |conn| Ok(store::pictures_after(conn, g, before, after)?))
-            .await?;
-        let checked = checked.clone();
-        let chunk = tokio::task::spawn_blocking(move || store::close_to(&checked, &rows)).await?;
-        found.extend(chunk);
-        match next {
-            Some(rowid) => after = rowid,
-            None => break,
+    let mut found: Vec<CandidateMatch> = Vec::new();
+    for (min_aspect, max_aspect) in intervals {
+        let mut cursor = (min_aspect as f64, 0u64, -1i64);
+        loop {
+            // The database thread only reads; comparing a chunk takes a moment of CPU, so it
+            // runs on a blocking thread and other features' queries don't wait for it.
+            let (rows, next) = ctx
+                .db
+                .read(move |conn| Ok(store::pictures_after(conn, g, before, max_aspect, cursor)?))
+                .await?;
+            if !rows.is_empty() {
+                let checked = checked.clone();
+                let chunk =
+                    tokio::task::spawn_blocking(move || store::close_to(&checked, &rows)).await?;
+                found.extend(chunk);
+            }
+            match next {
+                Some(next_cursor) => cursor = next_cursor,
+                None => break,
+            }
         }
     }
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    found.sort_by_key(|c| (c.distance, c.message, c.position));
+
+    let mut msg_ids: Vec<u64> = found.iter().map(|c| c.message).collect();
+    msg_ids.sort_unstable();
+    msg_ids.dedup();
+    let posts = ctx
+        .db
+        .read(move |conn| Ok(store::resolve_posts(conn, &msg_ids)?))
+        .await?;
+
     let mut allowed_cache = HashMap::<u64, bool>::new();
-    for c in &found {
-        if let std::collections::hash_map::Entry::Vacant(e) = allowed_cache.entry(c.posted.channel)
-        {
-            let ok = ctx
-                .allows_async("snails", Some(guild), ChannelId::new(c.posted.channel))
-                .await;
-            e.insert(ok);
-        }
-    }
-    found.retain(|c| {
-        allowed_cache
-            .get(&c.posted.channel)
-            .copied()
-            .unwrap_or(false)
-    });
-    found.sort_by_key(|c| c.distance);
     let mut unique: Vec<Candidate> = Vec::new();
-    for c in found {
+    for m in found {
+        let Some(posted) = posts.get(&m.message) else {
+            continue;
+        };
+        let allowed = match allowed_cache.entry(posted.channel) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let ok = ctx
+                    .allows_async("snails", Some(guild), ChannelId::new(posted.channel))
+                    .await;
+                *e.insert(ok)
+            }
+        };
+        if !allowed {
+            continue;
+        }
         if !unique
             .iter()
-            .any(|u| u.posted == c.posted && u.position == c.position)
+            .any(|u| u.posted == *posted && u.position == m.position)
         {
-            unique.push(c);
+            unique.push(Candidate {
+                posted: posted.clone(),
+                position: m.position,
+                checked: m.checked,
+                distance: m.distance,
+            });
+            if unique.len() >= MAX_CANDIDATES {
+                break;
+            }
         }
     }
-    unique.truncate(MAX_CANDIDATES);
     Ok(unique)
 }
 

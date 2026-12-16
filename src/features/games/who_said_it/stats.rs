@@ -124,18 +124,6 @@ pub(crate) fn games_played(conn: &Connection, guild: u64) -> rusqlite::Result<u6
     )
 }
 
-/// Returns `(caller_rank_1_based, total_players)` for `caller` in this guild's rankings.
-pub(crate) fn caller_rank(
-    conn: &Connection,
-    guild: u64,
-    caller: u64,
-) -> rusqlite::Result<(Option<usize>, usize)> {
-    let all = top(conn, guild, 1000)?;
-    let total = all.len();
-    let rank = all.iter().position(|r| r.user == caller).map(|i| i + 1);
-    Ok((rank, total))
-}
-
 /// Highest single-game score in the server: `(user_id, score)`.
 pub(crate) fn high_score(conn: &Connection, guild: u64) -> rusqlite::Result<Option<(u64, u64)>> {
     conn.query_row(
@@ -222,7 +210,7 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
             let record = ctx
                 .bot
                 .db
-                .call(move |conn| Ok(record_of(conn, guild, user)?))
+                .read(move |conn| Ok(record_of(conn, guild, user)?))
                 .await?;
             leaderboard_v2_card(
                 LeaderboardTab::MyStats,
@@ -232,25 +220,12 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
             )
         }
         None => {
-            let (ranked, games, best, (rank, total)) = ctx
+            let (body, footer) = ctx
                 .bot
                 .db
-                .call(move |conn| {
-                    Ok((
-                        top(conn, guild, TOP)?,
-                        games_played(conn, guild)?,
-                        high_score(conn, guild)?,
-                        caller_rank(conn, guild, caller)?,
-                    ))
-                })
+                .read(move |conn| Ok(load_board(conn, guild, caller, TOP)?))
                 .await?;
-            let footer = format_footer(games, best, rank, total);
-            leaderboard_v2_card(
-                LeaderboardTab::WhoSaidIt,
-                board(&ranked),
-                Some(footer),
-                show_reset,
-            )
+            leaderboard_v2_card(LeaderboardTab::WhoSaidIt, body, Some(footer), show_reset)
         }
     };
     ctx.send(card).await?;
@@ -264,10 +239,12 @@ pub(crate) fn load_board(
     caller: u64,
     limit: usize,
 ) -> rusqlite::Result<(String, String)> {
-    let ranked = top(conn, guild, limit)?;
+    let all = top(conn, guild, 1000.max(limit))?;
+    let total = all.len();
+    let rank = all.iter().position(|r| r.user == caller).map(|i| i + 1);
+    let ranked: Vec<Ranked> = all.into_iter().take(limit).collect();
     let games = games_played(conn, guild)?;
     let best = high_score(conn, guild)?;
-    let (rank, total) = caller_rank(conn, guild, caller)?;
     Ok((board(&ranked), format_footer(games, best, rank, total)))
 }
 

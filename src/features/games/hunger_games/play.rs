@@ -1158,7 +1158,7 @@ async fn post_with_controls(
 ) -> Option<MessageId> {
     let attach = |message: Draft, n: usize, picture: &ModelImage| {
         let name = pictures::file_name(picture, n);
-        message.file(name, picture.data.clone())
+        message.file(name, (*picture.data).clone())
     };
     if !pictures.is_empty() {
         let mut message = text(content.clone());

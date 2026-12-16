@@ -79,6 +79,13 @@ impl LiveReply {
         }
     }
 
+    /// Clears tracked Discord message IDs so a subsequent [`LiveReply::show`] sends fresh
+    /// messages instead of trying to edit a deleted (`10008`) message.
+    pub fn reset(&mut self) {
+        self.sent.clear();
+        self.clear_files = false;
+    }
+
     /// Updates Discord to show `parts`, one message each. Each part must fit in a message.
     pub async fn show(&mut self, http: &Http, parts: &[String]) -> anyhow::Result<()> {
         let shown: Vec<String> = self.sent.iter().map(|(_, text)| text.clone()).collect();
@@ -208,7 +215,7 @@ pub fn page_link_buttons(text: &str) -> Vec<Component> {
 }
 
 /// Discord `10008 Unknown Message`: the message was already deleted by someone else.
-fn is_already_deleted(err: &anyhow::Error) -> bool {
+pub fn is_already_deleted(err: &anyhow::Error) -> bool {
     error_code(err) == Some(10008)
 }
 
@@ -243,6 +250,30 @@ mod tests {
     #[test]
     fn unknown_message_code_is_treated_as_already_deleted() {
         assert!(!is_already_deleted(&anyhow::anyhow!("network timeout")));
+    }
+
+    #[test]
+    fn reset_clears_sent_messages_so_next_show_sends_fresh() {
+        let mut reply = LiveReply::resume(
+            ChannelId::new(1),
+            Some(MessageId::new(2)),
+            &[MessageId::new(10), MessageId::new(11)],
+        );
+        assert_eq!(
+            reply.message_ids(),
+            vec![MessageId::new(10), MessageId::new(11)]
+        );
+        assert!(reply.clear_files);
+
+        reply.reset();
+        assert!(reply.message_ids().is_empty());
+        assert!(!reply.clear_files);
+
+        let shown: Vec<String> = reply.sent.iter().map(|(_, text)| text.clone()).collect();
+        assert_eq!(
+            changes(&shown, &texts(&["part 1", "part 2"])),
+            [Change::Send(0), Change::Send(1)]
+        );
     }
 
     #[test]

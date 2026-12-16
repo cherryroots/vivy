@@ -158,8 +158,11 @@ impl Spend {
         let result = self
             .db
             .call(move |conn| {
-                add_to_job(conn, &month, provider, job, used)?;
-                Ok(save(conn, &month, provider, Change::Add(used.usd), budget)?)
+                let tx = conn.transaction()?;
+                add_to_job(&tx, &month, provider, job, used)?;
+                let out = save(&tx, &month, provider, Change::Add(used.usd), budget)?;
+                tx.commit()?;
+                Ok(out)
             })
             .await;
         self.warn(result);
@@ -224,7 +227,7 @@ impl Spend {
     pub async fn this_month(&self) -> anyhow::Result<Month> {
         let (month, provider) = (this_month(), self.provider);
         self.db
-            .call(move |conn| Ok(read_month(conn, &month, provider)?))
+            .read(move |conn| Ok(read_month(conn, &month, provider)?))
             .await
     }
 

@@ -173,17 +173,30 @@ async fn check(ctx: &BotCtx, guild: GuildId, args: &Value) -> anyhow::Result<Str
     ))
 }
 
-/// Whether chat's gating allows `channel`, with a thread counting as its parent too. The
-/// channel comes from Discord, since archived threads aren't in the cache. Age-restricted
-/// channels never count: the search leaves them out, and this keeps it that way.
+/// Whether chat's gating allows `channel`, with a thread counting as its parent too. Checks
+/// the gateway cache first before falling back to Discord REST (archived threads aren't in
+/// the cache). Age-restricted channels never count: the search leaves them out, and this
+/// keeps it that way.
 async fn chat_may_read(ctx: &BotCtx, guild: GuildId, channel: ChannelId) -> bool {
-    let Ok(target) = get_channel(&ctx.http, channel).await else {
-        return false;
+    let (target_guild, nsfw, parent) = if let Some(cached) = ctx.cache.channel(channel) {
+        (
+            cached.guild_id,
+            cached.nsfw,
+            cached.parent_id.filter(|_| cached.kind.is_thread()),
+        )
+    } else {
+        let Ok(target) = get_channel(&ctx.http, channel).await else {
+            return false;
+        };
+        (
+            target.guild_id,
+            target.nsfw,
+            target.parent_id.filter(|_| target.kind.is_thread()),
+        )
     };
-    if target.guild_id != Some(guild) || target.nsfw == Some(true) {
+    if target_guild != Some(guild) || nsfw == Some(true) {
         return false;
     }
-    let parent = target.parent_id.filter(|_| target.kind.is_thread());
     ctx.gate("chat").allows(Some(guild), channel, parent)
 }
 

@@ -83,7 +83,7 @@ pub struct ModelFile {
     pub name: String,
     /// Like `application/pdf`.
     pub mime: String,
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
 }
 
 /// One round of an answer: what the model wrote (the provider's own JSON), and what the
@@ -213,7 +213,7 @@ mod saved_images {
             .iter()
             .map(|image| Saved {
                 mime: image.mime.to_string(),
-                data: base64::engine::general_purpose::STANDARD.encode(&image.data),
+                data: base64::engine::general_purpose::STANDARD.encode(&*image.data),
             })
             .collect();
         saved.serialize(s)
@@ -223,13 +223,13 @@ mod saved_images {
         let saved = Vec::<Saved>::deserialize(d)?;
         let mut images = Vec::new();
         for picture in saved {
+            if picture.data == "[omitted media bytes]" {
+                continue;
+            }
             let data = base64::engine::general_purpose::STANDARD
                 .decode(&picture.data)
                 .map_err(serde::de::Error::custom)?;
-            images.push(ModelImage {
-                mime: known_mime(&picture.mime),
-                data,
-            });
+            images.push(ModelImage::new(known_mime(&picture.mime), data));
         }
         Ok(images)
     }
@@ -547,6 +547,9 @@ pub trait ChatProvider: Send + Sync {
 
     /// Downloads a file the model made.
     async fn download_file(&self, file: &GeneratedFile) -> anyhow::Result<Vec<u8>>;
+
+    /// Prunes expired provider-side upload caches (e.g. Claude `claude_uploads`).
+    async fn maintain_uploads(&self, _now: chrono::DateTime<chrono::Utc>) {}
 }
 
 /// `[ai]` in config.toml: which provider chats, and one section per provider.
@@ -759,6 +762,14 @@ impl Ai {
         let switched = self.fallback.as_ref()?.switched()?;
         Some((main.name(), switched))
     }
+
+    /// Prunes expired upload caches across all configured providers.
+    pub async fn maintain_uploads(&self) {
+        let now = chrono::Utc::now();
+        for provider in self.main.iter().chain(&self.backup).chain(&self.others) {
+            provider.maintain_uploads(now).await;
+        }
+    }
 }
 
 /// The input for the next round, after the model asked for tools in `done` and they
@@ -861,10 +872,7 @@ mod tests {
             results: vec![ToolOutput {
                 call_id: "c1".into(),
                 output: "This is Cherry's profile picture.".into(),
-                images: vec![ModelImage {
-                    mime: "image/webp",
-                    data: vec![1, 2, 3, 255],
-                }],
+                images: vec![ModelImage::new("image/webp", vec![1, 2, 3, 255])],
                 files: Vec::new(),
             }],
             setup: None,
@@ -876,6 +884,13 @@ mod tests {
         let old = r#"[{"output":[],"results":[{"call_id":"c1","output":"hi"}]}]"#;
         let rounds = NativeRound::parse_list(old).unwrap();
         assert!(rounds[0].results[0].images.is_empty());
+
+        // Stripped oversized media blobs parse cleanly and skip omitted entries.
+        let stripped = r#"[{"output":[],"results":[{"call_id":"c1","output":"hi","images":[{"mime":"image/png","data":"[omitted media bytes]"},{"mime":"image/jpeg","data":"AQID"}]}]}]"#;
+        let parsed = NativeRound::parse_list(stripped).unwrap();
+        assert_eq!(parsed[0].results[0].images.len(), 1);
+        assert_eq!(parsed[0].results[0].images[0].mime, "image/jpeg");
+        assert_eq!(*parsed[0].results[0].images[0].data, vec![1, 2, 3]);
     }
 
     #[test]

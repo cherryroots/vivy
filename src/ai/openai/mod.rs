@@ -267,7 +267,7 @@ impl OpenAi {
     async fn upload(&self, file: &ModelFile) -> anyhow::Result<String> {
         use reqwest::multipart::{Form, Part as FormPart};
 
-        let data = FormPart::bytes(file.data.clone())
+        let data = FormPart::bytes((*file.data).clone())
             .file_name(file.name.clone())
             .mime_str(&file.mime)?;
         let form = Form::new()
@@ -460,7 +460,7 @@ fn tool_output(output: &str, images: &[ModelImage]) -> Value {
 }
 
 /// Turns one streamed event into a [`ChatEvent`], or `None` for the many we don't need.
-fn parse_event(event: &SseEvent) -> anyhow::Result<Option<ChatEvent>> {
+fn parse_event(event: &SseEvent, effective_model: &str) -> anyhow::Result<Option<ChatEvent>> {
     let data: Value = serde_json::from_str(&event.data).context("OpenAI sent invalid JSON")?;
     let kind = data["type"].as_str().unwrap_or_default();
     let text = |key: &str| data[key].as_str().unwrap_or_default().to_string();
@@ -482,9 +482,10 @@ fn parse_event(event: &SseEvent) -> anyhow::Result<Option<ChatEvent>> {
             .map(|query| ChatEvent::Activity(Activity::Searching(query.to_string()))),
         // "incomplete" means it stopped early (for example at the output limit); what it
         // wrote so far is still the answer.
-        "response.completed" | "response.incomplete" => {
-            Some(ChatEvent::Done(parse_done(&data["response"])))
-        }
+        "response.completed" | "response.incomplete" => Some(ChatEvent::Done(parse_done(
+            &data["response"],
+            effective_model,
+        ))),
         "response.failed" => return Err(stream_error(&data["response"]["error"]).into()),
         "error" => return Err(stream_error(&data).into()),
         _ => None,
@@ -494,12 +495,19 @@ fn parse_event(event: &SseEvent) -> anyhow::Result<Option<ChatEvent>> {
 /// Reads the finished response: its ID, the tools it wants run, and the files it made.
 /// Incomplete responses (for example cut off at the output limit) skip `function_call`s
 /// so truncated tool calls aren't executed.
-fn parse_done(response: &Value) -> Done {
+fn parse_done(response: &Value, effective_model: &str) -> Done {
     let output = response["output"].as_array().cloned().unwrap_or_default();
     let complete = response["status"].as_str() != Some("incomplete");
+    let model = response["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!effective_model.is_empty()).then(|| effective_model.to_string()));
     let mut done = Done {
         continuation: response["id"].as_str().map(str::to_string),
         native: Value::Array(output.clone()),
+        model,
         ..Done::default()
     };
     for item in &output {
@@ -627,6 +635,10 @@ impl ChatProvider for OpenAi {
         let spend = self.spend.clone().map(|spend| (spend, request.job));
         // Price using the tier that actually answered (None if flex fell back to standard).
         let tier = sent_tier(&body);
+        let effective_model = body["model"]
+            .as_str()
+            .unwrap_or(&self.config.model)
+            .to_string();
         tokio::spawn(async move {
             let mut parser = SseParser::default();
             loop {
@@ -649,7 +661,7 @@ impl ChatProvider for OpenAi {
                     }
                 };
                 for event in events {
-                    let parsed = parse_event(&event);
+                    let parsed = parse_event(&event, &effective_model);
                     if let (Ok(Some(ChatEvent::Done(_))), Some((spend, job))) = (&parsed, &spend) {
                         add_spend(spend, job, &event, tier.as_deref()).await;
                     }
@@ -715,6 +727,7 @@ mod tests {
     use super::*;
     use crate::ai::ToolDef;
     use crate::util::media::ModelImage;
+    use std::sync::Arc;
 
     fn client() -> OpenAi {
         OpenAi::new(
@@ -754,10 +767,7 @@ mod tests {
                         role: Role::User,
                         parts: vec![
                             Part::Text("look".into()),
-                            Part::Image(ModelImage {
-                                mime: "image/png",
-                                data: vec![1],
-                            }),
+                            Part::Image(ModelImage::new("image/png", vec![1])),
                         ],
                     },
                     Turn {
@@ -826,10 +836,7 @@ mod tests {
 
     #[test]
     fn tool_results_can_carry_pictures() {
-        let picture = ModelImage {
-            mime: "image/png",
-            data: vec![1],
-        };
+        let picture = ModelImage::new("image/png", vec![1]);
         assert_eq!(tool_output("12:00", &[]), json!("12:00"));
         assert_eq!(
             tool_output("Cherry's picture.", &[picture]),
@@ -846,13 +853,10 @@ mod tests {
             Part::File(ModelFile {
                 name: name.into(),
                 mime: mime.into(),
-                data: b"data".to_vec(),
+                data: Arc::new(b"data".to_vec()),
             })
         };
-        let picture = |mime| ModelImage {
-            mime,
-            data: vec![1],
-        };
+        let picture = |mime| ModelImage::new(mime, vec![1]);
         // The sandbox doesn't take WebP pictures; they're only looked at.
         assert!(picture_file(&picture("image/webp")).is_none());
         let request = ChatRequest {
@@ -939,7 +943,7 @@ mod tests {
         let file = ModelFile {
             name: "data.csv".into(),
             mime: "text/csv".into(),
-            data: b"a,b\n1,2".to_vec(),
+            data: Arc::new(b"a,b\n1,2".to_vec()),
         };
         assert_eq!(openai.upload(&file).await.unwrap(), "file-abc");
         let request = server.await.unwrap();
@@ -951,10 +955,13 @@ mod tests {
     }
 
     fn event(data: Value) -> anyhow::Result<Option<ChatEvent>> {
-        parse_event(&SseEvent {
-            event: None,
-            data: data.to_string(),
-        })
+        parse_event(
+            &SseEvent {
+                event: None,
+                data: data.to_string(),
+            },
+            "gpt-6.1-sol",
+        )
     }
 
     #[test]
@@ -1003,8 +1010,9 @@ mod tests {
                 ]}]},
             ],
         });
-        let done = parse_done(&response);
+        let done = parse_done(&response, "gpt-6.1-sol");
         assert_eq!(done.continuation.as_deref(), Some("resp_9"));
+        assert_eq!(done.model.as_deref(), Some("gpt-6.1-sol"));
         assert_eq!(
             done.tool_calls,
             [ToolCall {
@@ -1021,6 +1029,16 @@ mod tests {
             }]
         );
         assert_eq!(done.native.as_array().unwrap().len(), 3);
+
+        let with_model = json!({
+            "id": "resp_10",
+            "model": "gpt-6-astra",
+            "output": [],
+        });
+        assert_eq!(
+            parse_done(&with_model, "gpt-6.1-sol").model.as_deref(),
+            Some("gpt-6-astra")
+        );
     }
 
     #[test]
@@ -1033,7 +1051,7 @@ mod tests {
                 {"type": "message", "content": [{"type": "output_text", "text": "partial"}]},
             ],
         });
-        let done = parse_done(&response);
+        let done = parse_done(&response, "gpt-6.1-sol");
         assert_eq!(done.continuation.as_deref(), Some("resp_inc"));
         assert!(done.tool_calls.is_empty());
 
@@ -1046,7 +1064,7 @@ mod tests {
                 {"type": "function_call", "status": "completed", "call_id": "call_2", "name": "get_time", "arguments": "{}"},
             ],
         });
-        let done = parse_done(&item_incomplete);
+        let done = parse_done(&item_incomplete, "gpt-6.1-sol");
         assert_eq!(done.tool_calls.len(), 1);
         assert_eq!(done.tool_calls[0].id, "call_2");
     }
@@ -1056,12 +1074,12 @@ mod tests {
         let zip = ModelFile {
             name: "data.zip".into(),
             mime: "application/zip".into(),
-            data: b"zipbytes".to_vec(),
+            data: Arc::new(b"zipbytes".to_vec()),
         };
         let pdf = ModelFile {
             name: "report.pdf".into(),
             mime: "application/pdf".into(),
-            data: b"pdfbytes".to_vec(),
+            data: Arc::new(b"pdfbytes".to_vec()),
         };
         // Mood has code = false; uploading data.zip would fail against the invalid base URL
         // if attempted, so returning [None] without error proves no upload ran.
@@ -1167,7 +1185,7 @@ mod tests {
                 Part::Audio(ModelFile {
                     name: "voice-message.ogg".into(),
                     mime: "audio/ogg".into(),
-                    data: b"OggS".to_vec(),
+                    data: Arc::new(b"OggS".to_vec()),
                 }),
             ],
         }];

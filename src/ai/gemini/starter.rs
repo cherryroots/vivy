@@ -17,8 +17,8 @@
 //! Starters are kept in memory, by a hash of the model, system prompt and tools; a restart
 //! or a changed prompt makes a new one (one small request). Gemini keeps them 55 days.
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
@@ -29,24 +29,52 @@ use serde_json::{Value, json};
 pub const STARTER_MESSAGE: &str =
     "(This only opens the conversation; the real messages come next. Reply with just: ok)";
 
+/// Maximum number of starter interactions retained in memory.
+const MAX_STARTERS: usize = 64;
+
+#[derive(Default, Debug, Clone, PartialEq)]
+pub(super) struct StarterCache {
+    pub(super) by_key: HashMap<u64, String>,
+    order: VecDeque<u64>,
+}
+
 /// The starter of each system prompt and tool list, by [`key`].
 #[derive(Default)]
 pub struct Starters {
-    pub(super) ids: Mutex<HashMap<u64, String>>,
+    pub(super) ids: Mutex<StarterCache>,
 }
 
 impl Starters {
     pub fn get(&self, key: u64) -> Option<String> {
-        self.ids.lock().unwrap().get(&key).cloned()
+        let mut cache = self.ids.lock().unwrap();
+        let id = cache.by_key.get(&key)?.clone();
+        cache.order.retain(|k| *k != key);
+        cache.order.push_back(key);
+        Some(id)
     }
 
     pub fn insert(&self, key: u64, id: String) {
-        self.ids.lock().unwrap().insert(key, id);
+        let mut cache = self.ids.lock().unwrap();
+        let existed = cache.by_key.insert(key, id).is_some();
+        if existed {
+            cache.order.retain(|k| *k != key);
+            cache.order.push_back(key);
+            return;
+        }
+        cache.order.push_back(key);
+        while cache.by_key.len() > MAX_STARTERS {
+            if let Some(oldest) = cache.order.pop_front() {
+                cache.by_key.remove(&oldest);
+            }
+        }
     }
 
     /// Forgets a starter Gemini no longer has, so the next request makes a new one.
     pub fn forget(&self, key: u64) {
-        self.ids.lock().unwrap().remove(&key);
+        let mut cache = self.ids.lock().unwrap();
+        if cache.by_key.remove(&key).is_some() {
+            cache.order.retain(|k| *k != key);
+        }
     }
 }
 
@@ -94,5 +122,21 @@ mod tests {
         assert_eq!(starter["store"], true);
         assert!(starter.get("stream").is_none());
         assert_eq!(starter["generation_config"]["tool_choice"], "none");
+    }
+
+    #[test]
+    fn starters_cache_caps_at_64_with_lru_eviction() {
+        let starters = Starters::default();
+        for i in 0..MAX_STARTERS as u64 {
+            starters.insert(i, format!("id_{i}"));
+        }
+        assert_eq!(starters.ids.lock().unwrap().by_key.len(), MAX_STARTERS);
+        // Touch key 0 so it becomes most recently used; key 1 should be evicted next.
+        assert_eq!(starters.get(0).as_deref(), Some("id_0"));
+        starters.insert(999, "id_999".into());
+        assert_eq!(starters.ids.lock().unwrap().by_key.len(), MAX_STARTERS);
+        assert_eq!(starters.get(0).as_deref(), Some("id_0"));
+        assert_eq!(starters.get(1), None);
+        assert_eq!(starters.get(999).as_deref(), Some("id_999"));
     }
 }

@@ -22,6 +22,9 @@ use vivy::features::games::jenga::ui::{self as jenga_ui, GameState as JengaState
 use vivy::features::games::quotes;
 use vivy::features::memory::{commands as mem_commands, folder as mem_folder};
 use vivy::features::physics::dice::{self, KeepMode};
+use vivy::features::snails::fingerprint::{
+    Fingerprint, HASH_BYTES, HASHES, aspect_bounds, distance, merge_aspect_intervals,
+};
 use vivy::features::wheel::graph;
 use vivy::features::wheel::ledger::{
     BET_CAP, Bet, CLAIM, Round, Rules, Season, TAX_THRESHOLD, balance_history, check_bet, ledger,
@@ -389,14 +392,37 @@ fn prop_break_boundary_tags_never_leaves_unescaped_boundary() {
                 .trim_start_matches('/')
                 .trim_start();
             for tag in tags {
+                let matches_tag = after
+                    .get(..tag.len())
+                    .is_some_and(|w| w.eq_ignore_ascii_case(tag))
+                    && matches!(
+                        after.as_bytes().get(tag.len()),
+                        None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+                    );
                 assert!(
-                    !after
-                        .get(..tag.len())
-                        .is_some_and(|w| w.eq_ignore_ascii_case(tag)),
+                    !matches_tag,
                     "unescaped boundary tag `{tag}` survived in {escaped:?} (raw={raw:?})"
                 );
             }
             rest = &rest[at + 1..];
+        }
+
+        // Code generics, math comparisons, and longer XML/HTML tag names sharing a prefix
+        // must pass through unescaped (Bug 2).
+        for benign in [
+            "Vec<UserProfile>",
+            "Option<Value>",
+            "i < user_count",
+            "a < value",
+            "<textarea>hi</textarea>",
+            "<user_id>42</user_id>",
+        ] {
+            let prefixed = format!("{raw} {benign}");
+            let out = break_boundary_tags(&prefixed);
+            assert!(
+                out.ends_with(benign),
+                "legitimate identifier `{benign}` was mangled in {out:?}"
+            );
         }
     });
 }
@@ -848,5 +874,79 @@ fn prop_jenga_visual_slots_permutation_and_v2_card() {
         }
         let card = jenga_ui::tower_card(&state, vec![0x89, 0x50, 0x4e, 0x47]);
         assert_valid_discord_draft(&card, "jenga_card");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 8. Snails Fingerprint Aspect Bounds Invariant (Wave 5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prop_snails_aspect_bounds_covers_all_matching_distance_pairs() {
+    let random_hashes = |rng: &mut fastrand::Rng| -> Vec<u8> {
+        let mut buf = vec![0u8; HASHES * HASH_BYTES];
+        for b in &mut buf {
+            *b = rng.u8(..);
+        }
+        buf
+    };
+
+    run("snails_aspect_bounds", |rng| {
+        // Generate positive finite aspects spanning extreme tall portraits to wide panoramas,
+        // including pairs intentionally within and near the 0.84 * e^0.06 crop envelope.
+        let exp = rng.f32() * 6.0 - 3.0; // e^-3 .. e^3 (~0.05 .. 20.1)
+        let aspect_a = exp.exp();
+        let ratio = match rng.u8(0..3) {
+            0 => 0.80 + rng.f32() * 0.65, // dense around the 0.84..1/0.84 boundary
+            1 => 0.90 + rng.f32() * 0.25, // close match range
+            _ => (rng.f32() * 4.0 - 2.0).exp(),
+        };
+        let aspect_b = (aspect_a * ratio).max(1e-4);
+
+        let hashes_a = random_hashes(rng);
+        let hashes_b = if rng.bool() {
+            hashes_a.clone()
+        } else {
+            random_hashes(rng)
+        };
+
+        let a = Fingerprint {
+            aspect: aspect_a,
+            hashes: hashes_a,
+        };
+        let b = Fingerprint {
+            aspect: aspect_b,
+            hashes: hashes_b,
+        };
+
+        if distance(&a, &b) < u32::MAX {
+            let (min_b, max_b) = aspect_bounds(a.aspect);
+            assert!(
+                b.aspect >= min_b && b.aspect <= max_b,
+                "distance(&a, &b) < u32::MAX but b.aspect={} outside aspect_bounds({}) = ({min_b}, {max_b})",
+                b.aspect,
+                a.aspect
+            );
+            let (min_a, max_a) = aspect_bounds(b.aspect);
+            assert!(
+                a.aspect >= min_a && a.aspect <= max_a,
+                "symmetry: a.aspect={} outside aspect_bounds({}) = ({min_a}, {max_a})",
+                a.aspect,
+                b.aspect
+            );
+        }
+
+        // Disjoint portrait + landscape intervals must stay split rather than bridging the gap,
+        // while overlapping intervals merge monotonically.
+        let disjoint = merge_aspect_intervals(&[0.25, 4.0]);
+        assert_eq!(
+            disjoint.len(),
+            2,
+            "portrait and landscape should not merge: {disjoint:?}"
+        );
+        assert!(disjoint[0].1 < disjoint[1].0);
+
+        let merged = merge_aspect_intervals(&[aspect_a, aspect_a * 1.05]);
+        assert_eq!(merged.len(), 1);
     });
 }

@@ -109,6 +109,18 @@ pub async fn can_read(
         .is_none())
 }
 
+/// Extracts `(guild_id, thread_parent_id)` from the gateway cache when present.
+fn cached_channel_meta(
+    cache: &twilight_cache_inmemory::InMemoryCache,
+    channel: ChannelId,
+) -> Option<(Option<GuildId>, Option<ChannelId>)> {
+    let cached = cache.channel(channel)?;
+    Some((
+        cached.guild_id,
+        cached.parent_id.filter(|_| cached.kind.is_thread()),
+    ))
+}
+
 /// Why she may not reach `channel` for the asker ([`can_read`]), or `None` when she may.
 /// Each reason is its own sentence, so her answer (and the log) says which check said no.
 pub async fn why_not_readable(
@@ -122,26 +134,34 @@ pub async fn why_not_readable(
         Ok(Some(guild_id)) => guild_id,
         Err(why) => return Ok(Some(why)),
     };
-    let target = match get_channel(&ctx.http, channel).await {
-        Ok(target) => target,
-        Err(err) => {
-            if let Some(reason) =
-                channel_fetch_refusal(error_status(&err), error_code(&err), channel)
-            {
-                return Ok(Some(reason));
-            }
-            return Err(err);
+    let (target_guild, parent) = match cached_channel_meta(&ctx.cache, channel) {
+        Some(meta) => meta,
+        None => {
+            let target = match get_channel(&ctx.http, channel).await {
+                Ok(target) => target,
+                Err(err) => {
+                    if let Some(reason) =
+                        channel_fetch_refusal(error_status(&err), error_code(&err), channel)
+                    {
+                        return Ok(Some(reason));
+                    }
+                    return Err(err);
+                }
+            };
+            // A thread also counts as its parent channel; the parent comes from Discord, since
+            // archived threads aren't in the cache. Any other channel's parent is its category,
+            // which the config's channel lists don't mean.
+            (
+                target.guild_id,
+                target.parent_id.filter(|_| target.kind.is_thread()),
+            )
         }
     };
-    // A thread also counts as its parent channel; the parent comes from Discord, since
-    // archived threads aren't in the cache. Any other channel's parent is its category,
-    // which the config's channel lists don't mean.
-    let parent = target.parent_id.filter(|_| target.kind.is_thread());
     Ok(check_channel_access(
         ctx.gate("chat"),
         guild_id,
         channel,
-        target.guild_id,
+        target_guild,
         parent,
     ))
 }
@@ -339,5 +359,51 @@ mod tests {
         );
         assert_eq!(channel_fetch_refusal(Some(500), None, ch), None);
         assert_eq!(channel_fetch_refusal(None, None, ch), None);
+    }
+
+    #[test]
+    fn cached_channel_meta_preserves_guild_and_thread_parent_only() {
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+        use twilight_model::channel::{Channel, ChannelType};
+        use twilight_model::gateway::payload::incoming::{ChannelCreate, ThreadCreate};
+
+        let cache = DefaultInMemoryCache::builder()
+            .resource_types(ResourceType::CHANNEL)
+            .build();
+        let guild_id = GuildId::new(1);
+        let category_id = ChannelId::new(10);
+        let text_id = ChannelId::new(20);
+        let thread_id = ChannelId::new(30);
+
+        let text_channel: Channel = serde_json::from_value(serde_json::json!({
+            "id": text_id.to_string(),
+            "type": u8::from(ChannelType::GuildText),
+            "guild_id": guild_id.to_string(),
+            "parent_id": category_id.to_string(),
+            "name": "general",
+            "position": 0,
+        }))
+        .unwrap();
+        let thread_channel: Channel = serde_json::from_value(serde_json::json!({
+            "id": thread_id.to_string(),
+            "type": u8::from(ChannelType::PublicThread),
+            "guild_id": guild_id.to_string(),
+            "parent_id": text_id.to_string(),
+            "name": "topic",
+        }))
+        .unwrap();
+
+        cache.update(&ChannelCreate(text_channel));
+        cache.update(&ThreadCreate(thread_channel));
+
+        assert_eq!(
+            cached_channel_meta(&cache, text_id),
+            Some((Some(guild_id), None))
+        );
+        assert_eq!(
+            cached_channel_meta(&cache, thread_id),
+            Some((Some(guild_id), Some(text_id)))
+        );
+        assert_eq!(cached_channel_meta(&cache, ChannelId::new(999)), None);
     }
 }

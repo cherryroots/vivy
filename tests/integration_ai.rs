@@ -10,7 +10,9 @@ use common::mock_http::{MockHttpServer, MockResponse};
 use common::test_bot::{FakeChatProvider, build_test_bot};
 use serde_json::json;
 use vivy::ai::claude::{Claude, ClaudeConfig};
+use vivy::ai::fallback::ApiError;
 use vivy::ai::gemini::{Gemini, GeminiConfig};
+use vivy::ai::openai::{OpenAi, OpenAiConfig};
 use vivy::ai::{
     Activity, ChatEvent, ChatProvider, ChatRequest, Done, Input, Part, Role, ToolCall, ToolDef,
     ToolReply, ToolRunner, Turn, complete,
@@ -342,4 +344,265 @@ async fn gemini_malformed_sse_frame_returns_error() {
         first.is_err(),
         "malformed JSON in Gemini SSE must surface Err, got {first:?}"
     );
+}
+
+#[tokio::test]
+async fn gemini_incomplete_and_cancelled_status_error_without_outage_and_flush_arguments() {
+    let server = MockHttpServer::start().await;
+
+    // 1. `incomplete` status with an unstopped function_call must return a plain Err (not Done,
+    // and not a 5xx ApiError that would falsely trip Outage::Down).
+    let sse_incomplete = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_inc\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"memory\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"command\\\":\\\"vi\"}}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_inc\",\"status\":\"incomplete\",\"status_reason\":\"max_tokens\"}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    server.push_response(MockResponse::sse(sse_incomplete));
+
+    // 2. `cancelled` status also returns a plain Err.
+    let sse_cancelled = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_can\"}}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_can\",\"status\":\"cancelled\"}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    server.push_response(MockResponse::sse(sse_cancelled));
+
+    // 3. `completed` status with buffered `step.delta` arguments and missed `step.stop`
+    // flushes buffered arguments into `Done.tool_calls`.
+    let sse_missed_stop = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_ok\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c2\",\"name\":\"memory\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"command\\\":\\\"view\\\"}\"}}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_ok\",\"status\":\"completed\"}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    server.push_response(MockResponse::sse(sse_missed_stop));
+
+    let gemini = Gemini::new(
+        reqwest::Client::new(),
+        "test-key".into(),
+        GeminiConfig::default(),
+        None,
+    )
+    .with_base_url(server.url());
+
+    let make_req = || ChatRequest {
+        system: "sys".into(),
+        input: Input::Full(vec![Turn {
+            role: Role::User,
+            parts: vec![Part::Text("hi".into())],
+        }]),
+        tools: Vec::new(),
+        cache_key: "test".into(),
+        job: "explain",
+        answer_now: false,
+    };
+
+    for expected_word in ["incomplete", "cancelled"] {
+        let mut rx = gemini.stream(make_req()).await.unwrap();
+        let mut saw_done = false;
+        let mut err = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ok(ChatEvent::Done(_)) => saw_done = true,
+                Ok(_) => {}
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(!saw_done, "must not emit Done on {expected_word}");
+        let err = err.expect("expected error for incomplete/cancelled Gemini status");
+        assert!(
+            err.to_string().contains(expected_word),
+            "expected `{expected_word}` in error: {err:#}"
+        );
+        assert!(
+            err.downcast_ref::<ApiError>()
+                .is_none_or(|a| a.outage().is_none()),
+            "incomplete/cancelled must not trigger Outage::Down: {err:#}"
+        );
+    }
+
+    let mut rx = gemini.stream(make_req()).await.unwrap();
+    let mut done = None;
+    while let Some(ev) = rx.recv().await {
+        if let ChatEvent::Done(d) = ev.unwrap() {
+            done = Some(d);
+        }
+    }
+    let done = done.expect("expected Done");
+    assert_eq!(done.tool_calls.len(), 1);
+    assert_eq!(done.tool_calls[0].name, "memory");
+    assert_eq!(done.tool_calls[0].args, json!({"command": "view"}));
+}
+
+#[tokio::test]
+async fn gemini_and_openai_populate_done_model_from_job_or_response() {
+    let server = MockHttpServer::start().await;
+
+    // Gemini: chime job uses cheap_model ("gemini-4-hydrogen") even when response omits `model`.
+    let gemini_sse = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_chime\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[]}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"DONE\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_chime\",\"status\":\"completed\",\"steps\":[]}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    server.push_response(MockResponse::sse(gemini_sse));
+
+    let gemini = Gemini::new(
+        reqwest::Client::new(),
+        "test-key".into(),
+        GeminiConfig::default(),
+        None,
+    )
+    .with_base_url(server.url());
+
+    let mut rx = gemini
+        .stream(ChatRequest {
+            system: "sys".into(),
+            input: Input::Full(vec![Turn {
+                role: Role::User,
+                parts: vec![Part::Text("read".into())],
+            }]),
+            tools: Vec::new(),
+            cache_key: "chime:1".into(),
+            job: "chime",
+            answer_now: false,
+        })
+        .await
+        .unwrap();
+    let mut gemini_done = None;
+    while let Some(ev) = rx.recv().await {
+        if let ChatEvent::Done(d) = ev.unwrap() {
+            gemini_done = Some(d);
+        }
+    }
+    assert_eq!(
+        gemini_done.unwrap().model.as_deref(),
+        Some("gemini-4-hydrogen")
+    );
+
+    // OpenAI: `parse_done` extracts `response.model` (or falls back to effective_model).
+    let openai_sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi!\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6-astra\",\"status\":\"completed\",\"output\":[]}}\n\n"
+    );
+    server.push_response(MockResponse::sse(openai_sse));
+
+    let openai = OpenAi::new(
+        reqwest::Client::new(),
+        "test-key".into(),
+        Some(&server.url()),
+        OpenAiConfig::default(),
+        None,
+    );
+    let mut rx = openai
+        .stream(ChatRequest {
+            system: "sys".into(),
+            input: Input::Full(vec![Turn {
+                role: Role::User,
+                parts: vec![Part::Text("hi".into())],
+            }]),
+            tools: Vec::new(),
+            cache_key: "openai:1".into(),
+            job: "chat",
+            answer_now: false,
+        })
+        .await
+        .unwrap();
+    let mut openai_done = None;
+    while let Some(ev) = rx.recv().await {
+        if let ChatEvent::Done(d) = ev.unwrap() {
+            openai_done = Some(d);
+        }
+    }
+    assert_eq!(openai_done.unwrap().model.as_deref(), Some("gpt-6-astra"));
+}
+
+#[test]
+fn routines_parse_object_args_rejects_malformed_json_string_and_allows_null() {
+    use vivy::features::routines::scheduler::parse_object_args;
+
+    let def = ToolDef {
+        name: "read_recent_messages",
+        description: "",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer"}
+            }
+        }),
+    };
+    let err =
+        parse_object_args("read_recent_messages", &json!("{\"count\": "), Some(&def)).unwrap_err();
+    assert!(
+        err.contains("invalid JSON arguments for `read_recent_messages`"),
+        "expected explicit malformed JSON error, got: {err}"
+    );
+    assert_eq!(
+        parse_object_args("read_recent_messages", &serde_json::Value::Null, Some(&def)),
+        Ok(json!({}))
+    );
+    assert_eq!(
+        parse_object_args(
+            "read_recent_messages",
+            &json!({"count": 5, "unexpected": "drop"}),
+            Some(&def)
+        ),
+        Ok(json!({"count": 5}))
+    );
+}
+
+#[tokio::test]
+async fn prepare_for_model_resizes_and_caps_oversized_images_for_claude() {
+    use std::io::Cursor;
+    use vivy::util::media::{
+        MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGE_SIDE, ModelImage, decode_bounded, prepare_for_model,
+    };
+
+    // Build an oversized 2400x1800 noisy RGB PNG (> 1568 px and typically > 3.5 MiB).
+    let mut img = image::RgbImage::new(2400, 1800);
+    let mut rng = fastrand::Rng::with_seed(0x5eed);
+    for px in img.pixels_mut() {
+        *px = image::Rgb([rng.u8(..), rng.u8(..), rng.u8(..)]);
+    }
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+
+    let prepared = prepare_for_model(ModelImage::new("image/png", png_bytes))
+        .await
+        .unwrap();
+    assert!(
+        prepared.data.len() <= MAX_TOOL_IMAGE_BYTES,
+        "prepared image exceeded 3.5 MiB cap: {} bytes",
+        prepared.data.len()
+    );
+    let decoded = decode_bounded(&prepared.data).unwrap();
+    assert!(
+        decoded.width() <= MAX_TOOL_IMAGE_SIDE && decoded.height() <= MAX_TOOL_IMAGE_SIDE,
+        "prepared dimensions exceed 1568px: {}x{}",
+        decoded.width(),
+        decoded.height()
+    );
+
+    // Small valid image passes through untouched with zero re-encoding.
+    let small_img = image::DynamicImage::new_rgb8(64, 48);
+    let mut small_png = Vec::new();
+    small_img
+        .write_to(&mut Cursor::new(&mut small_png), image::ImageFormat::Png)
+        .unwrap();
+    let input = ModelImage::new("image/png", small_png);
+    let input_ptr = Arc::as_ptr(&input.data);
+    let passthrough = prepare_for_model(input).await.unwrap();
+    assert_eq!(Arc::as_ptr(&passthrough.data), input_ptr);
 }

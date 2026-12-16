@@ -12,7 +12,7 @@ use twilight_model::channel::message::component::ButtonStyle;
 use crate::core::interaction::{Choice, Typed, choice};
 use crate::core::{
     BotCtx, Command, CommandCtx, ComponentInteraction, DashboardCtx, DashboardGroup,
-    DashboardSummary, Feature, Respond as _, Result, user_error,
+    DashboardSummary, DashboardTab, Feature, Respond as _, Result, user_error,
 };
 use crate::util::discord::{
     Draft, VIVY_TEAL, button, buttons, emoji, no_pings, v2_container, v2_separator, v2_text,
@@ -98,24 +98,22 @@ async fn autocomplete(ctx: CommandCtx, typed: Typed) -> Result<Vec<Choice>> {
         channel: ctx.channel_id(),
         thread_parent: ctx.thread_parent_id(),
     };
-    let (summaries, _) = collect_summaries(&ctx.bot, &req).await;
-    Ok(section_choices(&summaries, &typed.value))
+    let tabs = collect_tabs(&ctx.bot, &req).await;
+    Ok(section_choices(&tabs, &typed.value))
 }
 
-fn section_choices(summaries: &[DashboardSummary], query: &str) -> Vec<Choice> {
+fn section_choices(tabs: &[DashboardTab], query: &str) -> Vec<Choice> {
     let needle = query.trim().to_lowercase();
-    summaries
-        .iter()
-        .filter(|item| {
+    tabs.iter()
+        .filter(|tab| {
             needle.is_empty()
-                || item.tab.key.to_lowercase().contains(&needle)
-                || item.tab.label.to_lowercase().contains(&needle)
+                || tab.key.to_lowercase().contains(&needle)
+                || tab.label.to_lowercase().contains(&needle)
         })
         .take(25)
-        .map(|item| {
-            let label =
-                crate::util::shorten(&format!("{} {}", item.tab.emoji, item.tab.label), 100);
-            choice(label, item.tab.key.to_string())
+        .map(|tab| {
+            let label = crate::util::shorten(&format!("{} {}", tab.emoji, tab.label), 100);
+            choice(label, tab.key.to_string())
         })
         .collect()
 }
@@ -154,6 +152,21 @@ pub async fn open_tab(ctx: &BotCtx, req: &DashboardCtx, tab: &str) -> Result<Dra
     Err(user_error(
         "That dashboard section isn't available in this channel.",
     ))
+}
+
+pub async fn collect_tabs(ctx: &BotCtx, req: &DashboardCtx) -> Vec<DashboardTab> {
+    let mut tabs = Vec::new();
+    for feature in ctx.features.iter() {
+        if !ctx
+            .allows_with_parent_async(feature.name(), req.guild, req.channel, req.thread_parent)
+            .await
+        {
+            continue;
+        }
+        tabs.extend(feature.dashboard_tabs(ctx, req));
+    }
+    tabs.sort_by_key(|t| (t.group, t.order, t.key));
+    tabs
 }
 
 pub async fn collect_summaries(
@@ -464,7 +477,8 @@ mod tests {
             "dashboard:refresh"
         );
 
-        let choices = section_choices(&owner_items, "work");
+        let owner_tabs: Vec<DashboardTab> = owner_items.iter().map(|s| s.tab.clone()).collect();
+        let choices = section_choices(&owner_tabs, "work");
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].name, "📁 Workspace");
     }
@@ -475,5 +489,156 @@ mod tests {
         assert_eq!(cmd.len(), 1);
         assert_eq!(cmd[0].definition.name, "dashboard");
         assert!(twilight_validate::command::command(&cmd[0].definition).is_ok());
+    }
+
+    #[tokio::test]
+    async fn collect_tabs_skips_summaries_respects_gates_and_sorts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use chrono::Utc;
+        use tokio::sync::broadcast;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::InMemoryCache;
+
+        use crate::ai::Ai;
+        use crate::core::Timers;
+        use crate::core::config::Config;
+        use crate::core::db::Db;
+        use crate::core::gateway::Gateway;
+        use crate::util::discord::{ApplicationId, ChannelId, GuildId, Http, UserId};
+
+        struct TabOnlyFeature {
+            name: &'static str,
+            tab: DashboardTab,
+            owner_only: bool,
+            summaries_called: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl Feature for TabOnlyFeature {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+
+            fn dashboard_tabs(&self, ctx: &BotCtx, req: &DashboardCtx) -> Vec<DashboardTab> {
+                if self.owner_only && !ctx.is_owner(req.user) {
+                    return Vec::new();
+                }
+                vec![self.tab.clone()]
+            }
+
+            async fn dashboard_summaries(
+                &self,
+                _ctx: &BotCtx,
+                _req: &DashboardCtx,
+            ) -> Result<Vec<DashboardSummary>> {
+                self.summaries_called.store(true, Ordering::SeqCst);
+                panic!("collect_tabs must never call dashboard_summaries");
+            }
+        }
+
+        let summaries_called = Arc::new(AtomicBool::new(false));
+        let owner = UserId::new(1);
+        let regular = UserId::new(2);
+        let config = Arc::new(
+            Config::parse(
+                r#"
+                [features.help_stub]
+                deny_channels = [999]
+                "#,
+            )
+            .unwrap(),
+        );
+        let features: Arc<Vec<Arc<dyn Feature>>> = Arc::new(vec![
+            Arc::new(TabOnlyFeature {
+                name: "status_stub",
+                tab: DashboardTab {
+                    key: "status",
+                    emoji: "👑",
+                    label: "Bot Status",
+                    order: 90,
+                    group: DashboardGroup::Owner,
+                },
+                owner_only: true,
+                summaries_called: Arc::clone(&summaries_called),
+            }),
+            Arc::new(TabOnlyFeature {
+                name: "help_stub",
+                tab: DashboardTab {
+                    key: "help",
+                    emoji: "❓",
+                    label: "Help",
+                    order: 55,
+                    group: DashboardGroup::Personal,
+                },
+                owner_only: false,
+                summaries_called: Arc::clone(&summaries_called),
+            }),
+            Arc::new(TabOnlyFeature {
+                name: "reminders_stub",
+                tab: DashboardTab {
+                    key: "reminders",
+                    emoji: "⏰",
+                    label: "Reminders",
+                    order: 10,
+                    group: DashboardGroup::Personal,
+                },
+                owner_only: false,
+                summaries_called: Arc::clone(&summaries_called),
+            }),
+        ]);
+        let ctx = BotCtx {
+            http: Arc::new(Http::builder().token("Bot test".to_string()).build()),
+            cache: Arc::new(InMemoryCache::new()),
+            gateway: Arc::new(Gateway::new(Vec::new())),
+            application_id: ApplicationId::new(10),
+            commands: Arc::new(Vec::new()),
+            db: Db::open_in_memory().await.unwrap(),
+            config,
+            ai: Ai::new(None, None, Vec::new(), Vec::new(), None, None),
+            web: reqwest::Client::new(),
+            events: broadcast::channel(8).0,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: Timers::default(),
+            features,
+            bot_id: UserId::new(11),
+            bot_name: "VivyTest".to_string(),
+            app_owners: Arc::new(vec![owner]),
+            started_at: Utc::now(),
+        };
+
+        let owner_tabs = collect_tabs(
+            &ctx,
+            &DashboardCtx {
+                user: owner,
+                guild: Some(GuildId::new(50)),
+                channel: ChannelId::new(20),
+                thread_parent: None,
+            },
+        )
+        .await;
+        assert!(!summaries_called.load(Ordering::SeqCst));
+        let owner_keys: Vec<&str> = owner_tabs.iter().map(|t| t.key).collect();
+        assert_eq!(owner_keys, vec!["reminders", "help", "status"]);
+
+        let denied_help_tabs = collect_tabs(
+            &ctx,
+            &DashboardCtx {
+                user: regular,
+                guild: Some(GuildId::new(50)),
+                channel: ChannelId::new(999),
+                thread_parent: None,
+            },
+        )
+        .await;
+        let denied_keys: Vec<&str> = denied_help_tabs.iter().map(|t| t.key).collect();
+        assert_eq!(denied_keys, vec!["reminders"]);
+
+        let choices = section_choices(&owner_tabs, "rem");
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0], choice("⏰ Reminders", "reminders"));
     }
 }

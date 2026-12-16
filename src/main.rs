@@ -29,12 +29,49 @@ use vivy::util::discord::{ChannelId, GuildId, Http};
 use vivy::util::env_key;
 use vivy::{ai, features, migrate_all, util};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliAction {
+    Run,
+    CompactDb,
+}
+
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<CliAction, String> {
+    let extra: Vec<String> = args.into_iter().skip(1).collect();
+    match extra.as_slice() {
+        [] => Ok(CliAction::Run),
+        [flag] if flag == "--compact-db" => Ok(CliAction::CompactDb),
+        _ => Err(format!(
+            "unknown arguments: {} (supported: --compact-db)",
+            extra.join(" ")
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let action = parse_cli_args(std::env::args()).map_err(anyhow::Error::msg)?;
     // Secrets come from `.env` (or the real environment). A missing file is fine.
     let _ = dotenvy::dotenv();
     let config_path = std::env::var("VIVY_CONFIG").unwrap_or_else(|_| "config.toml".into());
     let config = Config::load(Path::new(&config_path))?;
+    if action == CliAction::CompactDb {
+        let report = Db::compact_offline(Path::new(&config.database))?;
+        let to_mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "Compacted {}: {:.2} MB -> {:.2} MB | page_size: {} -> {} | pages: {} -> {} | freelist: {} -> {} | auto_vacuum={}",
+            config.database,
+            to_mb(report.before_bytes),
+            to_mb(report.after_bytes),
+            report.before_page_size,
+            report.after_page_size,
+            report.before_pages,
+            report.after_pages,
+            report.before_freelist,
+            report.after_freelist,
+            report.auto_vacuum,
+        );
+        return Ok(());
+    }
     let log_queue = logging::init(&config.logging)?;
 
     if let Err(err) = run(config, log_queue).await {
@@ -76,6 +113,15 @@ async fn run(config: Config, log_queue: mpsc::Receiver<LogLine>) -> anyhow::Resu
     if let Some(warm) = keep_warm {
         tasks.spawn(warm.run(timers.clone(), shutdown.clone()));
     }
+    // Runs hourly WAL checkpoints / bounded incremental vacuum / daily PRAGMA optimize and
+    // prunes expired Claude upload caches.
+    spawn_db_maintenance(
+        &tasks,
+        timers.clone(),
+        shutdown.clone(),
+        db.clone(),
+        ai.clone(),
+    );
     // Sweeps expired unpinned published pages once an hour whenever pages hosting is active
     // (even if the `sandbox` feature is disabled and only `antigravity` or `[pages]` is set).
     if config.has_pages() {
@@ -236,6 +282,9 @@ async fn run(config: Config, log_queue: mpsc::Receiver<LogLine>) -> anyhow::Resu
     {
         warn!("background tasks didn't stop within 10 seconds");
     }
+    if let Err(err) = bot.db.shutdown().await {
+        warn!("database shutdown failed: {err:#}");
+    }
     // Cancel the Discord log poster last so shutdown logs and drain warnings are flushed.
     log_shutdown.cancel();
     if let Some(poster) = log_poster {
@@ -311,7 +360,10 @@ async fn run_shard(bot: BotCtx, mut shard: Shard, number: usize, started: Arc<At
             && !started.swap(true, Ordering::SeqCst)
         {
             let guilds = ready.guilds.iter().map(|guild| guild.id).collect();
-            on_first_ready(&bot, guilds).await;
+            let ready_bot = bot.clone();
+            bot.tasks.clone().spawn(async move {
+                on_first_ready(&ready_bot, guilds).await;
+            });
         }
         dispatcher::handle_event(&bot, event);
     }
@@ -484,6 +536,43 @@ fn ai_from_env(
     (ai, keep_warm)
 }
 
+const DB_MAINTENANCE_EVERY: Duration = Duration::from_secs(60 * 60);
+const OPTIMIZE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn spawn_db_maintenance(
+    tasks: &TaskTracker,
+    timers: Timers,
+    shutdown: CancellationToken,
+    db: Db,
+    ai: ai::Ai,
+) {
+    let timer = timers.add("DB maintenance", "hourly");
+    tasks.spawn(async move {
+        let mut last_optimize = Instant::now();
+        loop {
+            timer.sleeping(DB_MAINTENANCE_EVERY);
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(DB_MAINTENANCE_EVERY) => {}
+            }
+            if shutdown.is_cancelled() {
+                return;
+            }
+            timer.running();
+            let run_daily_optimize = last_optimize.elapsed() >= OPTIMIZE_EVERY;
+            match db.maintain(run_daily_optimize).await {
+                Ok(_) => {
+                    if run_daily_optimize {
+                        last_optimize = Instant::now();
+                    }
+                }
+                Err(err) => warn!("hourly DB maintenance failed: {err:#}"),
+            }
+            ai.maintain_uploads().await;
+        }
+    });
+}
+
 /// Waits for Ctrl+C, or SIGTERM from `systemctl stop`.
 async fn shutdown_signal() {
     #[cfg(unix)]
@@ -547,5 +636,16 @@ mod tests {
 
         // Running migrations a second time should be a no-op.
         assert_eq!(migrate_all(&mut conn, &features).unwrap(), 0);
+    }
+
+    #[test]
+    fn cli_args_accept_compact_db_and_reject_unknown_flags() {
+        assert_eq!(parse_cli_args(["vivy".into()]).unwrap(), CliAction::Run);
+        assert_eq!(
+            parse_cli_args(["vivy".into(), "--compact-db".into()]).unwrap(),
+            CliAction::CompactDb
+        );
+        assert!(parse_cli_args(["vivy".into(), "--unknown".into()]).is_err());
+        assert!(parse_cli_args(["vivy".into(), "--compact-db".into(), "extra".into()]).is_err());
     }
 }

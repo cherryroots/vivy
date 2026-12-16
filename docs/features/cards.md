@@ -49,10 +49,11 @@ Vivy can post live, interactive **Discord Components V2** cards directly into a 
 
 ## Persistence
 
-Two SQLite tables (migration 1):
+Two SQLite tables (migrations 1–2):
 
 - `cards_cards`: card metadata, options JSON, mutable `state_json` (counter values / active page / spoiler reveal flag), flags (`multi_select`, `anonymous`, `closed`), optional `max_per_option`, creator/channel/message IDs, and timestamps.
-- `cards_responses`: per-user votes, RSVPs, or checklist claims keyed by `(card_id, option_idx, user_id)` with an index on `(card_id)` and `ON DELETE CASCADE`.
+- `cards_responses`: per-user votes, RSVPs, or checklist claims keyed by `(card_id, option_idx, user_id)` with `ON DELETE CASCADE`.
+- **Migration 2** adds `cards_cards_guild_state`, `cards_cards_dm_state`, and `cards_cards_open` on `cards_cards`, and replaces `cards_responses_card` with `cards_responses_card_user` on `cards_responses (card_id, user_id)`.
 
 ## Control panel stats
 

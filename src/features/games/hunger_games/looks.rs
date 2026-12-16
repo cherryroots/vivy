@@ -165,14 +165,25 @@ pub async fn describe(
 
 /// Someone's profile picture in this server (or their main one) as a PNG.
 async fn face(bot: BotCtx, guild: GuildId, user: UserId) -> anyhow::Result<ModelImage> {
-    let member = get_member(&bot.http, guild, user).await?;
-    let url =
-        member_avatar_url(guild, user, member.avatar).unwrap_or_else(|| avatar_url(&member.user));
+    let cached_url = if let Some(member) = bot.cache.member(guild, user) {
+        if let Some(url) = member_avatar_url(guild, user, member.avatar()) {
+            Some(url)
+        } else {
+            bot.cache.user(user).map(|u| avatar_url(&u))
+        }
+    } else {
+        None
+    };
+    let url = match cached_url {
+        Some(url) => url,
+        None => {
+            let member = get_member(&bot.http, guild, user).await?;
+            member_avatar_url(guild, user, member.avatar)
+                .unwrap_or_else(|| avatar_url(&member.user))
+        }
+    };
     let data = media::download(&media::png_link(&url, FACE_SIZE), 4 * 1024 * 1024).await?;
-    Ok(ModelImage {
-        mime: "image/png",
-        data,
-    })
+    Ok(ModelImage::new("image/png", data))
 }
 
 /// Reads the looks from her answer: a JSON object from `T1`-style and `Z1`-style keys to

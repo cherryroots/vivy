@@ -111,10 +111,24 @@ impl Default for Routines {
     }
 }
 
+fn routines_tab() -> DashboardTab {
+    DashboardTab {
+        key: "routines",
+        emoji: "🗓️",
+        label: "Routines",
+        order: 20,
+        group: DashboardGroup::Personal,
+    }
+}
+
 #[async_trait]
 impl Feature for Routines {
     fn name(&self) -> &'static str {
         "routines"
+    }
+
+    fn dashboard_tabs(&self, _ctx: &BotCtx, _req: &DashboardCtx) -> Vec<DashboardTab> {
+        vec![routines_tab()]
     }
 
     async fn dashboard_summaries(
@@ -127,7 +141,7 @@ impl Feature for Routines {
         let is_admin = ctx.is_admin(user) || ctx.is_owner(user);
         let tasks = ctx
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 if let Some(guild_id) = guild
                     && is_admin
                 {
@@ -152,13 +166,7 @@ impl Feature for Routines {
             parts.join(" · ")
         };
         Ok(vec![DashboardSummary {
-            tab: DashboardTab {
-                key: "routines",
-                emoji: "🗓️",
-                label: "Routines",
-                order: 20,
-                group: DashboardGroup::Personal,
-            },
+            tab: routines_tab(),
             detail,
         }])
     }
@@ -223,7 +231,7 @@ impl Feature for Routines {
         let day_start = scheduler::utc_day_start(Utc::now().timestamp());
         let stats = ctx
             .db
-            .call(move |conn| Ok(store::stats(conn, day_start)?))
+            .read(move |conn| Ok(store::stats(conn, day_start)?))
             .await?;
         let mut lines = vec![
             Stat::new("Active", stats.active),
@@ -1034,7 +1042,7 @@ impl Routines {
         let draft = if !in_ephemeral_view {
             Draft::new().content(note).ephemeral()
         } else if let Some(page) = detail_page {
-            let fresh = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
+            let fresh = ctx.db.read(move |conn| Ok(store::get(conn, id)?)).await?;
             match fresh {
                 Some(updated_task) => {
                     render_detail(
@@ -1186,7 +1194,7 @@ async fn forward_progress(
         }
 
         let draft_res = if let Some(page) = detail_page {
-            match ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await {
+            match ctx.db.read(move |conn| Ok(store::get(conn, id)?)).await {
                 Ok(Some(task)) => {
                     render_detail(
                         &ctx,
@@ -1247,7 +1255,7 @@ async fn load_managed_task(
 ) -> Result<store::RoutineTask> {
     let task = ctx
         .db
-        .call(move |conn| Ok(store::get(conn, id)?))
+        .read(move |conn| Ok(store::get(conn, id)?))
         .await?
         .ok_or_else(|| user_error("That routine has already finished or been cancelled."))?;
     if task.guild_id != guild_id.map(|g| g.get())
@@ -1306,7 +1314,7 @@ async fn render_list(
     let show_owners = is_admin && guild.is_some();
     let tasks = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             if let Some(guild_id) = guild
                 && is_admin
             {
@@ -1345,7 +1353,7 @@ async fn render_detail(
     let task_id = task.id;
     let runs = ctx
         .db
-        .call(move |conn| Ok(store::recent_runs(conn, task_id, 3)?))
+        .read(move |conn| Ok(store::recent_runs(conn, task_id, 3)?))
         .await?;
     let user_zone = user_settings::timezone(&ctx.db, user).await?;
     let tz_unset = user_zone.is_none();

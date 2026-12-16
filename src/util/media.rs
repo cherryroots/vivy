@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -444,13 +444,20 @@ fn seconds(value: &str) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelImage {
     pub mime: &'static str,
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
 }
 
 impl ModelImage {
+    pub fn new(mime: &'static str, data: impl Into<Arc<Vec<u8>>>) -> Self {
+        Self {
+            mime,
+            data: data.into(),
+        }
+    }
+
     /// The image as a `data:` URL, the form OpenAI accepts inline.
     pub fn data_url(&self) -> String {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&self.data);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&*self.data);
         format!("data:{};base64,{encoded}", self.mime)
     }
 
@@ -460,12 +467,99 @@ impl ModelImage {
     /// same name.
     pub fn file_name(&self) -> String {
         let mut hash: u32 = 0x811c_9dc5;
-        for &byte in &self.data {
+        for &byte in self.data.as_slice() {
             hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
         }
         let extension = self.mime.rsplit('/').next().unwrap_or("png");
         format!("image-{hash:08x}.{extension}")
     }
+}
+
+/// Largest width or height allowed for tool-result images sent to models.
+pub const MAX_TOOL_IMAGE_SIDE: u32 = 1568;
+/// Maximum raw byte size for tool-result images (~4.67 MiB base64 < Claude's 5 MB cap).
+pub const MAX_TOOL_IMAGE_BYTES: usize = 3_500_000;
+
+fn is_model_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+/// Normalizes and downscales an image so it fits within [`MAX_TOOL_IMAGE_SIDE`] (1568 px) and
+/// [`MAX_TOOL_IMAGE_BYTES`] (3.5 MiB), converting oversized PNGs to JPEG if needed.
+pub async fn prepare_for_model(image: ModelImage) -> anyhow::Result<ModelImage> {
+    if is_model_image_mime(image.mime)
+        && image.data.len() <= MAX_TOOL_IMAGE_BYTES
+        && let Ok(reader) =
+            image::ImageReader::new(std::io::Cursor::new(&*image.data)).with_guessed_format()
+        && let Ok((width, height)) = reader.into_dimensions()
+        && width > 0
+        && height > 0
+        && width <= MAX_TOOL_IMAGE_SIDE
+        && height <= MAX_TOOL_IMAGE_SIDE
+    {
+        return Ok(image);
+    }
+
+    tokio::task::spawn_blocking(move || prepare_for_model_blocking(image)).await?
+}
+
+fn prepare_for_model_blocking(image: ModelImage) -> anyhow::Result<ModelImage> {
+    let picture = decode_bounded(&image.data).context("decoding the picture")?;
+    let within_bounds =
+        picture.width() <= MAX_TOOL_IMAGE_SIDE && picture.height() <= MAX_TOOL_IMAGE_SIDE;
+    if is_model_image_mime(image.mime) && image.data.len() <= MAX_TOOL_IMAGE_BYTES && within_bounds
+    {
+        return Ok(image);
+    }
+
+    let mut current = if within_bounds {
+        picture
+    } else {
+        picture.thumbnail(MAX_TOOL_IMAGE_SIDE, MAX_TOOL_IMAGE_SIDE)
+    };
+
+    if !matches!(image.mime, "image/jpeg" | "image/webp") {
+        let mut png = Vec::new();
+        current
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .context("encoding the PNG")?;
+        if png.len() <= MAX_TOOL_IMAGE_BYTES {
+            return Ok(ModelImage::new("image/png", png));
+        }
+    }
+
+    for _ in 0..8 {
+        for quality in [88u8, 75, 60] {
+            let jpg = encode_jpeg(&current, quality)?;
+            if jpg.len() <= MAX_TOOL_IMAGE_BYTES {
+                return Ok(ModelImage::new("image/jpeg", jpg));
+            }
+        }
+        let max_dim = current.width().max(current.height());
+        if max_dim <= 256 {
+            break;
+        }
+        let next_side = ((max_dim * 3) / 4).max(256);
+        current = current.thumbnail(next_side, next_side);
+    }
+
+    bail!(
+        "image could not be compressed under {} bytes",
+        MAX_TOOL_IMAGE_BYTES
+    )
+}
+
+fn encode_jpeg(picture: &image::DynamicImage, quality: u8) -> anyhow::Result<Vec<u8>> {
+    let mut jpg = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, quality);
+    picture
+        .to_rgb8()
+        .write_with_encoder(encoder)
+        .context("encoding the JPEG")?;
+    Ok(jpg)
 }
 
 /// A Discord profile picture link (`.webp`, or `.gif` when animated) as a still PNG of
@@ -525,38 +619,20 @@ fn is_heif_or_avif(data: &[u8]) -> bool {
 /// ffmpeg. Refuses HTML, text or other non-image bytes.
 pub async fn decode_or_convert_image(data: Vec<u8>) -> anyhow::Result<ModelImage> {
     match image::guess_format(&data) {
-        Ok(image::ImageFormat::Png) => Ok(ModelImage {
-            mime: "image/png",
-            data,
-        }),
-        Ok(image::ImageFormat::Jpeg) => Ok(ModelImage {
-            mime: "image/jpeg",
-            data,
-        }),
-        Ok(image::ImageFormat::WebP) => Ok(ModelImage {
-            mime: "image/webp",
-            data,
-        }),
+        Ok(image::ImageFormat::Png) => Ok(ModelImage::new("image/png", data)),
+        Ok(image::ImageFormat::Jpeg) => Ok(ModelImage::new("image/jpeg", data)),
+        Ok(image::ImageFormat::WebP) => Ok(ModelImage::new("image/webp", data)),
         Ok(image::ImageFormat::Gif) => {
             let png = first_frame_png(data).await?;
-            Ok(ModelImage {
-                mime: "image/png",
-                data: png,
-            })
+            Ok(ModelImage::new("image/png", png))
         }
         Ok(_) => {
             let png = frames::to_png(&data).await?;
-            Ok(ModelImage {
-                mime: "image/png",
-                data: png,
-            })
+            Ok(ModelImage::new("image/png", png))
         }
         Err(_) if is_heif_or_avif(&data) => {
             let png = frames::to_png(&data).await?;
-            Ok(ModelImage {
-                mime: "image/png",
-                data: png,
-            })
+            Ok(ModelImage::new("image/png", png))
         }
         Err(_) => bail!("it isn't a picture (a web page? Use the picture's own link)"),
     }
@@ -595,10 +671,7 @@ pub async fn load_for_model(media: &Media) -> anyhow::Result<Vec<ModelImage>> {
     };
     Ok(grids
         .into_iter()
-        .map(|data| ModelImage {
-            mime: "image/png",
-            data,
-        })
+        .map(|data| ModelImage::new("image/png", data))
         .collect())
 }
 
@@ -643,10 +716,7 @@ async fn shrink(image: ModelImage, max_side: u32) -> anyhow::Result<ModelImage> 
         smaller
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .context("encoding the PNG")?;
-        Ok(ModelImage {
-            mime: "image/png",
-            data: png,
-        })
+        Ok(ModelImage::new("image/png", png))
     })
     .await?
 }
@@ -1237,19 +1307,13 @@ mod tests {
 
     #[test]
     fn data_url() {
-        let image = ModelImage {
-            mime: "image/png",
-            data: vec![1, 2, 3],
-        };
+        let image = ModelImage::new("image/png", vec![1, 2, 3]);
         assert_eq!(image.data_url(), "data:image/png;base64,AQID");
     }
 
     #[test]
     fn images_are_named_by_their_bytes() {
-        let image = |mime, data: &[u8]| ModelImage {
-            mime,
-            data: data.to_vec(),
-        };
+        let image = |mime, data: &[u8]| ModelImage::new(mime, data.to_vec());
         // FNV-1a of "a" is e40c292c.
         assert_eq!(image("image/png", b"a").file_name(), "image-e40c292c.png");
         assert_eq!(image("image/jpeg", b"a").file_name(), "image-e40c292c.jpeg");
@@ -1268,10 +1332,7 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
-        ModelImage {
-            mime: "image/png",
-            data,
-        }
+        ModelImage::new("image/png", data)
     }
 
     #[tokio::test]
@@ -1302,7 +1363,9 @@ mod tests {
 
         // Valid PNG passes through with its detected MIME.
         let valid = png(4, 3);
-        let decoded = decode_or_convert_image(valid.data.clone()).await.unwrap();
+        let decoded = decode_or_convert_image((*valid.data).clone())
+            .await
+            .unwrap();
         assert_eq!(decoded.mime, "image/png");
         assert_eq!(decoded.data, valid.data);
 
@@ -1325,6 +1388,55 @@ mod tests {
         // Wider than MAX_IMAGE_SIDE (8192) is refused before allocating.
         let too_wide = png(MAX_IMAGE_SIDE + 1, 1);
         assert!(decode_bounded(&too_wide.data).is_err());
+    }
+
+    #[tokio::test]
+    async fn prepare_for_model_passes_small_and_shrinks_large() {
+        let small = png(320, 240);
+        let small_ptr = Arc::clone(&small.data);
+        let prepared_small = prepare_for_model(small).await.unwrap();
+        assert!(Arc::ptr_eq(&prepared_small.data, &small_ptr));
+        assert_eq!(prepared_small.mime, "image/png");
+
+        // Oversized dimensions shrink preserving aspect ratio to MAX_TOOL_IMAGE_SIDE.
+        let wide = png(MAX_TOOL_IMAGE_SIDE * 2, MAX_TOOL_IMAGE_SIDE);
+        let prepared_wide = prepare_for_model(wide).await.unwrap();
+        let decoded = decode_bounded(&prepared_wide.data).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (MAX_TOOL_IMAGE_SIDE, MAX_TOOL_IMAGE_SIDE / 2)
+        );
+        assert!(prepared_wide.data.len() <= MAX_TOOL_IMAGE_BYTES);
+
+        // Oversized byte count (> 3.5 MiB) re-encodes as JPEG under MAX_TOOL_IMAGE_BYTES.
+        let mut seed = 42u32;
+        let noise = image::RgbImage::from_fn(1500, 1200, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, _] = seed.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let mut noisy_png = Vec::new();
+        noise
+            .write_to(
+                &mut std::io::Cursor::new(&mut noisy_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(noisy_png.len() > MAX_TOOL_IMAGE_BYTES);
+        let prepared_noisy = prepare_for_model(ModelImage::new("image/png", noisy_png))
+            .await
+            .unwrap();
+        assert_eq!(prepared_noisy.mime, "image/jpeg");
+        assert!(prepared_noisy.data.len() <= MAX_TOOL_IMAGE_BYTES);
+
+        // Invalid bytes return Err.
+        assert!(
+            prepare_for_model(ModelImage::new("image/png", b"not an image".to_vec()))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

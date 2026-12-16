@@ -27,6 +27,10 @@ pub const MIGRATIONS: &[&str] = &[
     "ALTER TABLE music_tracks ADD COLUMN filename TEXT;
     ALTER TABLE music_tracks ADD COLUMN edit_mode TEXT;
     CREATE INDEX music_tracks_channel_filename ON music_tracks (channel_id, filename, at DESC);",
+    // 3: indexes for scope dashboard queries, per-user monthly quota, and filename lookup
+    "CREATE INDEX IF NOT EXISTS music_tracks_guild_at ON music_tracks (guild_id, at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS music_tracks_user_at ON music_tracks (user_id, at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS music_tracks_channel_lower_fn ON music_tracks (channel_id, lower(filename));",
 ];
 
 /// One generated or edited song to insert.
@@ -187,21 +191,22 @@ pub fn find_by_filename(
     channel_id: u64,
     filename: &str,
 ) -> rusqlite::Result<Option<TrackDetail>> {
-    let bare = filename.strip_prefix("SPOILER_").unwrap_or(filename);
+    let bare = if filename.len() >= 8 && filename[..8].eq_ignore_ascii_case("SPOILER_") {
+        &filename[8..]
+    } else {
+        filename
+    };
+    let spoiler = format!("SPOILER_{bare}");
     conn.query_row(
         &format!(
             "{SELECT_DETAIL}
              WHERE channel_id = ?1
                AND interaction_id != ''
-               AND (
-                   LOWER(filename) = LOWER(?2)
-                   OR LOWER(filename) = LOWER(?3)
-                   OR LOWER(REPLACE(filename, 'SPOILER_', '')) = LOWER(?3)
-               )
+               AND LOWER(filename) IN (LOWER(?2), LOWER(?3))
              ORDER BY at DESC, id DESC
              LIMIT 1"
         ),
-        params![channel_id, filename, bare],
+        params![channel_id, bare, spoiler],
         map_detail,
     )
     .optional()
@@ -402,5 +407,59 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].interaction_id, "int_latest");
         assert_eq!(recent[1].interaction_id, "int_first");
+
+        // Case-insensitive spoiler prefix lookup & index usage via EXPLAIN QUERY PLAN.
+        assert_eq!(
+            find_by_filename(&conn, 10, "spoiler_neon-rain.mp3")
+                .unwrap()
+                .unwrap()
+                .interaction_id,
+            "int_first"
+        );
+        for extra in 0..50 {
+            record(
+                &conn,
+                &TrackRecord {
+                    guild_id: Some(1),
+                    channel_id: 10,
+                    user_id: 7,
+                    interaction_id: format!("int_extra_{extra}"),
+                    parent_interaction_id: None,
+                    model: "lyria-4".into(),
+                    title: None,
+                    filename: Some(format!("other-{extra}.mp3")),
+                    edit_mode: None,
+                    prompt: "prompt".into(),
+                    lyrics: None,
+                    usd: 0.10,
+                    at: 300 + extra,
+                },
+            )
+            .unwrap();
+        }
+        conn.execute_batch("ANALYZE;").unwrap();
+        let mut plan_stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {SELECT_DETAIL}
+                 WHERE channel_id = ?1
+                   AND interaction_id != ''
+                   AND LOWER(filename) IN (LOWER(?2), LOWER(?3))
+                 ORDER BY at DESC, id DESC
+                 LIMIT 1"
+            ))
+            .unwrap();
+        let plan_lines: Vec<String> = plan_stmt
+            .query_map(
+                params![10u64, "neon-rain.mp3", "SPOILER_neon-rain.mp3"],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let joined = plan_lines.join(" | ");
+        assert!(
+            joined.contains("music_tracks_channel_lower_fn"),
+            "expected music_tracks_channel_lower_fn in query plan: {joined}"
+        );
     }
 }

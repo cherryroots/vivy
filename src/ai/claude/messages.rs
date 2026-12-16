@@ -154,6 +154,9 @@ fn add_round(messages: &mut Vec<Value>, round: &NativeRound, keep_thinking: bool
     }
 }
 
+/// Anthropic rejects inline base64 images exceeding 5 MB.
+const CLAUDE_MAX_BASE64_BYTES: usize = 5 * 1024 * 1024;
+
 fn tool_result(call_id: &str, output: &str, images: &[ModelImage]) -> Value {
     // Claude doesn't take empty results.
     let output = if output.trim().is_empty() {
@@ -167,10 +170,18 @@ fn tool_result(call_id: &str, output: &str, images: &[ModelImage]) -> Value {
     // With pictures, the content is a list of blocks: the text, then each picture.
     let mut content = vec![json!({"type": "text", "text": output})];
     for image in images {
+        let base64_len = image.data.len().div_ceil(3) * 4;
+        if base64_len > CLAUDE_MAX_BASE64_BYTES {
+            content.push(json!({
+                "type": "text",
+                "text": "[Image omitted: exceeds Claude's 5 MiB per-image base64 limit]"
+            }));
+            continue;
+        }
         content.push(json!({"type": "image", "source": {
             "type": "base64",
             "media_type": image.mime,
-            "data": base64::engine::general_purpose::STANDARD.encode(&image.data),
+            "data": base64::engine::general_purpose::STANDARD.encode(&*image.data),
         }}));
     }
     json!({"type": "tool_result", "tool_use_id": call_id, "content": content})
@@ -189,7 +200,7 @@ fn image_blocks(
         None => json!({
             "type": "base64",
             "media_type": image.mime,
-            "data": base64::engine::general_purpose::STANDARD.encode(&image.data),
+            "data": base64::engine::general_purpose::STANDARD.encode(&*image.data),
         }),
     };
     let mut blocks = vec![json!({"type": "image", "source": source})];
@@ -231,7 +242,7 @@ fn file_blocks(
             None => json!({
                 "type": "base64",
                 "media_type": "application/pdf",
-                "data": base64::engine::general_purpose::STANDARD.encode(&file.data),
+                "data": base64::engine::general_purpose::STANDARD.encode(&*file.data),
             }),
         };
         blocks.push(json!({"type": "document", "source": source, "title": file.name}));
@@ -372,6 +383,7 @@ mod tests {
     use super::*;
     use crate::ai::ToolOutput;
     use crate::util::media::ModelImage;
+    use std::sync::Arc;
 
     fn text(role: Role, text: &str) -> Turn {
         Turn {
@@ -494,19 +506,16 @@ mod tests {
 
     #[test]
     fn pictures_and_files_use_uploads_when_there_are_some() {
-        let picture = ModelImage {
-            mime: "image/png",
-            data: vec![1],
-        };
+        let picture = ModelImage::new("image/png", vec![1]);
         let sheet = ModelFile {
             name: "sales.xlsx".into(),
             mime: "application/vnd.ms-excel".into(),
-            data: vec![2],
+            data: Arc::new(vec![2]),
         };
         let pdf = ModelFile {
             name: "menu.pdf".into(),
             mime: "application/pdf".into(),
-            data: vec![3],
+            data: Arc::new(vec![3]),
         };
         let turns = vec![Turn {
             role: Role::User,
@@ -547,12 +556,7 @@ mod tests {
 
     #[test]
     fn every_message_lists_the_newest_files_for_the_container() {
-        let picture = |byte: u8| {
-            Part::Image(ModelImage {
-                mime: "image/png",
-                data: vec![byte],
-            })
-        };
+        let picture = |byte: u8| Part::Image(ModelImage::new("image/png", vec![byte]));
         let uploads_in = |message: &Value| -> Vec<String> {
             message["content"]
                 .as_array()
@@ -633,10 +637,7 @@ mod tests {
 
     #[test]
     fn tool_results_can_carry_pictures() {
-        let picture = ModelImage {
-            mime: "image/png",
-            data: vec![1],
-        };
+        let picture = ModelImage::new("image/png", vec![1]);
         assert_eq!(
             tool_result("t1", "Cherry's picture.", &[picture]),
             json!({"type": "tool_result", "tool_use_id": "t1", "content": [
@@ -648,6 +649,14 @@ mod tests {
             tool_result("t1", "", &[]),
             json!({"type": "tool_result", "tool_use_id": "t1", "content": "(no output)"})
         );
+
+        // Oversized (> 5 MiB base64) tool-result images are safely omitted with a note.
+        let oversized = ModelImage::new("image/png", vec![0u8; 4_000_000]);
+        let guarded = tool_result("t2", "big", &[oversized]);
+        let blocks = guarded["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], "text");
+        assert!(blocks[1]["text"].as_str().unwrap().contains("omitted"));
     }
 
     fn def(name: &'static str) -> ToolDef {
@@ -756,7 +765,7 @@ mod tests {
                 Part::Audio(ModelFile {
                     name: "voice-message.ogg".into(),
                     mime: "audio/ogg".into(),
-                    data: b"OggS".to_vec(),
+                    data: Arc::new(b"OggS".to_vec()),
                 }),
             ],
         }];

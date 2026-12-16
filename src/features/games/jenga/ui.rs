@@ -434,7 +434,7 @@ pub fn parse_action(action: &str) -> Option<(u32, Action)> {
 
 /// Renders the main interactive Components V2 card showing the labeled 3D tower preview,
 /// row selector menu, and Pull / Rotate / Resign controls.
-pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
+pub fn tower_card(game: &GameState, preview_png: impl AsRef<[u8]>) -> Draft {
     let player = game.current_player();
     let row = game.selected_row;
     let angle = game.angle_deg() as i32;
@@ -578,7 +578,7 @@ pub fn tower_card(game: &GameState, preview_png: Vec<u8>) -> Draft {
         .components(vec![card])
         .allowed_mentions(no_pings())
         .remove_all_files()
-        .file("jenga_tower.png", preview_png)
+        .file("jenga_tower.png", preview_png.as_ref().to_vec())
 }
 
 /// Renders a locked temporary Components V2 card that keeps the existing `jenga_tower.png`
@@ -1066,7 +1066,7 @@ mod tests {
         game.blocks = sample_blocks();
         game.blocks.retain(|b| !(b.row == 5 && b.slot == 1));
 
-        let draft = tower_card(&game, vec![1, 2, 3]);
+        let draft = tower_card(&game, &[1u8, 2, 3][..]);
         assert!(draft.content.is_none());
         assert!(draft.embeds.is_none());
         assert!(

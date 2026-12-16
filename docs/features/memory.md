@@ -81,7 +81,7 @@ This is used instead of Anthropic's Skills API, which is workspace-wide (one ski
 `tool::run` picks the scope from the asker, then `tool::run_in`:
 
 1. Drops arguments the model filled with `null` or `[]`, and parses the rest into `folder::Command`. That is a Rust `enum` (a type with several named variants, each with its own fields); serde reads the `command` field to choose the variant.
-2. For read-only `view`, loads the folder and runs the command directly without cloning or opening a write transaction. For writing commands, runs in one database transaction (so two answers editing the same file can't lose an edit): loads the folder, runs the command on a copy (`folder::run`), checks the limits (`folder::check_limits`), saves only what changed (`store::save`), and commits. Every changed file also gets a row in `memory_changes` with who asked, the old text and the new text, so a wrong or mean note can be traced and undone by hand.
+2. For read-only `view`, loads the folder once via `ctx.db.read` (including multi-path `paths` calls) and runs the command directly without cloning or opening a write transaction. For writing commands, runs in one database transaction (so two answers editing the same file can't lose an edit): loads the folder, runs the command on a copy (`folder::run`), checks the limits (`folder::check_limits`), saves only what changed (`store::save`), and commits. Every changed file also gets a row in `memory_changes` with who asked, the old text and the new text, so a wrong or mean note can be traced and undone by hand.
 
 Mistakes (a missing file, text that appears twice, a path outside `/memories`) come back as text in the same words Claude's memory tool uses, so the model can fix its call.
 
@@ -97,7 +97,7 @@ Rules from `folder.rs`:
 `chat_context` (in `mod.rs`) builds one text that chat saves with the newest question and sends in its `<context>` block, just before the question (see [chat](chat.md)):
 
 - `Your faces (...)`: the face names she can pick, at the start of a conversation in a server, when there are faces.
-- `<vivy_self>`: her notes about herself (the files under `/memories/vivy/`, skills left out), at most 3000 characters, cut with a note to view the rest. Only when the conversation starts fresh: a continued one still has them from its first answer.
+- `<vivy_self>`: her notes about herself (the files under `/memories/vivy/`, leaving out skills and `/memories/vivy/mood.md` (`reflect::MOOD_FILE`), which already rides in `<vivy_mood>` so mood shifts don't churn cached `<vivy_self>` / starter prompts), at most 3000 characters, cut with a note to view the rest. Only when the conversation starts fresh: a continued one still has them from its first answer.
 - `<vivy_mood>`: the `mood:` line of her mood file, with every question in a server, so a change reaches a conversation already going. The prompt tells her to let it show in how she talks (shorter and yawny when sleepy, bubbly when excited) while still helping properly.
 - `<asker_about>`: the asker's own `/memories/users/<id>/about.md` (their name and basics), with every question, at most 1500 characters. Before this the tool description told her to view the asker's files before answering, and Gemini did so almost every time: a whole extra round per answer for a note of a few hundred characters. Their other files she views only when the question needs them.
 - `<memory_files>`: the asker's own files and every file outside `/memories/users/` one by one with sizes, and one line per other person's folder ("2 files, 1.0K"). At most 50 lines, then "...and N more; view /memories for the rest". `empty` when there are no files.
@@ -115,7 +115,7 @@ The control panel shows the newest mood file in a "<bot name>'s mind" box: Mood,
 
 ### Daily reflection
 
-`reflect.rs`. Each hour the loop asks `store::due_reflections` for server folders that changed since their last reflection, at most once a day each (`memory_reflections`). Changes by Vivy herself don't count (or every reflection would make the next one due), and neither do changes to `mood.md` (mood checks rewrite it several times a day, and a quiet server shouldn't reflect for that alone). `store::changes_since_reflection` applies the same filter so yesterday's reflection edits and daily `mood.md` updates don't eat the 12K change budget or skew the sweep. DMs never reflect.
+`reflect.rs`. Each hour the loop asks `store::due_reflections` (scanning server scopes with `scope GLOB 'server:*'`) for server folders that changed since their last reflection, at most once a day each (`memory_reflections`). Changes by Vivy herself don't count (or every reflection would make the next one due), and neither do changes to `mood.md` (mood checks rewrite it several times a day, and a quiet server shouldn't reflect for that alone). `store::changes_since_reflection` applies the same filter so yesterday's reflection edits and daily `mood.md` updates don't eat the 12K change budget or skew the sweep. DMs never reflect.
 
 Vivy gets her self notes, a `view` of `/memories`, the list of files changed since the last reflection (by whom, how often), and the text of those files (`diary::render_changes`, the same limits as the diary), so she only views a file when she needs more of it. She also gets a slice of older notes (see [The sweep](#the-sweep)). She has the `memory` tool (run by `FolderRunner` as herself) and `check_messages` (below), up to 25 rounds in all, and her own small system prompt: merge duplicates, fix contradictions (a person's own word wins), delete stale or trivial notes and task logs, keep files short, then update `/memories/vivy/` (under 2K, skills not counted), write or improve skills, and last rewrite `mood.md`. When faces or the nickname are on, the prompt also asks for the `face:` and `emoji:` lines.
 
@@ -139,7 +139,7 @@ This is the idea Anthropic's memory research calls dreaming: going over memory o
 
 `check.rs`. A read-only tool only the reflection has. With `from` (a numeric user id or mention; invalid non-empty values return an error), `query` (words) or both, it runs Discord's message search (`util::search`) in that server and answers with up to 10 messages, newest first: date, name, user id, channel and the text (cut to 300 characters). The prompt tells her to use it when a note that matters seems doubtful (two notes disagree, an old note, someone else's word about a person), and that what people wrote wins over her notes.
 
-- Results keep to the channels chat may read (`[features.chat]` gating, a thread counting as its parent, looked up from Discord since archived threads aren't cached), and never age-restricted channels. Same rule as chat's `search_messages` (#149).
+- Results keep to the channels chat may read (`[features.chat]` gating, a thread counting as its parent, checked in `ctx.cache.channel` before falling back to Discord REST for archived threads), and never age-restricted channels. Same rule as chat's `search_messages` (#149).
 - At most 8 searches per reflection; after that it says to decide from the notes she has. Each search adds a round, so this caps what it can cost.
 
 ### Mood checks
@@ -196,14 +196,14 @@ If an entry for `S<season> R<round>` already exists (for example after Undo Winn
 
 `recall.rs` (backed by `src/ai/gemini/embed.rs`). Instead of opening `/memories` files one by one when answering a question about a past topic or person, Vivy can call `recall_memory(query, limit?)`:
 
-- **FTS5 keyword search (`memory_fts`)**: SQLite FTS5 (`porter unicode61`) stays automatically synchronized with `memory_files` on every `store::save` (insert, update, and delete), and migration 6 backfills existing notes. Queries are sanitized to quoted alphanumeric tokens so punctuation, emoji, or FTS operators (`"`, `:`, `*`, `-`, `AND`/`OR`/`NOT`) never cause syntax errors.
+- **FTS5 keyword search (`memory_fts`)**: SQLite FTS5 (`porter unicode61`, migrated to an external-content FTS5 table `content='memory_files', content_rowid='rowid'` in migration 7 so text isn't stored twice) stays synchronized with `memory_files` on every `store::save` via explicit FTS5 `'delete'` + `rowid` inserts, and the hourly upkeep runs `store::optimize_fts` daily (`OPTIMIZE_FTS_EVERY = 24h`). Queries are sanitized to quoted alphanumeric tokens so punctuation, emoji, or FTS operators (`"`, `:`, `*`, `-`, `AND`/`OR`/`NOT`) never cause syntax errors.
 - **Semantic embeddings (`memory_embeddings`)**: When `semantic_recall = true` (default) and `GEMINI_API_KEY` is set, notes are split into ~600-character markdown chunks (preserving parent heading context) and embedded with Gemini (`embed_model`, default `"gemini-embedding-001"`, 768 dimensions) as `RETRIEVAL_DOCUMENT`; queries are embedded as `RETRIEVAL_QUERY` and scored by cosine similarity against all cached vectors in the caller's scope. Unchanged chunks are skipped by content hash (`FNV-1a`), `memory` writes trigger a non-blocking background refresh, `recall_memory` lazily indexes up to 8 stale files per call, and the hourly upkeep loop gently backfills remaining notes (up to 24 files per tick).
 - **Graceful fallback & strict scope isolation**: Without `GEMINI_API_KEY`, when `semantic_recall = false`, or if Gemini's embedding API fails temporarily, `recall_memory` falls back cleanly to FTS5 keyword search only. Every FTS5 and vector query filters strictly by `scope` (`server:<guild>` or `dm:<user>`), so notes never leak across servers or DMs.
 - **Reciprocal Rank Fusion (RRF)**: FTS5 BM25 ranks and semantic cosine ranks are fused with `score = sum(1 / (60 + rank))`, deduplicated by `(path, chunk_idx)`, and formatted concisely (default 6, max 15) with each `/memories/...` path, match source (`semantic+keyword`, `keyword`, or `semantic`), and excerpt.
 
 ### Keeping the change log small
 
-The hourly loop deletes rows in `memory_changes` older than 90 days (`store::prune_changes`), except a server's changes since its last reflection, which the next reflection still lists.
+The hourly loop runs `store::prune_stale_changes`, deleting reflected and DM `memory_changes` rows older than 90 days (`KEEP_CHANGES_SECS`) and also pruning unreflected/inactive server rows older than 180 days (`STALE_UNREFLECTED_SECS`) so dormant servers cannot accumulate unbounded change history.
 
 ## Chat tools
 
@@ -216,7 +216,9 @@ The hourly loop deletes rows in `memory_changes` older than 90 days (`store::pru
 `Memory` in `mod.rs` implements these methods of the `Feature` trait (see [architecture](../architecture.md)):
 
 - `name`: "memory".
+- `interests`: `EventInterests::BOT_EVENTS`.
 - `commands`: `/memory`.
+- `dashboard_tabs` / `dashboard_summaries` / `render_dashboard_tab`: synchronous `/dashboard` tab discovery (`🧠 Memory`, using `store::count_files` via `db.read` for the summary) plus browser/edit/add/delete/forget UI.
 - `on_component`: `/memory forget` confirm/cancel buttons (`memory:forget:<user>` / `memory:keep:<user>`).
 - `on_bot_event`: logs `BotEvent::WheelRoundResolved` into `/memories/server/movies-watched.md` (`movies::record`).
 - `migrations`: `store::MIGRATIONS`.
@@ -240,6 +242,7 @@ From `store.rs`, in migration order:
 5. **`memory_sweeps`**: scope and the last path the sweep reread; the next sweep starts after it.
 6. **`memory_fts`**: SQLite FTS5 virtual table (`scope UNINDEXED`, `path UNINDEXED`, `content`, `porter unicode61` tokenizer), backfilled from `memory_files` and kept synchronized by `store::save`.
    **`memory_embeddings`**: cached chunk embeddings per `(scope, path, chunk_idx)` with `chunk_text`, `content_hash`, `model`, `dims`, little-endian `f32` `vector` BLOB, and `updated_at`, indexed by `scope`.
+7. Adds `memory_changes_at` index on `memory_changes (at)` for `stats`, replaces `memory_embeddings_by_scope` with `memory_embeddings_scope_model` on `(scope, model)`, and recreates `memory_fts` as an external-content FTS5 table (`content='memory_files', content_rowid='rowid'`) with `'rebuild'`.
 
 ## Background loops
 
@@ -256,8 +259,9 @@ Then every hour, in order (an error in one step is logged and the next still run
 2. `mood::check_due`: mood checks that are due.
 3. `banner::update_all`: the banner for this time of day.
 4. `diary::post_due`: diaries that are due.
-5. `prune_changes`: change log rows older than 90 days.
+5. `prune_stale_changes`: change log rows >90 days (reflected/DM) and >180 days (unreflected server).
 6. `recall::backfill_upkeep`: backfills missing/stale `memory_embeddings` chunks when `semantic_recall` is enabled and `GEMINI_API_KEY` is present (capped per tick).
+7. `optimize_fts` (once per 24h): `INSERT INTO memory_fts(memory_fts) VALUES('optimize')`.
 
 Reflections, mood checks and diaries wait for half-price answers (`batch` in their job settings: Claude's Message Batches API, the flex tier on OpenAI and Gemini; see [Half price for jobs that can wait](../ai.md#half-price-for-jobs-that-can-wait)). Each request then takes minutes instead of seconds, and a reflection is one request per round, so with Claude one can take an hour or more, and the steps after it in this loop run that much later. `batch = false` in `[ai.<provider>.jobs.<job>]` turns it off.
 

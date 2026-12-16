@@ -65,25 +65,32 @@ async fn resolve(link: &str) -> Option<String> {
     Some(response.url().to_string())
 }
 
-/// Downloads a picture, small from the media proxy if it can, and decodes it.
-pub async fn load_picture(picture: &Picture) -> anyhow::Result<DynamicImage> {
-    let data = match media::download(&picture.url, MAX_SMALL_BYTES).await {
-        Ok(data) => data,
+/// Downloads a picture's raw bytes, small from the media proxy if it can.
+async fn download_picture(picture: &Picture) -> anyhow::Result<Vec<u8>> {
+    match media::download(&picture.url, MAX_SMALL_BYTES).await {
+        Ok(data) => Ok(data),
         Err(err) => {
             debug!("the media proxy couldn't serve {}: {err}", picture.url);
             media::download(&picture.original, MAX_ORIGINAL_BYTES)
                 .await
-                .with_context(|| format!("downloading {}", picture.original))?
+                .with_context(|| format!("downloading {}", picture.original))
         }
-    };
-    let img = tokio::task::spawn_blocking(move || media::decode_bounded(&data))
-        .await?
-        .context("decoding the picture")?;
+    }
+}
+
+fn decode_picture_blocking(data: &[u8]) -> anyhow::Result<DynamicImage> {
+    let img = media::decode_bounded(data).context("decoding the picture")?;
     // An empty picture has nothing to fingerprint (and would break the crops).
     if img.width() == 0 || img.height() == 0 {
         anyhow::bail!("the picture is empty");
     }
     Ok(img)
+}
+
+/// Downloads a picture, small from the media proxy if it can, and decodes it.
+pub async fn load_picture(picture: &Picture) -> anyhow::Result<DynamicImage> {
+    let data = download_picture(picture).await?;
+    tokio::task::spawn_blocking(move || decode_picture_blocking(&data)).await?
 }
 
 /// A picture that downloaded, with its fingerprint.
@@ -104,7 +111,8 @@ impl LoadedPicture {
     }
 }
 
-/// Downloads and fingerprints the picture at `position` of a message.
+/// Downloads and fingerprints the picture at `position` of a message (decoding and
+/// fingerprinting together in one `spawn_blocking` call).
 pub async fn load_one(position: usize, picture: &Picture) -> Result<LoadedPicture, Failure> {
     let failure = |err: anyhow::Error| Failure {
         position,
@@ -112,13 +120,15 @@ pub async fn load_one(position: usize, picture: &Picture) -> Result<LoadedPictur
         host: picture.host(),
         error: format!("{err:#}"),
     };
-    let img = load_picture(picture).await.map_err(failure)?;
+    let data = download_picture(picture).await.map_err(failure)?;
     let (image, fp) = tokio::task::spawn_blocking(move || {
+        let img = decode_picture_blocking(&data)?;
         let fp = fingerprint::fingerprint(&img);
-        (img, fp)
+        Ok::<_, anyhow::Error>((img, fp))
     })
     .await
-    .map_err(|err| failure(err.into()))?;
+    .map_err(|err| failure(err.into()))?
+    .map_err(failure)?;
     Ok(LoadedPicture {
         position,
         source: picture.source(),
@@ -323,7 +333,7 @@ pub async fn sync_message(
     let id = msg.id.get();
     let (old_links, saved, retrying) = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             Ok((
                 store::message_links(conn, id)?,
                 store::message_pictures(conn, id)?,
@@ -363,6 +373,16 @@ pub async fn sync_message(
 
     let mut pictures = kept;
     pictures.extend(new_pictures.iter().map(LoadedPicture::stored));
+    if old_links.is_empty()
+        && saved.is_empty()
+        && retrying.is_empty()
+        && links.is_empty()
+        && pictures.is_empty()
+        && failed.is_empty()
+        && waiting.is_empty()
+    {
+        return Ok(Synced::default());
+    }
     let count = pictures.len();
     let new_links = links
         .iter()
@@ -402,7 +422,7 @@ pub async fn index_message(ctx: &BotCtx, guild: GuildId, msg: &Message) -> anyho
     let id = msg.id.get();
     if ctx
         .db
-        .call(move |conn| Ok(store::is_indexed(conn, id)?))
+        .read(move |conn| Ok(store::is_indexed(conn, id)?))
         .await?
     {
         return Ok(0);

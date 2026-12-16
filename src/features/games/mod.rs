@@ -44,7 +44,8 @@ const LEADERBOARD_TOP: usize = 10;
 
 /// All SQL migrations owned by the `games` feature.
 /// Migrations 1–4 belong to Hunger Games (shipped; never edit); migration 5 adds Connect 4
-/// stats; migration 6 adds Jenga stats; migration 7 adds Who Said It? stats.
+/// stats; migration 6 adds Jenga stats; migration 7 adds Who Said It? stats; migration 8
+/// indexes Hunger Games kill victims for nemesis lookups.
 const MIGRATIONS: &[&str] = &[
     hunger_games::MIGRATIONS[0],
     hunger_games::MIGRATIONS[1],
@@ -53,6 +54,7 @@ const MIGRATIONS: &[&str] = &[
     connect4::MIGRATION,
     jenga::MIGRATION,
     who_said_it::MIGRATION,
+    "CREATE INDEX IF NOT EXISTS games_hunger_kills_victim ON games_hunger_kills (victim_id);",
 ];
 
 /// `[features.games]` settings: one table per game.
@@ -86,7 +88,7 @@ impl Feature for Games {
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<crate::core::Stat>> {
         let (hg, c4, jenga, wsi): (i64, i64, i64, i64) = ctx
             .db
-            .call(|conn| {
+            .read(|conn| {
                 let hg: i64 =
                     conn.query_row("SELECT count(*) FROM games_hunger_games", [], |r| r.get(0))?;
                 let c4: i64 =
@@ -180,7 +182,7 @@ impl Feature for Games {
         let caller = asker.user.get();
 
         ctx.db
-            .call(move |conn| {
+            .read(move |conn| {
                 Ok(run_leaderboard_tool_query(
                     conn,
                     guild_id,
@@ -351,7 +353,7 @@ async fn handle_leaderboard_tab(
     if tab == LeaderboardTab::MyStats {
         let body = ctx
             .db
-            .call(move |conn| Ok(load_all_member_stats(conn, guild_id, caller)?))
+            .read(move |conn| Ok(load_all_member_stats(conn, guild_id, caller)?))
             .await?;
         let reply = Draft::new()
             .v2()
@@ -366,7 +368,7 @@ async fn handle_leaderboard_tab(
     let show_reset = ctx.can_admin(interaction.user.id);
     let card = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let (body, footer) = match tab {
                 LeaderboardTab::HungerGames => {
                     let (b, f) = load_hunger_games_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
@@ -820,7 +822,7 @@ async fn run(ctx: CommandCtx) -> Result<()> {
                 let body = ctx
                     .bot
                     .db
-                    .call(move |conn| Ok(load_all_member_stats(conn, guild, uid)?))
+                    .read(move |conn| Ok(load_all_member_stats(conn, guild, uid)?))
                     .await?;
                 ctx.send(leaderboard_v2_card(
                     LeaderboardTab::MyStats,
