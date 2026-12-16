@@ -67,7 +67,7 @@ A Discord voice message can't have text. It needs the message flag `IS_VOICE_MES
 
 - **`send_voice_message`**:
   - `script` (required): spoken words with ElevenLabs v4 audio tags (`[whispers]`, `[laughs]`, etc.).
-  - `save_to_workspace` (optional): relative path under `/workspace` (e.g. `"voice/narration.mp3"`). Synthesizes native MP3 (`mp3_44100_128`) and writes it directly into the server/DM's persistent sandbox workspace via `vivy-sandboxd` (`WorkspaceAction::Write`) without posting anything to Discord, so `sandbox_run` or `antigravity_task` (`workspace_files`) can use it immediately.
+  - `save_to_workspace` (optional): relative path under `/workspace` (e.g. `"voice/narration.mp3"`). Enforces `[features.sandbox]` gating (`allows_async("sandbox", ...)`) and validates the post-`.mp3`-normalized relative path before billing ElevenLabs, then synthesizes native MP3 (`mp3_44100_128`) and writes it directly into the server/DM's persistent sandbox workspace via `vivy-sandboxd` (`WorkspaceAction::Write`) without posting anything to Discord, so `sandbox_run` or `antigravity_task` (`workspace_files`) can use it immediately.
   - `attach_mp3` (optional bool, default `false`): attaches the MP3 as a regular downloadable `.mp3` file on Vivy's reply (`ToolReply::files`) instead of posting a Discord voice message bubble.
   - `filename` (optional): custom `.mp3` filename when `attach_mp3` is true.
 

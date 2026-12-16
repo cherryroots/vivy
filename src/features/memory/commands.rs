@@ -40,8 +40,11 @@ fn encode_path_ref(path: &str) -> String {
     if path.len() <= MAX_INLINE_PATH_BYTES {
         path.to_string()
     } else {
-        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let mut map = PATH_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((&existing_id, _)) = map.iter().find(|(_, p)| p.as_str() == path) {
+            return format!("@{existing_id}");
+        }
+        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         if map.len() > 512 {
             // Keep memory bounded if many ultra-long paths are browsed.
             let cutoff = id.saturating_sub(256);
@@ -86,11 +89,12 @@ pub async fn render_dashboard(
     guild: Option<u64>,
     user: u64,
     is_admin: bool,
+    is_owner: bool,
 ) -> Result<Draft> {
     let folder = load_in(bot, guild, user).await?;
     let path = own_area_for(guild, user);
     Ok(render_browser_draft(
-        &folder, &path, 0, guild, user, is_admin, None,
+        &folder, &path, 0, guild, user, is_admin, is_owner, None,
     ))
 }
 
@@ -109,7 +113,8 @@ const FORGOTTEN: &str = "Done. I've forgotten what I saved about you here. \
 pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) -> Result<()> {
     let user = i.user.id.get();
     let guild = i.guild_id.map(|g| g.get());
-    let is_admin = bot.is_admin(i.user.id) || bot.is_owner(i.user.id);
+    let is_owner = bot.is_owner(i.user.id);
+    let is_admin = bot.can_admin(i.user.id);
 
     if action == "bsel" {
         let raw = i
@@ -119,7 +124,7 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
         let path = decode_path_ref(raw)
             .ok_or_else(|| user_error("That menu expired. Reopen Memory in `/dashboard`."))?;
         let folder = load_in(bot, guild, user).await?;
-        let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, None);
+        let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, is_owner, None);
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
         return Ok(());
@@ -135,7 +140,8 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
         let path = decode_path_ref(path_ref)
             .ok_or_else(|| user_error("That button expired. Reopen Memory in `/dashboard`."))?;
         let folder = load_in(bot, guild, user).await?;
-        let draft = render_browser_draft(&folder, &path, page, guild, user, is_admin, None);
+        let draft =
+            render_browser_draft(&folder, &path, page, guild, user, is_admin, is_owner, None);
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
         return Ok(());
@@ -144,10 +150,8 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
     if let Some(path_ref) = action.strip_prefix("bedit:") {
         let path = decode_path_ref(path_ref)
             .ok_or_else(|| user_error("That button expired. Reopen Memory in `/dashboard`."))?;
-        if !can_edit_path(guild, user, is_admin, &path) {
-            return Err(user_error(
-                "You can only edit your own memory files (or any file as a bot admin).",
-            ));
+        if !can_edit_path(guild, user, is_admin, is_owner, &path) {
+            return Err(user_error(edit_permission_error(&path)));
         }
         let folder = load_in(bot, guild, user).await?;
         let Some(content) = folder.get(&path) else {
@@ -166,10 +170,8 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
     if let Some(path_ref) = action.strip_prefix("bdel_ask:") {
         let path = decode_path_ref(path_ref)
             .ok_or_else(|| user_error("That button expired. Reopen Memory in `/dashboard`."))?;
-        if !can_edit_path(guild, user, is_admin, &path) {
-            return Err(user_error(
-                "You can only delete your own memory files (or any file as a bot admin).",
-            ));
+        if !can_edit_path(guild, user, is_admin, is_owner, &path) {
+            return Err(user_error(delete_permission_error(&path)));
         }
         let folder = load_in(bot, guild, user).await?;
         let files = matching_count(&folder, &path);
@@ -181,6 +183,7 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
                 guild,
                 user,
                 is_admin,
+                is_owner,
                 Some("There is nothing left to delete here."),
             );
             i.create_response(bot, Response::UpdateMessage(draft))
@@ -197,10 +200,8 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
         let path = decode_path_ref(path_ref).ok_or_else(|| {
             user_error("That confirmation expired. Reopen Memory in `/dashboard`.")
         })?;
-        if !can_edit_path(guild, user, is_admin, &path) {
-            return Err(user_error(
-                "You can only delete your own memory files (or any file as a bot admin).",
-            ));
+        if !can_edit_path(guild, user, is_admin, is_owner, &path) {
+            return Err(user_error(delete_permission_error(&path)));
         }
         let removed = remove_in(bot, guild, user, &path).await?;
         let own = own_area_for(guild, user);
@@ -219,8 +220,16 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
         } else {
             own
         };
-        let draft =
-            render_browser_draft(&folder, &next_path, 0, guild, user, is_admin, Some(&note));
+        let draft = render_browser_draft(
+            &folder,
+            &next_path,
+            0,
+            guild,
+            user,
+            is_admin,
+            is_owner,
+            Some(&note),
+        );
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
         return Ok(());
@@ -229,7 +238,7 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
     if let Some(path_ref) = action.strip_prefix("bdel_no:") {
         let path = decode_path_ref(path_ref).unwrap_or_else(|| own_area_for(guild, user));
         let folder = load_in(bot, guild, user).await?;
-        let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, None);
+        let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, is_owner, None);
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
         return Ok(());
@@ -331,12 +340,11 @@ pub async fn on_modal(bot: &BotCtx, m: &ModalInteraction, action: &str) -> Resul
         .ok_or_else(|| user_error("That form expired. Reopen Memory in `/dashboard`."))?;
     let user = m.user.id.get();
     let guild = m.guild_id.map(|g| g.get());
-    let is_admin = bot.is_admin(m.user.id) || bot.is_owner(m.user.id);
+    let is_owner = bot.is_owner(m.user.id);
+    let is_admin = bot.can_admin(m.user.id);
 
-    if !can_edit_path(guild, user, is_admin, &path) {
-        return Err(user_error(
-            "You can only edit your own memory files (or any file as a bot admin).",
-        ));
+    if !can_edit_path(guild, user, is_admin, is_owner, &path) {
+        return Err(user_error(edit_permission_error(&path)));
     }
 
     let new_content = m
@@ -362,8 +370,24 @@ pub async fn on_modal(bot: &BotCtx, m: &ModalInteraction, action: &str) -> Resul
         .call(move |conn| {
             let tx = conn.transaction()?;
             let before = store::load(&tx, &save_scope)?;
+            let dir_prefix = format!("{target}/");
+            if before.keys().any(|k| k.starts_with(&dir_prefix)) {
+                return Err(user_error(format!(
+                    "`{target}` is now a directory and can't be overwritten as a file."
+                )));
+            }
+            if before.keys().any(|k| {
+                target.len() > k.len()
+                    && target.starts_with(k.as_str())
+                    && target.as_bytes().get(k.len()) == Some(&b'/')
+            }) {
+                return Err(user_error(format!(
+                    "Cannot save `{target}` because an ancestor path is a file."
+                )));
+            }
             let mut after = before.clone();
             after.insert(target, content_to_save);
+            folder::check_limits(&before, &after).map_err(user_error)?;
             let changed = store::save(
                 &tx,
                 &save_scope,
@@ -387,7 +411,16 @@ pub async fn on_modal(bot: &BotCtx, m: &ModalInteraction, action: &str) -> Resul
     } else {
         "No changes made."
     };
-    let draft = render_browser_draft(&fresh_folder, &path, 0, guild, user, is_admin, Some(note));
+    let draft = render_browser_draft(
+        &fresh_folder,
+        &path,
+        0,
+        guild,
+        user,
+        is_admin,
+        is_owner,
+        Some(note),
+    );
     m.create_response(bot, Response::UpdateMessage(draft))
         .await?;
     Ok(())
@@ -419,13 +452,15 @@ fn build_edit_modal(path: &str, content: &str) -> Modal {
 }
 
 /// Renders the `/memory show` paginated Components V2 browser for `path` at `page`.
-pub(crate) fn render_browser_draft(
+#[allow(clippy::too_many_arguments)]
+pub fn render_browser_draft(
     folder: &Folder,
     path: &str,
     page: usize,
     guild: Option<u64>,
     user: u64,
     is_admin: bool,
+    is_owner: bool,
     note: Option<&str>,
 ) -> Draft {
     let is_single_file = folder.contains_key(path);
@@ -454,18 +489,18 @@ pub(crate) fn render_browser_draft(
         header.push_str(&format!("### {label_emoji} {title}\n-# `{path}`"));
     }
 
-    let body = if raw_text.is_empty() {
-        if path == own_area_for(guild, user) {
-            "I haven't saved anything about you here yet.".to_string()
-        } else {
-            format!("There's nothing at `{path}`.")
+    let body = match chunks.get(page) {
+        Some(chunk) => format!("```md\n{}\n```", fence_safe(chunk)),
+        None => {
+            if path == own_area_for(guild, user) {
+                "I haven't saved anything about you here yet.".to_string()
+            } else {
+                format!("There's nothing at `{path}`.")
+            }
         }
-    } else {
-        let chunk = &chunks[page];
-        format!("```md\n{}\n```", fence_safe(chunk))
     };
 
-    let mut children = vec![v2_text(format!("{header}\n\n{body}"))];
+    let mut children = vec![v2_text(shorten(&format!("{header}\n\n{body}"), 3900))];
 
     let options = build_browser_options(folder, path, guild, user);
     if !options.is_empty() {
@@ -508,7 +543,7 @@ pub(crate) fn render_browser_draft(
 
     let own = own_area_for(guild, user);
     let mut action_buttons = Vec::new();
-    if is_single_file && can_edit_path(guild, user, is_admin, path) {
+    if is_single_file && can_edit_path(guild, user, is_admin, is_owner, path) {
         action_buttons.push(
             button(
                 format!("memory:bedit:{path_ref}"),
@@ -518,7 +553,7 @@ pub(crate) fn render_browser_draft(
             .disabled(raw_text.chars().count() > MAX_MODAL_EDIT_CHARS),
         );
     }
-    if !raw_text.is_empty() && can_edit_path(guild, user, is_admin, path) {
+    if !raw_text.is_empty() && can_edit_path(guild, user, is_admin, is_owner, path) {
         let (label, icon) = if path == own {
             ("Forget Me", "🧹")
         } else {
@@ -755,8 +790,10 @@ fn friendly_label(path: &str, guild: Option<u64>, user: u64) -> (&'static str, S
     }
     if let Some(rest) = path.strip_prefix("/memories/users/") {
         if let Some((uid, rel)) = rest.split_once('/') {
-            let short_id = if uid.len() > 4 {
-                format!("…{}", &uid[uid.len() - 4..])
+            let chars: Vec<char> = uid.chars().collect();
+            let short_id = if chars.len() > 4 {
+                let tail: String = chars[chars.len() - 4..].iter().collect();
+                format!("…{tail}")
             } else {
                 uid.to_string()
             };
@@ -769,7 +806,7 @@ fn friendly_label(path: &str, guild: Option<u64>, user: u64) -> (&'static str, S
 }
 
 /// Splits `text` into pages of at most `max_chars` characters, preferring newline breaks.
-pub(crate) fn paginate_text(text: &str, max_chars: usize) -> Vec<String> {
+pub fn paginate_text(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 || text.is_empty() {
         return Vec::new();
     }
@@ -832,8 +869,37 @@ fn own_area_for(guild: Option<u64>, user: u64) -> String {
     }
 }
 
-fn can_edit_path(guild: Option<u64>, user: u64, is_admin: bool, path: &str) -> bool {
-    if is_admin {
+fn is_vivy_protected_path(path: &str) -> bool {
+    path == ROOT || path == "/memories/vivy" || path.starts_with("/memories/vivy/")
+}
+
+fn edit_permission_error(path: &str) -> &'static str {
+    if is_vivy_protected_path(path) {
+        "Only the bot owner can edit Vivy's own notes."
+    } else {
+        "You can only edit your own memory files (or any file as a bot admin)."
+    }
+}
+
+fn delete_permission_error(path: &str) -> &'static str {
+    if is_vivy_protected_path(path) {
+        "Only the bot owner can delete Vivy's own notes or the entire memory root."
+    } else {
+        "You can only delete your own memory files (or any file as a bot admin)."
+    }
+}
+
+fn can_edit_path(
+    guild: Option<u64>,
+    user: u64,
+    is_admin: bool,
+    is_owner: bool,
+    path: &str,
+) -> bool {
+    if guild.is_some() && is_vivy_protected_path(path) {
+        return is_owner;
+    }
+    if is_admin || is_owner {
         return true;
     }
     let area = own_area_for(guild, user);
@@ -966,6 +1032,7 @@ mod tests {
             Some(10),
             42,
             false,
+            false,
             None,
         );
         let json = serde_json::to_value(&own).unwrap();
@@ -993,8 +1060,16 @@ mod tests {
         );
 
         // Own folder root offers "Forget Me" instead of generic "Delete".
-        let own_root =
-            render_browser_draft(&folder, "/memories/users/42", 0, Some(10), 42, false, None);
+        let own_root = render_browser_draft(
+            &folder,
+            "/memories/users/42",
+            0,
+            Some(10),
+            42,
+            false,
+            false,
+            None,
+        );
         let rjson = serde_json::to_value(&own_root).unwrap();
         let rbtns: Vec<&str> = rjson["components"][0]["components"][3]["components"]
             .as_array()
@@ -1011,6 +1086,7 @@ mod tests {
             0,
             Some(10),
             42,
+            false,
             false,
             None,
         );

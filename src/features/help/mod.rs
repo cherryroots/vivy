@@ -100,7 +100,7 @@ impl Feature for Help {
         } else if let Some(key) = action.strip_prefix("jump:") {
             key
         } else {
-            return Ok(());
+            return Err(crate::core::user_error("That help button is out of date."));
         };
 
         let categories = build_categories(

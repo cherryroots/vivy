@@ -43,6 +43,9 @@ pub fn month_start(now: DateTime<Utc>) -> i64 {
 
 /// Cuts `text` to at most `max` characters (not bytes), ending in "…" when cut.
 pub fn shorten(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -53,14 +56,21 @@ pub fn shorten(text: &str, max: usize) -> String {
 
 /// Like [`shorten`], but cuts at the last space before the limit, so no word is split.
 pub fn shorten_at_word(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if text.chars().count() <= max {
         return text.to_string();
     }
     let short: String = text.chars().take(max.saturating_sub(1)).collect();
-    let cut = short.rfind(char::is_whitespace).unwrap_or(short.len());
-    let mut short = short[..cut].trim_end().to_string();
-    short.push('…');
-    short
+    let trimmed = short
+        .rfind(char::is_whitespace)
+        .map(|cut| short[..cut].trim_end())
+        .filter(|prefix| !prefix.is_empty())
+        .unwrap_or_else(|| short.trim_end());
+    let mut out = trimmed.to_string();
+    out.push('…');
+    out
 }
 
 /// "1 bet", "3 bets": a number with its noun, for messages people read.

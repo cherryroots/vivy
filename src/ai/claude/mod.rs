@@ -186,6 +186,7 @@ impl ContentKey {
 pub struct Claude {
     http: reqwest::Client,
     key: String,
+    base_url: String,
     config: ClaudeConfig,
     /// Files uploaded so far, saved in the database.
     uploads: Uploads,
@@ -202,11 +203,12 @@ pub struct Claude {
 struct Sender {
     http: reqwest::Client,
     key: String,
+    base_url: String,
     betas: String,
 }
 
 impl Sender {
-    fn new(http: &reqwest::Client, key: &str, config: &ClaudeConfig) -> Sender {
+    fn new(http: &reqwest::Client, key: &str, base_url: &str, config: &ClaudeConfig) -> Sender {
         let mut betas = vec![THINKING_BETA, UPDATES_BETA];
         if config.fallbacks {
             betas.push(FALLBACK_BETA);
@@ -214,13 +216,14 @@ impl Sender {
         Sender {
             http: http.clone(),
             key: key.to_string(),
+            base_url: base_url.trim_end_matches('/').to_string(),
             betas: betas.join(","),
         }
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.http
-            .request(method, format!("{API}{path}"))
+            .request(method, format!("{}{path}", self.base_url))
             .header("x-api-key", &self.key)
             .header("anthropic-version", VERSION)
     }
@@ -300,8 +303,9 @@ impl Claude {
     ) -> Claude {
         // The database comes along with the spend, which keeps it for its own tables.
         let db = spend.as_ref().map(|spend| spend.db().clone());
+        let base_url = API.to_string();
         let warm = KeepWarm::new(
-            Sender::new(&http, &key, &config),
+            Sender::new(&http, &key, &base_url, &config),
             spend.clone(),
             config.keep_cache_warm_minutes,
             config.keep_cache_warm_hours,
@@ -309,12 +313,25 @@ impl Claude {
         Claude {
             http,
             key,
+            base_url,
             config,
             uploads: Uploads::new(db),
             containers: Arc::new(Mutex::new(HashMap::new())),
             spend,
             warm,
         }
+    }
+
+    /// Overrides the Anthropic API base URL (for mock-HTTP integration tests).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self.warm = KeepWarm::new(
+            Sender::new(&self.http, &self.key, &self.base_url, &self.config),
+            self.spend.clone(),
+            self.config.keep_cache_warm_minutes,
+            self.config.keep_cache_warm_hours,
+        );
+        self
     }
 
     /// What keeps chat's cached prompt warm, for its loop ([`KeepWarm::run`]). `None`
@@ -328,7 +345,7 @@ impl Claude {
     }
 
     fn sender(&self) -> Sender {
-        Sender::new(&self.http, &self.key, &self.config)
+        Sender::new(&self.http, &self.key, &self.base_url, &self.config)
     }
 
     /// How `request` runs: its job's model, effort and built-in tools.
@@ -354,7 +371,8 @@ impl Claude {
 
     /// Whether `job` waits for a batch (see `batch.rs`) instead of streaming.
     fn batched(&self, job: &str) -> bool {
-        job_settings(&self.config.jobs, job, Some(CHEAP_MODEL)).batch == Some(true)
+        self.config.batch_wait_minutes > 0
+            && job_settings(&self.config.jobs, job, Some(CHEAP_MODEL)).batch == Some(true)
     }
 
     /// The JSON body of a request.
@@ -752,6 +770,9 @@ impl ChatProvider for Claude {
                 Ok(message) => {
                     return Ok(self.answer(sender, &request, body, Answer::Batched(message)));
                 }
+                Err(err) if !super::fallback::retry_without_flex(&err) => {
+                    return Err(err);
+                }
                 Err(err) => warn!(
                     "Claude's batch for {} failed, sending it the normal way: {err:#}",
                     request.job
@@ -778,7 +799,10 @@ impl ChatProvider for Claude {
             }
             if drop_container {
                 info!("the code execution container expired, starting a new one");
-                self.containers.lock().unwrap().remove(&request.cache_key);
+                self.containers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request.cache_key);
                 set_container(&mut body, None);
                 retried_container = true;
             }

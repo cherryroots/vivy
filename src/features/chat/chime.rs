@@ -279,7 +279,7 @@ async fn read_and_react(
     stored.extend(context.into_iter().map(|text| StoredPart::Context { text }));
     let written = Written {
         provider: provider.name().to_string(),
-        model: provider.model().to_string(),
+        model: done.model.unwrap_or_else(|| provider.model().to_string()),
         continuation_id: done.continuation,
         native_json: serde_json::to_string(&done.rounds).ok(),
     };

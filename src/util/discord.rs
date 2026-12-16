@@ -847,7 +847,6 @@ pub async fn get_message(
 
 /// Builds a message from Discord's JSON, for tests. Fields Discord always sends get
 /// harmless defaults, so a test only gives the ones it's about.
-#[cfg(test)]
 pub fn test_message(fields: serde_json::Value) -> Message {
     let mut json = serde_json::json!({
         "id": "1",

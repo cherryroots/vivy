@@ -22,6 +22,9 @@ use crate::util::discord::{
 /// The (server, channel, message) of a message link. The server is `None` for DMs.
 pub fn parse_link(link: &str) -> Option<(Option<u64>, u64, u64)> {
     let url = reqwest::Url::parse(link.trim_matches(['<', '>'])).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
     let host = url.host_str()?;
     // discord.com, or a part of it like ptb.discord.com (but not "notdiscord.com").
     let is_discord = ["discord.com", "discordapp.com"]
@@ -30,7 +33,10 @@ pub fn parse_link(link: &str) -> Option<(Option<u64>, u64, u64)> {
     if !is_discord {
         return None;
     }
-    let parts: Vec<&str> = url.path_segments()?.collect();
+    let mut parts: Vec<&str> = url.path_segments()?.collect();
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
     let ["channels", guild, channel, message] = parts.as_slice() else {
         return None;
     };

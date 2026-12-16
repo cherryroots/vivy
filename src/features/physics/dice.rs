@@ -307,9 +307,9 @@ pub fn format_roll_result(spec: &DiceSpec, rolls: &[DieResult]) -> String {
         return format!("Rolled `{}` — no dice landed.", spec.expr);
     }
 
-    // Pure coin flips
+    // Pure coin flips (only when not keeping highest/lowest via adv/dis)
     let all_coins = rolls.iter().all(|r| r.sides == 2);
-    if all_coins && spec.modifier == 0 {
+    if all_coins && spec.modifier == 0 && spec.keep == KeepMode::All {
         if rolls.len() == 1 {
             return format!("🪙 **{}!**", rolls[0].label);
         }

@@ -5,9 +5,9 @@
 //! - `ui.rs`: pure Components V2 card builders and custom ID helpers
 //! - `tools.rs`: chat tools (`create_interactive_card`, `close_interactive_card`)
 
-mod store;
+pub mod store;
 mod tools;
-mod ui;
+pub mod ui;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Weak};
@@ -100,7 +100,7 @@ impl Feature for Cards {
         let channel_id = i.channel_id.get();
         let message_id = i.message.id.get();
         let user_id = i.user.id.get();
-        let is_admin = ctx.is_admin(i.user.id);
+        let is_admin = ctx.can_admin(i.user.id);
         let now = Utc::now().timestamp();
 
         let lock = card_lock(parsed.card_id());

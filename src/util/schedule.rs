@@ -450,7 +450,9 @@ pub fn next_repeat(
     let time = repeat.time.unwrap_or(NINE_AM);
     let first = after.with_timezone(&zone).date_naive();
     for ahead in 0..8 {
-        let date = first + Days::new(ahead);
+        let Some(date) = first.checked_add_days(Days::new(ahead)) else {
+            return Err(too_far());
+        };
         if wanted(date.weekday()) {
             let t = to_utc(zone, date, time)?;
             if t > after {
@@ -473,12 +475,19 @@ pub fn next_repeat_after(
     let Rule::Interval(n, unit) = repeat.rule else {
         return next_repeat(repeat, target, home);
     };
+    if n == 0 {
+        return Err("Repeat interval must be at least 1.".to_string());
+    }
     let zone = repeat.zone.unwrap_or(home);
     let too_far = || "That's too far in the future.".to_string();
     if matches!(unit, Unit::Hour | Unit::Minute) {
         let unit_secs = if unit == Unit::Hour { 3600 } else { 60 };
-        let step = i64::from(n) * unit_secs;
-        let k = (target.timestamp() - scheduled.timestamp()) / step + 1;
+        let step = i64::from(n).checked_mul(unit_secs).ok_or_else(too_far)?;
+        let diff = target
+            .timestamp()
+            .checked_sub(scheduled.timestamp())
+            .ok_or_else(too_far)?;
+        let k = (diff / step).checked_add(1).ok_or_else(too_far)?;
         let next = scheduled
             .timestamp()
             .checked_add(k.checked_mul(step).ok_or_else(too_far)?)

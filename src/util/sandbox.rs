@@ -57,6 +57,22 @@ pub struct SandboxClient {
 }
 
 impl SandboxClient {
+    /// Reads `[features.sandbox].socket` from `config` (when set), else falls back to
+    /// `VIVY_SANDBOX_SOCKET` / [`DEFAULT_SOCKET_PATH`]. Lets features like `voice` and
+    /// `antigravity` share the configured sandbox socket without importing `features::sandbox`.
+    pub fn from_bot_config(config: &crate::core::config::Config) -> Self {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct SandboxSocket {
+            socket: Option<String>,
+        }
+        let socket = config
+            .feature_part::<SandboxSocket>("sandbox")
+            .ok()
+            .and_then(|s| s.socket);
+        Self::from_config(socket.as_deref())
+    }
+
     /// Uses `override_path`, else `VIVY_SANDBOX_SOCKET` env var, else [`DEFAULT_SOCKET_PATH`].
     pub fn from_config(override_path: Option<&str>) -> Self {
         let path = override_path
@@ -91,13 +107,17 @@ impl SandboxClient {
                 self.socket_path.display()
             )
         })?;
-        write_frame(&mut stream, &DaemonRequest::Health).await?;
-        stream.flush().await?;
-        match read_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::Health(info) => Ok(info),
-            DaemonResponse::Error { message } => bail!("sandbox daemon error: {message}"),
-            other => bail!("unexpected sandbox daemon response: {other:?}"),
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            write_frame(&mut stream, &DaemonRequest::Health).await?;
+            stream.flush().await?;
+            match read_frame::<_, DaemonResponse>(&mut stream).await? {
+                DaemonResponse::Health(info) => Ok(info),
+                DaemonResponse::Error { message } => bail!("sandbox daemon error: {message}"),
+                other => bail!("unexpected sandbox daemon response: {other:?}"),
+            }
+        })
+        .await
+        .context("timed out waiting for vivy-sandboxd health response")?
     }
 
     #[cfg(not(unix))]
@@ -120,13 +140,17 @@ impl SandboxClient {
                 self.socket_path.display()
             )
         })?;
-        write_frame(&mut stream, &DaemonRequest::Workspace(req)).await?;
-        stream.flush().await?;
-        match read_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::Workspace(resp) => Ok(resp),
-            DaemonResponse::Error { message } => bail!("{message}"),
-            other => bail!("unexpected sandbox daemon response: {other:?}"),
-        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            write_frame(&mut stream, &DaemonRequest::Workspace(req)).await?;
+            stream.flush().await?;
+            match read_frame::<_, DaemonResponse>(&mut stream).await? {
+                DaemonResponse::Workspace(resp) => Ok(resp),
+                DaemonResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected sandbox daemon response: {other:?}"),
+            }
+        })
+        .await
+        .context("timed out waiting for vivy-sandboxd workspace response")?
     }
 
     #[cfg(not(unix))]
@@ -170,12 +194,31 @@ impl SandboxClient {
                 size,
             },
         };
-        write_frame(&mut stream, &DaemonRequest::Workspace(req)).await?;
-        stream
-            .write_all(data)
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            write_frame(&mut stream, &DaemonRequest::Workspace(req)),
+        )
+        .await
+        .context("timed out sending workspace write request to vivy-sandboxd")??;
+        let write_res = tokio::time::timeout(Duration::from_secs(120), async {
+            stream.write_all(data).await?;
+            stream.flush().await
+        })
+        .await
+        .context("timed out streaming workspace file bytes to vivy-sandboxd")?;
+        if let Err(write_err) = write_res {
+            // If the daemon rejected the request early (e.g. quota exceeded or workspace busy),
+            // try reading its error frame before surfacing `BrokenPipe`.
+            if let Ok(Ok(DaemonResponse::Error { message })) = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_frame::<_, DaemonResponse>(&mut stream),
+            )
             .await
-            .context("streaming workspace file bytes to vivy-sandboxd")?;
-        stream.flush().await?;
+            {
+                bail!("{message}");
+            }
+            return Err(write_err).context("streaming workspace file bytes to vivy-sandboxd");
+        }
         match tokio::time::timeout(
             Duration::from_secs(30),
             read_frame::<_, DaemonResponse>(&mut stream),

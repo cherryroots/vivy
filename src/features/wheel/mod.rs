@@ -17,15 +17,15 @@
 mod actions;
 mod admin;
 mod commands;
-mod graph;
-mod ledger;
+pub mod graph;
+pub mod ledger;
 mod names;
 mod render;
 #[cfg(test)]
 mod sim;
-mod store;
+pub mod store;
 mod tools;
-mod ui;
+pub mod ui;
 
 use async_trait::async_trait;
 use tracing::warn;

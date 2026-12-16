@@ -279,9 +279,14 @@ pub fn apply_and_relaunch(staged: StagedUpdate) -> Result<(), String> {
         return Err(format!("activate new exe: {e}"));
     }
 
-    std::process::Command::new(&staged.current_exe)
-        .spawn()
-        .map_err(|e| format!("relaunch updated worker: {e}"))?;
+    if let Err(e) = std::process::Command::new(&staged.current_exe).spawn() {
+        // Roll back to the previous working executable if the new binary fails to launch.
+        let failed_exe = staged.current_exe.with_extension("exe.failed");
+        let _ = fs::remove_file(&failed_exe);
+        let _ = fs::rename(&staged.current_exe, &failed_exe);
+        let _ = fs::rename(&staged.old_exe, &staged.current_exe);
+        return Err(format!("relaunch updated worker: {e}"));
+    }
 
     log::info("Launched updated Vivy Worker; exiting old instance");
     Ok(())

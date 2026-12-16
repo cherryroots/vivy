@@ -336,7 +336,7 @@ fn now() -> i64 {
 }
 
 fn require_admin(ctx: &BotCtx, user: UserId, what: &str) -> Result<()> {
-    if ctx.is_admin(user) {
+    if ctx.can_admin(user) {
         Ok(())
     } else {
         Err(user_error(format!("Only admins can {what}.")))

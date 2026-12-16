@@ -246,11 +246,11 @@ impl KeepWarm {
         let mut failures = 0;
         loop {
             let now = Utc::now();
-            let due = self
-                .state
-                .lock()
-                .unwrap()
-                .due(now, self.after, self.stop_after);
+            let due = self.state.lock().unwrap_or_else(|e| e.into_inner()).due(
+                now,
+                self.after,
+                self.stop_after,
+            );
             let wait = match due {
                 Some(at) if at <= now => Duration::ZERO,
                 Some(at) => (at - now).to_std().unwrap_or_default(),
@@ -275,6 +275,13 @@ impl KeepWarm {
             };
             match result {
                 Ok(()) => failures = 0,
+                Err(err) if !super::super::fallback::retry_without_flex(&err) => {
+                    // Non-transient error (OutOfCredit / 401 / 403): stop pinging until a real
+                    // chat request succeeds and calls `used()` again.
+                    warn!("stopping chat cache keep-warm after non-retryable error: {err:#}");
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).ping = None;
+                    failures = 0;
+                }
                 Err(err) => {
                     let wait = RETRY_WAITS[failures.min(RETRY_WAITS.len() - 1)];
                     if failures == 0 {
@@ -294,7 +301,7 @@ impl KeepWarm {
     /// Sends one ping and counts it.
     async fn ping(&self) -> anyhow::Result<()> {
         let (body, key) = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(body) = state.ping.clone() else {
                 return Ok(());
             };
@@ -311,7 +318,7 @@ impl KeepWarm {
         let cold = usage.cache_write > 0;
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .record_ping(&key, started, usage.cache_read + usage.cache_write);
         if cold {
             warn!(

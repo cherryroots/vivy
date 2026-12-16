@@ -133,6 +133,7 @@ impl CallNames {
 pub struct Gemini {
     http: reqwest::Client,
     key: String,
+    base_url: String,
     config: GeminiConfig,
     files: Files,
     /// The name of each of the bot's tools Gemini called, by call ID: a tool's answer has
@@ -155,11 +156,18 @@ impl Gemini {
             files: Files::new(http.clone(), key.clone()),
             http,
             key,
+            base_url: BASE_URL.to_string(),
             config,
             call_names: Arc::default(),
             spend,
             starters: Starters::default(),
         }
+    }
+
+    /// Overrides the Gemini API base URL (for mock-HTTP integration tests).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
     }
 
     /// Sends a request built from `request`, with code execution when `code` is true.
@@ -183,32 +191,35 @@ impl Gemini {
         if let Some(id) = &starter {
             body["previous_interaction_id"] = json!(id);
         }
-        let mut result = self.interactions(&body).await;
-        // A flex request that failed (flex is full: 503 "high demand") goes again on the
-        // standard tier; Gemini never moves one there by itself. Info, not a warning: if
-        // the standard tier fails too, the job's own warning says so.
-        if let Err(err) = &result
-            && body["service_tier"] == "flex"
-            && !is_not_found(err)
-            && super::fallback::retry_without_flex(err)
-        {
-            info!("Gemini's flex tier failed, asking on the standard tier: {err:#}");
-            body.as_object_mut().unwrap().remove("service_tier");
-            result = self.interactions(&body).await;
-        }
-        match result {
-            Ok(response) => Ok((body, response)),
-            // Gemini no longer has the starter (it keeps them 55 days): ask without it,
-            // and make a new one next time.
-            Err(err) if starter.is_some() && is_not_found(&err) => {
-                self.starters.forget(starter::key(&body));
-                body.as_object_mut()
-                    .unwrap()
-                    .remove("previous_interaction_id");
-                let response = self.interactions(&body).await?;
-                Ok((body, response))
+        let mut retried_starter = false;
+        let mut retried_flex = false;
+        loop {
+            match self.interactions(&body).await {
+                Ok(response) => return Ok((body, response)),
+                // Gemini no longer has the starter (it keeps them 55 days): drop it and retry.
+                // Checking starter recovery in a loop ensures that if the starter-less retry
+                // hits a flex-tier 503, it still falls back to the standard tier below.
+                Err(err) if !retried_starter && starter.is_some() && is_not_found(&err) => {
+                    self.starters.forget(starter::key(&body));
+                    body.as_object_mut()
+                        .unwrap()
+                        .remove("previous_interaction_id");
+                    retried_starter = true;
+                }
+                // A flex request that failed (flex is full: 503 "high demand") goes again on the
+                // standard tier; Gemini never moves one there by itself. Info, not a warning: if
+                // the standard tier fails too, the job's own warning says so.
+                Err(err)
+                    if !retried_flex
+                        && body["service_tier"] == "flex"
+                        && super::fallback::retry_without_flex(&err) =>
+                {
+                    info!("Gemini's flex tier failed, asking on the standard tier: {err:#}");
+                    body.as_object_mut().unwrap().remove("service_tier");
+                    retried_flex = true;
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -352,7 +363,7 @@ impl Gemini {
     async fn interactions(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
         let request = || {
             self.http
-                .post(format!("{BASE_URL}/v1beta/interactions"))
+                .post(format!("{}/v1beta/interactions", self.base_url))
                 .header("x-goog-api-key", &self.key)
                 .json(body)
         };
@@ -1237,9 +1248,22 @@ impl ChatProvider for Gemini {
                     }
                 };
                 for event in events {
-                    // The stream ends with `data: [DONE]`.
-                    let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
+                    // The stream ends with `data: [DONE]`. Any other unparseable payload is a
+                    // malformed/truncated frame and should surface as an error rather than being
+                    // silently skipped.
+                    if event.data.trim() == "[DONE]" {
                         continue;
+                    }
+                    let data = match serde_json::from_str::<Value>(&event.data) {
+                        Ok(data) => data,
+                        Err(err) => {
+                            let _ = sender
+                                .send(Err(anyhow::anyhow!(
+                                    "malformed JSON in Gemini SSE stream: {err}"
+                                )))
+                                .await;
+                            return;
+                        }
                     };
                     let (events, finished) = match collector.event(&data) {
                         Ok(result) => result,

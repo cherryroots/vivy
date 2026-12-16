@@ -288,8 +288,8 @@ Copy config.example.toml to start one.",
         // A missing file already says there are no admins.
         if self.admins.is_empty() && !warnings.iter().any(|w| w.contains("not found")) {
             warnings.push(
-                "config.toml: `admins` is empty, so nobody can use the admin commands \
-(Memory delete in /dashboard, leaderboard resets, /snails backfill, /wheel admin). Add your user ID."
+                "config.toml: `admins` is empty, so only the bot application owner can use admin commands \
+(Memory delete in /dashboard, leaderboard resets, /snails backfill, /wheel admin). Add admin user IDs if you want to delegate them."
                     .to_string(),
             );
         }
@@ -411,7 +411,6 @@ Copy config.example.toml to start one.",
     }
 
     /// Unknown feature keys already warned about, for tests.
-    #[cfg(test)]
     pub fn warned_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self.warned.lock().unwrap().iter().cloned().collect();
         keys.sort();

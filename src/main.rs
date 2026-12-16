@@ -1,11 +1,6 @@
 //! Vivy: load the config, open the database, connect to Discord, and hand events to the
 //! features in `features::all()`.
 
-mod ai;
-mod core;
-mod features;
-mod util;
-
 use std::error::Error as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,14 +19,15 @@ use twilight_gateway::{
     Config as ShardConfig, Event, EventTypeFlags, Intents, Shard, StreamExt as _,
 };
 
-use crate::core::config::Config;
-use crate::core::db::{self, Db};
-use crate::core::gateway::{self, Gateway, Reconnects};
-use crate::core::interaction::FeatureCommand;
-use crate::core::logging::{self, LogLine};
-use crate::core::{BotCtx, Timers, dispatcher};
-use crate::util::discord::{ChannelId, GuildId, Http};
-use crate::util::env_key;
+use vivy::core::config::Config;
+use vivy::core::db::Db;
+use vivy::core::gateway::{self, Gateway, Reconnects};
+use vivy::core::interaction::FeatureCommand;
+use vivy::core::logging::{self, LogLine};
+use vivy::core::{BotCtx, Timers, dispatcher};
+use vivy::util::discord::{ChannelId, GuildId, Http};
+use vivy::util::env_key;
+use vivy::{ai, features, migrate_all, util};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -131,7 +127,7 @@ async fn run(config: Config, log_queue: mpsc::Receiver<LogLine>) -> anyhow::Resu
         .model()
         .await?
         .id;
-    let app_owners = crate::core::ctx::app_owners(&http).await;
+    let app_owners = vivy::core::ctx::app_owners(&http).await;
 
     // Slash commands, each remembering its feature so it only runs where that feature is on.
     let mut commands = Vec::new();
@@ -344,8 +340,8 @@ async fn on_first_ready(bot: &BotCtx, guilds: Vec<GuildId>) {
     info!(
         target: "lifecycle",
         "🟢 **Started** Vivy {} (`{}`) as {} · features: {}",
-        crate::core::VERSION,
-        crate::core::GIT_COMMIT,
+        vivy::core::VERSION,
+        vivy::core::GIT_COMMIT,
         bot.bot_name,
         started.join(", "),
     );
@@ -511,22 +507,6 @@ async fn shutdown_signal() {
     }
 }
 
-/// Runs every owner's database migrations: core, Claude's tables, and every feature.
-fn migrate_all(
-    conn: &mut rusqlite::Connection,
-    features: &[Arc<dyn crate::core::Feature>],
-) -> anyhow::Result<usize> {
-    let mut ran = 0;
-    ran += db::migrate(conn, "core", db::CORE_MIGRATIONS)?;
-    // Claude's saved uploads (see ai/claude/uploads.rs).
-    ran += db::migrate(conn, "claude", ai::claude::UPLOAD_MIGRATIONS)?;
-    ran += db::migrate(conn, "claude_keep_warm", ai::claude::KEEP_WARM_MIGRATIONS)?;
-    for feature in features {
-        ran += db::migrate(conn, feature.name(), feature.migrations())?;
-    }
-    Ok(ran)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,7 +539,7 @@ mod tests {
     #[test]
     fn all_migrations_apply_cleanly() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        db::configure(&mut conn).unwrap();
+        vivy::core::db::configure(&mut conn).unwrap();
         let features = features::all();
 
         let applied = migrate_all(&mut conn, &features).unwrap();

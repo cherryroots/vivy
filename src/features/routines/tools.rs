@@ -177,6 +177,10 @@ pub async fn run(
             let max_runs = parse_max_runs(args)?;
             let parsed = parse_schedule(when, Utc::now(), home, cfg.min_interval_minutes)?;
 
+            let max_active = cfg.max_active_per_user;
+            let max_total = max_total_per_user(max_active);
+            // Quick pre-check before any external HTTP `seed_watch` call; re-checked atomically
+            // inside `add_if_under_limit` below.
             let (active, total) = ctx
                 .db
                 .call(move |conn| {
@@ -186,13 +190,11 @@ pub async fn run(
                     ))
                 })
                 .await?;
-            if active >= cfg.max_active_per_user {
+            if active >= max_active {
                 return Err(user_error(format!(
-                    "The asker already has {active} active routines (limit: {}). Pause or cancel one first in /dashboard.",
-                    cfg.max_active_per_user
+                    "The asker already has {active} active routines (limit: {max_active}). Pause or cancel one first in /dashboard."
                 )));
             }
-            let max_total = max_total_per_user(cfg.max_active_per_user);
             if total >= max_total {
                 return Err(user_error(format!(
                     "The asker already has {total} routines including paused ones (limit: {max_total}). Cancel one first in /dashboard."
@@ -224,7 +226,27 @@ pub async fn run(
                 watch_hash: seed.hash,
                 watch_snippet: seed.snippet,
             };
-            let id = ctx.db.call(move |conn| Ok(store::add(conn, &new)?)).await?;
+            let id = match ctx
+                .db
+                .call(move |conn| {
+                    Ok(store::add_if_under_limit(
+                        conn, &new, max_active, max_total,
+                    )?)
+                })
+                .await?
+            {
+                store::AddOutcome::Added(id) => id,
+                store::AddOutcome::ActiveLimitReached(active) => {
+                    return Err(user_error(format!(
+                        "The asker already has {active} active routines (limit: {max_active}). Pause or cancel one first in /dashboard."
+                    )));
+                }
+                store::AddOutcome::TotalLimitReached(total) => {
+                    return Err(user_error(format!(
+                        "The asker already has {total} routines including paused ones (limit: {max_total}). Cancel one first in /dashboard."
+                    )));
+                }
+            };
 
             let mut text = format!(
                 "Routine #{id} scheduled for {}. In Discord, <t:{}:f> shows that time to each reader.",
@@ -411,7 +433,7 @@ pub async fn run(
             Ok((true, text))
         }
         "list" => {
-            let is_admin = ctx.is_admin(asker.user);
+            let is_admin = ctx.can_admin(asker.user);
             let guild = asker.guild.map(|g| g.get());
             let show_all_in_guild = is_admin && guild.is_some();
             let filter_id = if has_arg(args, "id") {
@@ -479,21 +501,28 @@ pub async fn run(
                 return Ok((false, format!("Routine #{id} is already active.")));
             }
             let owner = task.user_id;
-            let active = ctx
-                .db
-                .call(move |conn| Ok(store::count_active_for_user(conn, owner)?))
-                .await?;
-            if active >= cfg.max_active_per_user {
-                return Err(user_error(format!(
-                    "Cannot resume routine #{id}: active routine limit ({}) reached. Pause or cancel another routine first.",
-                    cfg.max_active_per_user
-                )));
-            }
+            let max_active = cfg.max_active_per_user;
             let next = scheduler::next_run_on_resume(&task, Utc::now().timestamp());
             let effective_next = next.unwrap_or(task.next_run_at);
-            ctx.db
-                .call(move |conn| Ok(store::resume(conn, id, next)?))
-                .await?;
+            match ctx
+                .db
+                .call(move |conn| {
+                    Ok(store::resume_if_under_limit(
+                        conn, id, owner, next, max_active,
+                    )?)
+                })
+                .await?
+            {
+                store::ResumeOutcome::Resumed => {}
+                store::ResumeOutcome::NotPausedOrMissing => {
+                    return Ok((false, format!("Routine #{id} is already active.")));
+                }
+                store::ResumeOutcome::ActiveLimitReached(_) => {
+                    return Err(user_error(format!(
+                        "Cannot resume routine #{id}: active routine limit ({max_active}) reached. Pause or cancel another routine first."
+                    )));
+                }
+            }
             Ok((
                 true,
                 format!(
@@ -573,7 +602,7 @@ async fn load_managed_task(
     {
         return Err(user_error(format!("There is no routine #{id}.")));
     }
-    let is_admin = ctx.is_admin(asker.user);
+    let is_admin = ctx.can_admin(asker.user);
     let is_owner = ctx.is_owner(asker.user);
     let author_is_owner = ctx.is_owner(UserId::new(task.user_id));
     let allowed = match action {

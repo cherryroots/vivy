@@ -15,7 +15,7 @@
 #[path = "../util/sandbox_proto.rs"]
 mod proto;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
@@ -46,7 +46,9 @@ use proto::{
     validate_workspace_id, write_frame,
 };
 
-const CONTAINER_UID_GID: &str = "65532:65532";
+const FALLBACK_CONTAINER_UID_GID: &str = "65532:65532";
+const MAX_WALK_DEPTH: usize = 32;
+const MAX_REGULAR_LIST_ENTRIES: usize = 1000;
 const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
 const MAX_PROXY_CONNECTIONS_GLOBAL: usize = 128;
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -642,12 +644,15 @@ async fn handle_workspace(
     .context("workspace is currently busy with an active sandbox job; try again shortly")?;
 
     let ws_root = state.config.workspaces_dir().join(&req.workspace_id);
-    ensure_dir_world_rw(&ws_root).await?;
+    ensure_dir_accessible(&ws_root).await?;
     let quota = state.config.workspace_quota_bytes;
 
     let (resp, payload): (WorkspaceResponse, Option<Vec<u8>>) = match req.action {
         WorkspaceAction::Usage => {
-            let used = dir_size_no_symlinks(&ws_root)?;
+            let ws_for_size = ws_root.clone();
+            let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
+                .await
+                .context("workspace usage task failed")??;
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -662,16 +667,22 @@ async fn handle_workspace(
             )
         }
         WorkspaceAction::List { path } => {
-            let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(rel) => resolve_no_symlinks(&ws_root, &sanitize_rel_path(rel)?)?,
-                None => ws_root.clone(),
-            };
-            let mut entries = Vec::new();
-            collect_workspace_entries(&ws_root, &target, &mut entries)?;
-            entries.sort_by(|a, b| a.path.cmp(&b.path));
-            let truncated = entries.len() > MAX_WORKSPACE_LIST_ENTRIES;
-            entries.truncate(MAX_WORKSPACE_LIST_ENTRIES);
-            let used = dir_size_no_symlinks(&ws_root)?;
+            let ws_for_list = ws_root.clone();
+            let (entries, truncated, used) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(rel) => resolve_no_symlinks(&ws_for_list, &sanitize_rel_path(rel)?)?,
+                    None => ws_for_list.clone(),
+                };
+                let mut entries = Vec::new();
+                collect_workspace_entries(&ws_for_list, &target, &mut entries)?;
+                let truncated = entries.len() > MAX_WORKSPACE_LIST_ENTRIES;
+                entries.truncate(MAX_WORKSPACE_LIST_ENTRIES);
+                entries.sort_by(|a, b| a.path.cmp(&b.path));
+                let used = dir_size_no_symlinks(&ws_for_list)?;
+                Ok((entries, truncated, used))
+            })
+            .await
+            .context("workspace list task failed")??;
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -690,7 +701,12 @@ async fn handle_workspace(
             let cap = max_bytes
                 .unwrap_or(DEFAULT_WORKSPACE_READ_BYTES)
                 .clamp(1024, MAX_WORKSPACE_READ_BYTES);
-            let (std_file, file_len) = open_file_no_follow_at(&ws_root, &rel)?;
+            let ws_open = ws_root.clone();
+            let rel_open = rel.clone();
+            let (std_file, file_len) =
+                tokio::task::spawn_blocking(move || open_file_no_follow_at(&ws_open, &rel_open))
+                    .await
+                    .context("workspace open task failed")??;
             let file = tokio::fs::File::from_std(std_file);
             // Read up to `cap + 1` bytes directly from the verified fd to detect truncation
             // without trusting a separate stat.
@@ -700,13 +716,16 @@ async fn handle_workspace(
             if truncated {
                 buf.truncate(cap);
             }
-            let content = String::from_utf8(buf).map_err(|_| {
+            let content = decode_utf8_with_truncation(buf, truncated).ok_or_else(|| {
                 anyhow::anyhow!(
                     "'{}' is a binary file ({file_len} bytes); inspect or process it via sandbox_run",
                     rel.display(),
                 )
             })?;
-            let used = dir_size_no_symlinks(&ws_root)?;
+            let ws_for_size = ws_root.clone();
+            let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
+                .await
+                .context("workspace usage task failed")??;
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -722,8 +741,13 @@ async fn handle_workspace(
         }
         WorkspaceAction::Delete { path } => {
             let rel = sanitize_rel_path(&path)?;
-            delete_no_follow_at(&ws_root, &rel)?;
-            let used = dir_size_no_symlinks(&ws_root)?;
+            let ws_del = ws_root.clone();
+            let used = tokio::task::spawn_blocking(move || -> Result<u64> {
+                delete_no_follow_at(&ws_del, &rel)?;
+                dir_size_no_symlinks(&ws_del)
+            })
+            .await
+            .context("workspace delete task failed")??;
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -745,24 +769,43 @@ async fn handle_workspace(
                     rel.display()
                 );
             }
-            let used_before = dir_size_no_symlinks(&ws_root)?;
+            let ws_check = ws_root.clone();
+            let used_before = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_check))
+                .await
+                .context("workspace quota check failed")??;
             if used_before.saturating_add(size) > quota {
                 bail!(
                     "workspace quota exceeded ({used_before} + {size} > {quota} bytes); clean up /workspace first"
                 );
             }
-            let mut data = vec![0u8; size as usize];
-            tokio::time::timeout(INPUT_STREAM_TIMEOUT, stream.read_exact(&mut data))
-                .await
-                .context("timed out reading workspace file payload")?
-                .with_context(|| format!("reading payload for '{}'", rel.display()))?;
-            let std_file = create_file_no_follow_at(&ws_root, &rel)?;
+            let ws_create = ws_root.clone();
+            let rel_create = rel.clone();
+            let std_file = tokio::task::spawn_blocking(move || {
+                create_file_no_follow_at(&ws_create, &rel_create)
+            })
+            .await
+            .context("workspace create task failed")??;
             let mut file = tokio::fs::File::from_std(std_file);
-            file.write_all(&data)
-                .await
-                .with_context(|| format!("writing workspace file '{}'", rel.display()))?;
+            let mut limited = stream.take(size);
+            let copied = tokio::time::timeout(
+                INPUT_STREAM_TIMEOUT,
+                tokio::io::copy(&mut limited, &mut file),
+            )
+            .await
+            .context("timed out reading workspace file payload")?
+            .with_context(|| format!("streaming payload for '{}'", rel.display()))?;
+            if copied != size {
+                bail!(
+                    "unexpected EOF while streaming workspace file '{}' ({copied}/{size} bytes)",
+                    rel.display()
+                );
+            }
             file.flush().await?;
-            let used = dir_size_no_symlinks(&ws_root)?;
+            drop(file);
+            let ws_for_size = ws_root.clone();
+            let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
+                .await
+                .context("workspace usage task failed")??;
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -781,7 +824,12 @@ async fn handle_workspace(
             let cap = max_bytes
                 .unwrap_or(MAX_OUTPUT_FILE_BYTES)
                 .min(MAX_OUTPUT_FILE_BYTES);
-            let (std_file, file_len) = open_file_no_follow_at(&ws_root, &rel)?;
+            let ws_open = ws_root.clone();
+            let rel_open = rel.clone();
+            let (std_file, file_len) =
+                tokio::task::spawn_blocking(move || open_file_no_follow_at(&ws_open, &rel_open))
+                    .await
+                    .context("workspace open task failed")??;
             if file_len > cap {
                 bail!(
                     "workspace file '{}' is too large ({file_len} bytes, max {cap})",
@@ -799,7 +847,10 @@ async fn handle_workspace(
                     rel.display()
                 );
             }
-            let used = dir_size_no_symlinks(&ws_root)?;
+            let ws_for_size = ws_root.clone();
+            let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
+                .await
+                .context("workspace usage task failed")??;
             let byte_size = buf.len() as u64;
             (
                 WorkspaceResponse {
@@ -870,11 +921,11 @@ async fn handle_run(
     let inputs_dir = run_dir.join("inputs");
     let out_dir = run_dir.join("out");
     let page_dir = out_dir.join("page");
-    ensure_dir_world_rw(&run_dir).await?;
-    ensure_dir_world_rw(&inputs_dir).await?;
-    ensure_dir_world_rw(&out_dir).await?;
+    ensure_dir_accessible(&run_dir).await?;
+    ensure_dir_accessible(&inputs_dir).await?;
+    ensure_dir_accessible(&out_dir).await?;
     if req.expect_page {
-        ensure_dir_world_rw(&page_dir).await?;
+        ensure_dir_accessible(&page_dir).await?;
     }
 
     for (rel, size) in clean_inputs {
@@ -930,17 +981,34 @@ async fn handle_run(
     // Prepare persistent workspace (if requested), enforcing quota.
     let workspace_mount = if let Some(ws_id) = &req.workspace_id {
         let ws_dir = state.config.workspaces_dir().join(ws_id);
-        ensure_dir_world_rw(&ws_dir).await?;
-        let used = dir_size_no_symlinks(&ws_dir)?;
-        let read_only = used >= state.config.workspace_quota_bytes;
-        if read_only {
-            warn!(
-                workspace = ws_id,
-                used,
-                quota = state.config.workspace_quota_bytes,
-                "workspace is over quota; mounting /workspace read-only"
-            );
-        }
+        ensure_dir_accessible(&ws_dir).await?;
+        let ws_for_size = ws_dir.clone();
+        let read_only =
+            match tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
+                .await
+                .context("workspace quota task failed")?
+            {
+                Ok(used) => {
+                    let ro = used >= state.config.workspace_quota_bytes;
+                    if ro {
+                        warn!(
+                            workspace = ws_id,
+                            used,
+                            quota = state.config.workspace_quota_bytes,
+                            "workspace is over quota; mounting /workspace read-only"
+                        );
+                    }
+                    ro
+                }
+                Err(err) => {
+                    // Fail closed: an unreadable directory inside `/workspace` must not bypass quota.
+                    warn!(
+                        workspace = ws_id,
+                        "couldn't measure workspace size ({err:#}); mounting /workspace read-only"
+                    );
+                    true
+                }
+            };
         Some((ws_dir, read_only))
     } else {
         None
@@ -967,6 +1035,7 @@ async fn handle_run(
     let container_name = format!("vivy-sbx-{job_id}");
     let timeout_secs = req.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
 
+    let container_user = container_uid_gid();
     let mut cmd = Command::new("docker");
     cmd.env("DOCKER_CONFIG", "/tmp")
         .arg("run")
@@ -975,7 +1044,7 @@ async fn handle_run(
         .arg("-i")
         .args(["--name", &container_name])
         .args(["--runtime", &state.config.runtime])
-        .args(["--user", CONTAINER_UID_GID])
+        .args(["--user", &container_user])
         .arg("--read-only")
         .args(["--cap-drop", "ALL"])
         .args(["--security-opt", "no-new-privileges:true"])
@@ -1228,14 +1297,94 @@ struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
+        make_tree_writable_no_symlinks(&self.0);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-async fn ensure_dir_world_rw(path: &Path) -> Result<()> {
+/// Runs the container under `vivy-sandboxd`'s own unprivileged UID:GID so host workspace
+/// operations (`list`, `read`, `write`, `delete`) and `runs/` cleanup share ownership with
+/// container-created files. Never runs containers as root (`0:0`).
+fn container_uid_gid() -> String {
+    // SAFETY: `geteuid` and `getegid` have no preconditions and always succeed.
+    let (uid, gid) = unsafe { (geteuid(), getegid()) };
+    if uid == 0 || gid == 0 {
+        FALLBACK_CONTAINER_UID_GID.to_string()
+    } else {
+        format!("{uid}:{gid}")
+    }
+}
+
+fn dir_mode_for_daemon() -> u32 {
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { geteuid() } == 0 {
+        0o777
+    } else {
+        0o700
+    }
+}
+
+fn file_mode_for_daemon() -> u32 {
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { geteuid() } == 0 {
+        0o666
+    } else {
+        0o600
+    }
+}
+
+async fn ensure_dir_accessible(path: &Path) -> Result<()> {
     tokio::fs::create_dir_all(path).await?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(dir_mode_for_daemon()))?;
     Ok(())
+}
+
+/// Decodes a UTF-8 workspace file buffer, trimming an incomplete trailing multi-byte sequence
+/// when the buffer was truncated at a byte cap.
+fn decode_utf8_with_truncation(buf: Vec<u8>, truncated: bool) -> Option<String> {
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid_up_to);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Restores owner `rwx` (`0o700`) on owned directories inside `root` (never following symlinks)
+/// so container-created `0o555`/`0o000` subdirectories can be cleanly unlinked.
+fn make_tree_writable_no_symlinks(root: &Path) {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+        if depth >= MAX_WALK_DEPTH {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(child_meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !child_meta.file_type().is_symlink() && child_meta.is_dir() {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1281,6 +1430,8 @@ mod sys_flags {
 }
 
 unsafe extern "C" {
+    fn geteuid() -> u32;
+    fn getegid() -> u32;
     fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
     fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: sys_flags::ModeT) -> i32;
     fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
@@ -1379,9 +1530,11 @@ fn create_file_no_follow_at(root: &Path, rel: &Path) -> Result<std::fs::File> {
         .open(root)
         .with_context(|| format!("opening root directory {}", root.display()))?;
 
+    let dir_mode = dir_mode_for_daemon();
     for comp in comps {
         // SAFETY: `dir.as_raw_fd()` is a valid directory fd and `comp` is NUL-terminated.
-        let mk_rc = unsafe { mkdirat(dir.as_raw_fd(), comp.as_ptr(), 0o777 as sys_flags::ModeT) };
+        let mk_rc =
+            unsafe { mkdirat(dir.as_raw_fd(), comp.as_ptr(), dir_mode as sys_flags::ModeT) };
         let created = if mk_rc == 0 {
             true
         } else {
@@ -1409,12 +1562,14 @@ fn create_file_no_follow_at(root: &Path, rel: &Path) -> Result<std::fs::File> {
         // SAFETY: `fd` is a newly created valid directory fd owned solely by this `File`.
         dir = unsafe { std::fs::File::from_raw_fd(fd) };
         if created {
-            let _ = dir.set_permissions(std::fs::Permissions::from_mode(0o777));
+            let _ = dir.set_permissions(std::fs::Permissions::from_mode(dir_mode));
         }
     }
 
-    // SAFETY: `dir` is a valid directory fd and `leaf` is NUL-terminated. Passing `0o666` as
-    // `c_uint` matches C variadic promotion for `mode_t` on both Linux and macOS.
+    let file_mode = file_mode_for_daemon();
+    // SAFETY: `dir` is a valid directory fd and `leaf` is NUL-terminated. `O_NONBLOCK` ensures
+    // opening a readerless FIFO fails immediately with `ENXIO` instead of hanging the workspace
+    // lock forever, and `fstat` below rejects any FIFO with a reader or other non-regular file.
     let fd = unsafe {
         openat(
             dir.as_raw_fd(),
@@ -1423,8 +1578,9 @@ fn create_file_no_follow_at(root: &Path, rel: &Path) -> Result<std::fs::File> {
                 | sys_flags::O_CREAT
                 | sys_flags::O_TRUNC
                 | sys_flags::O_NOFOLLOW
+                | sys_flags::O_NONBLOCK
                 | sys_flags::O_CLOEXEC,
-            0o666u32 as std::ffi::c_uint,
+            file_mode as std::ffi::c_uint,
         )
     };
     if fd < 0 {
@@ -1439,7 +1595,7 @@ fn create_file_no_follow_at(root: &Path, rel: &Path) -> Result<std::fs::File> {
     if !meta.file_type().is_file() {
         bail!("'{}' is not a regular file", rel.display());
     }
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(file_mode));
     Ok(file)
 }
 
@@ -1513,6 +1669,7 @@ fn delete_no_follow_at(root: &Path, rel: &Path) -> Result<()> {
         );
     }
     drop(dir_file);
+    make_tree_writable_no_symlinks(&target);
     std::fs::remove_dir_all(&target)
         .with_context(|| format!("removing directory '{}'", rel.display()))?;
     Ok(())
@@ -1592,27 +1749,39 @@ fn collect_page_files_no_symlinks(
 }
 
 fn walk_regular(root: &Path, dir: &Path, out: &mut Vec<OutputFileMeta>) -> Result<()> {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(_) => return Ok(()),
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+    let mut queue = VecDeque::new();
+    queue.push_back((dir.to_path_buf(), 0usize));
+    while let Some((cur, depth)) = queue.pop_front() {
+        if out.len() >= MAX_REGULAR_LIST_ENTRIES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            walk_regular(root, &path, out)?;
-        } else if meta.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            out.push(OutputFileMeta {
-                path: rel.to_string_lossy().into_owned(),
-                size: meta.len(),
-            });
+        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if out.len() >= MAX_REGULAR_LIST_ENTRIES {
+                break;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < MAX_WALK_DEPTH {
+                    queue.push_back((path, depth + 1));
+                }
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(OutputFileMeta {
+                    path: rel.to_string_lossy().into_owned(),
+                    size: meta.len(),
+                });
+            }
         }
     }
     Ok(())
@@ -1620,10 +1789,12 @@ fn walk_regular(root: &Path, dir: &Path, out: &mut Vec<OutputFileMeta>) -> Resul
 
 fn dir_size_no_symlinks(root: &Path) -> Result<u64> {
     let mut total: u64 = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => bail!("cannot measure directory '{}': {err}", dir.display()),
         };
         for entry in rd.flatten() {
             let path = entry.path();
@@ -1634,7 +1805,13 @@ fn dir_size_no_symlinks(root: &Path) -> Result<u64> {
                 continue;
             }
             if meta.is_dir() {
-                stack.push(path);
+                if depth >= MAX_WALK_DEPTH {
+                    bail!(
+                        "directory nesting under '{}' exceeds max depth ({MAX_WALK_DEPTH})",
+                        root.display()
+                    );
+                }
+                stack.push((path, depth + 1));
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
             }
@@ -1644,44 +1821,61 @@ fn dir_size_no_symlinks(root: &Path) -> Result<u64> {
 }
 
 fn collect_workspace_entries(root: &Path, dir: &Path, out: &mut Vec<WorkspaceEntry>) -> Result<()> {
-    let rd =
-        std::fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?;
-    for entry in rd.flatten() {
+    let canonical_root = std::fs::canonicalize(root)
+        .with_context(|| format!("canonicalizing workspace root {}", root.display()))?;
+    let canonical_dir = std::fs::canonicalize(dir)
+        .with_context(|| format!("canonicalizing directory {}", dir.display()))?;
+    if !canonical_dir.starts_with(&canonical_root) {
+        bail!("directory {} is outside workspace root", dir.display());
+    }
+    let mut queue = VecDeque::new();
+    queue.push_back((canonical_dir, 0usize));
+    while let Some((cur, depth)) = queue.pop_front() {
         if out.len() > MAX_WORKSPACE_LIST_ENTRIES {
             break;
         }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let rel = match path.strip_prefix(root) {
-            Ok(r) => r.to_string_lossy().into_owned(),
-            Err(_) => continue,
-        };
-        let modified_at = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        if meta.is_dir() {
-            out.push(WorkspaceEntry {
-                path: format!("{rel}/"),
-                is_dir: true,
-                size: 0,
-                modified_at,
-            });
-            collect_workspace_entries(root, &path, out)?;
-        } else if meta.is_file() {
-            out.push(WorkspaceEntry {
-                path: rel,
-                is_dir: false,
-                size: meta.len(),
-                modified_at,
-            });
+        let rd = std::fs::read_dir(&cur)
+            .with_context(|| format!("reading directory {}", cur.display()))?;
+        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if out.len() > MAX_WORKSPACE_LIST_ENTRIES {
+                break;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = match path.strip_prefix(&canonical_root) {
+                Ok(r) => r.to_string_lossy().into_owned(),
+                Err(_) => continue,
+            };
+            let modified_at = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if meta.is_dir() {
+                out.push(WorkspaceEntry {
+                    path: format!("{rel}/"),
+                    is_dir: true,
+                    size: 0,
+                    modified_at,
+                });
+                if depth < MAX_WALK_DEPTH {
+                    queue.push_back((path, depth + 1));
+                }
+            } else if meta.is_file() {
+                out.push(WorkspaceEntry {
+                    path: rel,
+                    is_dir: false,
+                    size: meta.len(),
+                    modified_at,
+                });
+            }
         }
     }
     Ok(())
@@ -2335,5 +2529,95 @@ mod tests {
         assert!(create_file_no_follow_at(&ws, Path::new("leaf_link.mp3")).is_err());
         assert!(create_file_no_follow_at(&ws, Path::new("dir_link/pwn.mp3")).is_err());
         assert_eq!(std::fs::read(&secret).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn create_file_no_follow_at_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let fifo = ws.join("trap.mp3");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should exist on unix");
+        assert!(status.success());
+
+        // Must fail immediately (ENXIO via O_NONBLOCK) instead of deadlocking forever.
+        let started = Instant::now();
+        let res = create_file_no_follow_at(&ws, Path::new("trap.mp3"));
+        assert!(res.is_err(), "writing to a FIFO must be refused");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO open took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn decode_utf8_with_truncation_trims_split_multibyte_codepoint() {
+        // 3-byte CJK character '桜' (0xE6 0xA1 0x9C) cut after 2 bytes at cap.
+        let mut bytes = "hello".as_bytes().to_vec();
+        bytes.extend_from_slice(&"桜".as_bytes()[..2]);
+        assert_eq!(
+            decode_utf8_with_truncation(bytes.clone(), true).as_deref(),
+            Some("hello")
+        );
+        // Without truncation, invalid trailing bytes are still rejected as binary.
+        assert!(decode_utf8_with_truncation(bytes, false).is_none());
+        // Interior invalid bytes (real binary) remain rejected even when truncated.
+        assert!(decode_utf8_with_truncation(vec![0xFF, 0xFE, b'a'], true).is_none());
+    }
+
+    #[test]
+    fn workspace_bfs_listing_preserves_root_siblings_and_symlinked_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_ws = dir.path().join("real_ws");
+        std::fs::create_dir_all(real_ws.join("aaa_huge")).unwrap();
+        // Put 520 files inside `aaa_huge` (alphabetically first) plus a direct root sibling `zzz.txt`.
+        for i in 0..520 {
+            std::fs::write(real_ws.join(format!("aaa_huge/f{i:04}.txt")), b"x").unwrap();
+        }
+        std::fs::write(real_ws.join("zzz.txt"), b"root").unwrap();
+
+        // Also access through a symlinked parent root (like macOS /var -> /private/var).
+        let link_ws = dir.path().join("link_ws");
+        std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+
+        let mut entries = Vec::new();
+        collect_workspace_entries(&link_ws, &link_ws, &mut entries).unwrap();
+        assert!(
+            entries.iter().any(|e| e.path == "zzz.txt"),
+            "BFS listing must include direct root sibling zzz.txt even when aaa_huge has >500 files"
+        );
+
+        let sub_target = resolve_no_symlinks(&link_ws, Path::new("aaa_huge")).unwrap();
+        let mut sub_entries = Vec::new();
+        collect_workspace_entries(&link_ws, &sub_target, &mut sub_entries).unwrap();
+        assert!(
+            !sub_entries.is_empty(),
+            "subfolder listing through symlinked state_dir must not be empty"
+        );
+    }
+
+    #[test]
+    fn restrictive_dir_mode_fails_quota_closed_and_deletes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let locked = ws.join("locked_sub");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("payload.bin"), vec![0u8; 64]).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Quota measurement must fail closed instead of silently reporting 0 bytes.
+        assert!(
+            dir_size_no_symlinks(&ws).is_err(),
+            "unreadable dir must fail dir_size_no_symlinks closed"
+        );
+
+        // `make_tree_writable_no_symlinks` + `TempDirGuard` / `delete_no_follow_at` restores 0700 and deletes cleanly.
+        make_tree_writable_no_symlinks(&ws);
+        delete_no_follow_at(&ws, Path::new("locked_sub")).unwrap();
+        assert!(!locked.exists());
     }
 }

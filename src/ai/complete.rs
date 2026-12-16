@@ -28,6 +28,8 @@ pub struct Completed {
     pub continuation: Option<String>,
     /// The provider's raw output of each round, with the tools' results.
     pub rounds: Vec<NativeRound>,
+    /// The effective model used for the job when different from the provider's chat model.
+    pub model: Option<String>,
 }
 
 /// Tells the model, with the results of its last round of tools, that it answers next.
@@ -84,6 +86,9 @@ pub async fn complete(
             }
         };
         completed.continuation = done.continuation.clone();
+        if done.model.is_some() {
+            completed.model = done.model.clone();
+        }
         if done.tool_calls.is_empty() {
             completed.rounds.push(NativeRound {
                 output: done.native,

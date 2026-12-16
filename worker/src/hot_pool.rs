@@ -364,6 +364,7 @@ impl HotPool {
                         "Dropping poisoned hot Python worker after fatal exception; respawning replacement",
                     );
                     drop(proc);
+                    drop(guard);
                     self.spawn_replacement_bg();
                     return Ok(val);
                 }
@@ -375,6 +376,7 @@ impl HotPool {
                 // Process timed out or died: drop & kill it so the next render spawns fresh.
                 log::warn(&format!("Recycling hot Python worker after error: {err}"));
                 drop(proc);
+                drop(guard);
                 self.spawn_replacement_bg();
                 Err(err)
             }

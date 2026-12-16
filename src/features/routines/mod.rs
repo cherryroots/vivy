@@ -8,10 +8,10 @@
 //! - `ui.rs`: plain notification messages, `/dashboard` V2 manager, modals, buttons and custom IDs
 //! - `scheduler.rs`: background loop, safe read-only tool runner, `NO_NOTIFY`, auto-pause
 
-mod scheduler;
-mod store;
+pub mod scheduler;
+pub mod store;
 mod tools;
-mod ui;
+pub mod ui;
 mod watch;
 
 use std::sync::{Arc, OnceLock};
@@ -393,20 +393,27 @@ impl Routines {
         }
         let cfg = settings(ctx);
         let owner = task.user_id;
-        let active = ctx
-            .db
-            .call(move |conn| Ok(store::count_active_for_user(conn, owner)?))
-            .await?;
-        if active >= cfg.max_active_per_user {
-            return Err(user_error(format!(
-                "Cannot resume routine #{id}: active routine limit ({}) reached. Pause or cancel another routine first.",
-                cfg.max_active_per_user
-            )));
-        }
+        let max_active = cfg.max_active_per_user;
         let next = scheduler::next_run_on_resume(&task, Utc::now().timestamp());
-        ctx.db
-            .call(move |conn| Ok(store::resume(conn, id, next)?))
-            .await?;
+        match ctx
+            .db
+            .call(move |conn| {
+                Ok(store::resume_if_under_limit(
+                    conn, id, owner, next, max_active,
+                )?)
+            })
+            .await?
+        {
+            store::ResumeOutcome::Resumed => {}
+            store::ResumeOutcome::NotPausedOrMissing => {
+                return Err(user_error(format!("Routine #{id} is already active.")));
+            }
+            store::ResumeOutcome::ActiveLimitReached(_) => {
+                return Err(user_error(format!(
+                    "Cannot resume routine #{id}: active routine limit ({max_active}) reached. Pause or cancel another routine first."
+                )));
+            }
+        }
         task.paused = false;
         task.consecutive_failures = 0;
         if let Some(next_ts) = next {
@@ -712,10 +719,19 @@ impl Routines {
             return Err(user_error("No AI model is configured right now."));
         }
 
+        let in_ephemeral_view = detail_page.is_some() || is_ephemeral_list(i);
         // Acquire the per-task guard before responding so the initial UI update immediately
         // reflects the running state and prevents concurrent double-clicks.
         let Some(guard) = InFlightGuard::acquire(&self.in_flight, id) else {
             let note = format!("⏳ Routine #{id} is already running right now.");
+            if !in_ephemeral_view {
+                i.create_response(
+                    ctx,
+                    Response::Message(Draft::new().content(note).ephemeral()),
+                )
+                .await?;
+                return Ok(());
+            }
             let draft = match detail_page {
                 Some(page) => {
                     render_detail(
@@ -746,57 +762,74 @@ impl Routines {
             None => "💭 Thinking…".to_string(),
         };
         let initial_note = ui::running_note(id, started_unix, &initial_step, 0);
-        let initial_draft = match detail_page {
-            Some(page) => {
-                render_detail(
-                    ctx,
-                    i.user.id,
-                    i.guild_id,
-                    &self.in_flight,
-                    &task,
-                    page,
-                    Some(&initial_note),
-                    false,
-                )
-                .await?
-            }
-            None => {
-                render_list(
-                    ctx,
-                    i.user.id,
-                    i.guild_id,
-                    &self.in_flight,
-                    0,
-                    Some(&initial_note),
-                )
-                .await?
-            }
-        };
-        i.create_response(ctx, Response::UpdateMessage(initial_draft))
+        if in_ephemeral_view {
+            let initial_draft = match detail_page {
+                Some(page) => {
+                    render_detail(
+                        ctx,
+                        i.user.id,
+                        i.guild_id,
+                        &self.in_flight,
+                        &task,
+                        page,
+                        Some(&initial_note),
+                        false,
+                    )
+                    .await?
+                }
+                None => {
+                    render_list(
+                        ctx,
+                        i.user.id,
+                        i.guild_id,
+                        &self.in_flight,
+                        0,
+                        Some(&initial_note),
+                    )
+                    .await?
+                }
+            };
+            i.create_response(ctx, Response::UpdateMessage(initial_draft))
+                .await?;
+        } else {
+            i.create_response(
+                ctx,
+                Response::Message(Draft::new().content(initial_note.clone()).ephemeral()),
+            )
             .await?;
+        }
 
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-        let progress_task = tokio::spawn(forward_progress(
-            ctx.clone(),
-            i.clone(),
-            self.in_flight.clone(),
-            id,
-            detail_page,
-            started_unix,
-            initial_note,
-            progress_rx,
-        ));
+        let progress_task = if in_ephemeral_view {
+            Some(tokio::spawn(forward_progress(
+                ctx.clone(),
+                i.clone(),
+                self.in_flight.clone(),
+                id,
+                detail_page,
+                started_unix,
+                initial_note,
+                progress_rx,
+            )))
+        } else {
+            drop(progress_rx);
+            None
+        };
 
         let result = scheduler::run_now(ctx, task, &self.in_flight, guard, Some(progress_tx)).await;
         // `progress_tx` was moved into `run_now` and is now dropped; wait for the updater
         // task to exit so a late progress edit can never overwrite the final result.
-        let _ = progress_task.await;
+        if let Some(handle) = progress_task {
+            let _ = handle.await;
+        }
 
         let elapsed = ui::format_duration(started_instant.elapsed());
         let note = format_run_result(id, &elapsed, result);
         self.wake.notify_one();
 
-        let draft = if let Some(page) = detail_page {
+        let draft = if !in_ephemeral_view {
+            Draft::new().content(note).ephemeral()
+        } else if let Some(page) = detail_page {
             let fresh = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
             match fresh {
                 Some(updated_task) => {
@@ -1009,7 +1042,7 @@ async fn load_managed_task(
             "That routine has already finished or been cancelled.",
         ));
     }
-    let is_admin = ctx.is_admin(caller);
+    let is_admin = ctx.can_admin(caller);
     let is_owner = ctx.is_owner(caller);
     let author_is_owner = ctx.is_owner(UserId::new(task.user_id));
     let allowed = match action {
@@ -1103,7 +1136,7 @@ async fn render_detail(
     let tz_unset = user_zone.is_none();
     let zone = user_zone.unwrap_or(Tz::UTC);
     let is_running = scheduler::snapshot(in_flight).contains(&task_id);
-    let is_admin = ctx.is_admin(user);
+    let is_admin = ctx.can_admin(user);
     let is_owner = ctx.is_owner(user);
     let show_owner = (is_admin || is_owner) && guild_id.is_some();
     let can_edit = store::can_edit(task, user.get(), is_owner);

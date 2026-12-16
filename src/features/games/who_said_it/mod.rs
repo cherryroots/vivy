@@ -8,7 +8,7 @@
 //! Channel picking (`sources.rs`) and quote reading (`quotes.rs`) live in `games/` because
 //! the Hunger Games share them for last words and the arena.
 
-mod game;
+pub mod game;
 mod play;
 mod ui;
 

@@ -337,8 +337,10 @@ async fn execute_task(
     let channel = ChannelId::new(task.channel_id);
     let cfg = settings(ctx);
 
-    // Gate check: feature must be allowed in this guild/channel.
-    if !ctx.allows("routines", guild, channel) {
+    // Gate check: feature must be allowed in this guild/channel (resolving archived/uncached
+    // thread parents via REST so `deny_channels` and `channels` rules stay intact after restarts).
+    let thread_parent = ctx.resolve_thread_parent_async(guild, channel, None).await;
+    if !ctx.allows_with_parent("routines", guild, channel, thread_parent) {
         if !manual {
             let deferred = next_recurrence(&task, now).unwrap_or(now + 3600);
             let id = task.id;
@@ -569,6 +571,16 @@ async fn execute_task(
                         }
                     }
                     Err(err) => {
+                        if first_message_id.is_some() {
+                            // Chunk 1 already posted publicly: log the follow-up failure and
+                            // still advance `next_run_at` so the scheduler doesn't double-post
+                            // chunk 1 on retry.
+                            warn!(
+                                routine = task.id,
+                                "routine follow-up message chunk failed after first chunk posted: {err:#}"
+                            );
+                            break;
+                        }
                         record_task_failure(ctx, &task, Some(run_id), &scope, now, &err, manual)
                             .await?;
                         return Err(err);
@@ -716,7 +728,7 @@ async fn run_agent_turn(
         posted: Default::default(),
     };
     let is_owner = ctx.is_owner(asker.user);
-    let (tools, owners) = safe_tools_for(ctx, &asker);
+    let (tools, owners) = safe_tools_for(ctx, &asker).await;
     let zone = task_zone(ctx, task).await;
     let user_prompt = build_user_prompt(task, now, zone, watch_snapshot);
 
@@ -840,15 +852,18 @@ pub fn filter_safe_tools(tools: Vec<ToolDef>, is_owner: bool) -> Vec<ToolDef> {
 }
 
 /// Collects safe read-only tools from features enabled in `asker`'s guild/channel.
-fn safe_tools_for(
+async fn safe_tools_for(
     ctx: &BotCtx,
     asker: &Asker,
 ) -> (Vec<ToolDef>, HashMap<&'static str, Arc<dyn Feature>>) {
     let is_owner = ctx.is_owner(asker.user);
+    let parent = ctx
+        .resolve_thread_parent_async(asker.guild, asker.channel, None)
+        .await;
     let mut tools = Vec::new();
     let mut owners = HashMap::new();
     for feature in ctx.features.iter() {
-        if !ctx.allows(feature.name(), asker.guild, asker.channel) {
+        if !ctx.allows_with_parent(feature.name(), asker.guild, asker.channel, parent) {
             continue;
         }
         for tool in filter_safe_tools(feature.tools(), is_owner) {

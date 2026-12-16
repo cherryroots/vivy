@@ -305,7 +305,9 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
 
     let header_chars = header.chars().count();
     let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header_chars);
-    let mut body = build_poll_body(&option_rows, &footer, card.anonymous, body_budget);
+    let (mut body, body_truncated) =
+        build_poll_body(&option_rows, &footer, card.anonymous, body_budget);
+    let any_truncated = any_truncated || body_truncated;
     clamp_v2_texts(&mut header, &mut body, &footer);
 
     let mut children = vec![
@@ -422,7 +424,9 @@ fn build_rsvp_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
     };
 
     let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
-    let mut body = build_rsvp_body(&going_heading, &going, &maybe, &cant, &footer, body_budget);
+    let (mut body, body_truncated) =
+        build_rsvp_body(&going_heading, &going, &maybe, &cant, &footer, body_budget);
+    let any_truncated = any_truncated || body_truncated;
     clamp_v2_texts(&mut header, &mut body, &footer);
 
     let rsvp_row = buttons([
@@ -858,7 +862,8 @@ fn build_teams_children(card: &Card, responses: &[CardResponse]) -> Vec<Componen
     };
 
     let body_budget = MAX_V2_TEXT_CHARS.saturating_sub(header.chars().count());
-    let mut body = build_poll_body(&option_rows, &footer, false, body_budget);
+    let (mut body, body_truncated) = build_poll_body(&option_rows, &footer, false, body_budget);
+    let any_truncated = any_truncated || body_truncated;
     clamp_v2_texts(&mut header, &mut body, &footer);
 
     let mut children = vec![
@@ -1133,7 +1138,7 @@ fn build_poll_body(
     footer: &str,
     anonymous: bool,
     body_budget: usize,
-) -> String {
+) -> (String, bool) {
     let render_with_limit = |limit: usize| -> String {
         let mut lines = Vec::with_capacity(option_rows.len() * 2 + 2);
         for (line, voters) in option_rows {
@@ -1148,14 +1153,15 @@ fn build_poll_body(
     };
 
     if anonymous {
-        return render_with_limit(0);
+        return (render_with_limit(0), false);
     }
 
     // Pass 1: try decreasing displayed names per option evenly so all options stay balanced.
     for limit in (1..=MAX_NAMES_SHOWN).rev() {
         let candidate = render_with_limit(limit);
         if candidate.chars().count() <= body_budget {
-            return candidate;
+            let truncated = option_rows.iter().any(|(_, v)| v.len() > limit);
+            return (candidate, truncated);
         }
     }
 
@@ -1165,12 +1171,12 @@ fn build_poll_body(
     let base_chars = counts_only.chars().count();
     let non_empty = option_rows.iter().filter(|(_, v)| !v.is_empty()).count();
     if non_empty == 0 || base_chars >= body_budget {
-        return counts_only;
+        return (counts_only, non_empty > 0);
     }
     let prefix_cost = "\n   ↳ ".chars().count();
     let per_opt_budget = (body_budget - base_chars) / non_empty;
     if per_opt_budget <= prefix_cost {
-        return counts_only;
+        return (counts_only, true);
     }
     let name_cap = per_opt_budget - prefix_cost;
 
@@ -1185,9 +1191,9 @@ fn build_poll_body(
     lines.push(footer.to_string());
     let candidate = lines.join("\n");
     if candidate.chars().count() <= body_budget {
-        candidate
+        (candidate, true)
     } else {
-        counts_only
+        (counts_only, true)
     }
 }
 
@@ -1199,7 +1205,7 @@ fn build_rsvp_body(
     cant: &[&str],
     footer: &str,
     body_budget: usize,
-) -> String {
+) -> (String, bool) {
     let render = |limit: usize| -> String {
         format!(
             "{going_heading}\n{}\n\n\
@@ -1213,13 +1219,14 @@ fn build_rsvp_body(
             format_group_names(cant, limit),
         )
     };
+    let max_group = going.len().max(maybe.len()).max(cant.len());
     for limit in (0..=MAX_NAMES_SHOWN).rev() {
         let candidate = render(limit);
         if candidate.chars().count() <= body_budget {
-            return candidate;
+            return (candidate, max_group > limit);
         }
     }
-    render(0)
+    (render(0), max_group > 0)
 }
 
 /// Final safety net guaranteeing `header + body <= MAX_V2_TEXT_CHARS` across all card types

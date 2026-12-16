@@ -85,14 +85,18 @@ pub fn history_svg(season: &Season, names: &Names) -> String {
     );
 
     let (y_min, y_max, y_step) = y_axis_bounds(&history);
-    let y_span = (y_max - y_min).max(1) as f32;
+    let y_span = (i128::from(y_max) - i128::from(y_min)).max(1) as f64;
     let y_for = |value: i64| -> f32 {
-        round_tenths(plot_bottom - (value - y_min) as f32 / y_span * plot_height)
+        let ratio = (i128::from(value) - i128::from(y_min)) as f64 / y_span;
+        round_tenths(plot_bottom - (ratio * f64::from(plot_height)) as f32)
     };
 
     // Horizontal gridlines and Y-axis money labels.
     let mut tick = y_min;
-    while tick <= y_max {
+    for _ in 0..20 {
+        if tick > y_max {
+            break;
+        }
         let y = y_for(tick);
         let is_zero = tick == 0 && y_min < 0;
         if is_zero {
@@ -110,7 +114,10 @@ pub fn history_svg(season: &Season, names: &Names) -> String {
             &format_money(tick),
             Style::new(12.0, MUTED).weight(500).end(),
         );
-        tick += y_step;
+        let Some(next) = tick.checked_add(y_step) else {
+            break;
+        };
+        tick = next;
     }
 
     // X-axis positions: Start (index 0) plus each resolved round.
@@ -306,6 +313,8 @@ fn draw_legend(svg: &mut Svg, ranked: &[&PlayerHistory], names: &Names) {
 }
 
 /// Picks clean `(min, max, step)` Y-axis bounds that cover every balance and include 0.
+/// All intermediate arithmetic runs in `i128` so extreme `i64::MIN`/`i64::MAX` balances never
+/// overflow or loop infinitely.
 fn y_axis_bounds(history: &BalanceHistory) -> (i64, i64, i64) {
     let mut min_val = 0_i64;
     let mut max_val = 0_i64;
@@ -318,16 +327,19 @@ fn y_axis_bounds(history: &BalanceHistory) -> (i64, i64, i64) {
     if min_val == max_val {
         return (0, 100, 25);
     }
-    let raw_span = (max_val - min_val) as f64;
-    let step = nice_step(raw_span / 5.0);
-    let nice_min = if min_val < 0 {
-        // Floor to a multiple of step.
-        (min_val.div_euclid(step)) * step
+    let raw_span = (i128::from(max_val) - i128::from(min_val)) as f64;
+    let step = i128::from(nice_step(raw_span / 5.0).max(1));
+    let nice_min_128 = if min_val < 0 {
+        i128::from(min_val).div_euclid(step) * step
     } else {
         0
     };
-    let nice_max = ((max_val + step - 1).div_euclid(step)) * step;
-    (nice_min, nice_max.max(nice_min + step), step)
+    let nice_max_128 = (i128::from(max_val) + step - 1).div_euclid(step) * step;
+    let nice_min = nice_min_128.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    let nice_max = nice_max_128
+        .max(nice_min_128 + step)
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    (nice_min, nice_max, step.min(i128::from(i64::MAX)) as i64)
 }
 
 /// Rounds `raw` up to a clean 1 / 2 / 2.5 / 5 × 10^n tick step.

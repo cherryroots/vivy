@@ -182,7 +182,7 @@ async fn run_close(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> 
     let expected_guild = asker.guild.map(|g| g.get());
     let expected_channel = asker.channel.get();
     let actor_id = asker.user.get();
-    let is_admin = ctx.is_admin(asker.user);
+    let is_admin = ctx.can_admin(asker.user);
     let now = Utc::now().timestamp();
 
     let lock = super::card_lock(card_id);

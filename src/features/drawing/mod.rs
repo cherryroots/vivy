@@ -28,7 +28,7 @@
 //! that job `quality` picks how good it is. The Hunger Games use them, to post each round's
 //! pictures with the round.
 
-mod store;
+pub mod store;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -458,6 +458,7 @@ struct InFlight {
 
 #[derive(Default)]
 struct Reservations {
+    gate: tokio::sync::Mutex<()>,
     in_flight: Arc<Mutex<InFlight>>,
 }
 
@@ -597,18 +598,22 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
         let since = month_start(now);
         let reset_at = next_month_start(now);
         let user = asker.user.get();
-        let ((drawn, _), by_asker) = ctx
-            .db
-            .call(move |conn| {
-                Ok((
-                    store::drawn_since(conn, since)?,
-                    store::drawn_for_since(conn, user, since)?,
-                ))
-            })
-            .await?;
-        let _reservation = self
-            .reservations
-            .try_reserve(&settings, drawn, by_asker, user, reset_at)?;
+        let ((drawn, _), by_asker, reservation) = {
+            let _gate = self.reservations.gate.lock().await;
+            let ((drawn, usd), by_asker) = ctx
+                .db
+                .call(move |conn| {
+                    Ok((
+                        store::drawn_since(conn, since)?,
+                        store::drawn_for_since(conn, user, since)?,
+                    ))
+                })
+                .await?;
+            let reservation = self
+                .reservations
+                .try_reserve(&settings, drawn, by_asker, user, reset_at)?;
+            ((drawn, usd), by_asker, reservation)
+        };
 
         let mut pictures: Vec<ModelImage> = Vec::new();
         for source in sources(args) {
@@ -692,9 +697,13 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             usd: picture.usd,
             at: Utc::now().timestamp(),
         };
-        ctx.db
-            .call(move |conn| Ok(store::record(conn, &drawn)?))
-            .await?;
+        {
+            let _gate = self.reservations.gate.lock().await;
+            ctx.db
+                .call(move |conn| Ok(store::record(conn, &drawn)?))
+                .await?;
+            drop(reservation);
+        }
         Ok(reply)
     }
 
@@ -983,5 +992,101 @@ mod tests {
         assert!(note.contains("17 of 20 left for this user"), "{note}");
         assert!(note.contains("90 of 100 left overall"), "{note}");
         assert!(note.contains(&format!("<t:{jan}:R>")), "{note}");
+    }
+
+    #[tokio::test]
+    async fn serialized_reservations_prevent_overspend_and_double_count_races() {
+        use tokio::sync::Barrier;
+
+        let db = crate::core::db::Db::open_in_memory().await.unwrap();
+        db.call(|conn| {
+            crate::core::db::migrate(conn, "drawing", store::MIGRATIONS)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let reservations = Arc::new(Reservations::default());
+        let barrier = Arc::new(Barrier::new(16));
+        let since = 0i64;
+        let reset_at = 2_000_000_000i64;
+
+        let mut handles = Vec::new();
+        for i in 0..16u64 {
+            let db = db.clone();
+            let res = Arc::clone(&reservations);
+            let cfg = Settings {
+                monthly_pictures: 5,
+                per_user_monthly_pictures: 3,
+                ..Settings::default()
+            };
+            let b = Arc::clone(&barrier);
+            // 2 distinct users (each capped at 3) competing for global cap of 5.
+            let user = if i < 8 { 101 } else { 202 };
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let guard = {
+                    let _gate = res.gate.lock().await;
+                    let ((drawn, _), by_asker) = db
+                        .call(move |conn| {
+                            Ok((
+                                store::drawn_since(conn, since)?,
+                                store::drawn_for_since(conn, user, since)?,
+                            ))
+                        })
+                        .await
+                        .unwrap();
+                    match res.try_reserve(&cfg, drawn, by_asker, user, reset_at) {
+                        Ok(g) => g,
+                        Err(_) => return false,
+                    }
+                };
+                // Simulate external API latency outside the gate.
+                tokio::time::sleep(std::time::Duration::from_millis((i % 3) * 5)).await;
+                let row = store::Drawn {
+                    message_id: 1000 + i,
+                    guild_id: Some(1),
+                    channel_id: 2,
+                    user_id: user,
+                    prompt: "cat".into(),
+                    usd: 0.04,
+                    at: 100 + i as i64,
+                };
+                {
+                    let _gate = res.gate.lock().await;
+                    db.call(move |conn| Ok(store::record(conn, &row)?))
+                        .await
+                        .unwrap();
+                    drop(guard);
+                }
+                true
+            }));
+        }
+
+        let mut succeeded = 0usize;
+        for h in handles {
+            if h.await.unwrap() {
+                succeeded += 1;
+            }
+        }
+        assert_eq!(
+            succeeded, 5,
+            "exact global monthly cap of 5 must be enforced"
+        );
+        let ((total, _), u1, u2) = db
+            .call(move |conn| {
+                Ok((
+                    store::drawn_since(conn, since)?,
+                    store::drawn_for_since(conn, 101, since)?,
+                    store::drawn_for_since(conn, 202, since)?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(total, 5);
+        assert!(
+            u1 <= 3 && u2 <= 3,
+            "per-user cap 3 violated: u1={u1}, u2={u2}"
+        );
     }
 }

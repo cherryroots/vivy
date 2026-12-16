@@ -93,6 +93,10 @@ impl Feature for ControlPanel {
         let Some(channel) = settings.status_channel else {
             return Ok(());
         };
+        if channel == 0 {
+            tracing::warn!("control_panel: ignoring invalid status_channel = 0");
+            return Ok(());
+        }
         // Discord allows about 5 edits per 5 seconds; stay far below that.
         let interval = settings.status_interval_seconds.max(10);
         let span = info_span!("status", feature = "control_panel");

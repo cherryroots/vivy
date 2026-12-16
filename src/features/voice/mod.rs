@@ -22,7 +22,7 @@
 
 mod audio;
 mod speech;
-mod store;
+pub mod store;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,7 @@ fn remaining_voice_note(used_after: u64, limit: u64, reset_at: i64) -> String {
 /// `monthly_characters` before the finished call is written to SQLite.
 #[derive(Default)]
 struct Reservations {
+    gate: tokio::sync::Mutex<()>,
     in_flight: Arc<Mutex<u64>>,
 }
 
@@ -188,7 +189,10 @@ fn normalize_workspace_mp3_path(raw: &str) -> Result<String> {
     if !s.to_ascii_lowercase().ends_with(".mp3") {
         s.push_str(".mp3");
     }
-    Ok(s)
+    // Re-validate after appending `.mp3` so paths right near the 240-char limit fail
+    // BEFORE billing ElevenLabs characters.
+    let final_clean = sanitize_rel_path(&s).map_err(|err| user_error(err.to_string()))?;
+    Ok(final_clean.to_string_lossy().into_owned())
 }
 
 /// Builds a clean `.mp3` filename for Discord attachments.
@@ -347,9 +351,17 @@ When posting a Discord voice message (default mode), it is your whole answer, so
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        // Validate sandbox workspace availability BEFORE paying ElevenLabs characters.
+        // Validate sandbox gating and workspace availability BEFORE paying ElevenLabs characters.
         let sandbox_client = if save_to_workspace.is_some() {
-            let client = SandboxClient::from_config(None);
+            if !ctx
+                .allows_async("sandbox", asker.guild, asker.channel)
+                .await
+            {
+                return Err(user_error(
+                    "couldn't save to `/workspace` because the sandbox feature is disabled in this channel or server. Use `attach_mp3: true` or omit `save_to_workspace` instead.",
+                ));
+            }
+            let client = SandboxClient::from_bot_config(&ctx.config);
             if !client.is_configured_and_present() {
                 return Err(user_error(
                     "couldn't save to `/workspace` because `vivy-sandboxd` is not running on this host. Use `attach_mp3: true` or omit `save_to_workspace` instead.",
@@ -377,16 +389,20 @@ When posting a Discord voice message (default mode), it is your whole answer, so
         let now = Utc::now();
         let since = month_start(now);
         let reset_at = next_month_start(now);
-        let (_, used) = ctx
-            .db
-            .call(move |conn| Ok(store::used_since(conn, since)?))
-            .await?;
-        let reservation = self.reservations.try_reserve(
-            used,
-            characters as u64,
-            settings.monthly_characters,
-            reset_at,
-        )?;
+        let (used, reservation) = {
+            let _gate = self.reservations.gate.lock().await;
+            let (_, used) = ctx
+                .db
+                .call(move |conn| Ok(store::used_since(conn, since)?))
+                .await?;
+            let reservation = self.reservations.try_reserve(
+                used,
+                characters as u64,
+                settings.monthly_characters,
+                reset_at,
+            )?;
+            (used, reservation)
+        };
 
         let mp3_mode = save_to_workspace.is_some() || attach_mp3;
         let output_format = if mp3_mode {
@@ -409,10 +425,13 @@ When posting a Discord voice message (default mode), it is your whole answer, so
             seconds: 0.0,
             at: Utc::now().timestamp(),
         };
-        ctx.db
-            .call(move |conn| Ok(store::record(conn, &sent)?))
-            .await?;
-        drop(reservation);
+        {
+            let _gate = self.reservations.gate.lock().await;
+            ctx.db
+                .call(move |conn| Ok(store::record(conn, &sent)?))
+                .await?;
+            drop(reservation);
+        }
 
         let budget = remaining_voice_note(
             used.saturating_add(characters as u64),

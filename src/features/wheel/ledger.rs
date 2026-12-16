@@ -313,7 +313,9 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
                 0
             };
             let tax = if money > 0 && bet_percent < TAX_THRESHOLD {
-                let raw = i128::from(money) * 3 * i128::from(TAX_THRESHOLD - bet_percent) / 100;
+                let raw =
+                    i128::from(money) * 3 * (i128::from(TAX_THRESHOLD) - i128::from(bet_percent))
+                        / 100;
                 raw.clamp(0, i128::from(i64::MAX)) as i64
             } else {
                 0
@@ -505,6 +507,9 @@ pub fn parse_amount(input: &str, money: i64) -> Option<i64> {
     match input.strip_suffix('%') {
         Some(percent) => {
             let percent: i64 = percent.trim().parse().ok()?;
+            if percent <= 0 || money <= 0 {
+                return None;
+            }
             // In i128 so a huge percentage typed in the modal can't overflow i64.
             let amount = (i128::from(money) * i128::from(percent) + 99) / 100;
             i64::try_from(amount).ok()

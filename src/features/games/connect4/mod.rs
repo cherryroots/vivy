@@ -8,7 +8,7 @@
 //! - `play.rs`: `/games connect4` slash command and button interaction handler
 //! - `stats.rs`: SQLite match recording and `/games leaderboard`
 
-mod game;
+pub mod game;
 mod play;
 mod render;
 pub mod stats;

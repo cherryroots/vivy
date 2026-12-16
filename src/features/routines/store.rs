@@ -402,8 +402,47 @@ pub fn pause(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     Ok(changed > 0)
 }
 
+/// Outcome of [`add_if_under_limit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddOutcome {
+    Added(i64),
+    ActiveLimitReached(usize),
+    TotalLimitReached(usize),
+}
+
+/// Outcome of [`resume_if_under_limit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    Resumed,
+    NotPausedOrMissing,
+    ActiveLimitReached(usize),
+}
+
+/// Atomically checks per-user active/total routine caps and inserts `new` inside an
+/// `IMMEDIATE` transaction so concurrent `schedule` calls cannot race past limits.
+pub fn add_if_under_limit(
+    conn: &mut Connection,
+    new: &NewTask,
+    max_active: usize,
+    max_total: usize,
+) -> rusqlite::Result<AddOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let active = count_active_for_user(&tx, new.user_id)?;
+    if active >= max_active {
+        return Ok(AddOutcome::ActiveLimitReached(active));
+    }
+    let total = count_total_for_user(&tx, new.user_id)?;
+    if total >= max_total {
+        return Ok(AddOutcome::TotalLimitReached(total));
+    }
+    let id = add(&tx, new)?;
+    tx.commit()?;
+    Ok(AddOutcome::Added(id))
+}
+
 /// Resumes a paused routine, clearing `consecutive_failures` and optionally moving
 /// `next_run_at` forward so an overdue routine doesn't immediately double-fire.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resume(conn: &Connection, id: i64, next_run_at: Option<i64>) -> rusqlite::Result<bool> {
     let changed = conn.execute(
         "UPDATE routines_tasks
@@ -414,6 +453,35 @@ pub fn resume(conn: &Connection, id: i64, next_run_at: Option<i64>) -> rusqlite:
         params![id, next_run_at],
     )?;
     Ok(changed > 0)
+}
+
+/// Atomically checks the owner's active routine limit and resumes `id` inside an `IMMEDIATE`
+/// transaction so concurrent resume clicks/tool calls cannot race past `max_active`.
+pub fn resume_if_under_limit(
+    conn: &mut Connection,
+    id: i64,
+    owner: u64,
+    next_run_at: Option<i64>,
+    max_active: usize,
+) -> rusqlite::Result<ResumeOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let active = count_active_for_user(&tx, owner)?;
+    if active >= max_active {
+        return Ok(ResumeOutcome::ActiveLimitReached(active));
+    }
+    let changed = tx.execute(
+        "UPDATE routines_tasks
+         SET paused = 0,
+             consecutive_failures = 0,
+             next_run_at = coalesce(?2, next_run_at)
+         WHERE id = ?1 AND paused = 1",
+        params![id, next_run_at],
+    )?;
+    if changed == 0 {
+        return Ok(ResumeOutcome::NotPausedOrMissing);
+    }
+    tx.commit()?;
+    Ok(ResumeOutcome::Resumed)
 }
 
 /// Atomically reads, validates, merges, and updates an existing routine in place without

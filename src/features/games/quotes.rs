@@ -207,7 +207,8 @@ async fn member(ctx: &BotCtx, guild: GuildId, user: UserId) -> Option<Person> {
 
 /// The ID a message posted at `at` would have. Reading "before" it starts there.
 fn id_at(at: DateTime<Utc>) -> MessageId {
-    let ms = (at.timestamp_millis() - DISCORD_EPOCH_MS).max(1) as u64;
+    const MAX_SNOWFLAKE_MS: u64 = (1u64 << 42) - 1;
+    let ms = ((at.timestamp_millis() - DISCORD_EPOCH_MS).max(1) as u64).min(MAX_SNOWFLAKE_MS);
     MessageId::new(ms << 22)
 }
 
@@ -238,7 +239,7 @@ pub fn quote_text(msg: &Message, rules: &QuoteRules) -> Option<String> {
 
 /// Turns Discord's markup into what people see: `<@123>` into `@name`, `<#123>` into
 /// `#channel`, `<:wave:123>` into `:wave:`, and times into "(a time)". Spaces are trimmed.
-fn clean(content: &str, names: &HashMap<u64, String>) -> String {
+pub fn clean(content: &str, names: &HashMap<u64, String>) -> String {
     let mut out = String::new();
     let mut rest = content;
     while let Some(start) = rest.find('<') {
@@ -251,11 +252,17 @@ fn clean(content: &str, names: &HashMap<u64, String>) -> String {
         };
         let inner = &after[..end];
         match tag(inner, names) {
-            Some(text) => out.push_str(&text),
-            // Not markup, like "<3" or "a < b > c": kept as written.
-            None => out.push_str(&rest[start..start + 1 + end + 1]),
+            Some(text) => {
+                out.push_str(&text);
+                rest = &after[end + 1..];
+            }
+            // Not markup, like "<3" or "a < b > c": emit only `<` and advance 1 byte so
+            // real Discord tags later on the same line (like "i <3 <@42>") still clean.
+            None => {
+                out.push('<');
+                rest = after;
+            }
         }
-        rest = &after[end + 1..];
     }
     out.push_str(rest);
     out.trim().to_string()

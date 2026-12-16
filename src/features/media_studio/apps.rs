@@ -622,14 +622,12 @@ fn build_menu_card(msg_id: u64, detected: &DetectedMedia) -> Draft {
 }
 
 fn status_card(title: &str, body: &str) -> Draft {
+    let text = crate::util::shorten(&format!("## {title}\n{body}"), 3900);
     Draft::new()
         .v2()
         .ephemeral()
         .remove_all_files()
-        .components(vec![v2_container(
-            Some(ACCENT),
-            vec![v2_text(format!("## {title}\n{body}"))],
-        )])
+        .components(vec![v2_container(Some(ACCENT), vec![v2_text(text)])])
         .allowed_mentions(no_pings())
 }
 
@@ -640,17 +638,14 @@ fn error_card(title: &str, body: &str, msg_id: u64) -> Draft {
         ButtonStyle::Secondary,
     )
     .emoji(emoji("↩️"));
+    let text = crate::util::shorten(&format!("## {title}\n{body}"), 3900);
     Draft::new()
         .v2()
         .ephemeral()
         .remove_all_files()
         .components(vec![v2_container(
             Some(ACCENT),
-            vec![
-                v2_text(format!("## {title}\n{body}")),
-                v2_separator(),
-                buttons([back_btn]),
-            ],
+            vec![v2_text(text), v2_separator(), buttons([back_btn])],
         )])
         .allowed_mentions(no_pings())
 }

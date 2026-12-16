@@ -120,7 +120,7 @@ impl Screen {
         }
         self.reply.show(&ctx.http, &parts).await?;
         self.shown = parts;
-        *self.message_ids.lock().unwrap() = self.reply.message_ids();
+        *self.message_ids.lock().unwrap_or_else(|e| e.into_inner()) = self.reply.message_ids();
         Ok(())
     }
 }

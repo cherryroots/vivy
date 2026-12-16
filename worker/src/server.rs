@@ -363,9 +363,10 @@ fn serve_loop(listener: TcpListener, state: Arc<WorkerState>, body_read_timeout:
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
 
         let Some(permit) = state.handler_slots.try_acquire_owned() else {
+            // Never block the accept loop waiting on a slow client to drain a 503 response.
             let mut s = stream;
-            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-            respond_json(
+            let _ = s.set_nonblocking(true);
+            let _ = respond_json_best_effort(
                 &mut s,
                 503,
                 &json!({ "ok": false, "error": "too many concurrent connections" }),
@@ -647,16 +648,35 @@ fn read_chunked_body(
         if body.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
             return Err((413, "payload too large or empty".into()));
         }
-        let start = body.len();
-        body.resize(start + chunk_len, 0);
-        if let Err(e) = reader.read_exact(&mut body[start..]) {
-            if matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) {
+        // Read chunk payload incrementally in bounded 64 KiB steps so an untrusted hex size
+        // header cannot eagerly allocate 280 MiB before bytes arrive and `deadline` is enforced
+        // across slow/trickling peers.
+        let mut remaining = chunk_len;
+        let mut buf = [0u8; 64 * 1024];
+        while remaining > 0 {
+            if Instant::now() >= deadline {
                 return Err((408, "timed out reading request body".into()));
             }
-            return Err((400, format!("failed to read chunked body: {e}")));
+            let want = remaining.min(buf.len());
+            match reader.read(&mut buf[..want]) {
+                Ok(0) => return Err((400, "unexpected EOF in chunked body".into())),
+                Ok(n) => {
+                    body.extend_from_slice(&buf[..n]);
+                    remaining -= n;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err((408, "timed out reading request body".into()));
+                }
+                Err(e) => return Err((400, format!("failed to read chunked body: {e}"))),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err((408, "timed out reading request body".into()));
         }
         let mut crlf = [0u8; 2];
         if let Err(e) = reader.read_exact(&mut crlf) {
@@ -667,6 +687,9 @@ fn read_chunked_body(
                 return Err((408, "timed out reading request body".into()));
             }
             return Err((400, format!("failed to read chunk terminator: {e}")));
+        }
+        if crlf != *b"\r\n" {
+            return Err((400, "invalid chunk terminator".into()));
         }
     }
     if body.is_empty() {
@@ -813,7 +836,14 @@ fn handle_run(
     let effective_timeout =
         resolve_request_timeout(run_req.timeout_secs, state.config.timeout_secs);
 
+    struct ActiveRenderGuard<'a>(&'a AtomicUsize);
+    impl Drop for ActiveRenderGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
     state.active_renders.fetch_add(1, Ordering::Relaxed);
+    let _active_guard = ActiveRenderGuard(&state.active_renders);
     let started = Instant::now();
     log::info(&format!(
         "Starting render: {script_name} (timeout={effective_timeout}s)"
@@ -827,7 +857,7 @@ fn handle_run(
         effective_timeout,
     );
 
-    state.active_renders.fetch_sub(1, Ordering::Relaxed);
+    drop(_active_guard);
     let elapsed_ms = started.elapsed().as_millis();
     let finished_at = Local::now().format("%H:%M:%S").to_string();
 
@@ -933,10 +963,28 @@ fn execute_script(
     }
 
     let mut files = HashMap::new();
+    let mut total_out_bytes: usize = 0;
     for (key, path) in out_paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err((500, format!("refusing non-regular output file for '{key}'")));
+        }
+        let len = meta.len() as usize;
+        if len == 0 {
+            continue;
+        }
+        if total_out_bytes.saturating_add(len) > MAX_BODY_BYTES {
+            return Err((
+                500,
+                format!("output file '{key}' exceeds maximum response size"),
+            ));
+        }
         if let Ok(bytes) = fs::read(&path)
             && !bytes.is_empty()
         {
+            total_out_bytes = total_out_bytes.saturating_add(bytes.len());
             files.insert(key, BASE64.encode(bytes));
         }
     }
@@ -1195,6 +1243,20 @@ fn respond_json(stream: &mut TcpStream, status: u16, body: &Value) {
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&bytes);
     let _ = stream.flush();
+}
+
+/// Non-blocking best-effort JSON response for rejecting overflow connections on the accept loop.
+fn respond_json_best_effort(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+    let mut payload = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status_reason(status),
+        bytes.len()
+    )
+    .into_bytes();
+    payload.extend_from_slice(&bytes);
+    let _ = stream.write(&payload)?;
+    Ok(())
 }
 
 /// Verifies `Authorization: Bearer <token>` using constant-time comparison.
@@ -1554,5 +1616,37 @@ mod tests {
         assert_eq!(recent[5].script, "job_2.py");
         assert!(recent[0].format_label().starts_with("✗ job_7 (2.2s)"));
         assert!(recent[5].format_label().starts_with("✓ job_2 (1.0s)"));
+    }
+
+    #[test]
+    fn chunked_body_rejects_oversized_header_and_bad_terminator_without_eager_alloc() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Case 1: Declares a 280 MiB chunk (MAX_BODY_BYTES) and immediately closes socket.
+        // Bounded incremental reading must return 400 EOF cleanly without allocating 280 MiB.
+        let t1 = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"11800000\r\n");
+        });
+        let (server_s, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(server_s);
+        let err =
+            read_chunked_body(&mut reader, Instant::now() + Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.0, 400);
+        t1.join().unwrap();
+
+        // Case 2: Valid small chunk followed by invalid terminator (`XX` instead of `\r\n`).
+        let t2 = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"4\r\ntestXX0\r\n\r\n");
+        });
+        let (server_s2, _) = listener.accept().unwrap();
+        let mut reader2 = BufReader::new(server_s2);
+        let err2 =
+            read_chunked_body(&mut reader2, Instant::now() + Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err2.0, 400);
+        assert!(err2.1.contains("terminator"));
+        t2.join().unwrap();
     }
 }

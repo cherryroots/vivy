@@ -26,7 +26,6 @@ impl Db {
         Ok(db)
     }
 
-    #[cfg(test)]
     pub async fn open_in_memory() -> anyhow::Result<Db> {
         let conn = tokio_rusqlite::Connection::open_in_memory().await?;
         let db = Db { conn };
