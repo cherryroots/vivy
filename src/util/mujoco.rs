@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine as _;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -292,6 +293,56 @@ pub async fn run_script(
     run_script_local(runner, script_rel_path, payload).await
 }
 
+#[derive(Serialize)]
+struct RemoteRunRequest {
+    script: String,
+    payload: Value,
+    input_files: HashMap<String, String>,
+    output_keys: Vec<String>,
+    timeout_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct RemoteRunResponse {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    files: Option<HashMap<String, Option<String>>>,
+    #[serde(default)]
+    result: Option<Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct RemoteHealthResponse {
+    #[serde(default)]
+    renderer: Option<String>,
+    #[serde(default)]
+    encoder: Option<String>,
+    #[serde(default)]
+    active: Option<u64>,
+    #[serde(default)]
+    renders: Option<u64>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RenderMjcfPayload<'a> {
+    mjcf: &'a str,
+    output_mp4: String,
+    duration: f64,
+    fps: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+    camera: Option<&'a str>,
+    initial_velocities: &'a Value,
+    controls: &'a Value,
+    keyframe_png: String,
+    final_keyframe_png: String,
+}
+
 async fn build_remote_request_body(
     script_name: &str,
     payload: &Value,
@@ -300,16 +351,18 @@ async fn build_remote_request_body(
 ) -> anyhow::Result<(Vec<u8>, HashMap<String, PathBuf>)> {
     let (remote_payload, input_files, output_paths) =
         pack_remote_payload(payload, max_body_bytes).await?;
-    let output_keys: Vec<&String> = output_paths.keys().collect();
-    let body = json!({
-        "script": script_name,
-        "payload": remote_payload,
-        "input_files": input_files,
-        "output_keys": output_keys,
-        "timeout_secs": timeout_secs.max(1),
-    });
-    let body_bytes =
-        serde_json::to_vec(&body).context("serializing remote MuJoCo request payload")?;
+    let output_keys: Vec<String> = output_paths.keys().cloned().collect();
+    let body = RemoteRunRequest {
+        script: script_name.to_string(),
+        payload: remote_payload,
+        input_files,
+        output_keys,
+        timeout_secs: timeout_secs.max(1),
+    };
+    let body_bytes = tokio::task::spawn_blocking(move || serde_json::to_vec(&body))
+        .await
+        .context("joining remote MuJoCo request serialization")?
+        .context("serializing remote MuJoCo request payload")?;
     if body_bytes.len() > max_body_bytes {
         bail!(
             "remote payload too large ({:.1} MB; worker limit {:.1} MB)",
@@ -318,6 +371,46 @@ async fn build_remote_request_body(
         );
     }
     Ok((body_bytes, output_paths))
+}
+
+#[derive(Debug)]
+struct DecodedRemoteFile {
+    path: PathBuf,
+    key: String,
+    bytes: Vec<u8>,
+}
+
+fn decode_remote_response(
+    resp_bytes: &[u8],
+    output_paths: &HashMap<String, PathBuf>,
+) -> anyhow::Result<(Vec<DecodedRemoteFile>, Value)> {
+    let parsed: RemoteRunResponse =
+        serde_json::from_slice(resp_bytes).context("parsing remote worker JSON response")?;
+    if parsed.ok != Some(true) {
+        let err = parsed.error.as_deref().unwrap_or("remote render failed");
+        bail!("{err}");
+    }
+
+    let mut decoded_files = Vec::new();
+    if let Some(files) = parsed.files.as_ref() {
+        for (key, local_path) in output_paths {
+            if let Some(Some(b64)) = files.get(key) {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .with_context(|| format!("decoding remote output '{key}'"))?;
+                decoded_files.push(DecodedRemoteFile {
+                    path: local_path.clone(),
+                    key: key.clone(),
+                    bytes,
+                });
+            }
+        }
+    }
+
+    let result = parsed
+        .result
+        .ok_or_else(|| anyhow!("remote worker response missing 'result'"))?;
+    Ok((decoded_files, result))
 }
 
 /// Packs local input/output file paths in `payload`, sends the job to a remote MuJoCo GPU
@@ -392,35 +485,22 @@ async fn run_script_remote(
         .await
         .context("reading remote worker response")
         .map_err(RemoteError::FallbackEligible)?;
-    let parsed: Value = serde_json::from_slice(&resp_bytes)
-        .context("parsing remote worker JSON response")
-        .map_err(RemoteError::Deterministic)?;
-    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
-        let err = parsed
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("remote render failed");
-        return Err(RemoteError::Deterministic(anyhow!("{err}")));
+    let output_paths_for_decode = output_paths.clone();
+    let (decoded_files, mut result) = tokio::task::spawn_blocking(move || {
+        decode_remote_response(&resp_bytes, &output_paths_for_decode)
+    })
+    .await
+    .context("joining remote worker response decode task")
+    .map_err(RemoteError::Deterministic)?
+    .map_err(RemoteError::Deterministic)?;
+
+    for file in decoded_files {
+        tokio::fs::write(&file.path, file.bytes)
+            .await
+            .with_context(|| format!("writing remote output '{}'", file.key))
+            .map_err(RemoteError::Deterministic)?;
     }
 
-    if let Some(files) = parsed.get("files").and_then(Value::as_object) {
-        for (key, local_path) in &output_paths {
-            if let Some(b64) = files.get(key).and_then(Value::as_str) {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .with_context(|| format!("decoding remote output '{key}'"))
-                    .map_err(RemoteError::Deterministic)?;
-                tokio::fs::write(local_path, bytes)
-                    .await
-                    .with_context(|| format!("writing remote output '{key}'"))
-                    .map_err(RemoteError::Deterministic)?;
-            }
-        }
-    }
-
-    let mut result = parsed.get("result").cloned().ok_or_else(|| {
-        RemoteError::Deterministic(anyhow!("remote worker response missing 'result'"))
-    })?;
     if let Some(err) = result.get("error").and_then(Value::as_str)
         && result.get("ok").and_then(Value::as_bool) != Some(true)
     {
@@ -513,13 +593,17 @@ async fn pack_remote_payload(
                         .with_context(|| format!("reading remote input file '{path_str}'"))?;
                     let ext = safe_extension(&path_str);
                     let name = format!("in_{idx}{ext}");
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let b64 = tokio::task::spawn_blocking(move || {
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    })
+                    .await
+                    .context("encoding remote input file")?;
                     encoded_bytes = encoded_bytes.saturating_add(b64.len());
                     if encoded_bytes > max_body_bytes {
                         bail!("remote input files exceed worker payload limit");
                     }
                     input_files.insert(name.clone(), b64);
-                    *item = json!(format!("@input:{name}"));
+                    *item = Value::String(format!("@input:{name}"));
                 }
             }
         }
@@ -603,31 +687,18 @@ async fn probe_remote_health(base_url: &str) -> RemoteHealth {
     let bytes = http::read_bounded(resp, 16 * 1024)
         .await
         .unwrap_or_default();
-    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let parsed: Option<RemoteHealthResponse> = serde_json::from_slice(&bytes).ok();
 
     if status.is_success() {
-        let renderer = parsed
-            .as_ref()
-            .and_then(|v| v.get("renderer"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let encoder = parsed
-            .as_ref()
-            .and_then(|v| v.get("encoder"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let active = parsed
-            .as_ref()
-            .and_then(|v| v.get("active"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let renders = parsed
-            .as_ref()
-            .and_then(|v| v.get("renders"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let (renderer, encoder, active, renders) = match parsed {
+            Some(p) => (
+                p.renderer.filter(|s| !s.is_empty()),
+                p.encoder.filter(|s| !s.is_empty()),
+                p.active.unwrap_or(0),
+                p.renders.unwrap_or(0),
+            ),
+            None => (None, None, 0, 0),
+        };
         return RemoteHealth::Ready {
             renderer,
             encoder,
@@ -639,8 +710,7 @@ async fn probe_remote_health(base_url: &str) -> RemoteHealth {
     if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
         let state = parsed
             .as_ref()
-            .and_then(|v| v.get("status"))
-            .and_then(Value::as_str)
+            .and_then(|p| p.status.as_deref())
             .unwrap_or("");
         if state == "paused" {
             return RemoteHealth::Paused;
@@ -881,19 +951,20 @@ pub async fn render_mjcf(runner: &Runner, req: &RenderRequest<'_>) -> anyhow::Re
     let mid_png = dir.path().join("mid.png");
     let final_png = dir.path().join("final.png");
 
-    let payload = json!({
-        "mjcf": req.xml,
-        "output_mp4": output_mp4.to_string_lossy(),
-        "duration": req.duration,
-        "fps": DEFAULT_FPS,
-        "width": req.width,
-        "height": req.height,
-        "camera": req.camera,
-        "initial_velocities": req.initial_velocities,
-        "controls": req.controls,
-        "keyframe_png": mid_png.to_string_lossy(),
-        "final_keyframe_png": final_png.to_string_lossy(),
-    });
+    let payload = serde_json::to_value(RenderMjcfPayload {
+        mjcf: req.xml,
+        output_mp4: output_mp4.to_string_lossy().into_owned(),
+        duration: req.duration,
+        fps: DEFAULT_FPS,
+        width: req.width,
+        height: req.height,
+        camera: req.camera,
+        initial_velocities: req.initial_velocities,
+        controls: req.controls,
+        keyframe_png: mid_png.to_string_lossy().into_owned(),
+        final_keyframe_png: final_png.to_string_lossy().into_owned(),
+    })
+    .context("serializing MuJoCo render payload")?;
 
     let res = run_script(runner, RENDER_SCRIPT, &payload).await?;
     let width = res
@@ -949,6 +1020,7 @@ pub async fn render_mjcf(runner: &Runner, req: &RenderRequest<'_>) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const VALID_XML: &str = r#"
     <mujoco model="box_drop">
@@ -1398,5 +1470,34 @@ mod tests {
             msg.contains("ImportError: missing mujoco"),
             "expected stderr error to surface instead of BrokenPipe, got: {msg}"
         );
+    }
+
+    #[test]
+    fn decode_remote_response_decodes_outputs_and_reports_errors() {
+        let out_mp4 = PathBuf::from("/tmp/out.mp4");
+        let output_paths = HashMap::from([("output_mp4".to_string(), out_mp4.clone())]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"mp4-bytes");
+        let ok_json = serde_json::to_vec(&json!({
+            "ok": true,
+            "files": { "output_mp4": b64, "ignored": null },
+            "result": { "ok": true, "video_path": "C:\\temp\\out.mp4" }
+        }))
+        .unwrap();
+
+        let (files, result) = decode_remote_response(&ok_json, &output_paths).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, out_mp4);
+        assert_eq!(files[0].key, "output_mp4");
+        assert_eq!(files[0].bytes, b"mp4-bytes");
+        assert_eq!(result["ok"], json!(true));
+
+        let err_json = br#"{"ok":false,"error":"bad input"}"#;
+        let err = decode_remote_response(err_json, &output_paths).unwrap_err();
+        assert!(err.to_string().contains("bad input"), "{err}");
+
+        let bad_b64 =
+            br#"{"ok":true,"files":{"output_mp4":"!!!not-base64!!!"},"result":{"ok":true}}"#;
+        let err = decode_remote_response(bad_b64, &output_paths).unwrap_err();
+        assert!(err.to_string().contains("decoding remote output"), "{err}");
     }
 }

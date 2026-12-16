@@ -404,7 +404,7 @@ async fn find_replied_bot_track(ctx: &BotCtx, asker: &Asker) -> Option<store::Tr
     let filename = filenames.into_iter().next()?;
     let channel = asker.channel.get();
     ctx.db
-        .call(move |conn| Ok(store::find_by_filename(conn, channel, &filename)?))
+        .read(move |conn| Ok(store::find_by_filename(conn, channel, &filename)?))
         .await
         .ok()
         .flatten()
@@ -554,7 +554,7 @@ async fn load_reference_audio(
         let filename = att.name.clone();
         if let Some(track) = ctx
             .db
-            .call(move |conn| Ok(store::find_by_filename(conn, channel, &filename)?))
+            .read(move |conn| Ok(store::find_by_filename(conn, channel, &filename)?))
             .await?
         {
             return Ok(ReferenceInput::MatchedBotTrack(track));
@@ -601,7 +601,7 @@ async fn resolve_track_selector(
         }
         let latest = ctx
             .db
-            .call(move |conn| Ok(store::latest_in_channel(conn, channel)?))
+            .read(move |conn| Ok(store::latest_in_channel(conn, channel)?))
             .await?;
         let Some(track) = latest else {
             return Err(user_error(
@@ -614,7 +614,7 @@ async fn resolve_track_selector(
     if let Some(short_id) = parse_short_id(selector) {
         let found = ctx
             .db
-            .call(move |conn| Ok(store::find_by_id(conn, channel, short_id)?))
+            .read(move |conn| Ok(store::find_by_id(conn, channel, short_id)?))
             .await?;
         let Some(track) = found else {
             return Err(user_error(format!(
@@ -627,7 +627,7 @@ async fn resolve_track_selector(
     let id_owned = selector.to_string();
     let found = ctx
         .db
-        .call(move |conn| Ok(store::find_by_interaction_id(conn, channel, &id_owned)?))
+        .read(move |conn| Ok(store::find_by_interaction_id(conn, channel, &id_owned)?))
         .await?;
     let Some(track) = found else {
         return Err(user_error(
@@ -729,7 +729,7 @@ impl Music {
                     let p = parent_id.clone();
                     let parent = ctx
                         .db
-                        .call(move |conn| Ok(store::find_by_interaction_id(conn, channel, &p)?))
+                        .read(move |conn| Ok(store::find_by_interaction_id(conn, channel, &p)?))
                         .await?;
                     match parent {
                         Some(pt) => format!(" (from #{} `{}`)", pt.id, pt.interaction_id),
@@ -774,7 +774,7 @@ impl Music {
             .unwrap_or(5);
         let tracks = ctx
             .db
-            .call(move |conn| Ok(store::recent_in_channel(conn, channel, limit)?))
+            .read(move |conn| Ok(store::recent_in_channel(conn, channel, limit)?))
             .await?;
         if tracks.is_empty() {
             return Ok("No Lyria 4 tracks have been generated in this channel yet."
@@ -828,6 +828,16 @@ impl Music {
     }
 }
 
+fn music_tab() -> DashboardTab {
+    DashboardTab {
+        key: "music",
+        emoji: "🎵",
+        label: "Music",
+        order: 48,
+        group: DashboardGroup::Personal,
+    }
+}
+
 #[async_trait]
 impl Feature for Music {
     fn name(&self) -> &'static str {
@@ -836,6 +846,13 @@ impl Feature for Music {
 
     fn migrations(&self) -> &'static [&'static str] {
         store::MIGRATIONS
+    }
+
+    fn dashboard_tabs(&self, ctx: &BotCtx, _req: &DashboardCtx) -> Vec<DashboardTab> {
+        if ctx.ai.music.is_none() {
+            return Vec::new();
+        }
+        vec![music_tab()]
     }
 
     async fn dashboard_summaries(
@@ -852,7 +869,7 @@ impl Feature for Music {
         let settings: Settings = ctx.config.feature("music")?;
         let (total, by_user) = ctx
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 Ok((
                     store::count_for_scope(conn, guild, user)?,
                     store::generated_for_since(conn, user, since)?,
@@ -873,13 +890,7 @@ impl Feature for Music {
             format!("{}{quota}", count(total, "track"))
         };
         Ok(vec![DashboardSummary {
-            tab: DashboardTab {
-                key: "music",
-                emoji: "🎵",
-                label: "Music",
-                order: 48,
-                group: DashboardGroup::Personal,
-            },
+            tab: music_tab(),
             detail,
         }])
     }
@@ -1129,7 +1140,14 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
                         "saving generated music to `/workspace` isn't allowed here because the sandbox feature is disabled in this channel.",
                     ));
                 }
-                Some(normalize_workspace_audio_path(raw, format)?)
+                let normalized = normalize_workspace_audio_path(raw, format)?;
+                let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+                if !client.is_configured_and_present() || client.health().await.is_err() {
+                    return Err(user_error(
+                        "saving generated music to `/workspace` isn't available right now because the sandbox daemon is unavailable.",
+                    ));
+                }
+                Some(normalized)
             }
             None => None,
         };
@@ -1137,6 +1155,11 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             .get("attach")
             .and_then(Value::as_bool)
             .unwrap_or(save_workspace_path.is_none());
+        if !attach && save_workspace_path.is_none() {
+            return Err(user_error(
+                "`attach: false` requires `save_to_workspace` so the generated song isn't discarded.",
+            ));
+        }
 
         let now = Utc::now();
         let since = month_start(now);
@@ -1146,7 +1169,7 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             let _gate = self.reservations.gate.lock().await;
             let ((generated, usd), by_asker) = ctx
                 .db
-                .call(move |conn| {
+                .read(move |conn| {
                     Ok((
                         store::generated_since(conn, since)?,
                         store::generated_for_since(conn, user, since)?,
@@ -1444,7 +1467,7 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
         let since = month_start(Utc::now());
         let (generated, usd) = ctx
             .db
-            .call(move |conn| Ok(store::generated_since(conn, since)?))
+            .read(move |conn| Ok(store::generated_since(conn, since)?))
             .await?;
         let songs = match settings.monthly_songs {
             0 => generated.to_string(),
@@ -1471,7 +1494,7 @@ async fn render_music_dashboard(
     let reset_at = next_month_start(now);
     let (tracks, (global_used, _), user_used) = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             Ok((
                 store::recent_for_scope(conn, guild, user, 40)?,
                 store::generated_since(conn, since)?,
@@ -1609,7 +1632,7 @@ async fn render_music_detail(
 ) -> Result<Draft> {
     let track = ctx
         .db
-        .call(move |conn| Ok(store::find_by_id_in_scope(conn, guild, user, id)?))
+        .read(move |conn| Ok(store::find_by_id_in_scope(conn, guild, user, id)?))
         .await?
         .ok_or_else(|| user_error(format!("Track #{id} wasn't found here.")))?;
 
@@ -1891,5 +1914,112 @@ mod tests {
             remaining_allowance_note(&unlimited, 5, 2, 1_800_000_000),
             ""
         );
+    }
+
+    async fn test_ctx(config_toml: &str, with_music: bool) -> BotCtx {
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::InMemoryCache;
+        use twilight_http::Client as Http;
+        use twilight_model::id::marker::ApplicationMarker;
+
+        let config: crate::core::config::Config = toml::from_str(config_toml).unwrap();
+        let music_client = with_music
+            .then(|| crate::ai::Music::new(reqwest::Client::new(), "test-key".into(), None));
+        let ai = crate::ai::Ai::new(None, None, Vec::new(), Vec::new(), None, music_client);
+        let db = crate::core::db::Db::open_in_memory().await.unwrap();
+        db.call(|conn| crate::core::db::migrate(conn, "music", store::MIGRATIONS))
+            .await
+            .unwrap();
+        BotCtx {
+            http: Arc::new(Http::builder().token("Bot test".to_string()).build()),
+            cache: Arc::new(InMemoryCache::new()),
+            gateway: Arc::new(crate::core::gateway::Gateway::new(Vec::new())),
+            application_id: Id::<ApplicationMarker>::new(10),
+            commands: Arc::new(Vec::new()),
+            db,
+            config: Arc::new(config),
+            ai,
+            web: reqwest::Client::new(),
+            events: tokio::sync::broadcast::channel(8).0,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: crate::core::timers::Timers::default(),
+            features: Arc::new(Vec::new()),
+            bot_id: Id::new(11),
+            bot_name: "VivyTest".to_string(),
+            app_owners: Arc::new(Vec::new()),
+            started_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_tabs_respects_music_client_presence() {
+        let req = DashboardCtx {
+            user: Id::new(42),
+            guild: Some(Id::new(10)),
+            channel: Id::new(20),
+            thread_parent: None,
+        };
+        let without = test_ctx("", false).await;
+        assert!(Music::default().dashboard_tabs(&without, &req).is_empty());
+
+        let with = test_ctx("", true).await;
+        let tabs = Music::default().dashboard_tabs(&with, &req);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].key, "music");
+    }
+
+    #[tokio::test]
+    async fn generate_music_rejects_discarded_output_and_offline_sandbox_upfront() {
+        let cfg = r#"
+[features.sandbox]
+enabled = true
+socket = "/tmp/vivy-nonexistent-music-test.sock"
+"#;
+        let ctx = test_ctx(cfg, true).await;
+        let asker = Asker {
+            user: Id::new(42), // non-admin: save_to_workspace must NOT require can_admin
+            guild: Some(Id::new(10)),
+            channel: Id::new(20),
+            message: Id::new(99),
+            posted: Default::default(),
+        };
+        let music = Music::default();
+
+        // `!attach && save_to_workspace.is_none()` must fail upfront before quota/API calls.
+        let err = music
+            .run_tool_with_pictures(
+                &ctx,
+                &asker,
+                GENERATE_TOOL,
+                &json!({ "prompt": "lofi beat", "attach": false }),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_user_error(&err));
+        assert!(err.to_string().contains("save_to_workspace"), "{err:#}");
+        assert_eq!(ctx.db.stats_snapshot().reads, 0);
+
+        // `save_to_workspace` with sandbox enabled for channel but offline socket must fail
+        // upfront on sandbox availability (without requiring admin and without calling Lyria 4).
+        let err2 = music
+            .run_tool_with_pictures(
+                &ctx,
+                &asker,
+                GENERATE_TOOL,
+                &json!({
+                    "prompt": "lofi beat",
+                    "save_to_workspace": "tracks/lofi.mp3",
+                    "attach": false
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_user_error(&err2));
+        assert!(
+            err2.to_string().to_lowercase().contains("sandbox daemon"),
+            "{err2:#}"
+        );
+        assert_eq!(ctx.db.stats_snapshot().reads, 0);
     }
 }

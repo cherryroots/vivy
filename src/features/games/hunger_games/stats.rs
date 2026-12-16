@@ -362,7 +362,7 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
             let record = ctx
                 .bot
                 .db
-                .call(move |conn| Ok(record_of(conn, guild, user)?))
+                .read(move |conn| Ok(record_of(conn, guild, user)?))
                 .await?;
             leaderboard_v2_card(
                 LeaderboardTab::MyStats,
@@ -375,7 +375,7 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
             let (ranked, games, best, (rank, total)) = ctx
                 .bot
                 .db
-                .call(move |conn| {
+                .read(move |conn| {
                     let all = top(conn, guild, 1000)?;
                     let total = all.len();
                     let rank = all.iter().position(|r| r.user == caller).map(|i| i + 1);

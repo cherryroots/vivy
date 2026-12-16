@@ -19,8 +19,8 @@ use crate::ai::{ToolDef, ToolReply};
 use crate::core::errors::is_user_error;
 use crate::core::{Asker, BotCtx, Result, settings, user_error};
 use crate::util::discord::{
-    Channel, ChannelType, Message, Permissions, UserId, display_name, get_channel, get_member,
-    get_user, member_display_name, to_chrono,
+    Channel, ChannelType, GuildId, Message, Permissions, RoleId, UserId, display_name, get_channel,
+    get_member, get_user, member_display_name, member_name, to_chrono,
 };
 use crate::util::media::{self, ModelImage};
 // Message links and the rule for which messages she may read live in `util`, since
@@ -173,7 +173,10 @@ fn format_time(now: DateTime<Utc>, zone: Tz) -> String {
 }
 
 async fn channel_info(ctx: &BotCtx, asker: &Asker) -> Result<String> {
-    let channel = get_channel(&ctx.http, asker.channel).await?;
+    let channel = match ctx.cache.channel(asker.channel).map(|c| c.clone()) {
+        Some(ch) => ch,
+        None => get_channel(&ctx.http, asker.channel).await?,
+    };
     let Some(guild_id) = channel.guild_id else {
         return Ok("A direct message conversation.".to_string());
     };
@@ -185,15 +188,19 @@ async fn channel_info(ctx: &BotCtx, asker: &Asker) -> Result<String> {
     if let Some(topic) = channel.topic.as_deref().filter(|t| !t.is_empty()) {
         lines.push(format!("Topic: {topic}"));
     }
-    if let Some(parent) = channel.parent_id
-        && let Ok(parent) = get_channel(&ctx.http, parent).await
-    {
-        let what = if channel.kind.is_thread() {
-            "In channel"
-        } else {
-            "In category"
+    if let Some(parent_id) = channel.parent_id {
+        let parent = match ctx.cache.channel(parent_id).map(|c| c.clone()) {
+            Some(ch) => Some(ch),
+            None => get_channel(&ctx.http, parent_id).await.ok(),
         };
-        lines.push(format!("{what}: {}", parent.name.unwrap_or_default()));
+        if let Some(parent) = parent {
+            let what = if channel.kind.is_thread() {
+                "In channel"
+            } else {
+                "In category"
+            };
+            lines.push(format!("{what}: {}", parent.name.unwrap_or_default()));
+        }
     }
     if let Some(guild) = ctx.cache.guild(guild_id) {
         lines.push(format!("Server: {}", guild.name()));
@@ -215,14 +222,17 @@ async fn list_channels(ctx: &BotCtx, asker: &Asker) -> Result<String> {
     let Some(guild_id) = asker.guild else {
         return Ok("A direct message conversation has no channels.".to_string());
     };
-    let member = get_member(&ctx.http, guild_id, asker.user).await?;
+    let roles: Vec<RoleId> = match ctx.cache.member(guild_id, asker.user) {
+        Some(member) => member.roles().to_vec(),
+        None => get_member(&ctx.http, guild_id, asker.user).await?.roles,
+    };
     let server = ctx
         .cache
         .guild(guild_id)
         .map(|guild| guild.name().to_string())
         .ok_or_else(|| user_error("I don't know this server yet."))?;
     let can_view = |c: &Channel| {
-        ctx.permissions_in(guild_id, asker.user, &member.roles, c)
+        ctx.permissions_in(guild_id, asker.user, &roles, c)
             .is_some_and(|p| p.contains(Permissions::VIEW_CHANNEL))
     };
     let entries: Vec<ChannelEntry> = ctx
@@ -371,6 +381,40 @@ pub(super) fn left_out_note(given: usize, max: usize, what: &str) -> String {
     )
 }
 
+struct MemberSnapshot {
+    user_id: UserId,
+    username: String,
+    display: String,
+    roles: Vec<RoleId>,
+    joined_at: Option<twilight_model::util::Timestamp>,
+}
+
+fn cached_member_snapshot(
+    ctx: &BotCtx,
+    guild_id: GuildId,
+    user_id: UserId,
+) -> Option<MemberSnapshot> {
+    let member = ctx.cache.member(guild_id, user_id)?;
+    let user = ctx.cache.user(user_id)?;
+    Some(MemberSnapshot {
+        user_id,
+        username: user.name.clone(),
+        display: member_name(member.nick(), &user).to_string(),
+        roles: member.roles().to_vec(),
+        joined_at: member.joined_at(),
+    })
+}
+
+fn snapshot_from_member(member: crate::util::discord::Member) -> MemberSnapshot {
+    MemberSnapshot {
+        user_id: member.user.id,
+        display: member_display_name(&member).to_string(),
+        username: member.user.name,
+        roles: member.roles,
+        joined_at: member.joined_at,
+    }
+}
+
 async fn user_info(ctx: &BotCtx, asker: &Asker, user: Option<&str>) -> Result<String> {
     let Some(guild_id) = asker.guild else {
         // A DM has no member list to search by name, so only a mention or ID finds someone.
@@ -380,6 +424,14 @@ async fn user_info(ctx: &BotCtx, asker: &Asker, user: Option<&str>) -> Result<St
                 user_error("In a DM I can only find people by mention or user ID.")
             })?,
         };
+        if let Some(cached) = ctx.cache.user(id) {
+            return Ok(format!(
+                "{} (@{}, ID {})",
+                display_name(&cached),
+                cached.name,
+                cached.id
+            ));
+        }
         let user = get_user(&ctx.http, id)
             .await
             .map_err(|_| user_error(format!("There's nobody with ID {id}.")))?;
@@ -392,8 +444,16 @@ async fn user_info(ctx: &BotCtx, asker: &Asker, user: Option<&str>) -> Result<St
     };
 
     let member = match user {
-        None => get_member(&ctx.http, guild_id, asker.user).await?,
-        Some(query) => find_member(&ctx.http, guild_id, query).await?,
+        None => match cached_member_snapshot(ctx, guild_id, asker.user) {
+            Some(snapshot) => snapshot,
+            None => snapshot_from_member(get_member(&ctx.http, guild_id, asker.user).await?),
+        },
+        Some(query) => {
+            match parse_user_id(query).and_then(|id| cached_member_snapshot(ctx, guild_id, id)) {
+                Some(snapshot) => snapshot,
+                None => snapshot_from_member(find_member(&ctx.http, guild_id, query).await?),
+            }
+        }
     };
 
     // Presences come from the gateway (the Presence intent), so only the cache has them.
@@ -402,16 +462,14 @@ async fn user_info(ctx: &BotCtx, asker: &Asker, user: Option<&str>) -> Result<St
         .iter()
         .filter_map(|&id| ctx.cache.role(id).map(|r| r.resource().name.clone()))
         .collect();
-    let presence = match ctx.cache.presence(guild_id, member.user.id) {
+    let presence = match ctx.cache.presence(guild_id, member.user_id) {
         Some(presence) => presence_lines(Some((presence.status(), presence.activities()))),
         None => presence_lines(None),
     };
-    let zone = settings::timezone(&ctx.db, member.user.id).await?;
+    let zone = settings::timezone(&ctx.db, member.user_id).await?;
     let mut lines = vec![format!(
         "{} (@{}, ID {})",
-        member_display_name(&member),
-        member.user.name,
-        member.user.id
+        member.display, member.username, member.user_id
     )];
     if let Some(joined) = member.joined_at {
         lines.push(format!("Joined: {}", to_chrono(joined).format("%Y-%m-%d")));

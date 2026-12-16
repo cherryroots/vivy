@@ -86,14 +86,29 @@ fn tidy_args(args: &Value) -> Value {
 }
 
 /// Runs one memory command in the folder `scope`, for `user` (who the change log names).
-/// A `view` with `paths` views each file in turn and answers with all of them.
+/// A `view` with `paths` loads the folder once and views each file in turn.
 pub async fn run_in(ctx: &BotCtx, scope: String, user: u64, args: &Value) -> Result<String> {
     let args = tidy_args(args);
     if let Some(paths) = several_paths(&args) {
-        let mut texts = Vec::new();
+        if paths.is_empty() {
+            return Ok(String::new());
+        }
+        let mut folder = ctx
+            .db
+            .read(move |conn| Ok(store::load(conn, &scope)?))
+            .await?;
+        let mut texts = Vec::with_capacity(paths.len());
         for path in paths {
-            let one = json!({"command": "view", "path": path});
-            texts.push(run_one(ctx, scope.clone(), user, one).await?);
+            let text = match folder::run(
+                &mut folder,
+                Command::View {
+                    path,
+                    view_range: None,
+                },
+            ) {
+                Ok(text) | Err(text) => text,
+            };
+            texts.push(text);
         }
         return Ok(texts.join("\n\n"));
     }
@@ -121,19 +136,22 @@ fn several_paths(args: &Value) -> Option<Vec<String>> {
 async fn run_one(ctx: &BotCtx, scope: String, user: u64, args: Value) -> Result<String> {
     let command: Command = serde_json::from_value(args)
         .map_err(|err| user_error(format!("not a valid memory command: {err}")))?;
-    let writes = command.writes();
+    if !command.writes() {
+        return ctx
+            .db
+            .read(move |conn| {
+                let mut folder = store::load(conn, &scope)?;
+                Ok(match folder::run(&mut folder, command) {
+                    Ok(text) | Err(text) => text,
+                })
+            })
+            .await;
+    }
     let log_scope = scope.clone();
 
     let (text, changed) = ctx
         .db
         .call(move |conn| {
-            if !writes {
-                let mut folder = store::load(conn, &scope)?;
-                let text = match folder::run(&mut folder, command) {
-                    Ok(text) | Err(text) => text,
-                };
-                return Ok((text, Vec::new()));
-            }
             // One transaction, so two answers editing the same file can't lose an edit.
             let tx = conn.transaction()?;
             let before = store::load(&tx, &scope)?;
@@ -188,7 +206,7 @@ impl ToolRunner for FolderRunner {
 pub async fn self_notes_in(ctx: &BotCtx, scope: String) -> Result<Option<String>> {
     let files = ctx
         .db
-        .call(move |conn| Ok(store::files_under(conn, &scope, SELF_DIR)?))
+        .read(move |conn| Ok(store::files_under(conn, &scope, SELF_DIR)?))
         .await?;
     Ok(render_self(&files))
 }
@@ -202,7 +220,7 @@ pub async fn chat_context(ctx: &BotCtx, asker: &Asker, fresh: bool) -> Result<St
     let asker_dir = format!("{ROOT}/users/{user}");
     let (files, about_files, self_files) = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let files = store::list(conn, &scope)?;
             let about = store::files_under(conn, &scope, &asker_dir)?;
             let self_files = if in_server || fresh {
@@ -253,7 +271,7 @@ fn render_self(files: &[(String, String)]) -> Option<String> {
     let skills = format!("{SKILLS_DIR}/");
     let notes: Vec<_> = files
         .iter()
-        .filter(|(path, _)| !path.starts_with(&skills))
+        .filter(|(path, _)| !path.starts_with(&skills) && path != reflect::MOOD_FILE)
         .collect();
     if notes.is_empty() {
         return None;
@@ -396,13 +414,17 @@ mod tests {
                 "/memories/vivy/skills/diary.md".to_string(),
                 "Three short paragraphs.".to_string(),
             ),
+            (
+                "/memories/vivy/mood.md".to_string(),
+                "mood: cozy\nstatus: chill".to_string(),
+            ),
         ];
         assert_eq!(
             render_self(&files).unwrap(),
             "<vivy_self>\n# /memories/vivy/interests.md\nhorror films\n\n# /memories/vivy/personality.md\ndry humor\n</vivy_self>"
         );
-        let only_skills = vec![files[2].clone()];
-        assert_eq!(render_self(&only_skills), None);
+        let only_skills_and_mood = vec![files[2].clone(), files[3].clone()];
+        assert_eq!(render_self(&only_skills_and_mood), None);
         let long = vec![("/memories/vivy/a.md".to_string(), "é".repeat(4000))];
         let text = render_self(&long).unwrap();
         assert!(text.contains("[cut off; view /memories/vivy"));
@@ -499,21 +521,32 @@ mod tests {
         let files = vec![
             ("/memories/users/1/about.md".to_string(), 6),
             ("/memories/vivy/mood.md".to_string(), 11),
+            ("/memories/vivy/personality.md".to_string(), 9),
         ];
         let about = vec![(
             "/memories/users/1/about.md".to_string(),
             "Cherry".to_string(),
         )];
-        let self_files = vec![(
-            "/memories/vivy/mood.md".to_string(),
-            "mood: cozy\nstatus: chill".to_string(),
-        )];
+        let self_files = vec![
+            (
+                "/memories/vivy/mood.md".to_string(),
+                "mood: cozy\nstatus: chill".to_string(),
+            ),
+            (
+                "/memories/vivy/personality.md".to_string(),
+                "dry humor".to_string(),
+            ),
+        ];
         let fresh_server = render_chat_context(&files, &about, &self_files, 1, true, true);
         let self_at = fresh_server.find("<vivy_self>").unwrap();
         let mood_at = fresh_server.find("<vivy_mood>cozy</vivy_mood>").unwrap();
         let files_at = fresh_server.find("<memory_files>").unwrap();
         let about_at = fresh_server.find("<asker_about").unwrap();
         assert!(self_at < mood_at && mood_at < files_at && files_at < about_at);
+        // Bug 3: mood.md is excluded from <vivy_self> so mood drift never busts prompt caches.
+        let self_end = fresh_server.find("</vivy_self>").unwrap();
+        assert!(!fresh_server[self_at..self_end].contains("mood.md"));
+        assert!(!fresh_server[self_at..self_end].contains("status: chill"));
 
         let continued_dm = render_chat_context(&files, &about, &self_files, 1, false, false);
         assert!(!continued_dm.contains("<vivy_self>"));

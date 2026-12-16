@@ -32,6 +32,16 @@ const MAX_QUICK_JUMP_BUTTONS: usize = 4;
 
 pub struct Help;
 
+fn help_tab() -> DashboardTab {
+    DashboardTab {
+        key: "help",
+        emoji: "❓",
+        label: "Help",
+        order: 55,
+        group: DashboardGroup::Personal,
+    }
+}
+
 #[async_trait]
 impl Feature for Help {
     fn name(&self) -> &'static str {
@@ -45,19 +55,17 @@ impl Feature for Help {
         ]
     }
 
+    fn dashboard_tabs(&self, _ctx: &BotCtx, _req: &DashboardCtx) -> Vec<DashboardTab> {
+        vec![help_tab()]
+    }
+
     async fn dashboard_summaries(
         &self,
         _ctx: &BotCtx,
         _req: &DashboardCtx,
     ) -> Result<Vec<DashboardSummary>> {
         Ok(vec![DashboardSummary {
-            tab: DashboardTab {
-                key: "help",
-                emoji: "❓",
-                label: "Help",
-                order: 55,
-                group: DashboardGroup::Personal,
-            },
+            tab: help_tab(),
             detail: "Browse commands, apps, and chat tools".to_string(),
         }])
     }
@@ -1144,5 +1152,15 @@ mod tests {
             resolve_category_selection(&cats, Some("nonexistent")),
             OVERVIEW_KEY
         );
+    }
+
+    #[test]
+    fn dashboard_tabs_descriptor_matches_help() {
+        let tab = help_tab();
+        assert_eq!(tab.key, "help");
+        assert_eq!(tab.emoji, "❓");
+        assert_eq!(tab.label, "Help");
+        assert_eq!(tab.order, 55);
+        assert_eq!(tab.group, DashboardGroup::Personal);
     }
 }

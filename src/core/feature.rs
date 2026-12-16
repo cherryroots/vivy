@@ -15,6 +15,35 @@ use super::{BotCtx, BotEvent, Result};
 use crate::ai::{ToolDef, ToolReply};
 use crate::util::discord::{ChannelId, Draft, GuildId, Message, MessageId, UserId};
 
+/// High-frequency gateway or internal broadcast event categories a [`Feature`] subscribes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EventInterests(u8);
+
+impl EventInterests {
+    pub const NONE: Self = Self(0);
+    pub const MESSAGES: Self = Self(1 << 0);
+    pub const MESSAGE_EDITS: Self = Self(1 << 1);
+    pub const MESSAGE_DELETES: Self = Self(1 << 2);
+    pub const REACTIONS: Self = Self(1 << 3);
+    pub const BOT_EVENTS: Self = Self(1 << 4);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl std::ops::BitOr for EventInterests {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+
 #[async_trait]
 pub trait Feature: Send + Sync + 'static {
     /// The feature's name. Also its `[features.<name>]` config section, the first part of
@@ -22,6 +51,12 @@ pub trait Feature: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
     // ---- Declarations, read once at startup ----
+
+    /// Declares which high-frequency gateway / internal broadcast events this feature listens to.
+    /// Defaults to [`EventInterests::NONE`].
+    fn interests(&self) -> EventInterests {
+        EventInterests::NONE
+    }
 
     /// Slash commands.
     fn commands(&self) -> Vec<Command> {
@@ -117,6 +152,12 @@ pub trait Feature: Send + Sync + 'static {
     /// Panels with the same title, from any feature, are shown as one box.
     async fn panels(&self, _ctx: &BotCtx) -> Result<Vec<Panel>> {
         Ok(Vec::new())
+    }
+
+    /// Lightweight `/dashboard` tab descriptors for autocomplete (role & scope checks only;
+    /// NO SQLite queries, disk sweeps, or `vivy-sandboxd` RPCs).
+    fn dashboard_tabs(&self, _ctx: &BotCtx, _req: &DashboardCtx) -> Vec<DashboardTab> {
+        Vec::new()
     }
 
     /// Tabs this feature contributes to the unified `/dashboard` Components V2 hub, with
@@ -356,5 +397,26 @@ mod tests {
             Some("🏓 Pinging…".to_string())
         );
         assert_eq!(f.dynamic_tool_status("other", &serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn event_interests_bitflags_and_feature_defaults() {
+        let f = StaticStatusFeature;
+        assert_eq!(f.interests(), EventInterests::NONE);
+
+        let combined = EventInterests::MESSAGES | EventInterests::REACTIONS;
+        assert!(combined.contains(EventInterests::NONE));
+        assert!(combined.contains(EventInterests::MESSAGES));
+        assert!(combined.contains(EventInterests::REACTIONS));
+        assert!(combined.contains(combined));
+        assert!(!combined.contains(EventInterests::MESSAGE_EDITS));
+        assert!(!combined.contains(EventInterests::MESSAGE_DELETES));
+        assert!(!combined.contains(EventInterests::BOT_EVENTS));
+
+        let snails = EventInterests::MESSAGES
+            .union(EventInterests::MESSAGE_EDITS)
+            .union(EventInterests::MESSAGE_DELETES);
+        assert!(snails.contains(EventInterests::MESSAGES | EventInterests::MESSAGE_DELETES));
+        assert!(!snails.contains(EventInterests::REACTIONS));
     }
 }

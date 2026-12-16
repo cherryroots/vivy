@@ -108,6 +108,47 @@ pub fn fingerprint(img: &DynamicImage) -> Fingerprint {
     }
 }
 
+/// Aspect-ratio bounds `(min, max)` within which a stored picture's `aspect` can possibly
+/// satisfy [`distance`]'s shape-tolerance check against a picture with `aspect`.
+///
+/// Accounts for the full `0.84..=1.0/0.84` crop ratios in [`AXIS`] and [`SHAPE_RANGE`]
+/// (`e^-0.06..=e^0.06`), padded by `1e-5` to prevent floating-point boundary misses.
+pub fn aspect_bounds(aspect: f32) -> (f32, f32) {
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return (0.0, f32::MAX);
+    }
+    let (low_r, high_r) = *SHAPE_RANGE;
+    let min = (aspect * 0.84 * low_r) * (1.0 - 1e-5);
+    let max = ((aspect / 0.84) * high_r) * (1.0 + 1e-5);
+    (min, if max.is_finite() { max } else { f32::MAX })
+}
+
+/// Computes [`aspect_bounds`] for each positive finite aspect, sorts by `min`, and merges
+/// overlapping intervals so mixed portrait+landscape posts avoid scanning the middle gap.
+pub fn merge_aspect_intervals(aspects: &[f32]) -> Vec<(f32, f32)> {
+    let mut intervals: Vec<(f32, f32)> = aspects
+        .iter()
+        .copied()
+        .filter(|&a| a.is_finite() && a > 0.0)
+        .map(aspect_bounds)
+        .collect();
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f32, f32)> = Vec::with_capacity(intervals.len());
+    for (min, max) in intervals {
+        if let Some(last) = merged.last_mut()
+            && min <= last.1
+        {
+            last.1 = last.1.max(max);
+        } else {
+            merged.push((min, max));
+        }
+    }
+    merged
+}
+
 /// The closest pair of regions: the whole of one picture against the whole or a crop of the
 /// other, in both directions. Lower is more alike; 0 is the same hash.
 pub fn distance(a: &Fingerprint, b: &Fingerprint) -> u32 {
@@ -127,7 +168,18 @@ pub fn distance(a: &Fingerprint, b: &Fingerprint) -> u32 {
 }
 
 fn hamming(a: &[u8], b: &[u8]) -> u32 {
-    a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    let mut total = 0u32;
+    for (&ac, &bc) in a_chunks.iter().zip(b_chunks) {
+        total += (u64::from_ne_bytes(ac) ^ u64::from_ne_bytes(bc)).count_ones();
+    }
+    for (x, y) in a_rem.iter().zip(b_rem) {
+        total += (x ^ y).count_ones();
+    }
+    total
 }
 
 /// Grayscale, borders trimmed, shrunk to [`WORK_SIZE`].
@@ -436,5 +488,60 @@ mod tests {
         // A flat picture stays as it is.
         let flat = GrayImage::from_pixel(50, 50, image::Luma([7]));
         assert_eq!(trim(flat).dimensions(), (50, 50));
+    }
+
+    #[test]
+    fn aspect_bounds_cover_all_distance_matches() {
+        for &a_aspect in &[0.25f32, 0.5, 9.0 / 16.0, 1.0, 4.0 / 3.0, 16.0 / 9.0, 4.0] {
+            let fp_a = Fingerprint {
+                aspect: a_aspect,
+                hashes: vec![0; HASHES * HASH_BYTES],
+            };
+            let (min_b, max_b) = aspect_bounds(a_aspect);
+            for step in 1..=500 {
+                let b_aspect = step as f32 * 0.02;
+                let fp_b = Fingerprint {
+                    aspect: b_aspect,
+                    hashes: vec![0; HASHES * HASH_BYTES],
+                };
+                if distance(&fp_a, &fp_b) < u32::MAX {
+                    assert!(
+                        b_aspect >= min_b && b_aspect <= max_b,
+                        "aspect {b_aspect} matched {a_aspect} outside bounds ({min_b}, {max_b})"
+                    );
+                }
+            }
+        }
+        assert_eq!(aspect_bounds(0.0), (0.0, f32::MAX));
+        assert_eq!(aspect_bounds(-1.0), (0.0, f32::MAX));
+        assert_eq!(aspect_bounds(f32::NAN), (0.0, f32::MAX));
+        assert_eq!(aspect_bounds(f32::INFINITY), (0.0, f32::MAX));
+    }
+
+    #[test]
+    fn merge_aspect_intervals_keeps_disjoint_and_merges_overlapping() {
+        assert!(merge_aspect_intervals(&[]).is_empty());
+        assert!(merge_aspect_intervals(&[0.0, -2.0, f32::NAN]).is_empty());
+
+        // Portrait (0.5) and wide landscape (3.0) stay disjoint instead of scanning 1.0..1.5.
+        let disjoint = merge_aspect_intervals(&[3.0, 0.5, -1.0]);
+        assert_eq!(disjoint.len(), 2);
+        assert!(disjoint[0].1 < disjoint[1].0);
+
+        // Two close square-ish aspects merge into a single interval.
+        let merged = merge_aspect_intervals(&[1.05, 1.0, 0.98]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0, aspect_bounds(0.98).0);
+        assert_eq!(merged[0].1, aspect_bounds(1.05).1);
+    }
+
+    #[test]
+    fn hamming_matches_byte_reference() {
+        for len in [0, 1, 7, 8, 9, 31, HASH_BYTES] {
+            let a: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let b: Vec<u8> = (0..len).map(|i| (i * 53 + 7) as u8).collect();
+            let expected: u32 = a.iter().zip(&b).map(|(x, y)| (x ^ y).count_ones()).sum();
+            assert_eq!(hamming(&a, &b), expected, "len={len}");
+        }
     }
 }

@@ -89,7 +89,7 @@ pub async fn describe_one(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<S
     let id = guild.get();
     let described = ctx
         .db
-        .call(move |conn| Ok(store::emoji_descriptions(conn, id)?))
+        .read(move |conn| Ok(store::emoji_descriptions(conn, id)?))
         .await?;
     Ok(format_lookup_lines(&names, &emoji, &described).join("\n"))
 }
@@ -186,7 +186,7 @@ pub async fn compact_list(ctx: &BotCtx, guild: GuildId) -> Result<Vec<String>> {
     let id = guild.get();
     let described = ctx
         .db
-        .call(move |conn| Ok(store::emoji_descriptions(conn, id)?))
+        .read(move |conn| Ok(store::emoji_descriptions(conn, id)?))
         .await?;
     Ok(emoji
         .iter()
@@ -217,7 +217,7 @@ async fn described(ctx: &BotCtx, guild: GuildId) -> Result<Vec<String>> {
     let id = guild.get();
     let described = ctx
         .db
-        .call(move |conn| Ok(store::emoji_descriptions(conn, id)?))
+        .read(move |conn| Ok(store::emoji_descriptions(conn, id)?))
         .await?;
     Ok(emoji
         .iter()
@@ -380,7 +380,7 @@ async fn describe_new(ctx: &BotCtx) -> Result<()> {
         let id = guild.get();
         let described = ctx
             .db
-            .call(move |conn| Ok(store::emoji_descriptions(conn, id)?))
+            .read(move |conn| Ok(store::emoji_descriptions(conn, id)?))
             .await?;
         let all = server_emoji(ctx, guild);
         let new: Vec<Emoji> = all

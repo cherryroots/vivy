@@ -154,18 +154,6 @@ pub(crate) fn games_played(conn: &Connection, guild: u64) -> rusqlite::Result<u6
     )
 }
 
-/// Returns `(caller_rank_1_based, total_players)` for `caller` in this guild's Jenga rankings.
-pub(crate) fn caller_rank(
-    conn: &Connection,
-    guild: u64,
-    caller: u64,
-) -> rusqlite::Result<(Option<usize>, usize)> {
-    let all = top(conn, guild, 1000)?;
-    let total = all.len();
-    let rank = all.iter().position(|r| r.user == caller).map(|idx| idx + 1);
-    Ok((rank, total))
-}
-
 /// The longest-standing tower in the server: `(total_pulls, player1_id, player2_id)`.
 pub(crate) fn longest_tower(
     conn: &Connection,
@@ -254,7 +242,7 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
             let record = ctx
                 .bot
                 .db
-                .call(move |conn| Ok(record_of(conn, guild, user)?))
+                .read(move |conn| Ok(record_of(conn, guild, user)?))
                 .await?;
             leaderboard_v2_card(
                 LeaderboardTab::MyStats,
@@ -264,25 +252,12 @@ pub async fn leaderboard(ctx: &CommandCtx, member: Option<Id<UserMarker>>) -> Re
             )
         }
         None => {
-            let (ranked, games, best, (rank, total)) = ctx
+            let (body, footer) = ctx
                 .bot
                 .db
-                .call(move |conn| {
-                    Ok((
-                        top(conn, guild, TOP)?,
-                        games_played(conn, guild)?,
-                        longest_tower(conn, guild)?,
-                        caller_rank(conn, guild, caller)?,
-                    ))
-                })
+                .read(move |conn| Ok(load_board(conn, guild, caller, TOP)?))
                 .await?;
-            let footer = format_footer(games, best, rank, total);
-            leaderboard_v2_card(
-                LeaderboardTab::Jenga,
-                board(&ranked),
-                Some(footer),
-                show_reset,
-            )
+            leaderboard_v2_card(LeaderboardTab::Jenga, body, Some(footer), show_reset)
         }
     };
     ctx.send(card).await?;
@@ -296,10 +271,12 @@ pub(crate) fn load_board(
     caller: u64,
     limit: usize,
 ) -> rusqlite::Result<(String, String)> {
-    let ranked = top(conn, guild, limit)?;
+    let all = top(conn, guild, 1000.max(limit))?;
+    let total = all.len();
+    let rank = all.iter().position(|r| r.user == caller).map(|idx| idx + 1);
+    let ranked: Vec<Ranked> = all.into_iter().take(limit).collect();
     let games = games_played(conn, guild)?;
     let best = longest_tower(conn, guild)?;
-    let (rank, total) = caller_rank(conn, guild, caller)?;
     Ok((board(&ranked), format_footer(games, best, rank, total)))
 }
 
@@ -445,6 +422,10 @@ mod tests {
 
         let best = longest_tower(&conn, 1).unwrap().unwrap();
         assert_eq!(best, (5, 20, None));
+
+        let (board_txt, footer) = load_board(&conn, 1, 20, TOP).unwrap();
+        assert!(board_txt.contains("Jenga Leaderboard"));
+        assert!(footer.contains("Your rank: #2 of 2"));
 
         let cleared = reset(&conn, 1).unwrap();
         assert_eq!(cleared, 2);

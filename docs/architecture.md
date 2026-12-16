@@ -34,11 +34,11 @@ All of this is in `src/main.rs`, top to bottom:
 1. **Secrets and settings.** `dotenvy` loads `.env` into the environment. `Config::load` reads `config.toml` (or the file `VIVY_CONFIG` names). A missing file isn't an error: every feature is then on everywhere, with a warning.
 2. **Logging.** `logging::init` sets up `tracing`. Lines meant for the Discord log channel wait in a queue until the bot is connected, so even startup errors reach Discord.
 3. **Features.** `features::all()` builds the list of every feature.
-4. **Database.** `Db::open` opens the SQLite file. Migrations run for the core, for Claude's upload and cache-ping tables, then for every feature.
-5. **AI.** `ai_from_env` builds the chat provider that `provider` under `[ai]` names, plus the `fallback` one, from the keys in `.env`, and every other provider with a key there, for features that pick their own (the Hunger Games on OpenAI). Gemini's HTTP client waits up to 15 minutes for a slow answer, since it can think that long without sending anything. With `ANTHROPIC_ADMIN_KEY` or `OPENAI_ADMIN_KEY`, a task starts that reads that company's bill hourly; when Claude chats, another keeps its prompt cache warm.
+4. **Database.** `Db::open` opens the SQLite file with one WAL writer connection and a pool of 3 read-only WAL reader connections (`READ_POOL_SIZE = 3`). Migrations run for the core, for Claude's upload and cache-ping tables, then for every feature. Passing `--compact-db` on the CLI (honoring `VIVY_CONFIG`) runs `Db::compact_offline` instead of starting the bot: it switches to `DELETE` journal mode, sets `page_size = 16384` and `auto_vacuum = INCREMENTAL`, runs `VACUUM`, restores `WAL`, and exits.
+5. **AI & background maintenance.** `ai_from_env` builds the chat provider that `provider` under `[ai]` names, plus the `fallback` one, from the keys in `.env`, and every other provider with a key there, for features that pick their own (the Hunger Games on OpenAI). Gemini's HTTP client waits up to 15 minutes for a slow answer, since it can think that long without sending anything. Right after `Db::open` and `ai_from_env` (before connecting to Discord), `main::run` spawns the hourly `DB maintenance` timer (`spawn_db_maintenance`), plus `KeepWarm`, `PageStore` cleanup (when pages are enabled), and `Spend::follow_bill` whenever `ANTHROPIC_ADMIN_KEY` or `OPENAI_ADMIN_KEY` is set.
 6. **Commands.** Every feature's slash commands are collected, each tagged with its feature's name (`FeatureCommand`), so the gate check knows whose command it is.
-7. **Connect.** Twilight's `Http` client asks Discord who the bot is and who owns it. The gateway connections ("shards", one per 2500 servers, so one for Vivy) are made with the intents the bot needs; Message Content and Presences are privileged and must be turned on in the Developer Portal (without them Discord closes the connection with code 4014). The `BotCtx` is built and the log channel poster starts. Then one task per shard reads its events (`run_shard`): the cache sees each event first, then the dispatcher. On the first Ready, `on_first_ready` registers the slash commands globally (and clears voltgpt's old per-server ones), starts delivering bot events, and calls `start` on every enabled feature. Then the 🟢 Started line goes to the log channel.
-8. **Shutdown.** Ctrl+C or SIGTERM (`systemctl stop`) cancels `shutdown` and closes the gateway first (giving shard tasks up to 2 seconds to exit cleanly so no new events arrive during draining). Then `tasks.close()` and `tasks.wait()` give background tasks and in-flight handlers up to 10 seconds to finish (the control panel uses that time to show OFFLINE). Finally, the Discord log poster's own shutdown token is cancelled so shutdown notices and any drain warnings are flushed to the log channel. When no `log_channel` is configured, `log_queue` is dropped at startup so log lines aren't buffered in memory.
+7. **Connect.** Twilight's `Http` client asks Discord who the bot is and who owns it. The gateway connections ("shards", one per 2500 servers, so one for Vivy) are made with the intents the bot needs; Message Content and Presences are privileged and must be turned on in the Developer Portal (without them Discord closes the connection with code 4014). The `BotCtx` is built and the log channel poster starts. Then one task per shard reads its events (`run_shard`): the cache sees each event first, then the dispatcher. On the first Ready, `on_first_ready` is spawned on `bot.tasks` so gateway heartbeats keep running while it registers slash commands globally (and clears voltgpt's old per-server ones), starts delivering bot events, and calls `start` on every enabled feature. Then the 🟢 Started line goes to the log channel.
+8. **Shutdown.** Ctrl+C or SIGTERM (`systemctl stop`) cancels `shutdown` and closes the gateway first (giving shard tasks up to 2 seconds to exit cleanly so no new events arrive during draining). Then `tasks.close()` and `tasks.wait()` give background tasks and in-flight handlers up to 10 seconds to finish (the control panel uses that time to show OFFLINE). Next, `bot.db.shutdown().await` runs `PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);` on `self.writer`. Finally, the Discord log poster's own shutdown token is cancelled so shutdown notices and any drain warnings are flushed to the log channel. When no `log_channel` is configured, `log_queue` is dropped at startup so log lines aren't buffered in memory.
 
 ## The `Feature` trait
 
@@ -50,9 +50,10 @@ pub trait Feature: Send + Sync + 'static {
     /// Also the `[features.<name>]` config section, the start of its button IDs, and its log label.
     fn name(&self) -> &'static str;
 
-    // Declarations, read once at startup.
+    // Declarations, read once at startup or synchronously on autocomplete.
     fn commands(&self) -> Vec<Command>;                          // slash commands
     fn migrations(&self) -> &'static [&'static str];             // its tables
+    fn interests(&self) -> EventInterests;                     // which passive events to receive
     fn mention_prefixes(&self) -> &'static [&'static str];       // "remind me", ...
     fn tools(&self) -> Vec<ToolDef>;                             // functions the chat model may call
     fn tools_for_provider(&self, _opens_files: bool) -> Vec<ToolDef>; // provider-aware tool defs
@@ -63,6 +64,7 @@ pub trait Feature: Send + Sync + 'static {
     async fn chat_context(&self, ctx, asker: &Asker, fresh: bool) -> Result<Option<String>>;
     async fn stats(&self, ctx) -> Result<Vec<Stat>>;             // a card on the status picture
     async fn panels(&self, ctx) -> Result<Vec<Panel>>;           // a box of text on it
+    fn dashboard_tabs(&self, ctx: &BotCtx, req: &DashboardCtx) -> Vec<DashboardTab>; // lightweight autocomplete tabs
 
     // Lifecycle.
     async fn start(&self, ctx) -> Result<()>;                    // spawn background tasks here
@@ -108,6 +110,7 @@ Which feature uses which hook:
 |---|---|---|---|---|---|---|---|---|---|---|
 | `commands` | ✓ | ✓ | ✓ | ✓ | ✓ | | | | ✓ | |
 | `migrations` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | |
+| `interests` | `MESSAGES \| REACTIONS` | | | `BOT_EVENTS` | `MESSAGES \| MESSAGE_EDITS \| MESSAGE_DELETES` | | | | | |
 | `mention_prefixes` | `""` | `remind me`, ... | | | | | | | | |
 | `tools` / `run_tool` / `tool_status` | ✓ | ✓ | ✓ | ✓ | | ✓ | ✓ | | | ✓ |
 | `chat_context` | | | | ✓ | | | | | | |
@@ -125,18 +128,18 @@ Which feature uses which hook:
 
 ## How events reach features
 
-The dispatcher (`src/core/dispatcher.rs`) gets every Discord event from the shard tasks in `main.rs` and hands it to the features that are allowed where it happened (see "Config and gating").
+The dispatcher (`src/core/dispatcher.rs`) gets every Discord event from the shard tasks in `main.rs` and hands it to the features that declared matching `EventInterests` and are allowed where it happened (see "Config and gating"). Event payloads (`Message`, `Reaction`, `MessageUpdate`, deleted message IDs, and `BotEvent`) are wrapped in `Arc` once per event instead of pre-cloning per feature, and `strip_mentions` trims leading bot mentions without heap-allocating `format!` strings.
 
 | Event | Who gets it |
 |---|---|
-| A message from a human | Every feature's `on_message`. Messages from bots are dropped. |
+| A message from a human | Features whose `interests()` includes `EventInterests::MESSAGES` (`chat`, `snails`). Messages from bots are dropped. |
 | A message that @-mentions the bot | Also: the mention at the start is removed (later ones stay, so "stop being mean to @Vivy" keeps its last word), and the feature whose `mention_prefixes` match the start of the text gets `on_mention` with the rest. Matching ignores case, needs a whole word ("remind" doesn't match "reminders") and the longest prefix wins. Chat declares the empty prefix `""`, so it gets every mention nobody else claimed. A feature that can't use the mention returns `Mention::PassOn`, and chat gets the whole text instead: "remind me what the movie was called" gets an answer instead of an error. |
-| A reaction | Every feature's `on_reaction_add`, except the bot's own reactions. |
-| An edit (or a link preview Discord adds later) | Every feature's `on_message_edit`, except edits of bot messages. |
-| A deleted message, or many at once | Every feature's `on_messages_deleted`. |
+| A reaction | Features whose `interests()` includes `EventInterests::REACTIONS` (`chat`), except the bot's own reactions. |
+| An edit (or a link preview Discord adds later) | Features whose `interests()` includes `EventInterests::MESSAGE_EDITS` (`snails`), except edits of bot messages. |
+| A deleted message, or many at once | Features whose `interests()` includes `EventInterests::MESSAGE_DELETES` (`snails`). |
 | A button, select menu or modal | IDs look like `reminders:snooze:12:10`. The part before the first `:` picks the feature, and it gets the rest (`snooze:12:10`) as `action`. An ID matching no feature (an old voltgpt button) gets "This button is from an older version of the bot". |
-| A slash command | The feature that declared it runs it, only where that feature is allowed (elsewhere the user is told it's turned off). An autocomplete request is gated the same way (returning no choices where the feature is turned off) before reaching the command's suggester. |
-| A `BotEvent` | Every enabled feature's `on_bot_event` (see "How features talk to each other"). |
+| A slash command | The feature that declared it runs it, only where that feature is allowed (elsewhere the user is told it's turned off). An autocomplete request is gated the same way (returning no choices where the feature is turned off) before reaching the command's suggester; `/dashboard` autocomplete uses `Feature::dashboard_tabs` synchronously after `allows_with_parent_async`, so typing never triggers SQLite, disk, or sandbox RPCs. |
+| A `BotEvent` | Enabled features whose `interests()` includes `EventInterests::BOT_EVENTS` (`memory`) receive `on_bot_event` (see "How features talk to each other"). |
 
 **Every handler runs in its own tokio task** (`dispatcher::run`), inside a tracing span that names the feature, server, channel, user and message. Even one-off component/modal replies (stale buttons or turned-off features) are spawned on `ctx.tasks` so the shard loop never awaits HTTP. A slow handler never holds up the others, and a panic only ends that one task (the panic hook logs it). In voltgpt a panic in a handler crashed the whole bot. The tasks are spawned on `ctx.tasks`, so at shutdown the bot waits for them (within the same 10 seconds) instead of cutting off an answer or a database write halfway.
 
@@ -201,7 +204,7 @@ Useful methods: `ctx.allows(feature, guild, channel)`, `ctx.allows_with_parent(f
 
 Secrets (tokens) live in `.env`. Everything else is in `config.toml`, explained line by line in `config.example.toml`. `src/core/config.rs` reads it.
 
-Each feature has a `[features.<name>]` section. The core reads the gate keys from every section into a `Gate`: `enabled`, `guilds`, `deny_guilds`, `channels` and `deny_channels`. An empty list means no limit. The dispatcher checks the gate before calling a feature, so a feature never checks it for events. A thread counts as itself and as its parent channel: allowing a channel allows its threads, and denying either denies it. For interactions, the thread's parent channel is read from Discord's interaction payload before falling back to the cache, so archived or uncached threads cannot bypass `deny_channels`. Work not tied to a channel (a daily job per server) uses `gate.allows_guild(guild)`.
+Each feature has a `[features.<name>]` section. The core reads the gate keys from every section into a `Gate`: `enabled`, `guilds`, `deny_guilds`, `channels` and `deny_channels`. An empty list means no limit. `Gate::allows` checks the channel and its optional parent ID inline on the stack without allocating. The dispatcher checks the gate before calling a feature, so a feature never checks it for events. A thread counts as itself and as its parent channel: allowing a channel allows its threads, and denying either denies it. For interactions, the thread's parent channel is read from Discord's interaction payload before falling back to the cache, so archived or uncached threads cannot bypass `deny_channels`. Work not tied to a channel (a daily job per server) uses `gate.allows_guild(guild)`.
 
 A feature reads its own keys into its own struct with `ctx.config.feature::<Settings>("name")`. The struct derives `serde::Deserialize` and `Default`, so a missing key takes its default.
 
@@ -209,17 +212,22 @@ Config mistakes warn instead of passing silently, and never stop the bot. They a
 
 ## The database
 
-One SQLite file (`vivy.db` by default) in WAL mode, which lets reads happen while something writes. Raw SQL, no ORM, through `rusqlite`.
+One SQLite file (`vivy.db` by default) in WAL mode (`src/core/db.rs`), backed by one serialized writer connection and a round-robin pool of 3 read-only WAL reader connections (`READ_POOL_SIZE = 3`). Raw SQL, no ORM, through `rusqlite`.
 
-`rusqlite` blocks while it works, which would stall the async code. `tokio-rusqlite` runs the connection on its own thread, and `ctx.db.call(...)` sends a closure there and waits for the answer:
+`rusqlite` blocks while it works, which would stall the async code. `tokio-rusqlite` runs each connection on its own thread:
+
+- **`ctx.db.call(...)`** runs writes (and read-your-own-writes transactions) on the single writer connection (`journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `cache_size = -64000`, `temp_store = MEMORY`, `mmap_size = 134217728`, `wal_autocheckpoint = 1000`, `PRAGMA optimize = 0x10002`, `busy_timeout = 5s`).
+- **`ctx.db.read(...)`** runs read-only queries round-robin across the 3 WAL reader connections (`query_only = ON`, `cache_size = -32000`, `temp_store = MEMORY`, `mmap_size = 134217728`, `busy_timeout = 5s`), so concurrent reads proceed without queueing behind writes:
 
 ```rust
-let pending: i64 = ctx.db.call(|conn| {
+let pending: i64 = ctx.db.read(|conn| {
     Ok(conn.query_row("SELECT count(*) FROM reminders WHERE sent_at IS NULL", [], |row| row.get(0))?)
 }).await?;
 ```
 
-Inside the closure everything is ordinary synchronous Rust, and the connection is never held across an `.await`. Keep these closures short (a few queries, no slow work like hashing pictures or calling an API): there is one connection thread for every feature, so while one closure runs, every other feature's database call waits. That's why store functions are plain `fn`s taking `&Connection`: they are easy to test.
+Inside either closure everything is ordinary synchronous Rust, and the connection is never held across an `.await`. Both `call` and `read` guard closures with `std::panic::catch_unwind` and record timings into `DbStats`: read/write counts, slow-query counts (`SLOW_QUERY_THRESHOLD = 100 ms`), and `p50`/`p95`/`max` millisecond percentiles over a 256-sample ring buffer (`LATENCY_RING_CAP = 256`). Keep closures short (a few queries, no slow work like hashing pictures or calling an API) so connections stay free. That's also why store functions are plain `fn`s taking `&Connection`: they are easy to test.
+
+**Maintenance and compaction.** The hourly `DB maintenance` timer calls `Db::maintain(run_daily_optimize)`, running `PRAGMA wal_checkpoint(PASSIVE)`, `PRAGMA incremental_vacuum(512)` when `auto_vacuum = 2`, and `PRAGMA optimize` once per 24 hours. Owner `/dashboard → 👑 Bot Status` triggers `Db::checkpoint_and_vacuum_online` (`wal_checkpoint(TRUNCATE)` + full `incremental_vacuum` + `optimize`), and reads `Db::health_snapshot` (file/WAL/freelist/`DbStats` plus top-5 tables via `dbstat`, cached for 15 minutes). Running `vivy --compact-db` offline switches to `journal_mode = DELETE`, sets `page_size = 16384` and `auto_vacuum = INCREMENTAL`, runs `VACUUM`, and restores `WAL`. At graceful shutdown, `Db::shutdown` runs `PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);` on `self.writer`.
 
 **Migrations** (`db::migrate`). Each feature returns a list of SQL strings from `migrations()`; entry `n` is version `n + 1`. The `schema_migrations` table remembers the newest version that ran per owner (`core`, `claude`, or a feature name), so each runs once, in a transaction. **Never edit a migration that has shipped**: add a new one to the end of the list. Each feature's tables start with its name (`reminders`, `wheel_bets`, `chat_turns`, `snail_links`).
 
@@ -240,6 +248,7 @@ Every loop reports to the status picture's Timers box through `ctx.timers` (`src
 | Memory upkeep | memory | hourly: reflection, mood checks, faces, banners, diary |
 | Snail picture retries | snails | every 5 minutes |
 | Status graphs | control_panel | every 15 minutes |
+| DB maintenance | core (`src/main.rs`) | hourly (`Db::maintain` + `Ai::maintain_uploads`, daily `PRAGMA optimize`) |
 | Chat cache warmth | core (`ai/claude/keep_warm.rs`) | before chat's hour-long Claude cache expires, only when Claude chats |
 | Anthropic bill | core (`ai/spend.rs`) | hourly, only with `ANTHROPIC_ADMIN_KEY` |
 | OpenAI bill | core (`ai/spend.rs`) | hourly, only with `OPENAI_ADMIN_KEY` |
@@ -268,7 +277,8 @@ Since features never import each other, the core gives them four ways to work to
 |---|---|
 | `split.rs` | `split_message`: long text into Discord-sized parts, cut at Markdown boundaries by the `text-splitter` crate, never inside an emoji, with code blocks closed and reopened across parts (without mistaking inline triple-backticks like ```` ```code``` ```` for an unclosed fence) |
 | `reply.rs` | `LiveReply`: a reply that can span several messages and change over time. `show(parts)` edits, sends or deletes messages until Discord matches. Chat streams answers through it. |
-| `media.rs` | `find_media` (pictures and videos in attachments, embeds and links), `find_files` (other attachments), `load_for_model` (download, validate image bytes, and turn into images a model reads), `decode_bounded` (image decoding with 8192×8192 and 128 MiB limits, shared with Claude image shrinking and snails), `preview_links` (the links Discord may preview: not `<link>` ones) and `with_previews` (wait for late link previews), and `safe_client` / `check_url`, which refuse local and private addresses so a link can't reach the server's own network; `png_link` turns a Discord profile picture link into a PNG of a given size; `load_still` downloads a picture from a plain link (its type read from its bytes, including HEIC/HEIF/AVIF, a GIF's first frame) |
+| `media.rs` | `ModelImage` (`mime` + `Arc<Vec<u8>>`), `find_media` (pictures and videos in attachments, embeds and links), `find_files` (other attachments), `load_for_model` (download, validate image bytes, and turn into images a model reads), `prepare_for_model` (caps tool/model images to `<= 1568 px` and `<= 3.5 MiB` via a zero-reencode fast path or `spawn_blocking` downscale), `decode_bounded` (image decoding with 8192×8192 and 128 MiB limits, shared with Claude image shrinking and snails), `preview_links` (the links Discord may preview: not `<link>` ones) and `with_previews` (wait for late link previews), and `safe_client` / `check_url`, which refuse local and private addresses so a link can't reach the server's own network; `png_link` turns a Discord profile picture link into a PNG of a given size; `load_still` downloads a picture from a plain link (its type read from its bytes, including HEIC/HEIF/AVIF, a GIF's first frame) |
+| `mujoco.rs` | Typed `RemoteRunRequest`/`RemoteRunResponse`/`RemoteHealthResponse` client for MuJoCo physics rendering, offloading `serde_json` + base64 request encoding and response decoding onto `spawn_blocking` |
 | `frames.rs` | `frame_grids`: one ffmpeg run turns a GIF or video into a few grid pictures of its frames, and `to_png` converts still formats like HEIC/AVIF/BMP/TIFF to PNG (capped at 4096 px per side without upscaling). At most 2 files go through ffmpeg at once (`MAX_RUNS`); the rest wait their turn. A GIF ffmpeg can't read falls back to its first frame, decoded by `media.rs`. |
 | `svg.rs` | Drawing pictures as SVG and turning them into PNG with `resvg`, with the Inter font built in, plus the parts both pictures draw, like the rounded `pill` label. The wheel and the status picture use it. |
 | `discord.rs` | The Discord helpers every feature uses: `Draft` (see above), `send_raw`, `get_messages` with `Page::Newest`/`Before`/`After`, `get_message`, `get_member`, `get_channel`, `react` (takes `"👍"` or `"<:name:id>"`), `start_typing` (keeps typing until dropped), buttons, menus, modals, `message_link`, `created_at` (an ID's time), `error_code`/`error_status` (Discord's error code or HTTP status from an error), and `test_message` for tests |

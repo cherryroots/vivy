@@ -958,3 +958,975 @@ async fn cards_cross_channel_close_reopen_list_and_multiselect_percentage() {
         "cross-channel guild reopen should succeed, got {reopened:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wave 5 — FTS5, Runtime EventInterests/Caching, and Bugs 1–16 Regressions
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn memory_fts_external_content_sync_optimize_and_hybrid_recall() {
+    use vivy::features::memory::{Memory, store as mem_store};
+
+    let bot = build_test_bot("", None, None, vec![]).await;
+    let mem = Memory;
+    let asker = Asker {
+        user: UserId::new(42),
+        guild: Some(GuildId::new(100)),
+        channel: ChannelId::new(200),
+        message: MessageId::new(1),
+        posted: Default::default(),
+    };
+
+    // 1. Create two notes via the `memory` tool.
+    mem.run_tool(
+        &bot,
+        &asker,
+        "memory",
+        &json!({
+            "command": "create",
+            "path": "/memories/server/tea.md",
+            "file_text": "We brew roasted oolong leaves at 90C."
+        }),
+    )
+    .await
+    .unwrap();
+    mem.run_tool(
+        &bot,
+        &asker,
+        "memory",
+        &json!({
+            "command": "create",
+            "path": "/memories/server/coffee.md",
+            "file_text": "Espresso pulls rich crema."
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 2. FTS5-backed `recall_memory` finds exact match.
+    let hit1 = mem
+        .run_tool(&bot, &asker, "recall_memory", &json!({"query": "oolong"}))
+        .await
+        .unwrap();
+    assert!(hit1.contains("/memories/server/tea.md"), "{hit1}");
+    assert!(!hit1.contains("/memories/server/coffee.md"), "{hit1}");
+
+    // 3. Edit note (`str_replace`): external-content FTS5 deletes old text and indexes new text.
+    mem.run_tool(
+        &bot,
+        &asker,
+        "memory",
+        &json!({
+            "command": "str_replace",
+            "path": "/memories/server/tea.md",
+            "old_str": "roasted oolong leaves",
+            "new_str": "ceremonial matcha whisk"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let hit_new = mem
+        .run_tool(&bot, &asker, "recall_memory", &json!({"query": "matcha"}))
+        .await
+        .unwrap();
+    assert!(hit_new.contains("/memories/server/tea.md"), "{hit_new}");
+
+    let hit_old = mem
+        .run_tool(&bot, &asker, "recall_memory", &json!({"query": "oolong"}))
+        .await
+        .unwrap();
+    assert!(
+        !hit_old.contains("/memories/server/tea.md"),
+        "stale FTS term 'oolong' leaked after edit: {hit_old}"
+    );
+
+    // 4. Delete note + run `optimize_fts`: deleted file never leaks in `recall_memory`.
+    mem.run_tool(
+        &bot,
+        &asker,
+        "memory",
+        &json!({"command": "delete", "path": "/memories/server/tea.md"}),
+    )
+    .await
+    .unwrap();
+    bot.db
+        .call(|conn| Ok(mem_store::optimize_fts(conn)?))
+        .await
+        .unwrap();
+
+    let after_delete = mem
+        .run_tool(&bot, &asker, "recall_memory", &json!({"query": "matcha"}))
+        .await
+        .unwrap();
+    assert!(
+        !after_delete.contains("/memories/server/tea.md"),
+        "deleted file leaked from memory_fts: {after_delete}"
+    );
+}
+
+#[tokio::test]
+async fn event_interests_dispatcher_skips_unsubscribed_features() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vivy::core::feature::EventInterests;
+
+    struct SpyFeature {
+        name: &'static str,
+        interests: EventInterests,
+        msgs: AtomicUsize,
+        reactions: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Feature for SpyFeature {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn interests(&self) -> EventInterests {
+            self.interests
+        }
+        async fn on_message(
+            &self,
+            _ctx: &vivy::core::BotCtx,
+            _msg: &vivy::util::discord::Message,
+        ) -> vivy::core::Result<()> {
+            self.msgs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn on_reaction_add(
+            &self,
+            _ctx: &vivy::core::BotCtx,
+            _reaction: &twilight_model::gateway::GatewayReaction,
+        ) -> vivy::core::Result<()> {
+            self.reactions.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // Verify real feature EventInterests declarations match Wave 3 contract.
+    for f in vivy::features::all() {
+        let i = f.interests();
+        match f.name() {
+            "chat" => assert_eq!(i, EventInterests::MESSAGES | EventInterests::REACTIONS),
+            "snails" => assert_eq!(
+                i,
+                EventInterests::MESSAGES
+                    | EventInterests::MESSAGE_EDITS
+                    | EventInterests::MESSAGE_DELETES
+            ),
+            "memory" => assert_eq!(i, EventInterests::BOT_EVENTS),
+            _ => assert_eq!(
+                i,
+                EventInterests::NONE,
+                "feature `{}` unexpectedly subscribes to {:?}",
+                f.name(),
+                i
+            ),
+        }
+    }
+
+    let spy_msg = Arc::new(SpyFeature {
+        name: "spy_msg",
+        interests: EventInterests::MESSAGES,
+        msgs: AtomicUsize::new(0),
+        reactions: AtomicUsize::new(0),
+    });
+    let spy_none = Arc::new(SpyFeature {
+        name: "spy_none",
+        interests: EventInterests::NONE,
+        msgs: AtomicUsize::new(0),
+        reactions: AtomicUsize::new(0),
+    });
+
+    let mut bot = build_test_bot("", None, None, vec![]).await;
+    bot.features = Arc::new(vec![spy_msg.clone(), spy_none.clone()]);
+
+    let msg = test_message(json!({
+        "id": "50001",
+        "channel_id": "2020",
+        "guild_id": "1010",
+        "content": "hello world",
+        "author": {"id": "42", "username": "cherry", "discriminator": "0"}
+    }));
+    dispatcher::handle_event(&bot, Event::MessageCreate(Box::new(MessageCreate(msg))));
+
+    bot.tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), bot.tasks.wait())
+        .await
+        .unwrap();
+
+    assert_eq!(spy_msg.msgs.load(Ordering::SeqCst), 1);
+    assert_eq!(spy_none.msgs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ai_blocklist_cache_write_through_serves_subsequent_checks_with_zero_db_reads() {
+    use twilight_model::gateway::GatewayReaction;
+    use vivy::features::chat::Chat;
+
+    let bot = build_test_bot("", None, None, vec![]).await;
+    let chat = Chat::default();
+
+    let blocked_user = UserId::new(555);
+    let regen_reaction: GatewayReaction = serde_json::from_value(json!({
+        "user_id": "555",
+        "channel_id": "2020",
+        "message_id": "9001",
+        "guild_id": "1010",
+        "burst": false,
+        "burst_colors": [],
+        "type": 0,
+        "emoji": {"name": "🔁", "animated": false, "id": null}
+    }))
+    .unwrap();
+
+    // 1. First reaction check populates the in-memory blocklist cache from SQLite.
+    chat.on_reaction_add(&bot, &regen_reaction).await.unwrap();
+
+    // 2. Add user 555 via `ai_blocklist` tool -> write-through updates cache immediately.
+    let asker = Asker {
+        user: UserId::new(100),
+        guild: Some(GuildId::new(1010)),
+        channel: ChannelId::new(2020),
+        message: MessageId::new(1),
+        posted: Default::default(),
+    };
+    let res = chat
+        .run_tool(
+            &bot,
+            &asker,
+            "ai_blocklist",
+            &json!({
+                "action": "add",
+                "user": blocked_user.get().to_string(),
+                "reason": "spam",
+                "features": ["chat"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(res.contains("on your blocklist"), "{res}");
+
+    // 3. Repeated blocklist checks via `on_reaction_add` must hit ONLY memory -> ZERO SQLite reads!
+    let reads_before = bot.db.stats_snapshot().reads;
+    for _ in 0..5 {
+        chat.on_reaction_add(&bot, &regen_reaction).await.unwrap();
+    }
+    let reads_after = bot.db.stats_snapshot().reads;
+    assert_eq!(
+        reads_after, reads_before,
+        "cached ai_blocklist checks must perform zero SQLite reads"
+    );
+
+    // 4. Write-through removal immediately unblocks user 555 (proceeding to `find_answer` DB read).
+    chat.run_tool(
+        &bot,
+        &asker,
+        "ai_blocklist",
+        &json!({"action": "remove", "user": blocked_user.get().to_string()}),
+    )
+    .await
+    .unwrap();
+    let reads_before_unblocked = bot.db.stats_snapshot().reads;
+    chat.on_reaction_add(&bot, &regen_reaction).await.unwrap();
+    assert!(
+        bot.db.stats_snapshot().reads > reads_before_unblocked,
+        "after write-through unblock, regenerate should proceed to DB turn lookup"
+    );
+}
+
+#[tokio::test]
+async fn dashboard_autocomplete_collect_tabs_performs_zero_db_or_sandbox_reads() {
+    use vivy::core::DashboardCtx;
+    use vivy::features::dashboard;
+
+    let owner = UserId::new(100);
+    let admin = UserId::new(200);
+    let regular = UserId::new(300);
+
+    let cfg = r#"
+admins = [200]
+sandbox_socket = "/nonexistent/vivy-sandboxd.sock"
+[features.wheel]
+deny_channels = [999]
+"#;
+    let mut bot = build_test_bot(cfg, None, None, vec![owner]).await;
+    let music_client = vivy::ai::Music::new(reqwest::Client::new(), "test-key".into(), None);
+    bot.ai = vivy::ai::Ai::new(None, None, Vec::new(), Vec::new(), None, Some(music_client));
+
+    let reads_before = bot.db.stats_snapshot().reads;
+    let writes_before = bot.db.stats_snapshot().writes;
+
+    let make_req = |user, guild: Option<u64>, channel| DashboardCtx {
+        guild: guild.map(GuildId::new),
+        channel: ChannelId::new(channel),
+        thread_parent: None,
+        user,
+    };
+
+    let owner_tabs = dashboard::collect_tabs(&bot, &make_req(owner, Some(10), 20)).await;
+    let owner_keys: Vec<&str> = owner_tabs.iter().map(|t| t.key).collect();
+    assert!(owner_keys.contains(&"status"), "{owner_keys:?}");
+    assert!(owner_keys.contains(&"workspace"), "{owner_keys:?}");
+    assert!(owner_keys.contains(&"music"), "{owner_keys:?}");
+    assert!(owner_keys.contains(&"wheel_admin"), "{owner_keys:?}");
+
+    let admin_denied = dashboard::collect_tabs(&bot, &make_req(admin, Some(10), 999)).await;
+    assert!(!admin_denied.iter().any(|t| t.key == "status"));
+    assert!(!admin_denied.iter().any(|t| t.key == "wheel_admin"));
+    assert!(admin_denied.iter().any(|t| t.key == "workspace"));
+
+    let user_tabs = dashboard::collect_tabs(&bot, &make_req(regular, Some(10), 20)).await;
+    assert!(!user_tabs.iter().any(|t| t.key == "workspace"));
+    assert!(!user_tabs.iter().any(|t| t.key == "wheel_admin"));
+    assert!(!user_tabs.iter().any(|t| t.key == "status"));
+    assert!(user_tabs.iter().any(|t| t.key == "pages"));
+
+    assert_eq!(
+        bot.db.stats_snapshot().reads,
+        reads_before,
+        "collect_tabs must perform zero SQLite reads"
+    );
+    assert_eq!(
+        bot.db.stats_snapshot().writes,
+        writes_before,
+        "collect_tabs must perform zero SQLite writes"
+    );
+}
+
+#[tokio::test]
+async fn memory_chat_context_excludes_mood_md_from_vivy_self() {
+    use vivy::features::memory::{Memory, store as mem_store};
+
+    let bot = build_test_bot("", None, None, vec![]).await;
+    let guild = GuildId::new(10);
+    let scope = mem_store::scope(Some(guild.get()), 0);
+    bot.db
+        .call(move |conn| {
+            let mut f = BTreeMap::new();
+            f.insert(
+                "/memories/vivy/personality.md".into(),
+                "curious and direct".into(),
+            );
+            f.insert(
+                "/memories/vivy/mood.md".into(),
+                "mood: sleepy_yawn_drift".into(),
+            );
+            mem_store::save(conn, &scope, &BTreeMap::new(), &f, 1, 100)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let asker = Asker {
+        user: UserId::new(42),
+        guild: Some(guild),
+        channel: ChannelId::new(20),
+        message: MessageId::new(1),
+        posted: Default::default(),
+    };
+    let ctx_text = Memory
+        .chat_context(&bot, &asker, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let self_start = ctx_text.find("<vivy_self>").expect("expected <vivy_self>");
+    let self_end = ctx_text[self_start..]
+        .find("</vivy_self>")
+        .expect("expected </vivy_self>");
+    let vivy_self = &ctx_text[self_start..self_start + self_end];
+    assert!(vivy_self.contains("curious and direct"), "{vivy_self}");
+    assert!(
+        !vivy_self.contains("sleepy_yawn_drift") && !vivy_self.contains("mood.md"),
+        "<vivy_self> must exclude mood.md so mood drift never busts prompt cache: {vivy_self}"
+    );
+    assert!(ctx_text.contains("<vivy_mood>sleepy_yawn_drift</vivy_mood>"));
+}
+
+#[tokio::test]
+async fn drawing_and_music_reject_attach_false_without_workspace_and_offline_sandbox() {
+    use vivy::features::drawing::Drawing as DrawingFeature;
+
+    let server = MockHttpServer::start().await;
+    let cfg = r#"
+sandbox_socket = "/nonexistent/vivy-sandboxd.sock"
+[features.sandbox]
+enabled = true
+"#;
+    let mut bot = build_test_bot(cfg, None, None, vec![]).await;
+    let music_client = vivy::ai::Music::new(reqwest::Client::new(), "test-key".into(), None)
+        .with_base_url(server.url());
+    let images_client = vivy::ai::Images::new(reqwest::Client::new(), "test-key".into(), None);
+    bot.ai = vivy::ai::Ai::new(
+        None,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Some(images_client),
+        Some(music_client),
+    );
+    let asker = Asker {
+        user: UserId::new(42),
+        guild: Some(GuildId::new(10)),
+        channel: ChannelId::new(20),
+        message: MessageId::new(12345),
+        posted: Default::default(),
+    };
+
+    // 1. `attach: false` without `save_to_workspace` fails upfront before API billing.
+    let d_discard = DrawingFeature::default()
+        .run_tool_with_pictures(
+            &bot,
+            &asker,
+            "draw_picture",
+            &json!({"prompt": "a lantern", "attach": false}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        d_discard.to_string().contains("save_to_workspace"),
+        "{d_discard:#}"
+    );
+
+    let m_discard = MusicFeature::default()
+        .run_tool_with_pictures(
+            &bot,
+            &asker,
+            "generate_music",
+            &json!({"prompt": "lofi", "attach": false}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        m_discard.to_string().contains("save_to_workspace"),
+        "{m_discard:#}"
+    );
+
+    // 2. `save_to_workspace` with unreachable sandbox daemon fails upfront before API billing.
+    let d_offline = DrawingFeature::default()
+        .run_tool_with_pictures(
+            &bot,
+            &asker,
+            "draw_picture",
+            &json!({"prompt": "a lantern", "attach": false, "save_to_workspace": "art/a.png"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        d_offline.to_string().to_lowercase().contains("sandbox"),
+        "{d_offline:#}"
+    );
+
+    let m_offline = MusicFeature::default()
+        .run_tool_with_pictures(
+            &bot,
+            &asker,
+            "generate_music",
+            &json!({"prompt": "lofi", "attach": false, "save_to_workspace": "tracks/a.mp3"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        m_offline.to_string().to_lowercase().contains("sandbox"),
+        "{m_offline:#}"
+    );
+
+    assert_eq!(
+        bot.db.stats_snapshot().reads,
+        0,
+        "upfront Bug 4 checks must bail before DB quota reads"
+    );
+    assert!(
+        server.recorded().is_empty(),
+        "no paid Lyria API requests should be sent when Bug 4 upfront checks fail"
+    );
+}
+
+#[test]
+fn chat_dynamic_tool_status_and_tools_for_provider_consistency() {
+    use vivy::features::chat::Chat;
+
+    let chat = Chat::default();
+
+    // Bug 10: `get_user_info` reads `"users"` array (1 user vs N users vs snowflake/mention).
+    assert_eq!(
+        chat.dynamic_tool_status("get_user_info", &json!({"users": ["alice"]}))
+            .as_deref(),
+        Some("👤 Looking up alice…")
+    );
+    assert_eq!(
+        chat.dynamic_tool_status("get_user_info", &json!({"users": ["alice", "bob"]}))
+            .as_deref(),
+        Some("👤 Looking up 2 users…")
+    );
+    assert_eq!(
+        chat.dynamic_tool_status("get_user_info", &json!({"users": ["<@123456>"]}))
+            .as_deref(),
+        Some("👤 Checking user info…")
+    );
+
+    // Bug 14: `tools_for_provider` exposes `open_files` ONLY when `opens_files = true`.
+    let with_files = chat.tools_for_provider(true);
+    let without_files = chat.tools_for_provider(false);
+    let gm_with = with_files.iter().find(|t| t.name == "get_message").unwrap();
+    let gm_without = without_files
+        .iter()
+        .find(|t| t.name == "get_message")
+        .unwrap();
+    assert!(gm_with.parameters["properties"].get("open_files").is_some());
+    assert!(
+        gm_without.parameters["properties"]
+            .get("open_files")
+            .is_none()
+    );
+
+    // Bug 16: chime_prompt.md documents `recall_memory` and Memory exposes it.
+    let chime_prompt = include_str!("../src/features/chat/chime_prompt.md");
+    assert!(chime_prompt.contains("recall_memory"));
+    assert!(
+        vivy::features::memory::Memory
+            .tools()
+            .iter()
+            .any(|t| t.name == "recall_memory")
+    );
+}
+
+#[tokio::test]
+async fn chat_end_to_end_bugs_1_6_7_11_12_and_15() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vivy::ai::fallback::ApiError;
+    use vivy::ai::{ChatEvent, Done, Input, ToolCall, ToolDef};
+    use vivy::features::chat::history;
+    use vivy::features::memory::store as mem_store;
+
+    fn discord_http_mock() -> MockHttpServer {
+        unreachable!()
+    }
+    let _ = discord_http_mock;
+
+    // -----------------------------------------------------------------------
+    // Bug 6: `history::read_message` extracts Components V2 + Embed text on bot replies,
+    // and replying to a non-chat bot V2 card still injects `<vivy_self>`.
+    // -----------------------------------------------------------------------
+    let server = MockHttpServer::start().await;
+    let recovered_patch_failed = Arc::new(AtomicUsize::new(0));
+    let recovered_patch_failed_bg = Arc::clone(&recovered_patch_failed);
+    server.set_fallback(move |req| {
+        if req.method == "POST" && req.path.contains("/messages") {
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "id": "8880001",
+                    "channel_id": "2020",
+                    "author": {"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true},
+                    "content": "ok",
+                    "timestamp": "2026-12-16T07:00:00.000000+00:00",
+                    "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                    "attachments": [], "embeds": [], "pinned": false, "type": 0
+                }),
+            ))
+        } else if req.method == "PATCH" && req.path.contains("/messages/") {
+            if req.body_str().contains("Recovered")
+                && recovered_patch_failed_bg.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                // Mid-stream edit in Scenario B gets Discord 10008 Unknown Message (Bug 12)!
+                Some(MockResponse::json(
+                    404,
+                    json!({"code": 10008, "message": "Unknown Message"}),
+                ))
+            } else {
+                Some(MockResponse::json(
+                    200,
+                    json!({
+                        "id": "8880001",
+                        "channel_id": "2020",
+                        "author": {"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true},
+                        "content": "updated",
+                        "timestamp": "2026-12-16T07:00:01.000000+00:00",
+                        "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                        "attachments": [], "embeds": [], "pinned": false, "type": 0
+                    }),
+                ))
+            }
+        } else if req.method == "GET" && req.path.contains("/messages/555555") {
+            // Linked Discord voice message (Bug 15).
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "id": "555555",
+                    "channel_id": "2020",
+                    "author": {"id": "77", "username": "bob", "discriminator": "0"},
+                    "content": "",
+                    "flags": 8192,
+                    "timestamp": "2026-12-16T06:00:00.000000+00:00",
+                    "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                    "attachments": [{
+                        "id": "1",
+                        "filename": "voice-message.ogg",
+                        "size": 128,
+                        "url": "https://cdn.example.invalid/voice-message.ogg",
+                        "proxy_url": "https://cdn.example.invalid/voice-message.ogg",
+                        "content_type": "audio/ogg"
+                    }],
+                    "embeds": [], "pinned": false, "type": 0
+                }),
+            ))
+        } else if req.method == "DELETE" {
+            Some(MockResponse::empty(204))
+        } else {
+            Some(MockResponse::json(200, json!([])))
+        }
+    });
+
+    // Spy voice-poster tool for Bug 7 (voice-only pre-tool narration deletes placeholder).
+    struct MockVoicePoster;
+    #[async_trait::async_trait]
+    impl Feature for MockVoicePoster {
+        fn name(&self) -> &'static str {
+            "mock_voice"
+        }
+        fn tools(&self) -> Vec<ToolDef> {
+            vec![
+                ToolDef {
+                    name: "mock_voice_post",
+                    description: "posts voice",
+                    parameters: json!({"type": "object", "properties": {}}),
+                },
+                ToolDef {
+                    name: "send_voice_message",
+                    description: "mock voice tool for has_voice_tool",
+                    parameters: json!({"type": "object", "properties": {}}),
+                },
+            ]
+        }
+        async fn run_tool(
+            &self,
+            _ctx: &vivy::core::BotCtx,
+            asker: &Asker,
+            _name: &str,
+            _args: &serde_json::Value,
+        ) -> vivy::core::Result<String> {
+            asker.posted.add(MessageId::new(999111), "spoken");
+            Ok("Voice posted.".into())
+        }
+    }
+
+    let fake_ai = Arc::new(
+        FakeChatProvider::new("fake-neon")
+            .with_name("gemini")
+            .with_hears_audio(true),
+    );
+    let mut bot = build_test_bot(
+        r#"
+[features.snails]
+enabled = false
+[features.routines]
+enabled = false
+"#,
+        Some(server.proxy_addr()),
+        Some(fake_ai.clone()),
+        vec![],
+    )
+    .await;
+    let mut feats = (*bot.features).clone();
+    feats.push(Arc::new(MockVoicePoster));
+    bot.features = Arc::new(feats);
+
+    // Seed `<vivy_self>` memory for guild 1010.
+    let scope = mem_store::scope(Some(1010), 0);
+    bot.db
+        .call(move |conn| {
+            let mut f = BTreeMap::new();
+            f.insert(
+                "/memories/vivy/personality.md".into(),
+                "observant bot".into(),
+            );
+            mem_store::save(conn, &scope, &BTreeMap::new(), &f, 1, 100)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Check Bug 6 component + embed extraction on a bot card message directly.
+    let bot_card_msg = test_message(json!({
+        "id": "660001",
+        "channel_id": "2020",
+        "guild_id": "1010",
+        "content": "",
+        "flags": 32768,
+        "author": {"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true},
+        "components": [{
+            "type": 17,
+            "components": [{
+                "type": 10,
+                "content": "Poll: Movie Night"
+            }]
+        }],
+        "embeds": [{
+            "type": "rich",
+            "title": "Round 1",
+            "description": "Vote below"
+        }]
+    }));
+    let bot_parts = history::read_message(&bot, &bot_card_msg, "", true, false).await;
+    let bot_text = match &bot_parts[0] {
+        history::StoredPart::Text { text } => text,
+        other => panic!("expected text part, got {other:?}"),
+    };
+    assert!(bot_text.contains("Poll: Movie Night"), "{bot_text}");
+    assert!(bot_text.contains("Round 1"), "{bot_text}");
+
+    // Dispatch Scenario A (Bug 6 + Bug 1 + Bug 15):
+    // User replies to `bot_card_msg`, links to a voice message (without sending their own),
+    // and round 1 returns malformed JSON tool args -> round 2 sees explicit error & `<vivy_self>`!
+    fake_ai.push_events(vec![Ok(ChatEvent::Done(Done {
+        tool_calls: vec![ToolCall {
+            id: "bad_call_1".into(),
+            name: "memory".into(),
+            args: json!("{not valid json"),
+        }],
+        model: Some("fake-neon".into()),
+        ..Done::default()
+    }))]);
+    fake_ai.push_events(vec![
+        Ok(ChatEvent::TextDelta("Answer A".into())),
+        Ok(ChatEvent::Done(Done {
+            continuation: Some("cont_a".into()),
+            model: Some("fake-neon".into()),
+            ..Done::default()
+        })),
+    ]);
+
+    let msg_a = test_message(json!({
+        "id": "770001",
+        "channel_id": "2020",
+        "guild_id": "1010",
+        "content": "<@999000002> check https://discord.com/channels/1010/2020/555555",
+        "author": {"id": "42", "username": "cherry", "discriminator": "0"},
+        "mentions": [{"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true, "public_flags": 0}],
+        "referenced_message": {
+            "id": "660001",
+            "channel_id": "2020",
+            "guild_id": "1010",
+            "content": "",
+            "flags": 32768,
+            "author": {"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true},
+            "components": [{"type": 17, "components": [{"type": 10, "content": "Poll: Movie Night"}]}],
+            "timestamp": "2026-12-16T06:30:00.000000+00:00",
+            "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+            "attachments": [], "embeds": [], "pinned": false, "type": 0
+        }
+    }));
+    async fn wait_for_inputs(ai: &FakeChatProvider, target: usize) {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while ai.recorded_inputs().len() < target {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for {target} AI requests (got {})",
+                ai.recorded_inputs().len()
+            )
+        });
+    }
+
+    dispatcher::handle_event(&bot, Event::MessageCreate(Box::new(MessageCreate(msg_a))));
+    wait_for_inputs(&fake_ai, 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let inputs = fake_ai.recorded_inputs();
+    let first_input_dbg = format!("{:?}", inputs[0]);
+    assert!(
+        first_input_dbg.contains("<vivy_self>"),
+        "reply to non-chat bot V2 card must inject <vivy_self> (Bug 6): {first_input_dbg}"
+    );
+    assert!(
+        !first_input_dbg.contains("reply with a voice message"),
+        "linked voice message must NOT set is_voice_turn (Bug 15): {first_input_dbg}"
+    );
+    let second_input_dbg = format!("{:?}", inputs[1]);
+    assert!(
+        second_input_dbg.contains("invalid JSON arguments for `memory`"),
+        "malformed tool args must return explicit error to model (Bug 1): {second_input_dbg}"
+    );
+
+    // Dispatch Scenario B (Bug 11 + Bug 12):
+    // User replies to Scenario A's answer (`8880001`, which has `continuation_id = "cont_a"`).
+    // Round 0 returns 404 ApiError -> fallback rebuilds `Input::Full` (with `<vivy_self>`)!
+    // Stream sleeps 1.15s so the 1s tick triggers a PATCH that hits `10008` (Bug 12), resets
+    // LiveReply, and delivers "Recovered B" via fresh POST!
+    fake_ai.push_stream_error(anyhow::Error::new(ApiError {
+        provider: "gemini",
+        status: reqwest::StatusCode::NOT_FOUND,
+        message: "interaction not found".into(),
+    }));
+    fake_ai.push_timed_events(vec![
+        (
+            Duration::ZERO,
+            Ok(ChatEvent::TextDelta("Recovered ".into())),
+        ),
+        (
+            Duration::from_millis(1150),
+            Ok(ChatEvent::TextDelta("B".into())),
+        ),
+        (
+            Duration::ZERO,
+            Ok(ChatEvent::Done(Done {
+                model: Some("fake-neon".into()),
+                ..Done::default()
+            })),
+        ),
+    ]);
+
+    let msg_b = test_message(json!({
+        "id": "770002",
+        "channel_id": "2020",
+        "guild_id": "1010",
+        "content": "<@999000002> follow up",
+        "author": {"id": "42", "username": "cherry", "discriminator": "0"},
+        "mentions": [{"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true, "public_flags": 0}],
+        "referenced_message": {
+            "id": "8880001",
+            "channel_id": "2020",
+            "guild_id": "1010",
+            "content": "Answer A",
+            "author": {"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true},
+            "timestamp": "2026-12-16T07:00:00.000000+00:00",
+            "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+            "attachments": [], "embeds": [], "pinned": false, "type": 0
+        }
+    }));
+    dispatcher::handle_event(&bot, Event::MessageCreate(Box::new(MessageCreate(msg_b))));
+    wait_for_inputs(&fake_ai, 4).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+
+    let inputs = fake_ai.recorded_inputs();
+    assert!(
+        matches!(inputs[2], Input::After { .. }),
+        "expected Input::After before 404 fallback, got {:?}",
+        inputs[2]
+    );
+    match &inputs[3] {
+        Input::Full(turns) => {
+            let dbg = format!("{turns:?}");
+            assert!(
+                dbg.contains("<vivy_self>"),
+                "404 Input::Full fallback must preserve <vivy_self> (Bug 11): {dbg}"
+            );
+        }
+        other => panic!("expected Input::Full on 404 fallback, got {other:?}"),
+    }
+    assert!(
+        server
+            .recorded()
+            .iter()
+            .any(|r| r.body_str().contains("Recovered B")),
+        "expected Recovered B posted after 10008 reset (Bug 12)"
+    );
+
+    // Dispatch Scenario C (Bug 7):
+    // Pre-tool narration followed by `mock_voice_post` (`tool_posted = true`) and empty final text
+    // must delete the placeholder message instead of leaving stray `-# ...`.
+    let delete_count_before = server
+        .recorded()
+        .iter()
+        .filter(|r| r.method == "DELETE" && r.path.contains("/messages/8880001"))
+        .count();
+    fake_ai.push_events(vec![
+        Ok(ChatEvent::TextDelta("Let me record a voice note.".into())),
+        Ok(ChatEvent::Done(Done {
+            tool_calls: vec![ToolCall {
+                id: "v1".into(),
+                name: "mock_voice_post".into(),
+                args: json!({}),
+            }],
+            model: Some("fake-neon".into()),
+            ..Done::default()
+        })),
+    ]);
+    fake_ai.push_events(vec![Ok(ChatEvent::Done(Done {
+        model: Some("fake-neon".into()),
+        ..Done::default()
+    }))]);
+
+    let msg_c = test_message(json!({
+        "id": "770003",
+        "channel_id": "2020",
+        "guild_id": "1010",
+        "content": "<@999000002> say hi out loud",
+        "author": {"id": "42", "username": "cherry", "discriminator": "0"},
+        "mentions": [{"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true, "public_flags": 0}]
+    }));
+    dispatcher::handle_event(&bot, Event::MessageCreate(Box::new(MessageCreate(msg_c))));
+
+    bot.tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), bot.tasks.wait())
+        .await
+        .unwrap();
+
+    let delete_count_after = server
+        .recorded()
+        .iter()
+        .filter(|r| r.method == "DELETE" && r.path.contains("/messages/8880001"))
+        .count();
+    assert!(
+        delete_count_after > delete_count_before,
+        "voice-only pre-tool narration must delete placeholder instead of leaving stray subtext (Bug 7)"
+    );
+
+    // Also verify Bug 15 positive path: user's OWN voice message DOES set voice_reply_note.
+    let fake_voice = Arc::new(FakeChatProvider::new("fake-neon").with_hears_audio(true));
+    fake_voice.push_text("Voice reply");
+    let mut own_voice_bot = build_test_bot(
+        "[features.snails]\nenabled = false\n[features.routines]\nenabled = false\n",
+        Some(server.proxy_addr()),
+        Some(fake_voice.clone()),
+        vec![],
+    )
+    .await;
+    let mut voice_feats = (*own_voice_bot.features).clone();
+    voice_feats.push(Arc::new(MockVoicePoster));
+    own_voice_bot.features = Arc::new(voice_feats);
+
+    let own_voice_msg = test_message(json!({
+        "id": "770004",
+        "channel_id": "2020",
+        "guild_id": "1010",
+        "content": "",
+        "flags": 8192,
+        "author": {"id": "42", "username": "cherry", "discriminator": "0"},
+        "referenced_message": {
+            "id": "8880001",
+            "channel_id": "2020",
+            "guild_id": "1010",
+            "content": "Hi there",
+            "author": {"id": "999000002", "username": "VivyTest", "discriminator": "0", "bot": true},
+            "timestamp": "2026-12-16T07:00:00.000000+00:00",
+            "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+            "attachments": [], "embeds": [], "pinned": false, "type": 0
+        },
+        "attachments": [{
+            "id": "99",
+            "filename": "voice-message.ogg",
+            "size": 128,
+            "url": "https://cdn.example.invalid/own-voice.ogg",
+            "proxy_url": "https://cdn.example.invalid/own-voice.ogg",
+            "content_type": "audio/ogg"
+        }]
+    }));
+    dispatcher::handle_event(
+        &own_voice_bot,
+        Event::MessageCreate(Box::new(MessageCreate(own_voice_msg))),
+    );
+    own_voice_bot.tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), own_voice_bot.tasks.wait())
+        .await
+        .unwrap();
+    let own_inputs = format!("{:?}", fake_voice.recorded_inputs());
+    assert!(
+        own_inputs.contains("reply with a voice message using send_voice_message"),
+        "user's own voice message must include voice reply note: {own_inputs}"
+    );
+}

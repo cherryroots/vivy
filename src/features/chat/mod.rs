@@ -55,6 +55,7 @@ use tracing::{error, info, warn};
 use self::answer::{End, Job};
 use self::store::{NewTurn, StoredPart};
 use crate::ai::{ChatProvider, Input, Part, Role, ToolDef, ToolReply};
+use crate::core::feature::EventInterests;
 use crate::core::{
     Asker, BotCtx, Command, ComponentInteraction, Feature, Mention, Result, Stat, user_error,
 };
@@ -89,6 +90,10 @@ impl Feature for Chat {
         "chat"
     }
 
+    fn interests(&self) -> EventInterests {
+        EventInterests::MESSAGES | EventInterests::REACTIONS
+    }
+
     fn commands(&self) -> Vec<Command> {
         vec![apps::explain_this(), apps::translate_this()]
     }
@@ -103,7 +108,7 @@ impl Feature for Chat {
     }
 
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<Stat>> {
-        let answers = ctx.db.call(|conn| Ok(store::answers(conn)?)).await?;
+        let answers = ctx.db.read(|conn| Ok(store::answers(conn)?)).await?;
         Ok(vec![Stat::new("Answers", answers)])
     }
 
@@ -129,7 +134,7 @@ impl Feature for Chat {
         Some(match tool {
             "get_current_time" => "🕒 Checking the time…",
             "get_channel_info" | "list_channels" => "🧭 Looking around the server…",
-            "get_user_info" => "👤 Looking someone up…",
+            "get_user_info" => "👤 Checking user info…",
             avatar::TOOL => "🖼️ Looking at a profile picture…",
             "read_recent_messages" => "📜 Reading the chat…",
             "get_message" => "🔗 Opening a message…",
@@ -184,19 +189,37 @@ impl Feature for Chat {
                 })
             }
             "get_user_info" => {
-                let name = args
-                    .get("user")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && !s.starts_with("<@")
-                            && !s.chars().all(|c| c.is_ascii_digit())
-                    });
-                Some(match name {
-                    Some(n) => format!("👤 Looking up “{}”…", shorten(n, 40)),
-                    None => "👤 Looking someone up…".to_string(),
-                })
+                let users: Vec<&str> = args
+                    .get("users")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .filter(|v: &Vec<&str>| !v.is_empty())
+                    .or_else(|| {
+                        args.get("user")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| vec![s])
+                    })
+                    .unwrap_or_default();
+                let label = match users.as_slice() {
+                    [] => "👤 Checking user info…".to_string(),
+                    [one] => {
+                        if one.starts_with("<@") || one.chars().all(|c| c.is_ascii_digit()) {
+                            "👤 Checking user info…".to_string()
+                        } else {
+                            format!("👤 Looking up {}…", shorten(one, 40))
+                        }
+                    }
+                    many => format!("👤 Looking up {} users…", many.len()),
+                };
+                Some(label)
             }
             react::TOOL => {
                 if args.get("remove").and_then(Value::as_bool).unwrap_or(false) {
@@ -449,9 +472,9 @@ impl Chat {
 
         let prepare = async {
             let turns = chime::settings(ctx).history_turns.max(1);
-            let chain = ctx
+            let mut chain = ctx
                 .db
-                .call(move |conn| store::chain(conn, question_id, turns))
+                .read(move |conn| store::chain(conn, question_id, turns))
                 .await?;
             let voice_available = answer::has_voice_tool(ctx, &asker);
             let mut input = history::build_input(ctx, provider, &chain, voice_available).await;
@@ -465,24 +488,28 @@ impl Chat {
                     .any(|p| matches!(p, StoredPart::Context { .. }))
             });
             if !has_context {
-                let fresh = !chain.iter().any(|turn| turn.role == Role::Assistant);
+                let fresh = needs_self_context(&chain);
                 let texts = answer::context_for(ctx, &asker, fresh).await;
                 let parts: Vec<StoredPart> = texts
                     .iter()
                     .map(|text| StoredPart::Context { text: text.clone() })
                     .collect();
+                let parts_for_chain = parts.clone();
                 ctx.db
                     .call(move |conn| store::add_parts(conn, question_id, &parts))
                     .await
                     .context("saving the question's context")?;
+                if let Some(last) = chain.last_mut() {
+                    last.parts.extend(parts_for_chain);
+                }
                 add_context(&mut input, &texts);
             }
-            Ok::<_, anyhow::Error>(input)
+            Ok::<_, anyhow::Error>((input, chain, voice_available))
         }
         .await;
 
-        let input = match prepare {
-            Ok(input) => input,
+        let (input, chain, voice_available) = match prepare {
+            Ok(ready) => ready,
             Err(err) => {
                 if cleanup_placeholder_on_error {
                     cleanup_reply(ctx, asker.channel, &reply.message_ids()).await;
@@ -498,6 +525,7 @@ impl Chat {
             input,
             cancel,
             message_ids: message_ids.clone(),
+            full_history: Some((chain, voice_available)),
         };
         let outcome = answer::run(ctx, provider, job).await;
 
@@ -735,6 +763,20 @@ async fn cleanup_reply(ctx: &BotCtx, channel: ChannelId, ids: &[MessageId]) {
     }
 }
 
+/// Whether `<vivy_self>` needs to be injected for this answer: true when no turn in `chain`
+/// already carries `<vivy_self>` (for example, replies to non-chat bot cards/routines or long
+/// threads whose first turn aged past `history_turns`).
+fn needs_self_context(chain: &[store::Turn]) -> bool {
+    !chain.iter().any(|turn| {
+        turn.parts.iter().any(|p| match p {
+            StoredPart::Context { text } | StoredPart::Text { text } => {
+                text.contains("<vivy_self>")
+            }
+            _ => false,
+        })
+    })
+}
+
 /// Puts the features' context in front of the question, the last turn of the input, the
 /// same way [`history`] sends it again later.
 fn add_context(input: &mut Input, texts: &[String]) {
@@ -763,7 +805,7 @@ async fn find_answer(
     let message = message.get();
     let found = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let Some(answer) = store::turn_for_message(conn, message)? else {
                 return Ok(None);
             };
@@ -877,5 +919,72 @@ mod tests {
             chat.dynamic_tool_status("get_current_time", &serde_json::json!({})),
             Some("🕒 Checking the time…".to_string())
         );
+        assert_eq!(
+            chat.dynamic_tool_status("get_user_info", &serde_json::json!({"users": ["Cherry"]})),
+            Some("👤 Looking up Cherry…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status(
+                "get_user_info",
+                &serde_json::json!({"users": ["Cherry", "Bob"]})
+            ),
+            Some("👤 Looking up 2 users…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status("get_user_info", &serde_json::json!({})),
+            Some("👤 Checking user info…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status("get_user_info", &serde_json::json!({"user": "Cherry"})),
+            Some("👤 Looking up Cherry…".to_string())
+        );
+        assert_eq!(
+            chat.interests(),
+            EventInterests::MESSAGES | EventInterests::REACTIONS
+        );
+    }
+
+    #[test]
+    fn needs_self_context_detects_missing_vivy_self_even_with_assistant_turns() {
+        let make_turn = |role: Role, parts: Vec<StoredPart>| store::Turn {
+            id: 1,
+            parent_id: None,
+            role,
+            author_id: 1,
+            parts,
+            provider: None,
+            model: None,
+            continuation_id: None,
+            native_json: None,
+            channel_id: 1,
+            started_at: None,
+            error: None,
+            created_at: 0,
+        };
+        // Non-chat bot card turn followed by a user reply: assistant turn has no <vivy_self>.
+        let non_chat_reply = vec![
+            make_turn(
+                Role::Assistant,
+                vec![StoredPart::Text {
+                    text: "Routine output".into(),
+                }],
+            ),
+            make_turn(
+                Role::User,
+                vec![StoredPart::Text {
+                    text: "<user name=\"Cherry\" id=\"1\">why?</user>".into(),
+                }],
+            ),
+        ];
+        assert!(needs_self_context(&non_chat_reply));
+
+        // Once <vivy_self> is present in Context or Text, it's not fresh.
+        let with_self_ctx = vec![make_turn(
+            Role::User,
+            vec![StoredPart::Context {
+                text: "<vivy_self>curious</vivy_self>".into(),
+            }],
+        )];
+        assert!(!needs_self_context(&with_self_ctx));
     }
 }

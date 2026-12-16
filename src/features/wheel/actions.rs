@@ -6,7 +6,7 @@
 //! once, the second redraw waits for the first and then shows both bets; without the lock,
 //! the slower drawing could land last and show the older state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use anyhow::{Context as _, bail};
@@ -26,10 +26,41 @@ use crate::core::{
 use crate::util::count;
 use crate::util::discord::{ChannelId, Draft, GuildId, MessageId, UserId, no_pings};
 
+const MAX_NEXT_ROUND_MESSAGES: usize = 128;
+
+#[derive(Default)]
+struct NextRoundMessages {
+    entries: HashMap<i64, (ChannelId, MessageId)>,
+    order: VecDeque<i64>,
+}
+
+impl NextRoundMessages {
+    fn insert(&mut self, round: i64, msg: (ChannelId, MessageId)) {
+        if self.entries.insert(round, msg).is_some() {
+            self.order.retain(|&id| id != round);
+        }
+        self.order.push_back(round);
+        while self.entries.len() > MAX_NEXT_ROUND_MESSAGES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, round: i64) -> Option<(ChannelId, MessageId)> {
+        let removed = self.entries.remove(&round);
+        if removed.is_some() {
+            self.order.retain(|&id| id != round);
+        }
+        removed
+    }
+}
+
 /// Tracks the newly posted Round N+1 message for each recently resolved round ID so
 /// `Undo Winner` can cleanly delete or void it instead of leaving an orphan open card.
-static NEXT_ROUND_MESSAGES: LazyLock<Mutex<HashMap<i64, (ChannelId, MessageId)>>> =
-    LazyLock::new(Mutex::default);
+static NEXT_ROUND_MESSAGES: LazyLock<Mutex<NextRoundMessages>> = LazyLock::new(Mutex::default);
 
 const SERVER_ONLY: &str = "The wheel only works in a server.";
 const NO_GAME: &str = "There's no game running. Start one with /wheel status.";
@@ -185,11 +216,11 @@ pub async fn redraw_last(ctx: &BotCtx, guild: GuildId) -> Option<bool> {
     let g = guild.get();
     let (channel, message) = ctx
         .db
-        .call(move |conn| Ok(store::status_message(conn, g)?))
+        .read(move |conn| Ok(store::status_message(conn, g)?))
         .await
         .ok()
         .flatten()?;
-    let game = ctx.db.call(move |conn| active_game(conn, g)).await.ok()?;
+    let game = ctx.db.read(move |conn| active_game(conn, g)).await.ok()?;
     let index = game.latest();
     let channel = ChannelId::new(channel);
     Some(edit_status(ctx, channel, MessageId::new(message), guild, &game, index).await)
@@ -280,7 +311,7 @@ async fn fresh_status(ctx: &BotCtx, guild: GuildId, game: &Game, index: usize) -
     let (season, round) = (game.season.id, game.season.rounds[index].id);
     let game = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             Ok(Game {
                 season: store::load_season(conn, season)?,
                 active: store::active_season(conn, guild.get())? == Some(season),
@@ -588,7 +619,7 @@ async fn other_amount(
     // The modal must be the first response, so no deferring: the name is usually cached.
     let game = ctx
         .db
-        .call(move |conn| open_round(conn, guild.get(), round))
+        .read(move |conn| open_round(conn, guild.get(), round))
         .await?;
     let user = i.user.id.get();
     let numbers = ledger(&game.season);
@@ -672,7 +703,7 @@ async fn slip(
 async fn current(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId) -> Result<()> {
     let game = ctx
         .db
-        .call(move |conn| active_game(conn, guild.get()))
+        .read(move |conn| active_game(conn, guild.get()))
         .await?;
     // Looking up names and drawing can take longer than Discord waits for an answer.
     i.defer(ctx).await?;
@@ -690,7 +721,7 @@ async fn refresh(
 ) -> Result<()> {
     let game = ctx
         .db
-        .call(move |conn| active_game(conn, guild.get()))
+        .read(move |conn| active_game(conn, guild.get()))
         .await?;
     // Looking up names and drawing can take longer than Discord waits for an answer.
     i.defer(ctx).await?;
@@ -757,24 +788,27 @@ async fn open_menu(
         require_admin(ctx, i.user.id, "pick winners")?;
     }
     let user = i.user.id.get();
-    let (game, auto_claimed) = ctx
-        .db
-        .call(move |conn| {
-            let tx = conn.transaction()?;
-            let mut game = open_round(&tx, guild.get(), round)?;
-            let mut auto_claimed = false;
-            if kind == PickKind::Place {
+    let (game, auto_claimed) = if kind == PickKind::Place {
+        ctx.db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let mut game = open_round(&tx, guild.get(), round)?;
+                let mut auto_claimed = false;
                 let numbers = ledger(&game.season);
                 let money = numbers.last().map_or(0, |n| n.money(user));
                 if money <= 0 && store::claim(&tx, round, user)? {
                     game.season = store::load_season(&tx, game.season.id)?;
                     auto_claimed = true;
                 }
-            }
-            tx.commit()?;
-            Ok((game, auto_claimed))
-        })
-        .await?;
+                tx.commit()?;
+                Ok((game, auto_claimed))
+            })
+            .await?
+    } else {
+        ctx.db
+            .read(move |conn| Ok((open_round(conn, guild.get(), round)?, false)))
+            .await?
+    };
     let numbers = ledger(&game.season);
     let current = numbers.last().context("a season has rounds")?;
 
@@ -906,7 +940,7 @@ async fn picked(
         PickKind::Place => {
             let game = ctx
                 .db
-                .call(move |conn| open_round(conn, guild.get(), round))
+                .read(move |conn| open_round(conn, guild.get(), round))
                 .await?;
             i.defer(ctx).await?;
             let slip = slip(ctx, guild, &game, user, on, message.get(), None).await?;
@@ -939,7 +973,7 @@ async fn picked(
             require_admin(ctx, i.user.id, "pick winners")?;
             let game = ctx
                 .db
-                .call(move |conn| open_round(conn, guild.get(), round))
+                .read(move |conn| open_round(conn, guild.get(), round))
                 .await?;
             let numbers = ledger(&game.season);
             if !numbers.last().is_some_and(|n| n.options_left.contains(&on)) {
@@ -1130,7 +1164,7 @@ async fn undo(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId, round: i64
     let orphan = NEXT_ROUND_MESSAGES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&round)
+        .remove(round)
         .or_else(|| {
             let (ch, msg) = remembered_status?;
             let msg_id = MessageId::new(msg);
@@ -1163,7 +1197,7 @@ async fn navigate_round(
     let g = guild.get();
     let game = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             if !store::seasons(conn, g)?.iter().any(|s| s.id == season_id) {
                 return Err(user_error("That season isn't from this server."));
             }
@@ -1188,7 +1222,7 @@ async fn show_graph(
     let g = guild.get();
     let season = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             if !store::seasons(conn, g)?.iter().any(|s| s.id == season_id) {
                 return Err(user_error("That season isn't from this server."));
             }
@@ -1214,7 +1248,7 @@ async fn show_graph(
 async fn help(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId, season: i64) -> Result<()> {
     let rules = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             if !store::seasons(conn, guild.get())?
                 .iter()
                 .any(|s| s.id == season)
@@ -1234,7 +1268,7 @@ async fn rename(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId, round: i
     let user = i.user.id.get();
     let current = ctx
         .db
-        .call(move |conn| Ok(store::chosen_names(conn, guild.get())?.remove(&user)))
+        .read(move |conn| Ok(store::chosen_names(conn, guild.get())?.remove(&user)))
         .await?;
     let modal = ui::name_modal(round, current.as_deref());
     i.create_response(ctx, Response::Modal(modal)).await?;
@@ -1291,7 +1325,7 @@ async fn confirm_reset(
     // Checked here too, so an old confirmation fails before anyone types in the modal.
     let active = ctx
         .db
-        .call(move |conn| Ok(store::active_season(conn, guild.get())?))
+        .read(move |conn| Ok(store::active_season(conn, guild.get())?))
         .await?;
     if active.unwrap_or(0) != season {
         return Err(user_error(SEASON_CHANGED));
@@ -1541,5 +1575,26 @@ mod tests {
         assert!(teaser.contains("Round 1 is over"), "{teaser}");
         assert!(teaser.contains("1 lucky bettor"), "{teaser}");
         assert!(!teaser.contains("SecretMovie"), "{teaser}");
+    }
+
+    #[test]
+    fn next_round_messages_is_capped_at_128_and_evicts_oldest() {
+        let mut cache = NextRoundMessages::default();
+        let ch = ChannelId::new(10);
+        for round in 1..=(MAX_NEXT_ROUND_MESSAGES as i64 + 5) {
+            cache.insert(round, (ch, MessageId::new(round as u64 + 1000)));
+        }
+        assert_eq!(cache.entries.len(), MAX_NEXT_ROUND_MESSAGES);
+        assert_eq!(cache.order.len(), MAX_NEXT_ROUND_MESSAGES);
+        // Oldest 5 entries (1..=5) were evicted.
+        for evicted in 1..=5 {
+            assert!(cache.remove(evicted).is_none());
+        }
+        // Newer entries remain removable.
+        assert_eq!(cache.remove(6), Some((ch, MessageId::new(1006))));
+        assert_eq!(
+            cache.remove(MAX_NEXT_ROUND_MESSAGES as i64 + 5),
+            Some((ch, MessageId::new(MAX_NEXT_ROUND_MESSAGES as u64 + 1005)))
+        );
     }
 }

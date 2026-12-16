@@ -7,6 +7,8 @@ use anyhow::Context as _;
 use futures::future::join_all;
 use serde_json::{Value, json};
 use tracing::warn;
+use twilight_model::channel::message::Embed;
+use twilight_model::channel::message::component::Component;
 
 pub use super::store::StoredPart;
 use super::store::{self, Turn};
@@ -104,6 +106,60 @@ pub fn is_owner_command(ctx: &BotCtx, msg: &Message) -> bool {
     ctx.is_owner(msg.author.id)
 }
 
+/// Collects readable prose from Components V2 (`TextDisplay`, `Container`, `Section`),
+/// skipping interactive button/menu controls.
+fn collect_component_text(components: &[Component], out: &mut Vec<String>) {
+    for component in components {
+        match component {
+            Component::TextDisplay(td) => {
+                let trimmed = td.content.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Component::Container(container) => {
+                collect_component_text(&container.components, out);
+            }
+            Component::Section(section) => {
+                collect_component_text(&section.components, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collects readable title, description, and field text from embeds on bot messages.
+fn collect_embed_text(embeds: &[Embed], out: &mut Vec<String>) {
+    for embed in embeds {
+        if let Some(title) = embed
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(title.to_string());
+        }
+        if let Some(desc) = embed
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(desc.to_string());
+        }
+        for field in &embed.fields {
+            let name = field.name.trim();
+            let value = field.value.trim();
+            match (name.is_empty(), value.is_empty()) {
+                (false, false) => out.push(format!("{name}: {value}")),
+                (false, true) => out.push(name.to_string()),
+                (true, false) => out.push(value.to_string()),
+                (true, true) => {}
+            }
+        }
+    }
+}
+
 /// What chat stores for a message: its text (with attachments and embeds, tagged with the
 /// author for messages from people) and links to its media. `text` replaces the message
 /// content, for example without the bot mention. `owner` is passed explicitly so only a
@@ -118,11 +174,19 @@ pub async fn read_message(
 ) -> Vec<StoredPart> {
     // "<@123>" becomes "@name" and "<#123>" "#name", so the model sees who and where.
     let guild = channels::message_guild(ctx, msg);
-    let text = channels::name_people(ctx, msg, text);
-    let text = channels::name_channels(ctx, guild, &text).await;
     let text = if from_bot {
-        text
+        let mut raw_parts = Vec::new();
+        if !text.trim().is_empty() {
+            raw_parts.push(text.to_string());
+        }
+        collect_component_text(&msg.components, &mut raw_parts);
+        collect_embed_text(&msg.embeds, &mut raw_parts);
+        let combined = raw_parts.join("\n");
+        let named = channels::name_people(ctx, msg, &combined);
+        channels::name_channels(ctx, guild, &named).await
     } else {
+        let text = channels::name_people(ctx, msg, text);
+        let text = channels::name_channels(ctx, guild, &text).await;
         // `attachment_text` and `embed_text` escape all untrusted content inside their own tags,
         // so only the message's free text goes through `break_boundary_tags`.
         let trusted_prefix = format!("{}{}", attachment_text(msg).await, embed_text(msg));
@@ -202,21 +266,32 @@ const MAX_LINKED: usize = 3;
 /// and files. Only messages in the asker's server (or this DM); for the others the model reads
 /// why not. Empty when `text` has no message links.
 pub async fn linked_messages(ctx: &BotCtx, asker: &Asker, text: &str) -> Vec<StoredPart> {
-    let links = tools::find_message_links(text);
+    let links: Vec<String> = tools::find_message_links(text)
+        .into_iter()
+        .take(MAX_LINKED)
+        .collect();
     if links.is_empty() {
         return Vec::new();
     }
-    let mut blocks = Vec::new();
-    let mut media = Vec::new();
-    for link in links.into_iter().take(MAX_LINKED) {
-        let (trusted_prefix, untrusted_body) = match tools::linked_message(ctx, asker, &link).await
-        {
+    let fetched = join_all(links.iter().map(|link| async move {
+        match tools::linked_message(ctx, asker, link).await {
             Ok(msg) => {
+                let prefix = format!("{}{}", attachment_text(&msg).await, embed_text(&msg));
+                let body = tools::format_linked(ctx, asker, &msg).await;
+                Ok((msg, prefix, body))
+            }
+            Err(err) => Err(err),
+        }
+    }))
+    .await;
+
+    let mut blocks = Vec::with_capacity(links.len());
+    let mut media = Vec::new();
+    for (link, result) in links.into_iter().zip(fetched) {
+        let (trusted_prefix, untrusted_body) = match result {
+            Ok((msg, prefix, body)) => {
                 media.extend(media_parts(&msg));
-                (
-                    format!("{}{}", attachment_text(&msg).await, embed_text(&msg)),
-                    tools::format_linked(ctx, asker, &msg).await,
-                )
+                (prefix, body)
             }
             Err(err) => {
                 if !is_user_error(&err) {
@@ -256,6 +331,19 @@ pub fn context_block(texts: &[String]) -> Option<String> {
     Some(format!("<context>\n{}\n</context>", texts.join("\n")))
 }
 
+/// Whether the triggering message itself (before any `<linked_messages>` attachments)
+/// carried a voice/audio attachment.
+pub(super) fn own_has_audio(parts: &[StoredPart]) -> bool {
+    for part in parts {
+        match part {
+            StoredPart::Text { text } if text.starts_with("<linked_messages>") => return false,
+            StoredPart::Audio { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Note added to the current turn when someone sent a voice message, the model can hear
 /// it, and `send_voice_message` is available, so Vivy naturally replies in her own voice.
 pub(super) fn voice_reply_note(
@@ -265,6 +353,32 @@ pub(super) fn voice_reply_note(
 ) -> Option<&'static str> {
     (is_voice_turn && hears_audio && voice_available)
         .then_some("[Sent a voice message — reply with a voice message using send_voice_message]")
+}
+
+/// Rebuilds the entire conversation as [`Input::Full`] (used directly when no answer can be
+/// continued, or as a fallback when an `Input::After` continuation ID returns HTTP 404).
+pub async fn build_full_input(
+    ctx: &BotCtx,
+    provider: &dyn ChatProvider,
+    chain: &[Turn],
+    voice_available: bool,
+) -> Input {
+    let media_turns = if provider.sends_full_history() {
+        usize::MAX
+    } else {
+        MEDIA_TURNS
+    };
+    Input::Full(
+        to_model_turns(
+            ctx,
+            chain,
+            media_turns,
+            provider.watches_video(),
+            provider.hears_audio(),
+            voice_available,
+        )
+        .await,
+    )
 }
 
 /// Picks what to send: only the new turns when the newest answer in the chain was written
@@ -301,17 +415,7 @@ pub async fn build_input(
             )
             .await,
         },
-        None => Input::Full(
-            to_model_turns(
-                ctx,
-                chain,
-                media_turns,
-                watches_video,
-                hears_audio,
-                voice_available,
-            )
-            .await,
-        ),
+        None => build_full_input(ctx, provider, chain, voice_available).await,
     }
 }
 
@@ -409,10 +513,7 @@ async fn to_model_turns(
             }
         }
         if index + 1 == turns.len() && turn.role == Role::User {
-            let is_voice_turn = turn
-                .parts
-                .iter()
-                .any(|p| matches!(p, StoredPart::Audio { .. }));
+            let is_voice_turn = own_has_audio(&turn.parts);
             if let Some(note) = voice_reply_note(is_voice_turn, hears_audio, voice_available) {
                 parts.push(Part::System(note.into()));
             }
@@ -500,7 +601,7 @@ async fn load_part(
                     Ok(data) => vec![Part::Video(ModelFile {
                         name: file_name(url),
                         mime: media.mime.to_string(),
-                        data,
+                        data: std::sync::Arc::new(data),
                     })],
                     Err(err) => {
                         warn!("couldn't load {url} for chat: {err:#}");
@@ -528,7 +629,7 @@ async fn load_part(
                 Ok(data) => vec![Part::Audio(ModelFile {
                     name: name.clone(),
                     mime: mime.clone(),
-                    data,
+                    data: std::sync::Arc::new(data),
                 })],
                 Err(err) => {
                     warn!("couldn't load voice message {name} for chat: {err:#}");
@@ -544,7 +645,7 @@ async fn load_part(
                 Ok(data) => vec![Part::File(ModelFile {
                     name: name.clone(),
                     mime: mime.clone(),
-                    data,
+                    data: std::sync::Arc::new(data),
                 })],
                 Err(err) => {
                     warn!("couldn't load {name} for chat: {err:#}");
@@ -687,7 +788,7 @@ pub async fn turn_for_reference(
     let id = referenced.id.get();
     if let Some(turn) = ctx
         .db
-        .call(move |conn| store::turn_for_message(conn, id))
+        .read(move |conn| store::turn_for_message(conn, id))
         .await?
     {
         return Ok(turn.id);
@@ -969,5 +1070,94 @@ mod tests {
         let mut zero = make("gemini", 0);
         zero.created_at = 0;
         assert!(!is_continuable(&zero, "gemini", "m", now));
+    }
+
+    #[test]
+    fn own_has_audio_ignores_audio_inside_linked_messages() {
+        let linked_only = vec![
+            StoredPart::Text {
+                text: "<user name=\"Alice\" id=\"1\">listen to this</user>".into(),
+            },
+            StoredPart::Text {
+                text: "<linked_messages>\n<linked_message link=\"x\">...</linked_message>\n</linked_messages>".into(),
+            },
+            StoredPart::Audio {
+                url: "https://cdn.discordapp.com/attachments/1/2/voice.ogg".into(),
+                name: "voice.ogg".into(),
+                mime: "audio/ogg".into(),
+            },
+        ];
+        assert!(!own_has_audio(&linked_only));
+
+        let own_audio = vec![
+            StoredPart::Text {
+                text: "<user name=\"Alice\" id=\"1\">[Voice message]</user>".into(),
+            },
+            StoredPart::Audio {
+                url: "https://cdn.discordapp.com/attachments/1/2/own.ogg".into(),
+                name: "own.ogg".into(),
+                mime: "audio/ogg".into(),
+            },
+            StoredPart::Text {
+                text: "<linked_messages>\n...\n</linked_messages>".into(),
+            },
+        ];
+        assert!(own_has_audio(&own_audio));
+    }
+
+    #[test]
+    fn bot_component_and_embed_text_extracts_v2_cards_and_embeds() {
+        use twilight_model::channel::message::component::{Container, Section, TextDisplay};
+
+        let mut msg = crate::util::discord::test_message(json!({ "content": "" }));
+        msg.components = vec![Component::Container(Container {
+            id: None,
+            accent_color: None,
+            spoiler: None,
+            components: vec![
+                Component::TextDisplay(TextDisplay {
+                    id: None,
+                    content: "**Card #42**".into(),
+                }),
+                Component::Section(Section {
+                    id: None,
+                    components: vec![Component::TextDisplay(TextDisplay {
+                        id: None,
+                        content: "Pick your snack".into(),
+                    })],
+                    accessory: Box::new(Component::Button(
+                        crate::util::discord::button(
+                            "x",
+                            "Click",
+                            twilight_model::channel::message::component::ButtonStyle::Primary,
+                        )
+                        .into(),
+                    )),
+                }),
+            ],
+        })];
+        msg.embeds = vec![
+            serde_json::from_value(json!({
+                "type": "rich",
+                "title": "Routine Output",
+                "description": "All checks passed",
+                "fields": [{"name": "Status", "value": "OK", "inline": true}]
+            }))
+            .unwrap(),
+        ];
+
+        let mut out = Vec::new();
+        collect_component_text(&msg.components, &mut out);
+        collect_embed_text(&msg.embeds, &mut out);
+        assert_eq!(
+            out,
+            [
+                "**Card #42**",
+                "Pick your snack",
+                "Routine Output",
+                "All checks passed",
+                "Status: OK"
+            ]
+        );
     }
 }

@@ -96,7 +96,7 @@ pub async fn dashboard_summary(ctx: &BotCtx, guild: GuildId) -> Result<String> {
     let g = guild.get();
     let status = ctx
         .db
-        .call(move |conn| Ok(store::crawl_status(conn, g)?))
+        .read(move |conn| Ok(store::crawl_status(conn, g)?))
         .await?;
     Ok(if status.channels == 0 {
         "Not started".to_string()
@@ -114,7 +114,7 @@ pub async fn render_dashboard(ctx: &BotCtx, guild: GuildId, notice: Option<&str>
     let g = guild.get();
     let (status, unfinished, failed_channels, failures, dropped) = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             Ok((
                 store::crawl_status(conn, g)?,
                 store::unfinished_crawl_channels(conn, g)?,
@@ -584,7 +584,7 @@ async fn crawl(ctx: &BotCtx, guild: GuildId, guard: &mut WorkerGuard) -> Result<
         }
         let (running, unfinished) = ctx
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 Ok((
                     store::is_running(conn, g)?,
                     store::unfinished_crawl_channels(conn, g)?,
@@ -617,7 +617,7 @@ async fn crawl(ctx: &BotCtx, guild: GuildId, guard: &mut WorkerGuard) -> Result<
             // An admin may have pressed start again just before this; then keep going.
             let again = ctx
                 .db
-                .call(move |conn| Ok(store::is_running(conn, g)?))
+                .read(move |conn| Ok(store::is_running(conn, g)?))
                 .await?;
             if again && guard.try_reacquire() {
                 continue;
@@ -673,7 +673,7 @@ async fn read_page(
     let finished = messages.len() < PAGE as usize;
     let jobs: Vec<_> = messages
         .iter()
-        .filter(|m| !m.author.bot)
+        .filter(|m| !m.author.bot && collect::has_content(m))
         .map(|msg| async move {
             match index::index_message(ctx, guild, msg).await {
                 Ok(count) => count,
@@ -725,7 +725,7 @@ async fn catch_up(ctx: &BotCtx, guild: GuildId) -> Result<()> {
     let g = guild.get();
     let channels = ctx
         .db
-        .call(move |conn| Ok(store::catch_up_channels(conn, g)?))
+        .read(move |conn| Ok(store::catch_up_channels(conn, g)?))
         .await?;
     let mut total = 0;
     for (channel, after) in channels {

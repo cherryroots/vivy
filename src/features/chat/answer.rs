@@ -54,6 +54,9 @@ pub struct Job {
     pub cancel: CancellationToken,
     /// Kept up to date with the reply's messages, so ❌ on any of them finds this answer.
     pub message_ids: Arc<Mutex<Vec<MessageId>>>,
+    /// Full conversation chain and `voice_available` flag so round-0 `Input::After` 404s can
+    /// fall back transparently to `Input::Full`.
+    pub full_history: Option<(Vec<super::store::Turn>, bool)>,
 }
 
 pub enum End {
@@ -122,6 +125,21 @@ impl Screen {
         self.shown = parts;
         *self.message_ids.lock().unwrap_or_else(|e| e.into_inner()) = self.reply.message_ids();
         Ok(())
+    }
+
+    /// Updates Discord during streaming without aborting the answer on transient HTTP errors
+    /// or `10008 Unknown Message` (deleted placeholder).
+    async fn show_resilient(&mut self, ctx: &BotCtx) {
+        if let Err(err) = self.show(ctx).await {
+            if crate::util::reply::is_already_deleted(&err) {
+                warn!("reply placeholder was deleted (10008); resetting live reply: {err:#}");
+                self.reply.reset();
+                self.shown.clear();
+                *self.message_ids.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+            } else {
+                warn!("couldn't update live reply during stream: {err:#}");
+            }
+        }
     }
 }
 
@@ -206,11 +224,16 @@ fn finalize_text(
     unanswered: &[String],
     tool_posted: bool,
 ) {
+    // When a tool (e.g. a voice message) already posted the reply and the final round wrote
+    // nothing, clear any pre-tool narration too so the placeholder is cleanly deleted.
+    if text.trim().is_empty() && tool_posted {
+        preamble.clear();
+        return;
+    }
     // If the final round wrote nothing after a tool call (e.g. the model stated its answer
     // right before saving a memory or generating a file), promote the last preamble chunk
     // back to full body size before applying trailing progress notes.
     if text.trim().is_empty()
-        && !tool_posted
         && let Some(last) = preamble.pop()
     {
         *text = last;
@@ -219,9 +242,7 @@ fn finalize_text(
     // even when it's the answer ("My pick is…", then a tool to remember it). Notes with
     // nothing written after them stay in the reply, unless a tool's message (like a voice
     // message) was the whole answer.
-    if !text.trim().is_empty() || !tool_posted {
-        *text = with_notes(text, unanswered);
-    }
+    *text = with_notes(text, unanswered);
 }
 
 /// Combines muted `-# ` preamble lines with the full-size current/final round text.
@@ -248,28 +269,66 @@ fn with_notes(text: &str, notes: &[String]) -> String {
     parts.join("\n\n")
 }
 
+fn is_bare_formatting(s: &str) -> bool {
+    s.trim()
+        .chars()
+        .all(|c| matches!(c, '*' | '_' | '`') || c.is_whitespace())
+}
+
+fn strip_trailing_bare_marker(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if s.is_empty() || is_bare_formatting(s) {
+            return "";
+        }
+        if let Some(ws) = s.rfind(char::is_whitespace) {
+            let ws_len = s[ws..].chars().next().map_or(0, char::len_utf8);
+            let tail = &s[ws + ws_len..];
+            if !tail.is_empty() && tail.chars().all(|c| matches!(c, '*' | '_')) {
+                s = &s[..ws];
+                continue;
+            }
+        }
+        break;
+    }
+    s.trim()
+}
+
 /// Extracts the latest section of a streaming progress note. Gemini accumulates multiple
 /// `**Heading**\n\nBody` sections into one growing thought summary; taking the last
-/// heading (or last non-empty paragraph when a multi-paragraph note exceeds `NOTE_LENGTH`)
+/// heading (or last non-empty paragraph when that section or note exceeds `NOTE_LENGTH`)
 /// keeps `-# 💬 …` live instead of freezing on the first 190 characters, while keeping
-/// short multi-line progress updates intact.
+/// short multi-line progress updates intact and ignoring bare formatting tokens (`**`, `*`, `_`).
 fn latest_progress_snippet(note: &str) -> &str {
-    let trimmed = note.trim();
-    if let Some(idx) = trimmed.rfind("\n**") {
-        let candidate = trimmed[idx + 1..].trim();
-        if !candidate.is_empty() {
-            return candidate;
+    let cleaned = strip_trailing_bare_marker(note);
+    if cleaned.is_empty() {
+        return "";
+    }
+    if let Some(idx) = cleaned.rfind("\n**") {
+        let section = strip_trailing_bare_marker(&cleaned[idx + 1..]);
+        if !section.is_empty() {
+            if section.chars().count() <= NOTE_LENGTH {
+                return section;
+            }
+            if let Some(last) = section
+                .rsplit("\n\n")
+                .map(strip_trailing_bare_marker)
+                .find(|p| !p.is_empty())
+            {
+                return last;
+            }
+            return section;
         }
     }
-    if trimmed.chars().count() > NOTE_LENGTH
-        && let Some((_, last)) = trimmed.rsplit_once("\n\n")
+    if cleaned.chars().count() > NOTE_LENGTH
+        && let Some(last) = cleaned
+            .rsplit("\n\n")
+            .map(strip_trailing_bare_marker)
+            .find(|p| !p.is_empty())
     {
-        let last = last.trim();
-        if !last.is_empty() {
-            return last;
-        }
+        return last;
     }
-    trimmed
+    cleaned
 }
 
 /// The messages to show: the text split to fit, with the note and the status as the last
@@ -461,6 +520,7 @@ pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome
         provider,
         &job.asker,
         job.input,
+        job.full_history.as_ref(),
         &job.cancel,
         &mut screen,
     )
@@ -488,7 +548,7 @@ pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome
             }
             let written = Written {
                 provider: provider.name().to_string(),
-                model: provider.model().to_string(),
+                model: done.model.unwrap_or_else(|| provider.model().to_string()),
                 continuation_id: done.continuation,
                 native_json: serde_json::to_string(&rounds).ok(),
             };
@@ -510,7 +570,16 @@ pub async fn run(ctx: &BotCtx, provider: &dyn ChatProvider, job: Job) -> Outcome
         warn!("couldn't attach the answer's files: {err:#}");
         append_status(&mut screen.status, "⚠️ Some files couldn't be attached.");
     }
-    let end = match (screen.show(ctx).await, end) {
+    let show_result = match screen.show(ctx).await {
+        Err(err) if crate::util::reply::is_already_deleted(&err) => {
+            warn!("final reply target was deleted (10008); sending fresh reply: {err:#}");
+            screen.reply.reset();
+            screen.shown.clear();
+            screen.show(ctx).await
+        }
+        other => other,
+    };
+    let end = match (show_result, end) {
         (Err(err), End::Finished) => End::Failed(err.context("showing the answer")),
         (_, end) => end,
     };
@@ -561,18 +630,21 @@ async fn stream_answer(
     provider: &dyn ChatProvider,
     asker: &Asker,
     mut input: Input,
+    full_history: Option<&(Vec<super::store::Turn>, bool)>,
     cancel: &CancellationToken,
     screen: &mut Screen,
 ) -> anyhow::Result<Option<Finished>> {
     let (tools, owners) = tools_for(ctx, asker, provider.opens_files());
     let mut rounds = Vec::new();
     let mut files = Vec::new();
-    screen.show(ctx).await?;
+    screen.show_resilient(ctx).await;
 
     // One round more than `max_tool_rounds`: after the last round of tools she has to
     // answer without them.
     let max_rounds = super::chime::settings(ctx).max_tool_rounds;
-    for round in 0..=max_rounds {
+    let mut round = 0usize;
+    let mut retried_full = false;
+    while round <= max_rounds {
         let request = ChatRequest {
             system: SYSTEM_PROMPT.to_string(),
             input: input.clone(),
@@ -581,9 +653,30 @@ async fn stream_answer(
             job: "chat",
             answer_now: round == max_rounds,
         };
-        let mut events = tokio::select! {
-            events = provider.stream(request) => events?,
+        let stream_res = tokio::select! {
+            events = provider.stream(request) => events,
             () = cancel.cancelled() => return Ok(None),
+        };
+        let mut events = match stream_res {
+            Ok(events) => events,
+            Err(err) => {
+                if round == 0
+                    && !retried_full
+                    && matches!(input, Input::After { .. })
+                    && crate::ai::fallback::is_not_found(&err)
+                    && let Some((chain, voice_available)) = full_history
+                {
+                    warn!(
+                        "continuation missing upstream (404); rebuilding full history and retrying: {err:#}"
+                    );
+                    input =
+                        super::history::build_full_input(ctx, provider, chain, *voice_available)
+                            .await;
+                    retried_full = true;
+                    continue;
+                }
+                return Err(err);
+            }
         };
 
         // A new round of text starts a new paragraph.
@@ -591,6 +684,7 @@ async fn stream_answer(
         let mut current_activity = Activity::Thinking;
         let mut activity_started = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut fallback_retry = false;
         let done = loop {
             tokio::select! {
                 () = cancel.cancelled() => return Ok(None),
@@ -604,11 +698,25 @@ async fn stream_answer(
                             ));
                         }
                     }
-                    screen.show(ctx).await?;
+                    screen.show_resilient(ctx).await;
                 }
                 event = events.recv() => match event {
                     None => return Err(anyhow!("the model's stream closed early")),
-                    Some(Err(err)) => return Err(err),
+                    Some(Err(err)) => {
+                        if round == 0
+                            && !retried_full
+                            && matches!(input, Input::After { .. })
+                            && crate::ai::fallback::is_not_found(&err)
+                            && full_history.is_some()
+                        {
+                            warn!(
+                                "continuation missing upstream (404) in stream; rebuilding full history and retrying: {err:#}"
+                            );
+                            fallback_retry = true;
+                            break Done::default();
+                        }
+                        return Err(err);
+                    }
                     Some(Ok(ChatEvent::TextDelta(delta))) => {
                         if first_delta && !screen.text.is_empty() && !screen.text.ends_with('\n') {
                             screen.text.push_str("\n\n");
@@ -655,6 +763,15 @@ async fn stream_answer(
                 },
             }
         };
+        if fallback_retry && let Some((chain, voice_available)) = full_history {
+            screen.preamble.clear();
+            screen.text.clear();
+            screen.note = None;
+            screen.unanswered.clear();
+            input = super::history::build_full_input(ctx, provider, chain, *voice_available).await;
+            retried_full = true;
+            continue;
+        }
         files.extend(done.files.iter().cloned());
         if done.tool_calls.is_empty() {
             rounds.push(NativeRound {
@@ -679,7 +796,7 @@ async fn stream_answer(
         for (idx, call) in done.tool_calls.iter().enumerate() {
             let base = tool_status(&owners, &call.name, &call.args);
             screen.status = Some(format_tool_status(&base, idx, total_calls, None));
-            screen.show(ctx).await?;
+            screen.show_resilient(ctx).await;
             let started = tokio::time::Instant::now();
             let mut tick = tokio::time::interval(Duration::from_secs(5));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -700,7 +817,7 @@ async fn stream_answer(
                                 total_calls,
                                 Some(elapsed),
                             ));
-                            screen.show(ctx).await?;
+                            screen.show_resilient(ctx).await;
                         }
                     }
                 }
@@ -723,6 +840,7 @@ async fn stream_answer(
             results,
             setup: done.setup,
         });
+        round += 1;
     }
     Err(anyhow!(
         "the model kept calling tools ({max_rounds} rounds)"
@@ -755,12 +873,11 @@ pub(super) fn tools_for(
         if !ctx.allows(feature.name(), asker.guild, asker.channel) {
             continue;
         }
-        for tool in feature.tools() {
+        for tool in feature.tools_for_provider(opens_files) {
             owners.insert(tool.name, feature.clone());
             tools.push(tool);
         }
     }
-    apply_provider_tool_overrides(&mut tools, opens_files);
     (tools, owners)
 }
 
@@ -807,6 +924,36 @@ pub(super) fn filter_tool_args(tool: &ToolDef, args: &serde_json::Value) -> serd
     serde_json::Value::Object(filtered)
 }
 
+/// Validates that `args` is a JSON object (or `Null`, treated as `{}` for zero-argument
+/// tools) and strips undeclared properties using `def`. Returns an explicit error string on
+/// malformed `Value::String` or other non-object arguments so the tool is not executed.
+pub(super) fn parse_object_args(
+    tool_name: &str,
+    args: &serde_json::Value,
+    def: Option<&ToolDef>,
+) -> std::result::Result<serde_json::Value, String> {
+    let empty = serde_json::Value::Object(serde_json::Map::new());
+    let object = match args {
+        serde_json::Value::Object(_) => args,
+        serde_json::Value::Null => &empty,
+        serde_json::Value::String(raw) => {
+            return Err(format!(
+                "Error: invalid JSON arguments for `{tool_name}`: expected a JSON object, got malformed text: {}",
+                shorten(raw, 200)
+            ));
+        }
+        other => {
+            return Err(format!(
+                "Error: invalid JSON arguments for `{tool_name}`: expected a JSON object, got {other}"
+            ));
+        }
+    };
+    Ok(match def {
+        Some(def) => filter_tool_args(def, object),
+        None => serde_json::json!({}),
+    })
+}
+
 /// Runs one tool call. Whatever happens, the model gets text back: the result or the error.
 pub(super) async fn run_tool(
     ctx: &BotCtx,
@@ -818,9 +965,10 @@ pub(super) async fn run_tool(
     let Some(feature) = owners.get(call.name.as_str()) else {
         return format!("Error: there is no tool named {}.", call.name).into();
     };
-    let args = match tools.iter().find(|t| t.name == call.name) {
-        Some(def) => filter_tool_args(def, &call.args),
-        None => serde_json::json!({}),
+    let def = tools.iter().find(|t| t.name == call.name);
+    let args = match parse_object_args(&call.name, &call.args, def) {
+        Ok(args) => args,
+        Err(err) => return err.into(),
     };
     match feature
         .run_tool_with_pictures(ctx, asker, &call.name, &args)
@@ -852,10 +1000,9 @@ async fn attach_files(
         return Ok(());
     }
     let mut attachments = Vec::new();
-    for file in &screen.tool_files {
-        attachments.push((file.name.clone(), file.data.clone()));
+    for file in screen.tool_files.iter_mut().take(MAX_FILES) {
+        attachments.push((file.name.clone(), std::mem::take(&mut file.data)));
     }
-    attachments.truncate(MAX_FILES);
     let room = MAX_FILES - attachments.len();
     for file in made.iter().take(room) {
         let data = provider.download_file(file).await?;
@@ -1294,13 +1441,70 @@ mod tests {
         );
         assert_eq!(text, "My pick is pensivesnail.");
 
-        // When a tool already posted the reply (e.g. voice message), neither preamble nor
-        // unanswered notes are promoted into an extra text message.
+        // When a tool already posted the reply (e.g. voice message), clear preamble too so
+        // the placeholder is deleted instead of leaving stray pre-tool narration.
         let mut preamble = vec!["Recording now.".to_string()];
         let mut text = String::new();
         finalize_text(&mut preamble, &mut text, &["Done.".into()], true);
-        assert_eq!(preamble, ["Recording now."]);
+        assert!(preamble.is_empty());
         assert!(text.is_empty());
+        assert_eq!(
+            render(&compose_text(&preamble, &text), None, None),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn parse_object_args_rejects_malformed_strings_and_allows_null() {
+        let def = ToolDef {
+            name: "memory",
+            description: "",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"}
+                }
+            }),
+        };
+        assert_eq!(
+            parse_object_args(
+                "memory",
+                &serde_json::json!({"command": "view", "extra": 1}),
+                Some(&def)
+            ),
+            Ok(serde_json::json!({"command": "view"}))
+        );
+        assert_eq!(
+            parse_object_args("memory", &serde_json::Value::Null, Some(&def)),
+            Ok(serde_json::json!({}))
+        );
+        let err =
+            parse_object_args("memory", &serde_json::json!("{bad json"), Some(&def)).unwrap_err();
+        assert!(err.contains("invalid JSON arguments for `memory`"), "{err}");
+        assert!(err.contains("{bad json"), "{err}");
+        assert!(parse_object_args("memory", &serde_json::json!([1, 2]), Some(&def)).is_err());
+    }
+
+    #[test]
+    fn latest_progress_snippet_falls_back_to_last_paragraph_and_ignores_bare_markers() {
+        // Long heading section (> NOTE_LENGTH) falls back to its latest paragraph.
+        let filler = "x ".repeat(120);
+        let note =
+            format!("**Intro**\n\nOld\n\n**Big Heading**\n\n{filler}\n\nLatest short paragraph.");
+        assert_eq!(latest_progress_snippet(&note), "Latest short paragraph.");
+
+        // Bare formatting tokens are stripped/ignored mid-stream.
+        assert_eq!(latest_progress_snippet("**"), "");
+        assert_eq!(latest_progress_snippet("  *  "), "");
+        assert_eq!(latest_progress_snippet("_"), "");
+        assert_eq!(
+            latest_progress_snippet("**Step 1**\n\nChecking logs\n\n**"),
+            "**Step 1**\n\nChecking logs"
+        );
+        assert_eq!(
+            latest_progress_snippet("**Step 1**\n\nChecking logs *"),
+            "**Step 1**\n\nChecking logs"
+        );
     }
 
     #[test]
@@ -1395,5 +1599,206 @@ mod tests {
             format_attached_files(&files),
             "📎 `plot.png` (2.0 KB), `notes.txt` (512 B), `video.mp4` (2.0 MB)"
         );
+    }
+
+    #[tokio::test]
+    async fn input_after_404_falls_back_to_input_full_and_preserves_done_model() {
+        use std::collections::VecDeque;
+
+        use async_trait::async_trait;
+        use chrono::Utc;
+        use tokio::sync::{broadcast, mpsc};
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+
+        use crate::ai::fallback::ApiError;
+        use crate::ai::{Ai, ChatRequest, Part, Role};
+        use crate::core::Timers;
+        use crate::core::config::Config;
+        use crate::core::db::Db;
+        use crate::core::gateway::Gateway;
+        use crate::features::chat::store::{StoredPart, Turn};
+        use crate::util::discord::{ApplicationId, ChannelId, Http, UserId};
+
+        struct Mock404Provider {
+            inputs: Mutex<Vec<Input>>,
+            responses: Mutex<VecDeque<anyhow::Result<Vec<ChatEvent>>>>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for Mock404Provider {
+            fn name(&self) -> &'static str {
+                "gemini"
+            }
+
+            fn model(&self) -> &str {
+                "gemini-4-neon"
+            }
+
+            async fn stream(
+                &self,
+                request: ChatRequest,
+            ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<ChatEvent>>> {
+                self.inputs.lock().unwrap().push(request.input);
+                let next = self.responses.lock().unwrap().pop_front().unwrap()?;
+                let (tx, rx) = mpsc::channel(next.len().max(1));
+                tokio::spawn(async move {
+                    for ev in next {
+                        let _ = tx.send(Ok(ev)).await;
+                    }
+                });
+                Ok(rx)
+            }
+
+            async fn download_file(&self, _file: &GeneratedFile) -> anyhow::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let db = Db::open_in_memory().await.unwrap();
+        let features = Arc::new(crate::features::all());
+        let (events, _) = broadcast::channel(8);
+        let ctx = BotCtx {
+            http: Arc::new(Http::new("Bot test".into())),
+            cache: Arc::new(
+                DefaultInMemoryCache::builder()
+                    .resource_types(ResourceType::empty())
+                    .build(),
+            ),
+            gateway: Arc::new(Gateway::new(Vec::new())),
+            application_id: ApplicationId::new(1),
+            commands: Arc::new(Vec::new()),
+            db,
+            config: Arc::new(Config::parse("").unwrap()),
+            ai: Ai::default(),
+            web: reqwest::Client::new(),
+            events,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: Timers::default(),
+            features,
+            bot_id: UserId::new(99),
+            bot_name: "VivyTest".into(),
+            app_owners: Arc::new(vec![UserId::new(1)]),
+            started_at: Utc::now(),
+        };
+
+        let provider = Mock404Provider {
+            inputs: Mutex::new(Vec::new()),
+            responses: Mutex::new(VecDeque::from([
+                Err(anyhow::Error::new(ApiError {
+                    provider: "gemini",
+                    status: reqwest::StatusCode::NOT_FOUND,
+                    message: "interaction expired".into(),
+                })),
+                Ok(vec![
+                    ChatEvent::TextDelta("Recovered!".into()),
+                    ChatEvent::Done(Done {
+                        model: Some("gemini-4-hydrogen".into()),
+                        ..Done::default()
+                    }),
+                ]),
+            ])),
+        };
+
+        let chain = vec![
+            Turn {
+                id: 1,
+                parent_id: None,
+                role: Role::User,
+                author_id: 1,
+                parts: vec![
+                    StoredPart::Context {
+                        text: "<vivy_self>curious</vivy_self>".into(),
+                    },
+                    StoredPart::Text {
+                        text: "<user name=\"Cherry\" id=\"1\">hi</user>".into(),
+                    },
+                ],
+                provider: None,
+                model: None,
+                continuation_id: None,
+                native_json: None,
+                channel_id: 10,
+                started_at: None,
+                error: None,
+                created_at: 1,
+            },
+            Turn {
+                id: 2,
+                parent_id: Some(1),
+                role: Role::Assistant,
+                author_id: 99,
+                parts: vec![StoredPart::Text {
+                    text: "hello!".into(),
+                }],
+                provider: Some("gemini".into()),
+                model: Some("gemini-4-neon".into()),
+                continuation_id: Some("old-interaction".into()),
+                native_json: None,
+                channel_id: 10,
+                started_at: None,
+                error: None,
+                created_at: 2,
+            },
+        ];
+
+        let asker = Asker {
+            user: UserId::new(1),
+            guild: None,
+            channel: ChannelId::new(10),
+            message: MessageId::new(20),
+            posted: Default::default(),
+        };
+        let initial_input = Input::After {
+            continuation: "old-interaction".into(),
+            new: vec![crate::ai::Turn {
+                role: Role::User,
+                parts: vec![Part::Text("follow up".into())],
+            }],
+        };
+        let mut screen = Screen {
+            reply: LiveReply::new(asker.channel, Some(asker.message)),
+            preamble: Vec::new(),
+            text: String::new(),
+            note: None,
+            unanswered: Vec::new(),
+            status: None,
+            shown: Vec::new(),
+            message_ids: Arc::new(Mutex::new(Vec::new())),
+            emoji: HashMap::new(),
+            tool_files: Vec::new(),
+        };
+        let cancel = CancellationToken::new();
+        let full_history = (chain, false);
+
+        let (done, _rounds, _files) = stream_answer(
+            &ctx,
+            &provider,
+            &asker,
+            initial_input,
+            Some(&full_history),
+            &cancel,
+            &mut screen,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(done.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(screen.text, "Recovered!");
+        let recorded = provider.inputs.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(matches!(recorded[0], Input::After { .. }));
+        match &recorded[1] {
+            Input::Full(turns) => {
+                assert_eq!(turns.len(), 2);
+                assert!(matches!(
+                    &turns[0].parts[0],
+                    Part::System(s) if s.contains("<vivy_self>curious</vivy_self>")
+                ));
+            }
+            other => panic!("expected Input::Full on retry, got {other:?}"),
+        }
     }
 }

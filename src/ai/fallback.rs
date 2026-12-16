@@ -135,6 +135,13 @@ pub fn outage(err: &anyhow::Error) -> Option<Outage> {
     None
 }
 
+/// Whether `err` (or any cause in its chain) is an upstream HTTP 404 [`ApiError`].
+pub fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<ApiError>())
+        .is_some_and(|api| api.status == reqwest::StatusCode::NOT_FOUND)
+}
+
 /// Whether a failed flex-tier request is worth retrying on the standard tier.
 /// Auth failures (401/403) and out-of-credit errors will fail on standard too.
 pub fn retry_without_flex(err: &anyhow::Error) -> bool {
@@ -303,6 +310,10 @@ impl ChatProvider for Watched {
 
     async fn download_file(&self, file: &GeneratedFile) -> anyhow::Result<Vec<u8>> {
         self.inner.download_file(file).await
+    }
+
+    async fn maintain_uploads(&self, now: DateTime<Utc>) {
+        self.inner.maintain_uploads(now).await;
     }
 }
 
@@ -482,5 +493,15 @@ mod tests {
         assert!(retry_without_flex(&api_error(503, "high demand")));
         assert!(retry_without_flex(&api_error(429, "rate limited")));
         assert!(retry_without_flex(&api_error(400, "unsupported tier")));
+    }
+
+    #[test]
+    fn is_not_found_detects_wrapped_404_api_error() {
+        assert!(is_not_found(&api_error(404, "missing")));
+        assert!(is_not_found(
+            &api_error(404, "missing").context("stream failed")
+        ));
+        assert!(!is_not_found(&api_error(500, "server error")));
+        assert!(!is_not_found(&anyhow::anyhow!("not found")));
     }
 }

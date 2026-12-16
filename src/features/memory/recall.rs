@@ -560,7 +560,7 @@ async fn index_scope_files(
 
     let (files, existing_hashes) = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let folder = store::load(conn, &owned_scope)?;
             let mut files: Vec<(String, String)> = folder
                 .into_iter()
@@ -667,7 +667,7 @@ pub async fn backfill_upkeep(ctx: &BotCtx) -> Result<()> {
     if !settings.semantic_recall || !embed::has_api_key() {
         return Ok(());
     }
-    let scopes = ctx.db.call(|conn| Ok(store::all_scopes(conn)?)).await?;
+    let scopes = ctx.db.read(|conn| Ok(store::all_scopes(conn)?)).await?;
     let mut remaining_files = MAX_UPKEEP_FILES_PER_TICK;
     let mut total_chunks = 0usize;
 
@@ -747,7 +747,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
         let fts_scope = scope.clone();
         let rows = ctx
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 Ok(store::search_fts(
                     conn,
                     &fts_scope,
@@ -800,7 +800,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
                 let sem_model = settings.embed_model.clone();
                 let cached = ctx
                     .db
-                    .call(move |conn| Ok(store::embeddings_in_scope(conn, &sem_scope, &sem_model)?))
+                    .read(move |conn| Ok(store::embeddings_in_scope(conn, &sem_scope, &sem_model)?))
                     .await?;
                 score_semantic(&query_vec, &cached, CANDIDATE_POOL)
             }
@@ -854,7 +854,7 @@ mod tests {
 
         assert_eq!(
             crate::core::db::migrate(&mut conn, "memory", store::MIGRATIONS).unwrap(),
-            1
+            2
         );
 
         // Backfilled row is immediately searchable in server:1 only.

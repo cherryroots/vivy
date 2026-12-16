@@ -14,16 +14,19 @@
 //!
 //! Games don't check it.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, RwLock, Weak};
+
 use chrono::Utc;
 use chrono_tz::Tz;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use super::emoji::NoTools;
 use super::tools::format_message;
 use crate::ai::{ChatRequest, Input, Part, Role, ToolDef, Turn, complete};
-use crate::core::{Asker, BotCtx, Result, user_error};
+use crate::core::{Asker, BotCtx, Feature, Result, user_error};
 use crate::util::discord::{Draft, Message, UserId, display_name, no_pings, start_typing};
 use crate::util::people::parse_user_id;
 use crate::util::split::{DISCORD_LIMIT, split_message};
@@ -64,6 +67,68 @@ pub enum BlockReason {
     Vivy,
 }
 
+type BlocklistKey = Weak<Vec<Arc<dyn Feature>>>;
+type BlocklistCacheEntry = (BlocklistKey, HashMap<u64, Entry>);
+
+/// Per-bot-instance write-through cache of `ai_blocklist`, keyed by a `Weak` pointer to
+/// `BotCtx::features` so parallel tests with distinct in-memory DBs stay isolated and dropped
+/// contexts prune automatically.
+static BLOCKLIST_CACHE: LazyLock<RwLock<Vec<BlocklistCacheEntry>>> =
+    LazyLock::new(Default::default);
+
+async fn cached_entry(ctx: &BotCtx, user: UserId) -> Option<Entry> {
+    let id = user.get();
+    let target = Arc::downgrade(&ctx.features);
+    {
+        let cache = BLOCKLIST_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, entries)) = cache.iter().find(|(weak, _)| Weak::ptr_eq(weak, &target)) {
+            return entries.get(&id).cloned();
+        }
+    }
+
+    let rows = match ctx.db.read(|conn| Ok(list(conn)?)).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn!("couldn't read the AI blocklist: {err:#}");
+            return None;
+        }
+    };
+    let map: HashMap<u64, Entry> = rows.into_iter().collect();
+
+    let mut cache = BLOCKLIST_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, existing)) = cache.iter().find(|(weak, _)| Weak::ptr_eq(weak, &target)) {
+        return existing.get(&id).cloned();
+    }
+    let found = map.get(&id).cloned();
+    cache.push((target, map));
+    found
+}
+
+fn cache_upsert(ctx: &BotCtx, id: u64, entry: Entry) {
+    let target = Arc::downgrade(&ctx.features);
+    let mut cache = BLOCKLIST_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, entries)) = cache
+        .iter_mut()
+        .find(|(weak, _)| Weak::ptr_eq(weak, &target))
+    {
+        entries.insert(id, entry);
+    }
+}
+
+fn cache_remove(ctx: &BotCtx, id: u64) {
+    let target = Arc::downgrade(&ctx.features);
+    let mut cache = BLOCKLIST_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, entries)) = cache
+        .iter_mut()
+        .find(|(weak, _)| Weak::ptr_eq(weak, &target))
+    {
+        entries.remove(&id);
+    }
+}
+
 /// Returns why `user` lost `feature`, if they're blocked.
 pub async fn block_reason(
     ctx: &BotCtx,
@@ -73,16 +138,10 @@ pub async fn block_reason(
     if ctx.config.ai_blocklist.contains(&user.get()) {
         return Some(BlockReason::Admin);
     }
-    let id = user.get();
-    match ctx.db.call(move |conn| Ok(entry(conn, id)?)).await {
-        Ok(found) => found
-            .is_some_and(|entry| entry.blocks(feature))
-            .then_some(BlockReason::Vivy),
-        Err(err) => {
-            warn!("couldn't read the AI blocklist: {err:#}");
-            None
-        }
-    }
+    cached_entry(ctx, user)
+        .await
+        .is_some_and(|entry| entry.blocks(feature))
+        .then_some(BlockReason::Vivy)
 }
 
 /// Whether `user` lost `feature`: on her list with that feature (or all of them), or on
@@ -95,7 +154,7 @@ pub async fn blocks(ctx: &BotCtx, user: UserId, feature: &'static str) -> bool {
 pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     let action = args["action"].as_str().unwrap_or("");
     if action == "list" {
-        let rows = ctx.db.call(|conn| Ok(list(conn)?)).await?;
+        let rows = ctx.db.read(|conn| Ok(list(conn)?)).await?;
         if rows.is_empty() {
             return Ok("Nobody is on your blocklist.".to_string());
         }
@@ -124,9 +183,11 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
             };
             let lost = entry.lost();
             let by = asker.user.get();
+            let stored = entry.clone();
             ctx.db
-                .call(move |conn| Ok(add(conn, id, &entry, by, Utc::now().timestamp())?))
+                .call(move |conn| Ok(add(conn, id, &stored, by, Utc::now().timestamp())?))
                 .await?;
+            cache_upsert(ctx, id, entry);
             info!("put someone on the AI blocklist ({lost})");
             Ok(format!(
                 "<@{id}> is on your blocklist now and loses {lost}. Say so in your answer."
@@ -134,6 +195,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
         }
         "remove" => {
             let removed = ctx.db.call(move |conn| Ok(remove(conn, id)?)).await?;
+            cache_remove(ctx, id);
             if removed {
                 info!("took someone off the AI blocklist");
                 Ok(format!("<@{id}> is off your blocklist."))
@@ -190,13 +252,8 @@ pub async fn answer_curtly(ctx: &BotCtx, msg: &Message) -> Result<()> {
         return Ok(());
     };
     let _typing = start_typing(&ctx.http, msg.channel_id);
-    let id = msg.author.id.get();
-    let reason = ctx
-        .db
-        .call(move |conn| Ok(entry(conn, id)?))
+    let reason = cached_entry(ctx, msg.author.id)
         .await
-        .ok()
-        .flatten()
         .map(|entry| entry.reason)
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| "not given".to_string());
@@ -291,7 +348,9 @@ fn read_entry(reason: String, features: Option<String>) -> Entry {
 }
 
 /// `user`'s entry, or None when they aren't on the list.
+#[cfg(test)]
 fn entry(conn: &Connection, user: u64) -> rusqlite::Result<Option<Entry>> {
+    use rusqlite::OptionalExtension as _;
     conn.query_row(
         "SELECT reason, features FROM ai_blocklist WHERE user_id = ?1",
         params![user as i64],
@@ -411,5 +470,93 @@ mod tests {
         for part in parts {
             assert!(part.chars().count() <= DISCORD_LIMIT);
         }
+    }
+
+    #[tokio::test]
+    async fn cache_populates_via_db_read_and_writes_through_per_bot_ctx() {
+        use crate::ai::Ai;
+        use crate::core::Timers;
+        use crate::core::config::Config;
+        use crate::core::db::Db;
+        use crate::core::gateway::Gateway;
+        use crate::util::discord::{ApplicationId, Http};
+        use tokio::sync::broadcast;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+
+        async fn test_ctx() -> BotCtx {
+            let db = Db::open_in_memory().await.unwrap();
+            let features = Arc::new(crate::features::all());
+            let feats_mig = features.clone();
+            db.call(move |conn| crate::migrate_all(conn, &feats_mig))
+                .await
+                .unwrap();
+            let (events, _) = broadcast::channel(8);
+            BotCtx {
+                http: Arc::new(Http::new("Bot test".into())),
+                cache: Arc::new(
+                    DefaultInMemoryCache::builder()
+                        .resource_types(ResourceType::empty())
+                        .build(),
+                ),
+                gateway: Arc::new(Gateway::new(Vec::new())),
+                application_id: ApplicationId::new(1),
+                commands: Arc::new(Vec::new()),
+                db,
+                config: Arc::new(Config::parse("").unwrap()),
+                ai: Ai::default(),
+                web: reqwest::Client::new(),
+                events,
+                shutdown: CancellationToken::new(),
+                tasks: TaskTracker::new(),
+                timers: Timers::default(),
+                features,
+                bot_id: UserId::new(99),
+                bot_name: "VivyTest".into(),
+                app_owners: Arc::new(vec![UserId::new(1)]),
+                started_at: Utc::now(),
+            }
+        }
+
+        let ctx1 = test_ctx().await;
+        let ctx2 = test_ctx().await;
+        let target = UserId::new(42);
+        let asker = Asker {
+            user: UserId::new(1),
+            guild: None,
+            channel: crate::util::discord::ChannelId::new(10),
+            message: crate::util::discord::MessageId::new(20),
+            posted: Default::default(),
+        };
+
+        // First check populates cache with 1 DB read; repeated checks perform 0 extra DB reads.
+        assert!(!blocks(&ctx1, target, "chime").await);
+        let reads_after_warm = ctx1.db.stats_snapshot().reads;
+        assert_eq!(reads_after_warm, 1);
+        for _ in 0..10 {
+            assert!(!blocks(&ctx1, target, "chime").await);
+        }
+        assert_eq!(ctx1.db.stats_snapshot().reads, reads_after_warm);
+
+        // Write-through add updates cache immediately without extra DB reads, and stays isolated from ctx2.
+        run(
+            &ctx1,
+            &asker,
+            &json!({"action": "add", "user": "42", "reason": "spam", "features": ["chime"]}),
+        )
+        .await
+        .unwrap();
+        assert!(blocks(&ctx1, target, "chime").await);
+        assert!(!blocks(&ctx1, target, "chat").await);
+        assert!(!blocks(&ctx2, target, "chime").await);
+        assert_eq!(ctx1.db.stats_snapshot().reads, reads_after_warm);
+
+        // Write-through remove clears cache immediately.
+        run(&ctx1, &asker, &json!({"action": "remove", "user": "42"}))
+            .await
+            .unwrap();
+        assert!(!blocks(&ctx1, target, "chime").await);
+        assert_eq!(ctx1.db.stats_snapshot().reads, reads_after_warm);
     }
 }

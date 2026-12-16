@@ -47,6 +47,16 @@ pub(super) fn card_lock(card_id: i64) -> Arc<AsyncMutex<()>> {
 
 pub struct Cards;
 
+fn cards_tab() -> DashboardTab {
+    DashboardTab {
+        key: "cards",
+        emoji: "🃏",
+        label: "Cards",
+        order: 45,
+        group: DashboardGroup::Personal,
+    }
+}
+
 #[async_trait]
 impl Feature for Cards {
     fn name(&self) -> &'static str {
@@ -108,6 +118,10 @@ impl Feature for Cards {
         }
     }
 
+    fn dashboard_tabs(&self, _ctx: &BotCtx, _req: &DashboardCtx) -> Vec<DashboardTab> {
+        vec![cards_tab()]
+    }
+
     async fn dashboard_summaries(
         &self,
         ctx: &BotCtx,
@@ -117,7 +131,7 @@ impl Feature for Cards {
         let channel_id = req.channel.get();
         let (open, total) = ctx
             .db
-            .call(move |conn| Ok(store::scope_counts(conn, guild_id, channel_id)?))
+            .read(move |conn| Ok(store::scope_counts(conn, guild_id, channel_id)?))
             .await?;
         let detail = if total == 0 {
             "No cards yet".to_string()
@@ -127,13 +141,7 @@ impl Feature for Cards {
             format!("{open} open · {total} total")
         };
         Ok(vec![DashboardSummary {
-            tab: DashboardTab {
-                key: "cards",
-                emoji: "🃏",
-                label: "Cards",
-                order: 45,
-                group: DashboardGroup::Personal,
-            },
+            tab: cards_tab(),
             detail,
         }])
     }
@@ -151,7 +159,7 @@ impl Feature for Cards {
         let channel_id = req.channel.get();
         let cards = ctx
             .db
-            .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+            .read(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
             .await?;
         Ok(Some(ui::render_dashboard_list(
             &cards,
@@ -174,7 +182,7 @@ impl Feature for Cards {
     }
 
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<Stat>> {
-        let stats = ctx.db.call(|conn| Ok(store::stats(conn)?)).await?;
+        let stats = ctx.db.read(|conn| Ok(store::stats(conn)?)).await?;
         Ok(vec![
             Stat::new("Open cards", stats.open_cards),
             Stat::new("Total responses", stats.total_responses),
@@ -255,18 +263,9 @@ impl Feature for Cards {
                 respond_toggle_outcome(ctx, i, outcome).await?;
             }
             Action::Reset { card_id } => {
-                let view = ctx
-                    .db
-                    .call(move |conn| {
-                        Ok(store::get_card_view_in_scope(
-                            conn,
-                            card_id,
-                            guild_id,
-                            channel_id,
-                            Some(message_id),
-                        )?)
-                    })
-                    .await?;
+                let view =
+                    load_card_view_in_scope(ctx, card_id, guild_id, channel_id, Some(message_id))
+                        .await?;
                 match view {
                     None => {
                         tell_ephemeral(ctx, i, "This card no longer exists.").await?;
@@ -411,18 +410,9 @@ impl Feature for Cards {
                 respond_toggle_outcome(ctx, i, outcome).await?;
             }
             Action::Peek { card_id } => {
-                let view = ctx
-                    .db
-                    .call(move |conn| {
-                        Ok(store::get_card_view_in_scope(
-                            conn,
-                            card_id,
-                            guild_id,
-                            channel_id,
-                            Some(message_id),
-                        )?)
-                    })
-                    .await?;
+                let view =
+                    load_card_view_in_scope(ctx, card_id, guild_id, channel_id, Some(message_id))
+                        .await?;
                 match view {
                     Some(v) if v.card.kind == CardKind::Reveal => {
                         i.create_response(
@@ -439,7 +429,7 @@ impl Feature for Cards {
             Action::DashPage { page } => {
                 let cards = ctx
                     .db
-                    .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+                    .read(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
                     .await?;
                 let draft = ui::render_dashboard_list(&cards, page, None, user_id, is_admin, None);
                 i.create_response(ctx, Response::UpdateMessage(draft))
@@ -449,7 +439,7 @@ impl Feature for Cards {
                 let selected_id = i.values.first().and_then(|v| v.parse::<i64>().ok());
                 let cards = ctx
                     .db
-                    .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+                    .read(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
                     .await?;
                 let selected = selected_id.and_then(|id| cards.iter().find(|c| c.id == id));
                 let draft =
@@ -498,7 +488,7 @@ impl Feature for Cards {
                 };
                 let cards = ctx
                     .db
-                    .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+                    .read(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
                     .await?;
                 let selected = cards.iter().find(|c| c.id == card_id);
                 let draft = ui::render_dashboard_list(
@@ -552,7 +542,7 @@ impl Feature for Cards {
                 };
                 let cards = ctx
                     .db
-                    .call(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
+                    .read(move |conn| Ok(store::list_cards(conn, guild_id, channel_id, true, 50)?))
                     .await?;
                 let selected = cards.iter().find(|c| c.id == card_id);
                 let draft = ui::render_dashboard_list(
@@ -644,18 +634,9 @@ impl Feature for Cards {
                 }
             }
             Action::MyVote { card_id } => {
-                let view = ctx
-                    .db
-                    .call(move |conn| {
-                        Ok(store::get_card_view_in_scope(
-                            conn,
-                            card_id,
-                            guild_id,
-                            channel_id,
-                            Some(message_id),
-                        )?)
-                    })
-                    .await?;
+                let view =
+                    load_card_view_in_scope(ctx, card_id, guild_id, channel_id, Some(message_id))
+                        .await?;
                 match view {
                     Some(v) => {
                         i.create_response(
@@ -670,18 +651,9 @@ impl Feature for Cards {
                 }
             }
             Action::Voters { card_id } => {
-                let view = ctx
-                    .db
-                    .call(move |conn| {
-                        Ok(store::get_card_view_in_scope(
-                            conn,
-                            card_id,
-                            guild_id,
-                            channel_id,
-                            Some(message_id),
-                        )?)
-                    })
-                    .await?;
+                let view =
+                    load_card_view_in_scope(ctx, card_id, guild_id, channel_id, Some(message_id))
+                        .await?;
                 match view {
                     Some(v) if v.card.anonymous => {
                         tell_ephemeral(ctx, i, "This poll is anonymous.").await?;
@@ -697,6 +669,36 @@ impl Feature for Cards {
             }
         }
         Ok(())
+    }
+}
+
+async fn load_card_view_in_scope(
+    ctx: &BotCtx,
+    card_id: i64,
+    guild_id: Option<u64>,
+    channel_id: u64,
+    message_id: Option<u64>,
+) -> Result<Option<store::CardView>> {
+    match ctx
+        .db
+        .read(move |conn| {
+            Ok(store::read_card_view_in_scope(
+                conn, card_id, guild_id, channel_id, message_id,
+            )?)
+        })
+        .await?
+    {
+        store::ReadCardScope::NotFound => Ok(None),
+        store::ReadCardScope::Found(view) => Ok(Some(*view)),
+        store::ReadCardScope::NeedsBind => {
+            ctx.db
+                .call(move |conn| {
+                    Ok(store::get_card_view_in_scope(
+                        conn, card_id, guild_id, channel_id, message_id,
+                    )?)
+                })
+                .await
+        }
     }
 }
 

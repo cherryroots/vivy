@@ -57,7 +57,7 @@ async fn retry_due(ctx: &BotCtx) -> Result<()> {
     let now = Utc::now().timestamp();
     let mut due = ctx
         .db
-        .call(move |conn| Ok(store::due_failures(conn, now, BATCH)?))
+        .read(move |conn| Ok(store::due_failures(conn, now, BATCH)?))
         .await?;
     // One read per message, even when several of its pictures failed.
     due.sort_by_key(|f| f.message);
@@ -122,9 +122,11 @@ async fn retry_message(ctx: &BotCtx, failures: &[DueFailure]) -> Result<()> {
             return ctx
                 .db
                 .call(move |conn| {
+                    let tx = conn.transaction()?;
                     for source in &sources {
-                        store::retry_failed(conn, id, source, &error, now)?;
+                        store::retry_failed(&tx, id, source, &error, now)?;
                     }
+                    tx.commit()?;
                     Ok(())
                 })
                 .await;

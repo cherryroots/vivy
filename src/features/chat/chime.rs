@@ -46,6 +46,8 @@ const CHIME_PROMPT: &str = include_str!("chime_prompt.md");
 const READ_MESSAGES: u16 = 15;
 /// Rounds of tool calls (saving to memory) before she has to decide.
 const MAX_ROUNDS: usize = 6;
+/// How long per-channel chime cooldown timestamps are retained before pruning.
+const LAST_KEEP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The lean set of tools she may use when nobody asked (7 tools — below Gemini's
 /// `DEFER_FROM = 8` threshold so `tool_search` stays off, while the schemas ride inside
@@ -146,13 +148,16 @@ impl Chime {
         let Some(guild) = msg.guild_id.filter(|_| ctx.ai.chat().is_some()) else {
             return Ok(());
         };
+        if self.settings(ctx).chime_chance <= 0.0 {
+            return Ok(());
+        }
         // Messages to her get a real answer instead.
         let to_her = mentions_user(msg, ctx.bot_id)
             || msg
                 .referenced_message
                 .as_ref()
                 .is_some_and(|r| r.author.id == ctx.bot_id);
-        // People on her blocklist are left alone.
+        // Check `to_her`, O(1) cached blocklist, and roll/cooldown before any DB/HTTP work.
         if to_her
             || blocklist::blocks(ctx, msg.author.id, "chime").await
             || !self.roll(ctx, msg.channel_id)
@@ -180,13 +185,22 @@ impl Chime {
             return false;
         }
         let cooldown = Duration::from_secs(settings.chime_cooldown_minutes * 60);
-        let mut last = self.last.lock().unwrap();
-        if last.get(&channel).is_some_and(|at| at.elapsed() < cooldown) {
+        let now = Instant::now();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        prune_last(&mut last, now);
+        if last
+            .get(&channel)
+            .is_some_and(|at| now.saturating_duration_since(*at) < cooldown)
+        {
             return false;
         }
-        last.insert(channel, Instant::now());
+        last.insert(channel, now);
         true
     }
+}
+
+fn prune_last(last: &mut HashMap<ChannelId, Instant>, now: Instant) {
+    last.retain(|_, at| now.saturating_duration_since(*at) <= LAST_KEEP_AGE);
 }
 
 /// What she's asked after reading along, before what she may do this time
@@ -581,6 +595,7 @@ mod tests {
         };
         let all = vec![
             def("memory"),
+            def("recall_memory"),
             def("set_mood"),
             def("reminders"),
             def("routines"),
@@ -601,6 +616,7 @@ mod tests {
             names,
             [
                 "memory",
+                "recall_memory",
                 "get_message",
                 "read_recent_messages",
                 "search_messages",
@@ -634,10 +650,22 @@ mod tests {
         assert!(CHIME_PROMPT.contains("You are **Vivy**, a Discord bot."));
         assert!(CHIME_PROMPT.contains("<vivy_self>"));
         assert!(CHIME_PROMPT.contains("<vivy_mood>"));
+        assert!(CHIME_PROMPT.contains("recall_memory"));
         assert!(CHIME_PROMPT.contains("sycophantic"));
         assert!(!CHIME_PROMPT.contains("owner=\"true\""));
         assert!(!CHIME_PROMPT.contains("sandbox:"));
         assert!(!CHIME_PROMPT.contains("json.loads"));
+    }
+
+    #[test]
+    fn prune_last_evicts_entries_older_than_24_hours() {
+        let now = Instant::now();
+        let stale = now - LAST_KEEP_AGE - Duration::from_secs(1);
+        let fresh = now - Duration::from_secs(60);
+        let mut map = HashMap::from([(ChannelId::new(1), stale), (ChannelId::new(2), fresh)]);
+        prune_last(&mut map, now);
+        assert!(!map.contains_key(&ChannelId::new(1)));
+        assert!(map.contains_key(&ChannelId::new(2)));
     }
 
     #[test]

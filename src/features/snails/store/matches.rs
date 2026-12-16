@@ -1,6 +1,8 @@
 //! Older messages with the same links or pictures, and the snails counted.
 
-use rusqlite::{Connection, params};
+use std::collections::HashMap;
+
+use rusqlite::{Connection, params, params_from_iter};
 
 use crate::features::snails::fingerprint::{
     Fingerprint, HASH_BYTES, HASHES, MATCH_DISTANCE, distance,
@@ -56,70 +58,145 @@ pub struct Candidate {
     pub distance: u32,
 }
 
-/// A stored picture as [`pictures_after`] reads it, for comparing.
+/// A stored picture that matched by fingerprint distance before resolving `snail_messages`.
 #[derive(Debug, Clone)]
-pub struct ScannedPicture {
-    pub posted: Posted,
+pub struct CandidateMatch {
+    pub message: u64,
+    pub position: usize,
+    /// Which of the checked pictures it is close to.
+    pub checked: usize,
+    pub distance: u32,
+}
+
+/// A stored picture as [`pictures_after`] reads it, for comparing (join-deferred).
+#[derive(Debug, Clone)]
+pub struct ScannedFingerprint {
+    pub message: u64,
     pub position: usize,
     pub fp: Fingerprint,
 }
+
+/// Keyset pagination cursor `(aspect, message_id, position)` for [`pictures_after`].
+pub type PictureCursor = (f64, u64, i64);
 
 /// How many stored pictures [`pictures_after`] reads per call, so other database work can
 /// run in between on a big server. (About 2.6 KB each, so a chunk is about 13 MB.)
 pub const SCAN_CHUNK: i64 = 5_000;
 
-/// One chunk of the server's pictures older than message `before`: those after `rowid`,
-/// plus the rowid to continue from, or None when there are no more. Only reads: the
-/// comparing ([`close_to`]) happens off the database thread.
+/// One chunk of the server's pictures older than message `before` within `(cursor, max_aspect]`:
+/// uses keyset pagination on `(aspect, message_id, position)` so SQLite reads
+/// `snail_pictures_guild_aspect` directly without joining `snail_messages` or sorting.
+/// Start each interval with `cursor = (interval_min as f64, 0, -1)`.
 pub fn pictures_after(
     conn: &Connection,
     guild: u64,
     before: u64,
-    after_rowid: i64,
-) -> rusqlite::Result<(Vec<ScannedPicture>, Option<i64>)> {
+    max_aspect: f32,
+    cursor: PictureCursor,
+) -> rusqlite::Result<(Vec<ScannedFingerprint>, Option<PictureCursor>)> {
+    pictures_after_limit(conn, guild, before, max_aspect, cursor, SCAN_CHUNK)
+}
+
+fn pictures_after_limit(
+    conn: &Connection,
+    guild: u64,
+    before: u64,
+    max_aspect: f32,
+    cursor: PictureCursor,
+    limit: i64,
+) -> rusqlite::Result<(Vec<ScannedFingerprint>, Option<PictureCursor>)> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.rowid, p.message_id, p.position, p.aspect, p.hashes, m.channel_id, m.author_id
-         FROM snail_pictures p JOIN snail_messages m USING (message_id)
-         WHERE p.guild_id = ?1 AND p.rowid > ?2 AND p.message_id < ?3
-         ORDER BY p.rowid LIMIT ?4",
+        "SELECT message_id, position, aspect, hashes
+         FROM snail_pictures
+         WHERE guild_id = ?1
+           AND (aspect, message_id, position) > (?2, ?3, ?4)
+           AND aspect <= ?5
+           AND message_id < ?6
+         ORDER BY aspect, message_id, position
+         LIMIT ?7",
     )?;
-    let mut rows = stmt.query(params![guild, after_rowid, before, SCAN_CHUNK])?;
+    let mut rows = stmt.query(params![
+        guild,
+        cursor.0,
+        cursor.1,
+        cursor.2,
+        max_aspect as f64,
+        before,
+        limit
+    ])?;
     let mut found = Vec::new();
-    let (mut last, mut count) = (after_rowid, 0);
+    let (mut last, mut count) = (cursor, 0);
     while let Some(row) = rows.next()? {
-        last = row.get(0)?;
+        let message: u64 = row.get(0)?;
+        let position_i64: i64 = row.get(1)?;
+        let aspect_f64: f64 = row.get(2)?;
+        last = (aspect_f64, message, position_i64);
         count += 1;
-        let hashes: Vec<u8> = row.get(4)?;
+        let hashes: Vec<u8> = row.get(3)?;
         if hashes.len() != HASHES * HASH_BYTES {
             continue;
         }
-        found.push(ScannedPicture {
-            posted: Posted {
-                message: row.get(1)?,
-                channel: row.get(5)?,
-                author: row.get(6)?,
-            },
-            position: row.get::<_, i64>(2)? as usize,
+        found.push(ScannedFingerprint {
+            message,
+            position: position_i64 as usize,
             fp: Fingerprint {
-                aspect: row.get(3)?,
+                aspect: aspect_f64 as f32,
                 hashes,
             },
         });
     }
-    let next = (count == SCAN_CHUNK).then_some(last);
+    let next = (count == limit).then_some(last);
     Ok((found, next))
 }
 
-/// The stored pictures within [`MATCH_DISTANCE`] of any of `checked`. Pure CPU work: run
-/// it on a blocking thread for a big chunk.
-pub fn close_to(checked: &[Fingerprint], stored: &[ScannedPicture]) -> Vec<Candidate> {
+/// Resolves `channel_id` and `author_id` from `snail_messages` in batched `IN (...)` queries.
+pub fn resolve_posts(
+    conn: &Connection,
+    message_ids: &[u64],
+) -> rusqlite::Result<HashMap<u64, Posted>> {
+    const CHUNK_SIZE: usize = 500;
+    if message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut unique_ids = message_ids.to_vec();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+
+    let mut posts = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(CHUNK_SIZE) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id, channel_id, author_id FROM snail_messages WHERE message_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok(Posted {
+                message: row.get(0)?,
+                channel: row.get(1)?,
+                author: row.get(2)?,
+            })
+        })?;
+        for row in rows {
+            let posted = row?;
+            posts.insert(posted.message, posted);
+        }
+    }
+    Ok(posts)
+}
+
+/// All stored pictures within [`MATCH_DISTANCE`] of any of `checked` (no pre-truncation).
+/// Pure CPU work: run it on a blocking thread for a big chunk.
+pub fn close_to(checked: &[Fingerprint], stored: &[ScannedFingerprint]) -> Vec<CandidateMatch> {
     let mut found = Vec::new();
     for row in stored {
         for (i, fp) in checked.iter().enumerate() {
             let d = distance(fp, &row.fp);
             if d <= MATCH_DISTANCE {
-                found.push(Candidate {
-                    posted: row.posted.clone(),
+                found.push(CandidateMatch {
+                    message: row.message,
                     position: row.position,
                     checked: i,
                     distance: d,
@@ -295,6 +372,7 @@ mod tests {
         assert_eq!(top_snailers(&conn, 2, 0, 10).unwrap(), [(9, 1)]);
         assert!(top_snailers(&conn, 1, 5000, 10).unwrap().is_empty());
     }
+    use crate::features::snails::fingerprint::aspect_bounds;
     use crate::features::snails::store::testing::*;
     // The rest of the store, which some of these tests use too.
     use crate::features::snails::store::*;
@@ -321,12 +399,15 @@ mod tests {
         assert!(same_links(&conn, 2, &keys, 9).unwrap().is_empty());
 
         // fp(0) vs fp(0b1111): 4 bits per byte differ, far over the limit.
-        let (stored, next) = pictures_after(&conn, 1, 9, 0).unwrap();
+        let (min_a, max_a) = aspect_bounds(1.0);
+        let (stored, next) = pictures_after(&conn, 1, 9, max_a, (min_a as f64, 0, -1)).unwrap();
         assert_eq!(next, None);
         assert_eq!(stored.len(), 2);
         let found = close_to(&[fp(0)], &stored);
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].posted.message, found[0].distance), (5, 0));
+        assert_eq!((found[0].message, found[0].distance), (5, 0));
+        let posts = resolve_posts(&conn, &[found[0].message]).unwrap();
+        assert_eq!(posts[&5].channel, 10);
 
         forget(&conn, 5).unwrap();
         assert!(
@@ -335,8 +416,110 @@ mod tests {
                 .iter()
                 .all(|p| p.message == 7)
         );
-        let (stored, _) = pictures_after(&conn, 1, 9, 0).unwrap();
+        let (stored, _) = pictures_after(&conn, 1, 9, max_a, (min_a as f64, 0, -1)).unwrap();
         assert!(close_to(&[fp(0)], &stored).is_empty());
+    }
+
+    #[test]
+    fn pictures_after_filters_aspect_paginates_keyset_and_uses_index() {
+        let mut conn = test_connection("snails", MIGRATIONS);
+        let pic = |aspect: f32, byte: u8| Fingerprint {
+            aspect,
+            hashes: vec![byte; HASHES * HASH_BYTES],
+        };
+        // Synthetic low message_id=1 at position 0 must not be skipped by initial cursor.
+        save_now(
+            &mut conn,
+            &indexed(1, &[], vec![pic(1.0, 1), pic(1.0, 2)]),
+            0,
+        );
+        save_now(&mut conn, &indexed(2, &[], vec![pic(1.05, 3)]), 0);
+        // Outside square aspect bounds (tall portrait & wide panorama).
+        save_now(
+            &mut conn,
+            &indexed(3, &[], vec![pic(0.3, 4), pic(3.5, 5)]),
+            0,
+        );
+
+        let (min_a, max_a) = aspect_bounds(1.0);
+        let mut cursor = (min_a as f64, 0, -1);
+        let mut scanned = Vec::new();
+        loop {
+            let (chunk, next) = pictures_after_limit(&conn, 1, 100, max_a, cursor, 2).unwrap();
+            scanned.extend(chunk);
+            match next {
+                Some(c) => cursor = c,
+                None => break,
+            }
+        }
+        let got: Vec<(u64, usize)> = scanned.iter().map(|s| (s.message, s.position)).collect();
+        assert_eq!(got, [(1, 0), (1, 1), (2, 0)]);
+
+        // EXPLAIN QUERY PLAN must use snail_pictures_guild_aspect without SCAN or TEMP B-TREE.
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT message_id, position, aspect, hashes
+                 FROM snail_pictures
+                 WHERE guild_id = ?1
+                   AND (aspect, message_id, position) > (?2, ?3, ?4)
+                   AND aspect <= ?5
+                   AND message_id < ?6
+                 ORDER BY aspect, message_id, position
+                 LIMIT ?7",
+            )
+            .unwrap();
+        let details: Vec<String> = stmt
+            .query_map(
+                params![
+                    1u64,
+                    min_a as f64,
+                    0u64,
+                    -1i64,
+                    max_a as f64,
+                    100u64,
+                    5000i64
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let joined = details.join(" | ");
+        assert!(
+            joined.contains("snail_pictures_guild_aspect"),
+            "expected snail_pictures_guild_aspect in query plan: {joined}"
+        );
+        assert!(
+            !joined.contains("SCAN "),
+            "unexpected table scan in query plan: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "unexpected temp B-tree sort in query plan: {joined}"
+        );
+    }
+
+    #[test]
+    fn resolve_posts_handles_empty_missing_and_large_batches() {
+        let mut conn = test_connection("snails", MIGRATIONS);
+        assert!(resolve_posts(&conn, &[]).unwrap().is_empty());
+
+        let tx = conn.transaction().unwrap();
+        for id in 1..=600u64 {
+            let found = indexed(id, &["x:1"], vec![]);
+            save(&tx, &found, 0).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let mut ids: Vec<u64> = (1..=600).collect();
+        ids.push(999_999);
+        ids.push(1); // duplicate
+        let resolved = resolve_posts(&conn, &ids).unwrap();
+        assert_eq!(resolved.len(), 600);
+        assert_eq!(resolved[&1].author, 101);
+        assert_eq!(resolved[&600].author, 700);
+        assert!(!resolved.contains_key(&999_999));
     }
 
     #[test]

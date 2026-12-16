@@ -11,7 +11,7 @@ Right-click any message → **`Apps → Media Studio`** to open a tailored, ephe
 - **Audio / Voice note**: `📝 Transcribe`, `⏩ 1.5× Speed`, `⚡ 2× Speed`, `🎚️ Edit Audio…` (modal), and `💾 Save to /workspace`.
 - **Images**: `💬 Meme Caption…` (modal), `🔄 Rotate 90°`, `🪞 Flip`, `🖤 Grayscale`, `🧩 Collage` (when 2+ images are attached), and `💾 Save to /workspace`.
 - **Plain text messages**: `🗣️ Read Aloud (Kokoro TTS)` (offline neural TTS inside the gVisor sandbox at \$0 API cost) with `📢 Share to Channel` and `💾 Save to /workspace`.
-- **Post-edit actions**: Every result shows `📢 Share to Channel`, `🎛️ Tweak / Re-edit` (preserving the prior parameters when reopening the studio/modal), and `💾 Save Edit to /workspace` (when `[features.sandbox]` is enabled).
+- **Post-edit actions**: Every result caches `CachedEdit.data` as `Arc<Vec<u8>>` (so clicking actions clones only the pointer) and shows `📢 Share to Channel` (which posts the attachment once and updates the ephemeral confirmation card without `preview_media_component` and with `.remove_all_files()`, avoiding a duplicate upload of the edited media), `🎛️ Tweak / Re-edit` (preserving the prior parameters when reopening the studio/modal), and `💾 Save Edit to /workspace` (when `[features.sandbox]` is enabled).
 - **Transcription**: `📝 Transcribe` uses the cheap `"transcribe"` AI job (`Part::Audio`, extracting a compact MP3 track for videos first) and replies ephemerally with `📢 Share to Channel`.
 
 ## Execution & Security

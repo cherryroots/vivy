@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
 use twilight_model::id::Id;
-use vivy::ai::{Ai, ChatEvent, ChatProvider, ChatRequest, Done, GeneratedFile};
+use vivy::ai::{Ai, ChatEvent, ChatProvider, ChatRequest, Done, GeneratedFile, Input};
 use vivy::core::config::Config;
 use vivy::core::db::Db;
 use vivy::core::gateway::Gateway;
@@ -29,12 +29,20 @@ pub struct RecordedChatRequest {
     pub tool_count: usize,
 }
 
+type TimedEvents = Vec<(std::time::Duration, anyhow::Result<ChatEvent>)>;
+
 /// Scripted fake `ChatProvider` for deterministic tool-loop and dispatcher integration tests.
 pub struct FakeChatProvider {
     pub name: &'static str,
     pub model: String,
+    pub opens_files: bool,
+    pub hears_audio: bool,
+    pub sends_full_history: bool,
     pub requests: Mutex<Vec<RecordedChatRequest>>,
-    pub scripts: Mutex<VecDeque<Vec<anyhow::Result<ChatEvent>>>>,
+    pub inputs: Mutex<Vec<Input>>,
+    pub tool_names: Mutex<Vec<Vec<&'static str>>>,
+    pub systems: Mutex<Vec<String>>,
+    pub scripts: Mutex<VecDeque<anyhow::Result<TimedEvents>>>,
 }
 
 impl FakeChatProvider {
@@ -42,9 +50,30 @@ impl FakeChatProvider {
         Self {
             name: "fake",
             model: model.to_string(),
+            opens_files: false,
+            hears_audio: false,
+            sends_full_history: false,
             requests: Mutex::new(Vec::new()),
+            inputs: Mutex::new(Vec::new()),
+            tool_names: Mutex::new(Vec::new()),
+            systems: Mutex::new(Vec::new()),
             scripts: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub fn with_name(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
+    }
+
+    pub fn with_opens_files(mut self, opens_files: bool) -> Self {
+        self.opens_files = opens_files;
+        self
+    }
+
+    pub fn with_hears_audio(mut self, hears_audio: bool) -> Self {
+        self.hears_audio = hears_audio;
+        self
     }
 
     pub fn push_text(&self, text: &str) {
@@ -58,11 +87,35 @@ impl FakeChatProvider {
     }
 
     pub fn push_events(&self, events: Vec<anyhow::Result<ChatEvent>>) {
-        self.scripts.lock().unwrap().push_back(events);
+        let items = events
+            .into_iter()
+            .map(|ev| (std::time::Duration::ZERO, ev))
+            .collect();
+        self.scripts.lock().unwrap().push_back(Ok(items));
+    }
+
+    pub fn push_timed_events(&self, events: Vec<(std::time::Duration, anyhow::Result<ChatEvent>)>) {
+        self.scripts.lock().unwrap().push_back(Ok(events));
+    }
+
+    pub fn push_stream_error(&self, err: anyhow::Error) {
+        self.scripts.lock().unwrap().push_back(Err(err));
     }
 
     pub fn recorded_requests(&self) -> Vec<RecordedChatRequest> {
         self.requests.lock().unwrap().clone()
+    }
+
+    pub fn recorded_inputs(&self) -> Vec<Input> {
+        self.inputs.lock().unwrap().clone()
+    }
+
+    pub fn recorded_tool_names(&self) -> Vec<Vec<&'static str>> {
+        self.tool_names.lock().unwrap().clone()
+    }
+
+    pub fn recorded_systems(&self) -> Vec<String> {
+        self.systems.lock().unwrap().clone()
     }
 }
 
@@ -76,6 +129,18 @@ impl ChatProvider for FakeChatProvider {
         &self.model
     }
 
+    fn sends_full_history(&self) -> bool {
+        self.sends_full_history
+    }
+
+    fn opens_files(&self) -> bool {
+        self.opens_files
+    }
+
+    fn hears_audio(&self) -> bool {
+        self.hears_audio
+    }
+
     async fn stream(
         &self,
         request: ChatRequest,
@@ -86,15 +151,29 @@ impl ChatProvider for FakeChatProvider {
             cache_key: request.cache_key,
             tool_count: request.tools.len(),
         });
+        self.inputs.lock().unwrap().push(request.input);
+        self.tool_names
+            .lock()
+            .unwrap()
+            .push(request.tools.iter().map(|t| t.name).collect());
+        self.systems.lock().unwrap().push(request.system);
         let script = self
             .scripts
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| vec![Ok(ChatEvent::Done(Done::default()))]);
+            .unwrap_or_else(|| {
+                Ok(vec![(
+                    std::time::Duration::ZERO,
+                    Ok(ChatEvent::Done(Done::default())),
+                )])
+            })?;
         let (tx, rx) = mpsc::channel(script.len().max(1));
         tokio::spawn(async move {
-            for ev in script {
+            for (delay, ev) in script {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 if tx.send(ev).await.is_err() {
                     break;
                 }

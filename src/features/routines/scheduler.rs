@@ -215,7 +215,7 @@ async fn run(ctx: BotCtx, wake: Arc<Notify>, in_flight: InFlight) {
         };
         let sleep = match backoff {
             Some(wait) => wait,
-            None => match ctx.db.call(|conn| Ok(store::next_run_at(conn)?)).await {
+            None => match ctx.db.read(|conn| Ok(store::next_run_at(conn)?)).await {
                 Ok(next) => sleep_duration(next, Utc::now().timestamp()),
                 Err(err) => {
                     error!("finding the next routine: {err:#}");
@@ -328,7 +328,7 @@ async fn execute_task(
     let task_id = task.id;
     let Some(task) = ctx
         .db
-        .call(move |conn| Ok(store::get(conn, task_id)?))
+        .read(move |conn| Ok(store::get(conn, task_id)?))
         .await?
     else {
         return Ok(RunOutcome::Skipped);
@@ -542,7 +542,7 @@ async fn execute_task(
             // paused during a scheduled run) while the AI turn was in flight never posts.
             let state = ctx
                 .db
-                .call(move |conn| Ok(store::task_state(conn, task_id)?))
+                .read(move |conn| Ok(store::task_state(conn, task_id)?))
                 .await?;
             let skip_reason = match state {
                 None => Some("skipped: routine cancelled while running"),
@@ -880,6 +880,30 @@ async fn safe_tools_for(
     (tools, owners)
 }
 
+/// Validates and filters tool arguments: rejects malformed JSON text (`Value::String`) or
+/// other non-object values (preserving `Value::Null => {}` for zero-arg calls) before calling
+/// [`filter_tool_args`].
+pub fn parse_object_args(
+    tool_name: &str,
+    args: &serde_json::Value,
+    def: Option<&ToolDef>,
+) -> std::result::Result<serde_json::Value, String> {
+    match args {
+        serde_json::Value::Object(_) => Ok(match def {
+            Some(def) => filter_tool_args(def, args),
+            None => serde_json::json!({}),
+        }),
+        serde_json::Value::Null => Ok(serde_json::json!({})),
+        serde_json::Value::String(raw) => Err(format!(
+            "Error: invalid JSON arguments for `{tool_name}`: expected a JSON object, got malformed text: {}",
+            shorten(raw, 200)
+        )),
+        other => Err(format!(
+            "Error: invalid JSON arguments for `{tool_name}`: expected a JSON object, got {other}"
+        )),
+    }
+}
+
 /// Keeps only arguments declared in `tool.parameters["properties"]`.
 fn filter_tool_args(tool: &ToolDef, args: &serde_json::Value) -> serde_json::Value {
     let Some(allowed) = tool
@@ -932,9 +956,16 @@ impl ToolRunner for RoutineToolRunner {
         let Some(feature) = self.owners.get(call.name.as_str()) else {
             return format!("Error: there is no tool named {}.", call.name).into();
         };
-        let args = match self.tools.iter().find(|t| t.name == call.name) {
-            Some(def) => filter_tool_args(def, &call.args),
-            None => serde_json::json!({}),
+        let def = self.tools.iter().find(|t| t.name == call.name);
+        let args = match parse_object_args(&call.name, &call.args, def) {
+            Ok(args) => args,
+            Err(err) => {
+                warn!(
+                    tool = call.name,
+                    "rejected malformed routine tool arguments"
+                );
+                return err.into();
+            }
         };
         let step = self.tool_calls.fetch_add(1, Ordering::Relaxed) + 1;
         let label = feature
@@ -1427,5 +1458,138 @@ mod tests {
         assert_eq!(retry_delay(5), 3600);
         assert_eq!(sleep_duration(None, 0), Duration::from_secs(3600));
         assert_eq!(sleep_duration(Some(10), 20), Duration::from_secs(1));
+    }
+
+    struct CountingToolFeature {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Feature for CountingToolFeature {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        async fn run_tool(
+            &self,
+            _ctx: &BotCtx,
+            _asker: &Asker,
+            _name: &str,
+            args: &serde_json::Value,
+        ) -> Result<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("ok: {args}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn routine_tool_runner_rejects_malformed_json_args_without_calling_tool() {
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::InMemoryCache;
+        use twilight_http::Client as Http;
+        use twilight_model::id::Id;
+        use twilight_model::id::marker::ApplicationMarker;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let feature: Arc<dyn Feature> = Arc::new(CountingToolFeature {
+            calls: Arc::clone(&calls),
+        });
+        let def = ToolDef {
+            name: "tinyfish_search",
+            description: "search",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } }
+            }),
+        };
+        let ctx = BotCtx {
+            http: Arc::new(Http::builder().token("Bot test".to_string()).build()),
+            cache: Arc::new(InMemoryCache::new()),
+            gateway: Arc::new(crate::core::gateway::Gateway::new(Vec::new())),
+            application_id: Id::<ApplicationMarker>::new(10),
+            commands: Arc::new(Vec::new()),
+            db: crate::core::db::Db::open_in_memory().await.unwrap(),
+            config: Default::default(),
+            ai: crate::ai::Ai::new(None, None, Vec::new(), Vec::new(), None, None),
+            web: reqwest::Client::new(),
+            events: tokio::sync::broadcast::channel(8).0,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: crate::core::timers::Timers::default(),
+            features: Arc::new(Vec::new()),
+            bot_id: Id::new(11),
+            bot_name: "VivyTest".to_string(),
+            app_owners: Arc::new(Vec::new()),
+            started_at: Utc::now(),
+        };
+        let runner = RoutineToolRunner {
+            ctx,
+            asker: Asker {
+                user: UserId::new(42),
+                guild: Some(GuildId::new(10)),
+                channel: ChannelId::new(20),
+                message: MessageId::new(99),
+                posted: Default::default(),
+            },
+            tools: vec![def],
+            owners: HashMap::from([("tinyfish_search", feature)]),
+            files: Mutex::new(Vec::new()),
+            progress: None,
+            tool_calls: AtomicUsize::new(0),
+        };
+
+        // Malformed JSON string must return explicit error and never invoke tool.run.
+        let bad_str = runner
+            .run(&ToolCall {
+                id: "c1".into(),
+                name: "tinyfish_search".into(),
+                args: serde_json::Value::String("{query: broken".into()),
+            })
+            .await;
+        assert!(
+            bad_str.text.contains("invalid JSON arguments"),
+            "{}",
+            bad_str.text
+        );
+        assert!(bad_str.text.contains("tinyfish_search"), "{}", bad_str.text);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(runner.tool_calls.load(Ordering::Relaxed), 0);
+
+        // Non-object non-null (array) must also return explicit error and never invoke tool.run.
+        let bad_arr = runner
+            .run(&ToolCall {
+                id: "c2".into(),
+                name: "tinyfish_search".into(),
+                args: serde_json::json!(["a"]),
+            })
+            .await;
+        assert!(
+            bad_arr.text.contains("expected a JSON object"),
+            "{}",
+            bad_arr.text
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Null is preserved as `{}` for zero-arg calls.
+        let null_ok = runner
+            .run(&ToolCall {
+                id: "c3".into(),
+                name: "tinyfish_search".into(),
+                args: serde_json::Value::Null,
+            })
+            .await;
+        assert_eq!(null_ok.text, "ok: {}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Valid object filters undeclared keys and invokes tool.run.
+        let obj_ok = runner
+            .run(&ToolCall {
+                id: "c4".into(),
+                name: "tinyfish_search".into(),
+                args: serde_json::json!({ "query": "rust", "injected": true }),
+            })
+            .await;
+        assert_eq!(obj_ok.text, "ok: {\"query\":\"rust\"}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -69,7 +69,7 @@ pub async fn open(messages: &[&Message], args: &Value) -> (Vec<ToolFile>, String
                             .map(base_mime)
                             .filter(|m| !m.is_empty())
                             .unwrap_or_else(|| "application/octet-stream".to_string()),
-                        data,
+                        data: std::sync::Arc::new(data),
                     },
                     part: part.clone(),
                 });

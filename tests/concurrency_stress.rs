@@ -500,3 +500,495 @@ async fn sandbox_client_surfaces_early_daemon_error_and_respects_timeouts() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn db_read_pool_vs_writer_concurrent_wal_stress() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("wal_stress.db");
+    let db = Db::open(db_path.to_str().unwrap()).await.unwrap();
+    let feats = features::all();
+    db.call(move |conn| {
+        vivy::migrate_all(conn, &feats)?;
+        let mut init = BTreeMap::new();
+        init.insert("/memories/seed.md".to_string(), "initial note".to_string());
+        mem_store::save(conn, "server:1", &BTreeMap::new(), &init, 1, 100)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 8 concurrent readers via Db::read (3 RO WAL pool connections) + 4 concurrent writers via Db::call.
+    let barrier = Arc::new(Barrier::new(12));
+    let mut handles = Vec::new();
+
+    for r in 0..8usize {
+        let db = db.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            for step in 0..30usize {
+                let count = db
+                    .read(move |conn| {
+                        let n = mem_store::count_files(conn, "server:1")?;
+                        let one = mem_store::load_one(conn, "server:1", "/memories/seed.md")?;
+                        assert!(one.is_some(), "reader {r} step {step} lost seed file");
+                        Ok(n)
+                    })
+                    .await
+                    .unwrap();
+                assert!(count >= 1);
+            }
+        }));
+    }
+
+    for w in 0..4usize {
+        let db = db.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            for step in 0..30usize {
+                db.call(move |conn| {
+                    conn.execute(
+                        "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                         VALUES (NULL, 'assistant', ?1, 200, '[]', ?2)",
+                        rusqlite::params![1000 + w as i64, 1_700_000_000 + step as i64],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let stats = db.stats_snapshot();
+    assert!(
+        stats.reads >= 240,
+        "expected >= 240 pooled reads, got {}",
+        stats.reads
+    );
+    assert!(
+        stats.writes >= 120,
+        "expected >= 120 serialized writes, got {}",
+        stats.writes
+    );
+    assert!(stats.sample_count > 0);
+
+    let health = db.health_snapshot(db.path()).await.unwrap();
+    assert_eq!(health.journal_mode.to_ascii_lowercase(), "wal");
+    assert!(health.main_bytes > 0);
+    assert!(health.page_count > 0);
+    assert!(
+        !health.top_tables.is_empty(),
+        "expected non-empty dbstat top_tables"
+    );
+    assert!(health.latency.reads >= stats.reads);
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn db_compact_offline_rewrites_4kb_fragmented_db_to_16kb_incremental_vacuum_with_row_parity()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_4kb.db");
+
+    let expected_turns: usize;
+    let expected_memories: Vec<(String, String)>;
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA auto_vacuum = NONE;
+             PRAGMA journal_mode = WAL;",
+        )
+        .unwrap();
+        let feats = features::all();
+        vivy::migrate_all(&mut conn, &feats).unwrap();
+
+        // Populate enough 2.5 KiB rows (~5 MB+) to span >1,300 4 KB pages, then delete 90%
+        // so `before_bytes` reflects genuine fragmentation bloat well above 16 KB empty table overhead.
+        let payload = serde_json::to_string(&vec![serde_json::json!({
+            "type": "text",
+            "text": "x".repeat(2500)
+        })])
+        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            for i in 0..2000i64 {
+                tx.execute(
+                    "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                     VALUES (NULL, 'assistant', 1, 10, ?1, ?2)",
+                    rusqlite::params![payload, 1_700_000_000 + i],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let mut mem = BTreeMap::new();
+        mem.insert("/memories/server/culture.md".into(), "cozy guild".into());
+        mem.insert("/memories/users/42/about.md".into(), "likes tea".into());
+        mem_store::save(&conn, "server:10", &BTreeMap::new(), &mem, 42, 1000).unwrap();
+
+        conn.execute("DELETE FROM chat_turns WHERE id <= 1800", [])
+            .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        expected_turns = conn
+            .query_row("SELECT count(*) FROM chat_turns", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(expected_turns, 200);
+        expected_memories = mem_store::load(&conn, "server:10")
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        let page_size: u64 = conn
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        let auto_vacuum: u64 = conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        let freelist: u64 = conn
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap();
+        assert_eq!(page_size, 4096);
+        assert_eq!(auto_vacuum, 0);
+        assert!(
+            freelist > 0,
+            "expected non-zero freelist after bulk deletes"
+        );
+    }
+
+    let report = Db::compact_offline(&db_path).unwrap();
+    assert_eq!(report.before_page_size, 4096);
+    assert!(report.before_freelist > 0);
+    assert_eq!(report.after_page_size, 16384);
+    assert_eq!(report.auto_vacuum, 2);
+    assert_eq!(report.after_freelist, 0);
+    assert!(
+        report.after_bytes < report.before_bytes,
+        "expected compacted DB ({}) < before ({})",
+        report.after_bytes,
+        report.before_bytes
+    );
+
+    // Reopen through Db::open and verify 100% row parity + WAL mode.
+    let db = Db::open(db_path.to_str().unwrap()).await.unwrap();
+    let (turns, memories, mode) = db
+        .read(|conn| {
+            let turns: usize =
+                conn.query_row("SELECT count(*) FROM chat_turns", [], |r| r.get(0))?;
+            let memories: Vec<(String, String)> =
+                mem_store::load(conn, "server:10")?.into_iter().collect();
+            let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+            Ok((turns, memories, mode))
+        })
+        .await
+        .unwrap();
+    assert_eq!(turns, expected_turns);
+    assert_eq!(memories, expected_memories);
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+}
+
+#[test]
+fn explain_query_plan_verifies_indexed_access_on_all_hot_paths() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let feats = features::all();
+    vivy::migrate_all(&mut conn, &feats).unwrap();
+
+    // Seed representative rows across tables so SQLite planner runs realistic plans.
+    conn.execute_batch(
+        "INSERT INTO chat_turns (id, parent_id, role, author_id, channel_id, content_json, native_json, created_at)
+         VALUES (1, NULL, 'user', 1, 10, '[]', NULL, 100),
+                (2, 1, 'assistant', 2, 10, '[]', '[]', 101);
+         INSERT INTO chat_emoji (emoji_id, guild_id, name, description) VALUES (1, 10, 'pog', 'wow');
+         INSERT INTO memory_files (scope, path, content, updated_at, updated_by)
+         VALUES ('server:10', '/memories/a.md', 'hello', 100, 1);
+         INSERT INTO memory_changes (id, scope, path, at, user_id, before, after)
+         VALUES (1, 'server:10', '/memories/a.md', 100, 1, NULL, 'hello');
+         INSERT INTO memory_embeddings (scope, path, chunk_idx, chunk_text, content_hash, model, dims, vector, updated_at)
+         VALUES ('server:10', '/memories/a.md', 0, 'hello', 'h1', 'gemini-embedding-001', 1, X'0000803f', 100);
+         INSERT INTO cards_cards (id, guild_id, channel_id, creator_id, kind, title, options_json, state_json, closed, created_at)
+         VALUES (1, 10, 20, 1, 'poll', 'T', '[\"A\"]', '{}', 0, 100),
+                (2, NULL, 20, 1, 'poll', 'DM', '[\"A\"]', '{}', 0, 101);
+         INSERT INTO cards_responses (card_id, option_idx, user_id, user_name, updated_at)
+         VALUES (1, 0, 1, 'Alice', 100);
+         INSERT INTO snail_messages (message_id, guild_id, channel_id, author_id) VALUES (1, 10, 20, 1);
+         INSERT INTO snail_pictures (message_id, position, guild_id, aspect, hashes, source)
+         VALUES (1, 0, 10, 1.0, zeroblob(2592), 'cdn/a.png');
+         INSERT INTO snail_crawl (channel_id, guild_id, name) VALUES (20, 10, 'general');
+         INSERT INTO snail_failures (message_id, source, position, guild_id, channel_id, author_id, host, error, first_failed, last_tried, next_try, attempts)
+         VALUES (2, 's', 0, 10, 20, 1, 'cdn', 'err', 100, 100, 200, 1);
+         INSERT INTO music_tracks (id, guild_id, channel_id, user_id, interaction_id, model, prompt, usd, at, filename)
+         VALUES (1, 10, 20, 1, 'int_1', 'lyria-4', 'lofi', 0.1, 100, 'Song.mp3');
+         INSERT INTO wheel_seasons (id, guild_id, started_at) VALUES (1, 10, 100);
+         INSERT INTO wheel_rounds (id, season_id, number) VALUES (1, 1, 1);
+         INSERT INTO wheel_claims (round_id, user_id) VALUES (1, 1);
+         INSERT INTO wheel_bets (round_id, by_id, on_id, amount) VALUES (1, 1, 1, 5);
+         INSERT INTO games_hunger_games (id, guild_id, channel_id, winner_id, rounds, at) VALUES (1, 10, 20, 1, 2, 100);
+         INSERT INTO games_hunger_kills (game_id, killer_id, victim_id, weapon, place_id, octagon) VALUES (1, 2, 3, 'bow', 20, 0);
+         INSERT INTO claude_uploads (content, file_id, expires_at) VALUES ('k1', 'file_1', 1000);",
+    )
+    .unwrap();
+
+    let explain = |label: &str,
+                   sql: &str,
+                   forbidden_tables: &[&str],
+                   forbid_temp_order_by: bool| {
+        let eqp_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&eqp_sql).unwrap_or_else(|e| {
+            panic!("[{label}] failed to prepare EXPLAIN QUERY PLAN: {e}\nSQL: {sql}");
+        });
+        let details: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let joined = details.join(" | ");
+        for tbl in forbidden_tables {
+            let scan_pat = format!("SCAN {tbl}");
+            assert!(
+                !joined.contains(&scan_pat),
+                "[{label}] unintended `{scan_pat}` in plan: {joined}\nSQL: {sql}"
+            );
+        }
+        if forbid_temp_order_by {
+            assert!(
+                !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "[{label}] unintended `USE TEMP B-TREE FOR ORDER BY` in plan: {joined}\nSQL: {sql}"
+            );
+        }
+        assert!(
+            joined.contains("SEARCH ")
+                || joined.contains("USING INDEX")
+                || joined.contains("USING COVERING INDEX")
+                || joined.contains("USING INTEGER PRIMARY KEY"),
+            "[{label}] expected indexed SEARCH in plan: {joined}\nSQL: {sql}"
+        );
+    };
+
+    // chat_turns: answers, recent_answers (channel + global), forget_old_rounds, chain CTE
+    explain(
+        "chat_turns.answers",
+        "SELECT count(*) FROM chat_turns WHERE role = 'assistant'",
+        &["chat_turns"],
+        true,
+    );
+    explain(
+        "chat_turns.recent_answers_channel",
+        "SELECT id, parent_id, author_id, channel_id, content_json, provider, started_at, error, created_at FROM chat_turns WHERE channel_id = 10 AND role = 'assistant' AND id < 99 ORDER BY id DESC LIMIT 10",
+        &["chat_turns"],
+        true,
+    );
+    explain(
+        "chat_turns.recent_answers_global",
+        "SELECT id, parent_id, author_id, channel_id, content_json, provider, started_at, error, created_at FROM chat_turns WHERE role = 'assistant' AND id < 99 ORDER BY id DESC LIMIT 10",
+        &["chat_turns"],
+        true,
+    );
+    explain(
+        "chat_turns.forget_old_rounds",
+        "UPDATE chat_turns SET native_json = NULL WHERE native_json IS NOT NULL AND created_at < 200",
+        &["chat_turns"],
+        true,
+    );
+    explain(
+        "chat_turns.chain_cte",
+        "WITH RECURSIVE chain_ids(id, parent_id, depth) AS (
+             SELECT id, parent_id, 0 FROM chat_turns WHERE id = 2
+             UNION ALL
+             SELECT t.id, t.parent_id, c.depth + 1 FROM chat_turns t JOIN chain_ids c ON t.id = c.parent_id WHERE c.depth + 1 < 40
+         )
+         SELECT t.id, t.parent_id, t.role, t.author_id, t.content_json, t.provider, t.model,
+                t.continuation_id, t.native_json, t.channel_id, t.started_at, t.error, t.created_at
+         FROM chain_ids c JOIN chat_turns t ON t.id = c.id ORDER BY c.depth DESC",
+        &["chat_turns"],
+        false,
+    );
+
+    // chat_emoji
+    explain(
+        "chat_emoji.guild_lookup",
+        "SELECT emoji_id, description, short_description FROM chat_emoji WHERE guild_id = 10",
+        &["chat_emoji"],
+        true,
+    );
+
+    // memory_changes: activity, prune_changes, prune_stale_changes
+    explain(
+        "memory_changes.activity",
+        "SELECT (SELECT count(*) FROM memory_changes WHERE at >= 50), (SELECT max(at) FROM memory_reflections)",
+        &["memory_changes"],
+        true,
+    );
+    explain(
+        "memory_changes.prune_changes",
+        "DELETE FROM memory_changes WHERE at < 200 AND (scope NOT GLOB 'server:*' OR at <= coalesce((SELECT r.at FROM memory_reflections r WHERE r.scope = memory_changes.scope), 0))",
+        &["memory_changes", "memory_reflections"],
+        true,
+    );
+    explain(
+        "memory_changes.stale_unreflected",
+        "DELETE FROM memory_changes WHERE at < 200 AND (at < 100 OR (at < 200 AND (scope NOT GLOB 'server:*' OR at <= coalesce((SELECT r.at FROM memory_reflections r WHERE r.scope = memory_changes.scope), 0))))",
+        &["memory_changes", "memory_reflections"],
+        true,
+    );
+
+    // memory_files GLOB 'server:*' & due_reflections
+    explain(
+        "memory_files.glob_server_prefix",
+        "SELECT scope, content FROM memory_files WHERE scope GLOB 'server:*' AND path = '/memories/a.md' ORDER BY scope",
+        &["memory_files"],
+        true,
+    );
+    explain(
+        "memory_changes.due_reflections_glob",
+        "SELECT c.scope FROM memory_changes c LEFT JOIN memory_reflections r ON r.scope = c.scope WHERE c.scope GLOB 'server:*' AND c.user_id != 2 AND c.path != '/memories/vivy/mood.md' AND (r.at IS NULL OR r.at <= 100) GROUP BY c.scope HAVING max(c.at) > coalesce(max(r.at), 0)",
+        &["memory_changes", "memory_reflections"],
+        false,
+    );
+
+    // memory_embeddings
+    explain(
+        "memory_embeddings.embeddings_in_scope",
+        "SELECT e.path, e.chunk_idx, e.chunk_text, e.vector FROM memory_embeddings e INNER JOIN memory_files f ON f.scope = e.scope AND f.path = e.path WHERE e.scope = 'server:10' AND e.model = 'gemini-embedding-001'",
+        &["memory_embeddings", "memory_files"],
+        true,
+    );
+
+    // cards_cards & cards_responses
+    explain(
+        "cards.stats_open",
+        "SELECT count(*) FROM cards_cards WHERE closed = 0",
+        &["cards_cards"],
+        true,
+    );
+    explain(
+        "cards.list_cards_guild",
+        "SELECT c.id, c.guild_id, c.channel_id, c.message_id, c.creator_id, c.kind, c.title, c.closed, c.created_at,
+                (SELECT count(*) FROM cards_responses r WHERE r.card_id = c.id),
+                (SELECT count(DISTINCT r.user_id) FROM cards_responses r WHERE r.card_id = c.id)
+         FROM cards_cards c WHERE c.guild_id = 10 AND c.closed = 0 ORDER BY c.closed ASC, c.id DESC LIMIT 20",
+        &["cards_cards", "cards_responses"],
+        true,
+    );
+    explain(
+        "cards.list_cards_dm",
+        "SELECT c.id, c.guild_id, c.channel_id, c.message_id, c.creator_id, c.kind, c.title, c.closed, c.created_at,
+                (SELECT count(*) FROM cards_responses r WHERE r.card_id = c.id),
+                (SELECT count(DISTINCT r.user_id) FROM cards_responses r WHERE r.card_id = c.id)
+         FROM cards_cards c WHERE c.guild_id IS NULL AND c.channel_id = 20 AND c.closed = 0 ORDER BY c.closed ASC, c.id DESC LIMIT 20",
+        &["cards_cards", "cards_responses"],
+        true,
+    );
+    explain(
+        "cards.scope_counts_guild",
+        "SELECT count(*) FILTER (WHERE closed = 0), count(*) FROM cards_cards WHERE guild_id = 10",
+        &["cards_cards"],
+        true,
+    );
+
+    // snails: snail_pictures (pictures_after), snail_crawl, snail_failures
+    explain(
+        "snails.pictures_after",
+        "SELECT message_id, position, aspect, hashes FROM snail_pictures
+         WHERE guild_id = 10 AND (aspect, message_id, position) > (0.5, 0, -1) AND aspect <= 2.0 AND message_id < 999
+         ORDER BY aspect, message_id, position LIMIT 5000",
+        &["snail_pictures"],
+        true,
+    );
+    explain(
+        "snails.snail_crawl_guild",
+        "SELECT channel_id, before_id FROM snail_crawl WHERE guild_id = 10 AND finished = 0 ORDER BY channel_id",
+        &["snail_crawl"],
+        false,
+    );
+    explain(
+        "snails.snail_failures_due",
+        "SELECT message_id, channel_id, guild_id, author_id, source FROM snail_failures WHERE next_try <= 500 AND attempts < 3 ORDER BY next_try LIMIT 10",
+        &["snail_failures"],
+        true,
+    );
+    explain(
+        "snails.snail_failures_guild",
+        "SELECT host, count(*), error, max(last_tried) FROM snail_failures WHERE guild_id = 10 AND attempts < 3 GROUP BY host",
+        &["snail_failures"],
+        false,
+    );
+
+    // music_tracks
+    explain(
+        "music.generated_since",
+        "SELECT COUNT(*), COALESCE(SUM(usd), 0) FROM music_tracks WHERE at >= 50",
+        &["music_tracks"],
+        true,
+    );
+    explain(
+        "music.generated_for_since",
+        "SELECT COUNT(*) FROM music_tracks WHERE user_id = 1 AND at >= 50",
+        &["music_tracks"],
+        true,
+    );
+    explain(
+        "music.find_by_filename",
+        "SELECT id, user_id, interaction_id, parent_interaction_id, model, title, filename, edit_mode, prompt, lyrics, at
+         FROM music_tracks WHERE channel_id = 20 AND interaction_id != '' AND LOWER(filename) IN (LOWER('song.mp3'), LOWER('SPOILER_song.mp3'))
+         ORDER BY at DESC, id DESC LIMIT 1",
+        &["music_tracks"],
+        false,
+    );
+
+    // wheel_seasons: seasons + load_season claims & bets
+    explain(
+        "wheel.seasons_guild",
+        "SELECT id, guild_id, started_at, ended_at FROM wheel_seasons WHERE guild_id = 10 ORDER BY id",
+        &["wheel_seasons"],
+        true,
+    );
+    explain(
+        "wheel.load_season_claims",
+        "SELECT c.round_id, c.user_id FROM wheel_claims c JOIN wheel_rounds r ON r.id = c.round_id WHERE r.season_id = 1 ORDER BY c.round_id, c.rowid",
+        &["wheel_claims", "wheel_rounds"],
+        false,
+    );
+    explain(
+        "wheel.load_season_bets",
+        "SELECT b.round_id, b.by_id, b.on_id, b.amount FROM wheel_bets b JOIN wheel_rounds r ON r.id = b.round_id WHERE r.season_id = 1 ORDER BY b.round_id, b.rowid",
+        &["wheel_bets", "wheel_rounds"],
+        false,
+    );
+
+    // games_hunger_kills: victim_id lookup (nemesis)
+    explain(
+        "games.hunger_kills_victim",
+        "SELECT k.killer_id, COUNT(*) FROM games_hunger_kills k JOIN games_hunger_games g ON g.id = k.game_id WHERE g.guild_id = 10 AND k.victim_id = 3 GROUP BY k.killer_id",
+        &["games_hunger_kills", "games_hunger_games"],
+        false,
+    );
+
+    // claude_uploads: get, forget, prune_expired
+    explain(
+        "claude_uploads.get",
+        "SELECT file_id, expires_at FROM claude_uploads WHERE content = 'k1'",
+        &["claude_uploads"],
+        true,
+    );
+    explain(
+        "claude_uploads.forget",
+        "DELETE FROM claude_uploads WHERE file_id = 'file_1'",
+        &["claude_uploads"],
+        true,
+    );
+    explain(
+        "claude_uploads.prune_expired",
+        "DELETE FROM claude_uploads WHERE expires_at < 500",
+        &["claude_uploads"],
+        true,
+    );
+}

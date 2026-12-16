@@ -5,14 +5,16 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use tracing::warn;
 
 use crate::core::BotCtx;
 use crate::core::config::Gate;
 use crate::util::discord::{
-    Channel, ChannelId, ChannelType, GuildId, Message, RoleId, UserId, display_name, error_code,
-    error_status, get_channel,
+    Channel, ChannelId, ChannelType, GuildId, Http, Message, RoleId, UserId, display_name,
+    error_code, error_status, get_channel,
 };
 
 /// A channel named somewhere in a message.
@@ -161,6 +163,93 @@ pub async fn name_channels(ctx: &BotCtx, guild: Option<GuildId>, text: &str) -> 
     out
 }
 
+const CHANNEL_CACHE_CAP: usize = 512;
+const CHANNEL_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const UNKNOWN_CHANNEL: u64 = 10003;
+const MISSING_ACCESS: u64 = 50001;
+
+#[derive(Clone)]
+enum CachedChannel {
+    Found(Box<Channel>),
+    Missing(String),
+}
+
+struct CachedEntry {
+    inserted_at: Instant,
+    seq: u64,
+    value: CachedChannel,
+}
+
+#[derive(Default)]
+struct ChannelCache {
+    next_seq: u64,
+    entries: HashMap<ChannelId, CachedEntry>,
+}
+
+impl ChannelCache {
+    fn get(&mut self, channel: ChannelId, now: Instant) -> Option<CachedChannel> {
+        let entry = self.entries.get(&channel)?;
+        if now.saturating_duration_since(entry.inserted_at) >= CHANNEL_CACHE_TTL {
+            self.entries.remove(&channel);
+            return None;
+        }
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, channel: ChannelId, value: CachedChannel, now: Instant) {
+        self.entries.retain(|_, entry| {
+            now.saturating_duration_since(entry.inserted_at) < CHANNEL_CACHE_TTL
+        });
+        if self.entries.len() >= CHANNEL_CACHE_CAP
+            && !self.entries.contains_key(&channel)
+            && let Some((&oldest_id, _)) = self.entries.iter().min_by_key(|(_, entry)| entry.seq)
+        {
+            self.entries.remove(&oldest_id);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            channel,
+            CachedEntry {
+                inserted_at: now,
+                seq: self.next_seq,
+                value,
+            },
+        );
+    }
+}
+
+type ChannelCacheKey = Weak<Http>;
+static REST_CHANNEL_CACHE: LazyLock<Mutex<Vec<(ChannelCacheKey, ChannelCache)>>> =
+    LazyLock::new(Default::default);
+
+fn rest_cached(ctx: &BotCtx, channel: ChannelId) -> Option<CachedChannel> {
+    let target = Arc::downgrade(&ctx.http);
+    let now = Instant::now();
+    let mut caches = REST_CHANNEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    caches.retain(|(weak, _)| weak.strong_count() > 0);
+    caches
+        .iter_mut()
+        .find(|(weak, _)| Weak::ptr_eq(weak, &target))
+        .and_then(|(_, cache)| cache.get(channel, now))
+}
+
+fn remember_channel(ctx: &BotCtx, channel: ChannelId, value: CachedChannel) {
+    let target = Arc::downgrade(&ctx.http);
+    let now = Instant::now();
+    let mut caches = REST_CHANNEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    caches.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, cache)) = caches
+        .iter_mut()
+        .find(|(weak, _)| Weak::ptr_eq(weak, &target))
+    {
+        cache.insert(channel, value, now);
+    } else {
+        let mut cache = ChannelCache::default();
+        cache.insert(channel, value, now);
+        caches.push((target, cache));
+    }
+}
+
 /// What the model reads for a channel in `guild`: "#general", "#clips (a thread in #art)",
 /// "#my-game (a post in #gamedev)", or a note when it can't be named. Refuses DMs,
 /// channels in other servers, and channels turned off by `[features.chat]` gating.
@@ -170,9 +259,22 @@ pub async fn describe(ctx: &BotCtx, guild: Option<GuildId>, channel: ChannelId) 
     };
     let found = match cached(ctx, channel) {
         Some(found) => found,
-        None => match get_channel(&ctx.http, channel).await {
-            Ok(found) => found,
-            Err(err) => return missing(channel, &err),
+        None => match rest_cached(ctx, channel) {
+            Some(CachedChannel::Found(found)) => *found,
+            Some(CachedChannel::Missing(label)) => return label,
+            None => match get_channel(&ctx.http, channel).await {
+                Ok(found) => {
+                    remember_channel(ctx, channel, CachedChannel::Found(Box::new(found.clone())));
+                    found
+                }
+                Err(err) => {
+                    let label = missing(channel, &err);
+                    if is_definitive_missing(&err) {
+                        remember_channel(ctx, channel, CachedChannel::Missing(label.clone()));
+                    }
+                    return label;
+                }
+            },
         },
     };
     if !allows_channel(ctx.gate("chat"), guild, &found) {
@@ -211,12 +313,16 @@ fn cached(ctx: &BotCtx, channel: ChannelId) -> Option<Channel> {
     ctx.cache.channel(channel).map(|found| found.clone())
 }
 
+fn is_definitive_missing(err: &anyhow::Error) -> bool {
+    matches!(error_code(err), Some(UNKNOWN_CHANNEL | MISSING_ACCESS))
+        || matches!(error_status(err), Some(403 | 404))
+}
+
 /// What to call a channel Discord wouldn't give us: gone, or there but hidden from the bot.
 fn missing(channel: ChannelId, err: &anyhow::Error) -> String {
-    const UNKNOWN_CHANNEL: u64 = 10003;
-    if error_code(err) == Some(UNKNOWN_CHANNEL) {
+    if error_code(err) == Some(UNKNOWN_CHANNEL) || error_status(err) == Some(404) {
         "#deleted-channel".to_string()
-    } else if error_status(err) == Some(403) {
+    } else if error_code(err) == Some(MISSING_ACCESS) || error_status(err) == Some(403) {
         "#hidden-channel (you can't see this one)".to_string()
     } else {
         warn!("couldn't look up channel {channel}: {err:#}");
@@ -407,5 +513,42 @@ mod tests {
             g1,
             &make(40, ChannelType::Private, None, None)
         ));
+    }
+
+    #[test]
+    fn channel_cache_bounds_capacity_and_expires_after_ttl() {
+        let mut cache = ChannelCache::default();
+        let t0 = Instant::now();
+        for i in 1..=(CHANNEL_CACHE_CAP as u64 + 10) {
+            cache.insert(
+                ChannelId::new(i),
+                CachedChannel::Missing("#deleted-channel".to_string()),
+                t0,
+            );
+        }
+        assert_eq!(cache.entries.len(), CHANNEL_CACHE_CAP);
+        // Oldest entries (1..=10) were evicted; newest entries remain.
+        assert!(cache.get(ChannelId::new(1), t0).is_none());
+        assert!(
+            cache
+                .get(ChannelId::new(CHANNEL_CACHE_CAP as u64 + 10), t0)
+                .is_some()
+        );
+
+        // After TTL, entries expire lazily.
+        let expired = t0 + CHANNEL_CACHE_TTL;
+        assert!(
+            cache
+                .get(ChannelId::new(CHANNEL_CACHE_CAP as u64 + 10), expired)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn definitive_missing_ignores_non_http_errors() {
+        assert!(!is_definitive_missing(&anyhow::anyhow!(
+            "request timed out"
+        )));
+        assert!(!is_definitive_missing(&anyhow::anyhow!("connection reset")));
     }
 }

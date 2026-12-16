@@ -43,6 +43,12 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (card_id, option_idx, user_id)
     );
     CREATE INDEX cards_responses_card ON cards_responses (card_id);",
+    // 2: covering indexes for dashboard/stats queries and card response user lookups
+    "CREATE INDEX IF NOT EXISTS cards_cards_guild_state ON cards_cards (guild_id, closed, id DESC);
+    CREATE INDEX IF NOT EXISTS cards_cards_dm_state ON cards_cards (channel_id, closed, id DESC) WHERE guild_id IS NULL;
+    CREATE INDEX IF NOT EXISTS cards_cards_open ON cards_cards (closed);
+    CREATE INDEX IF NOT EXISTS cards_responses_card_user ON cards_responses (card_id, user_id);
+    DROP INDEX IF EXISTS cards_responses_card;",
 ];
 
 /// The six kinds of interactive cards supported by this feature.
@@ -282,6 +288,43 @@ pub fn get_card_view(conn: &Connection, card_id: i64) -> rusqlite::Result<Option
     };
     let responses = load_responses(conn, card_id)?;
     Ok(Some(CardView { card, responses }))
+}
+
+/// Result of a read-only scoped card lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadCardScope {
+    /// Card was not found, or belongs to a different guild/channel/message.
+    NotFound,
+    /// Card is in scope and already has a bound `message_id` (or no `expected_message` was passed).
+    Found(Box<CardView>),
+    /// Card is in scope, `expected_message` is `Some`, and `card.message_id` is still `None`,
+    /// so a write transaction via [`get_card_view_in_scope`] is needed to bind `message_id`.
+    NeedsBind,
+}
+
+/// Read-only scoped card view lookup suitable for [`crate::core::db::Db::read`].
+pub fn read_card_view_in_scope(
+    conn: &Connection,
+    card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: u64,
+    expected_message: Option<u64>,
+) -> rusqlite::Result<ReadCardScope> {
+    let Some(card) = get_card(conn, card_id)? else {
+        return Ok(ReadCardScope::NotFound);
+    };
+    if card.guild_id != expected_guild || card.channel_id != expected_channel {
+        return Ok(ReadCardScope::NotFound);
+    }
+    if let Some(mid) = expected_message {
+        match card.message_id {
+            Some(existing) if existing == mid => {}
+            Some(_) => return Ok(ReadCardScope::NotFound),
+            None => return Ok(ReadCardScope::NeedsBind),
+        }
+    }
+    let responses = load_responses(conn, card_id)?;
+    Ok(ReadCardScope::Found(Box::new(CardView { card, responses })))
 }
 
 /// Loads a card and its responses after verifying `(expected_guild, expected_channel)` and
@@ -2017,5 +2060,35 @@ mod tests {
             panic!("expected Updated after reopen");
         };
         assert_eq!(after.responses.len(), 1);
+    }
+
+    #[test]
+    fn read_card_view_in_scope_detects_needs_bind_and_reads_bound_cards() {
+        let mut conn = conn();
+        let id = create_card(&conn, &poll_card(false, false)).unwrap();
+
+        // While message_id is NULL and expected_message is Some, returns NeedsBind without writing.
+        assert_eq!(
+            read_card_view_in_scope(&conn, id, Some(100), 200, Some(777)).unwrap(),
+            ReadCardScope::NeedsBind
+        );
+        // Wrong scope still returns NotFound.
+        assert_eq!(
+            read_card_view_in_scope(&conn, id, Some(999), 200, Some(777)).unwrap(),
+            ReadCardScope::NotFound
+        );
+
+        // Once bound via get_card_view_in_scope, read_card_view_in_scope returns Found.
+        let bound = get_card_view_in_scope(&mut conn, id, Some(100), 200, Some(777))
+            .unwrap()
+            .expect("should bind");
+        assert_eq!(
+            read_card_view_in_scope(&conn, id, Some(100), 200, Some(777)).unwrap(),
+            ReadCardScope::Found(Box::new(bound))
+        );
+        assert_eq!(
+            read_card_view_in_scope(&conn, id, Some(100), 200, Some(888)).unwrap(),
+            ReadCardScope::NotFound
+        );
     }
 }

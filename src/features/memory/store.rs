@@ -81,6 +81,20 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (scope, path, chunk_idx)
     );
     CREATE INDEX memory_embeddings_by_scope ON memory_embeddings (scope);",
+    // 7: indexes for time-based pruning & model-scoped embeddings, and external-content FTS5.
+    "CREATE INDEX IF NOT EXISTS memory_changes_at ON memory_changes (at);
+    DROP INDEX IF EXISTS memory_embeddings_by_scope;
+    CREATE INDEX IF NOT EXISTS memory_embeddings_scope_model ON memory_embeddings (scope, model);
+    DROP TABLE IF EXISTS memory_fts;
+    CREATE VIRTUAL TABLE memory_fts USING fts5(
+        scope UNINDEXED,
+        path UNINDEXED,
+        content,
+        content='memory_files',
+        content_rowid='rowid',
+        tokenize='porter unicode61'
+    );
+    INSERT INTO memory_fts(memory_fts) VALUES('rebuild');",
 ];
 
 /// The folder of a server, or of a person's DMs.
@@ -98,6 +112,26 @@ pub fn load(conn: &Connection, scope: &str) -> rusqlite::Result<Folder> {
     rows.collect()
 }
 
+/// One file's content in `scope`, if it exists.
+pub fn load_one(conn: &Connection, scope: &str, path: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT content FROM memory_files WHERE scope = ?1 AND path = ?2",
+        params![scope, path],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Number of files in `scope`.
+pub fn count_files(conn: &Connection, scope: &str) -> rusqlite::Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM memory_files WHERE scope = ?1",
+        [scope],
+        |row| row.get(0),
+    )?;
+    Ok(count as usize)
+}
+
 /// Writes what changed between `before` and `after`, logs each change, and keeps
 /// `memory_fts` and `memory_embeddings` synchronized.
 pub fn save(
@@ -110,10 +144,20 @@ pub fn save(
 ) -> rusqlite::Result<usize> {
     let changes = super::folder::changes(before, after);
     for (path, content) in &changes {
-        conn.execute(
-            "DELETE FROM memory_fts WHERE scope = ?1 AND path = ?2",
-            params![scope, path],
-        )?;
+        let existing: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT rowid, content FROM memory_files WHERE scope = ?1 AND path = ?2",
+                params![scope, path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((rowid, old_content)) = existing {
+            conn.execute(
+                "INSERT INTO memory_fts(memory_fts, rowid, scope, path, content)
+                 VALUES('delete', ?1, ?2, ?3, ?4)",
+                params![rowid, scope, path, old_content],
+            )?;
+        }
         match content {
             Some(content) => {
                 conn.execute(
@@ -125,9 +169,14 @@ pub fn save(
                         updated_by = excluded.updated_by",
                     params![scope, path, content, now, user],
                 )?;
+                let rowid: i64 = conn.query_row(
+                    "SELECT rowid FROM memory_files WHERE scope = ?1 AND path = ?2",
+                    params![scope, path],
+                    |row| row.get(0),
+                )?;
                 conn.execute(
-                    "INSERT INTO memory_fts (scope, path, content) VALUES (?1, ?2, ?3)",
-                    params![scope, path, content],
+                    "INSERT INTO memory_fts(rowid, scope, path, content) VALUES (?1, ?2, ?3, ?4)",
+                    params![rowid, scope, path, content],
                 )?;
                 prune_stale_embeddings(conn, scope, path, content)?;
             }
@@ -149,6 +198,12 @@ pub fn save(
         )?;
     }
     Ok(changes.len())
+}
+
+/// Merges `memory_fts` b-tree segments to keep search latency and index footprint tight.
+pub fn optimize_fts(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')", [])?;
+    Ok(())
 }
 
 /// Drops any cached `memory_embeddings` chunks for `(scope, path)` that no longer match the
@@ -398,7 +453,7 @@ pub fn due_reflections(
     let mut stmt = conn.prepare(
         "SELECT c.scope FROM memory_changes c
          LEFT JOIN memory_reflections r ON r.scope = c.scope
-         WHERE c.scope LIKE 'server:%' AND c.user_id != ?2
+         WHERE c.scope GLOB 'server:*' AND c.user_id != ?2
            AND c.path != '/memories/vivy/mood.md' AND (r.at IS NULL OR r.at <= ?1)
          GROUP BY c.scope
          HAVING max(c.at) > coalesce(max(r.at), 0)",
@@ -492,7 +547,7 @@ pub fn prune_changes(conn: &Connection, before: i64) -> rusqlite::Result<usize> 
     conn.execute(
         "DELETE FROM memory_changes
          WHERE at < ?1 AND (
-            scope NOT LIKE 'server:%'
+            scope NOT GLOB 'server:*'
             OR at <= coalesce(
                 (SELECT r.at FROM memory_reflections r WHERE r.scope = memory_changes.scope),
                 0
@@ -502,12 +557,36 @@ pub fn prune_changes(conn: &Connection, before: i64) -> rusqlite::Result<usize> 
     )
 }
 
+/// Like [`prune_changes`], and also drops any unreflected/inactive server change older
+/// than `stale_before` so inactive guilds cannot accumulate `memory_changes` forever.
+pub fn prune_stale_changes(
+    conn: &Connection,
+    reflected_before: i64,
+    stale_before: i64,
+) -> rusqlite::Result<usize> {
+    let cutoff = reflected_before.max(stale_before);
+    conn.execute(
+        "DELETE FROM memory_changes
+         WHERE at < ?1 AND (
+            at < ?3
+            OR (at < ?2 AND (
+                scope NOT GLOB 'server:*'
+                OR at <= coalesce(
+                    (SELECT r.at FROM memory_reflections r WHERE r.scope = memory_changes.scope),
+                    0
+                )
+            ))
+         )",
+        params![cutoff, reflected_before, stale_before],
+    )
+}
+
 /// The newest version of `path` in any server's folder: (scope, content). Whoever asked
 /// for it, Vivy decided to write it through the memory tool, so every version counts.
 pub fn newest_file(conn: &Connection, path: &str) -> rusqlite::Result<Option<(String, String)>> {
     conn.query_row(
         "SELECT scope, content FROM memory_files
-         WHERE path = ?1 AND scope LIKE 'server:%'
+         WHERE path = ?1 AND scope GLOB 'server:*'
          ORDER BY updated_at DESC LIMIT 1",
         [path],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -519,7 +598,7 @@ pub fn newest_file(conn: &Connection, path: &str) -> rusqlite::Result<Option<(St
 pub fn every_file(conn: &Connection, path: &str) -> rusqlite::Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
         "SELECT scope, content FROM memory_files
-         WHERE path = ?1 AND scope LIKE 'server:%' ORDER BY scope",
+         WHERE path = ?1 AND scope GLOB 'server:*' ORDER BY scope",
     )?;
     let rows = stmt.query_map([path], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect()
@@ -896,6 +975,148 @@ mod tests {
         );
         // Nothing is older than the cutoff: nothing goes.
         assert_eq!(prune_changes(&conn, 50).unwrap(), 0);
+    }
+
+    #[test]
+    fn prunes_stale_unreflected_changes_while_keeping_recent_ones() {
+        let conn = db();
+        let mut one = Folder::new();
+        one.insert("/memories/a.md".into(), "x".into());
+        // Unreflected server 1 has an ancient change (100) and a fresher change (400).
+        save(&conn, "server:1", &Folder::new(), &one, 7, 100).unwrap();
+        save(&conn, "server:1", &one, &Folder::new(), 7, 400).unwrap();
+        // Reflected server 2 has a change before reflection (100) and one after (350).
+        save(&conn, "server:2", &Folder::new(), &one, 7, 100).unwrap();
+        save(&conn, "server:2", &one, &Folder::new(), 7, 350).unwrap();
+        set_reflected(&conn, "server:2", 200).unwrap();
+        // DM has a change at 350.
+        save(&conn, "dm:3", &Folder::new(), &one, 3, 350).unwrap();
+
+        // reflected_before = 500, stale_before = 200:
+        // - server:1@100 goes (older than stale_before=200)
+        // - server:1@400 stays (unreflected and >= stale_before)
+        // - server:2@100 goes (<= reflected_at=200 and < reflected_before=500)
+        // - server:2@350 stays (> reflected_at=200 and >= stale_before)
+        // - dm:3@350 goes (not a server and < reflected_before=500)
+        assert_eq!(prune_stale_changes(&conn, 500, 200).unwrap(), 3);
+        let left: Vec<(String, i64)> = conn
+            .prepare("SELECT scope, at FROM memory_changes ORDER BY scope, at")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            left,
+            vec![("server:1".to_string(), 400), ("server:2".to_string(), 350)]
+        );
+    }
+
+    #[test]
+    fn counts_loads_one_and_syncs_external_content_fts() {
+        let conn = db();
+        assert_eq!(count_files(&conn, "server:1").unwrap(), 0);
+        assert_eq!(load_one(&conn, "server:1", "/memories/a.md").unwrap(), None);
+
+        let mut f1 = Folder::new();
+        f1.insert("/memories/a.md".into(), "alpha fox".into());
+        f1.insert("/memories/b.md".into(), "beta wolf".into());
+        save(&conn, "server:1", &Folder::new(), &f1, 1, 10).unwrap();
+        assert_eq!(count_files(&conn, "server:1").unwrap(), 2);
+        assert_eq!(
+            load_one(&conn, "server:1", "/memories/a.md").unwrap(),
+            Some("alpha fox".to_string())
+        );
+
+        // Update via ON CONFLICT DO UPDATE (must keep FTS rowid synced without last_insert_rowid).
+        let mut f2 = f1.clone();
+        f2.insert("/memories/a.md".into(), "gamma lynx".into());
+        save(&conn, "server:1", &f1, &f2, 1, 20).unwrap();
+        assert!(
+            search_fts(&conn, "server:1", "\"fox\"", 10)
+                .unwrap()
+                .is_empty()
+        );
+        let hits = search_fts(&conn, "server:1", "\"lynx\"", 10).unwrap();
+        assert_eq!(hits, vec![("/memories/a.md".into(), "gamma lynx".into())]);
+
+        // Delete removes from FTS without leaving stale entries.
+        let mut f3 = f2.clone();
+        f3.remove("/memories/a.md");
+        save(&conn, "server:1", &f2, &f3, 1, 30).unwrap();
+        assert_eq!(count_files(&conn, "server:1").unwrap(), 1);
+        assert!(
+            search_fts(&conn, "server:1", "\"lynx\"", 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        optimize_fts(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO memory_fts(memory_fts) VALUES('integrity-check')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn query_plans_use_v7_indexes_and_glob() {
+        let conn = db();
+        let explain = |sql: &str| -> Vec<String> {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let activity_plan = explain("SELECT count(*) FROM memory_changes WHERE at >= 100");
+        assert!(
+            activity_plan
+                .iter()
+                .any(|d| d.contains("memory_changes_at")),
+            "expected memory_changes_at in {activity_plan:?}"
+        );
+
+        let prune_plan = explain(
+            "DELETE FROM memory_changes
+             WHERE at < 500 AND (
+                at < 200
+                OR (at < 500 AND (
+                    scope NOT GLOB 'server:*'
+                    OR at <= coalesce(
+                        (SELECT r.at FROM memory_reflections r WHERE r.scope = memory_changes.scope),
+                        0
+                    )
+                ))
+             )",
+        );
+        assert!(
+            prune_plan.iter().any(|d| d.contains("memory_changes_at")),
+            "expected memory_changes_at in {prune_plan:?}"
+        );
+
+        let emb_plan = explain(
+            "SELECT path, chunk_idx, content_hash FROM memory_embeddings
+             WHERE scope = 'server:1' AND model = 'gemini-embedding-001'",
+        );
+        assert!(
+            emb_plan
+                .iter()
+                .any(|d| d.contains("memory_embeddings_scope_model")),
+            "expected memory_embeddings_scope_model in {emb_plan:?}"
+        );
+
+        let glob_plan = explain(
+            "SELECT scope, content FROM memory_files
+             WHERE path = '/memories/vivy/mood.md' AND scope GLOB 'server:*'
+             ORDER BY scope",
+        );
+        assert!(
+            glob_plan.iter().all(|d| !d.contains("SCAN")),
+            "unexpected table scan in {glob_plan:?}"
+        );
     }
 
     #[test]

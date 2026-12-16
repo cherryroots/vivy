@@ -118,6 +118,10 @@ pub const MIGRATIONS: &[&str] = &[
     // 8: `caught_since` (the status picture's "Caught this week") filters by caught_at across
     // every server, without a guild_id.
     "CREATE INDEX IF NOT EXISTS idx_snail_caught_at ON snail_caught (caught_at);",
+    // 9: aspect-filtered picture scan, guild crawl lookups, and guild failure summaries.
+    "CREATE INDEX IF NOT EXISTS snail_pictures_guild_aspect ON snail_pictures (guild_id, aspect, message_id, position);
+    CREATE INDEX IF NOT EXISTS snail_crawl_guild ON snail_crawl (guild_id);
+    CREATE INDEX IF NOT EXISTS snail_failures_guild ON snail_failures (guild_id);",
 ];
 
 /// A fingerprinted picture of a message.
@@ -408,6 +412,28 @@ mod tests {
             )
             .unwrap();
         assert!(exists, "idx_snail_caught_at index should exist");
+    }
+
+    #[test]
+    fn migration_9_creates_perf_indexes() {
+        let conn = test_connection("snails", MIGRATIONS);
+        for (index_name, table_name) in [
+            ("snail_pictures_guild_aspect", "snail_pictures"),
+            ("snail_crawl_guild", "snail_crawl"),
+            ("snail_failures_guild", "snail_failures"),
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM sqlite_master
+                         WHERE type = 'index' AND name = ?1 AND tbl_name = ?2
+                     )",
+                    params![index_name, table_name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{index_name} on {table_name} should exist");
+        }
     }
 
     #[test]

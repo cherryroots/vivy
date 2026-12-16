@@ -26,7 +26,7 @@ mod backfill;
 mod board;
 mod check;
 mod collect;
-mod fingerprint;
+pub mod fingerprint;
 pub mod index;
 pub mod links;
 mod retry;
@@ -43,6 +43,7 @@ use serde::Deserialize;
 use tracing::{debug, info, warn};
 
 use crate::ai::ToolDef;
+use crate::core::feature::EventInterests;
 use crate::core::{
     Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
     DashboardTab, Feature, Result, Stat, user_error,
@@ -100,10 +101,22 @@ pub struct Snails {
     totals: Mutex<Option<(Instant, Totals)>>,
 }
 
+const BACKFILL_TAB: DashboardTab = DashboardTab {
+    key: "snails_backfill",
+    emoji: "🐌",
+    label: "Snails Backfill",
+    order: 75,
+    group: DashboardGroup::Admin,
+};
+
 #[async_trait]
 impl Feature for Snails {
     fn name(&self) -> &'static str {
         "snails"
+    }
+
+    fn interests(&self) -> EventInterests {
+        EventInterests::MESSAGES | EventInterests::MESSAGE_EDITS | EventInterests::MESSAGE_DELETES
     }
 
     fn commands(&self) -> Vec<Command> {
@@ -136,6 +149,14 @@ impl Feature for Snails {
         board::run_leaderboard_tool(ctx, guild, args).await
     }
 
+    fn dashboard_tabs(&self, ctx: &BotCtx, req: &DashboardCtx) -> Vec<DashboardTab> {
+        if req.guild.is_some() && ctx.can_admin(req.user) {
+            vec![BACKFILL_TAB]
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn dashboard_summaries(
         &self,
         ctx: &BotCtx,
@@ -149,13 +170,7 @@ impl Feature for Snails {
         }
         let detail = backfill::dashboard_summary(ctx, guild).await?;
         Ok(vec![DashboardSummary {
-            tab: DashboardTab {
-                key: "snails_backfill",
-                emoji: "🐌",
-                label: "Snails Backfill",
-                order: 75,
-                group: DashboardGroup::Admin,
-            },
+            tab: BACKFILL_TAB,
             detail,
         }])
     }
@@ -195,7 +210,7 @@ impl Feature for Snails {
         }
         let (running, crawled) = ctx
             .db
-            .call(|conn| Ok((store::running_guilds(conn)?, store::crawled_guilds(conn)?)))
+            .read(|conn| Ok((store::running_guilds(conn)?, store::crawled_guilds(conn)?)))
             .await?;
         let gate = ctx.gate(self.name());
         for guild in running {
@@ -231,7 +246,7 @@ impl Feature for Snails {
         let Some(guard) = self.tracker.begin_sync(id) else {
             return Ok(());
         };
-        let recheck = msg.embeds.len() < media::preview_links(msg).len();
+        let recheck = needs_preview_recheck(msg);
         if recheck {
             self.waiting
                 .lock()
@@ -297,7 +312,7 @@ impl Feature for Snails {
             && !self.tracker.is_in_flight(id)
             && !ctx
                 .db
-                .call(move |conn| Ok(store::is_indexed(conn, id)?))
+                .read(move |conn| Ok(store::is_indexed(conn, id)?))
                 .await?
         {
             return Ok(());
@@ -356,7 +371,7 @@ impl Feature for Snails {
         let week_ago = Utc::now().timestamp() - 7 * 86_400;
         let caught = ctx
             .db
-            .call(move |conn| Ok(store::caught_since(conn, week_ago)?))
+            .read(move |conn| Ok(store::caught_since(conn, week_ago)?))
             .await?;
         let (links, pictures, finished, channels) = self.totals(ctx).await?;
         let mut stats = vec![
@@ -397,10 +412,29 @@ impl Snails {
         {
             return Ok(totals);
         }
-        let totals = ctx.db.call(|conn| Ok(store::stats(conn)?)).await?;
+        let totals = ctx.db.read(|conn| Ok(store::stats(conn)?)).await?;
         *self.totals.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), totals));
         Ok(totals)
     }
+}
+
+/// Whether `msg` has non-ignored previewable links without a corresponding non-ignored embed yet.
+fn needs_preview_recheck(msg: &Message) -> bool {
+    let preview_links = media::preview_links(msg)
+        .into_iter()
+        .filter(|link| !links::is_ignored(link))
+        .count();
+    if preview_links == 0 {
+        return false;
+    }
+    let non_ignored_embeds = msg
+        .embeds
+        .iter()
+        .filter(|embed| {
+            embed.kind != "gifv" && !embed.url.as_deref().is_some_and(links::is_ignored)
+        })
+        .count();
+    non_ignored_embeds < preview_links
 }
 
 #[cfg(test)]
@@ -419,5 +453,41 @@ mod tests {
         assert!(!snails.waiting.lock().unwrap().contains(&10));
         assert!(snails.waiting.lock().unwrap().contains(&20));
         assert!(!guard.is_current());
+    }
+
+    #[test]
+    fn interests_cover_messages_edits_and_deletes() {
+        let snails = Snails::default();
+        let interests = snails.interests();
+        assert!(interests.contains(EventInterests::MESSAGES));
+        assert!(interests.contains(EventInterests::MESSAGE_EDITS));
+        assert!(interests.contains(EventInterests::MESSAGE_DELETES));
+        assert!(!interests.contains(EventInterests::REACTIONS));
+        assert!(!interests.contains(EventInterests::BOT_EVENTS));
+    }
+
+    #[test]
+    fn preview_recheck_skips_ignored_links() {
+        use serde_json::json;
+
+        let msg = crate::util::discord::test_message(json!({
+            "content": "https://tenor.com/view/cat-123 https://discord.com/channels/1/2/3 https://example.com/a.gif"
+        }));
+        assert!(!needs_preview_recheck(&msg));
+
+        let mixed_waiting = crate::util::discord::test_message(json!({
+            "content": "https://tenor.com/view/cat-123 https://x.com/user/status/1",
+            "embeds": [{"type": "gifv", "url": "https://tenor.com/view/cat-123"}]
+        }));
+        assert!(needs_preview_recheck(&mixed_waiting));
+
+        let mixed_ready = crate::util::discord::test_message(json!({
+            "content": "https://tenor.com/view/cat-123 https://x.com/user/status/1",
+            "embeds": [
+                {"type": "gifv", "url": "https://tenor.com/view/cat-123"},
+                {"type": "rich", "url": "https://x.com/user/status/1"}
+            ]
+        }));
+        assert!(!needs_preview_recheck(&mixed_ready));
     }
 }

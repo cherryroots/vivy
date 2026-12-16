@@ -39,6 +39,16 @@ use crate::util::discord::{Draft, GuildId};
 
 pub struct Wheel;
 
+fn wheel_admin_tab() -> DashboardTab {
+    DashboardTab {
+        key: "wheel_admin",
+        emoji: "🎡",
+        label: "Wheel Admin",
+        order: 70,
+        group: DashboardGroup::Admin,
+    }
+}
+
 #[async_trait]
 impl Feature for Wheel {
     fn name(&self) -> &'static str {
@@ -47,6 +57,13 @@ impl Feature for Wheel {
 
     fn commands(&self) -> Vec<Command> {
         vec![commands::wheel()]
+    }
+
+    fn dashboard_tabs(&self, ctx: &BotCtx, req: &DashboardCtx) -> Vec<DashboardTab> {
+        if req.guild.is_none() || !ctx.can_admin(req.user) {
+            return Vec::new();
+        }
+        vec![wheel_admin_tab()]
     }
 
     async fn dashboard_summaries(
@@ -62,13 +79,7 @@ impl Feature for Wheel {
         }
         let detail = admin::dashboard_summary(ctx, guild).await?;
         Ok(vec![DashboardSummary {
-            tab: DashboardTab {
-                key: "wheel_admin",
-                emoji: "🎡",
-                label: "Wheel Admin",
-                order: 70,
-                group: DashboardGroup::Admin,
-            },
+            tab: wheel_admin_tab(),
             detail,
         }])
     }
@@ -121,7 +132,7 @@ impl Feature for Wheel {
         tokio::spawn(async move {
             let games = ctx
                 .db
-                .call(|conn| {
+                .read(|conn| {
                     let mut games = Vec::new();
                     for (guild, season) in store::active_seasons(conn)? {
                         let season = store::load_season(conn, season)?;
@@ -143,7 +154,7 @@ impl Feature for Wheel {
     }
 
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<Stat>> {
-        let stats = ctx.db.call(|conn| Ok(store::stats(conn)?)).await?;
+        let stats = ctx.db.read(|conn| Ok(store::stats(conn)?)).await?;
         Ok(vec![
             Stat::new("Games", stats.games),
             Stat::new("Open bets", stats.open_bets),

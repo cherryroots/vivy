@@ -30,10 +30,11 @@ use crate::util::mujoco::{Runner, run_script};
 
 const JENGA_SCRIPT: &str = "scripts/mujoco_jenga.py";
 const FINISHED_GAME_TTL: Duration = Duration::from_secs(60 * 60);
+const INACTIVE_GAME_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct ActiveGame {
     state: Mutex<GameState>,
-    preview_png: Mutex<Vec<u8>>,
+    preview_png: Mutex<Arc<Vec<u8>>>,
     updated_at: Mutex<Instant>,
     busy: AtomicBool,
 }
@@ -77,19 +78,23 @@ impl Drop for ChannelSlotGuard {
     }
 }
 
-fn prune_stale_finished(games: &mut HashMap<ChannelId, Arc<ActiveGame>>, now: Instant) {
+fn prune_stale_games(games: &mut HashMap<ChannelId, Arc<ActiveGame>>, now: Instant) {
     games.retain(|_, active| {
-        if !active
+        if active.busy.load(Ordering::Acquire) {
+            return true;
+        }
+        let finished = active
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_finished()
-            || active.busy.load(Ordering::Acquire)
-        {
-            return true;
-        }
+            .is_finished();
         let updated = *active.updated_at.lock().unwrap_or_else(|e| e.into_inner());
-        now.saturating_duration_since(updated) < FINISHED_GAME_TTL
+        let ttl = if finished {
+            FINISHED_GAME_TTL
+        } else {
+            INACTIVE_GAME_TTL
+        };
+        now.saturating_duration_since(updated) < ttl
     });
 }
 
@@ -99,7 +104,7 @@ fn reserve_channel_slot(
     game_id: u32,
 ) -> std::result::Result<ChannelSlotGuard, &'static str> {
     let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
-    prune_stale_finished(&mut games, Instant::now());
+    prune_stale_games(&mut games, Instant::now());
     if let Some(existing) = games.get(&channel)
         && (!existing
             .state
@@ -174,7 +179,7 @@ pub async fn jenga(ctx: &CommandCtx, args: Jenga) -> Result<()> {
     let selected_row = initial_state.selected_row;
     let active = Arc::new(ActiveGame {
         state: Mutex::new(initial_state),
-        preview_png: Mutex::new(Vec::new()),
+        preview_png: Mutex::new(Arc::new(Vec::new())),
         updated_at: Mutex::new(Instant::now()),
         busy: AtomicBool::new(true),
     });
@@ -194,12 +199,14 @@ pub async fn jenga(ctx: &CommandCtx, args: Jenga) -> Result<()> {
         .await
         .context("rendering initial Jenga tower")?;
 
+    let preview_png = Arc::new(preview_png);
     let card = {
         let mut state = active.state.lock().unwrap();
         state.blocks = blocks;
-        tower_card(&state, preview_png.clone())
+        tower_card(&state, preview_png.as_slice())
     };
     *active.preview_png.lock().unwrap() = preview_png;
+    *active.updated_at.lock().unwrap() = Instant::now();
 
     ctx.send(card).await?;
     slot_guard.commit();
@@ -324,8 +331,8 @@ async fn handle_toggle_style(
             Err(format!("It's <@{}>'s turn!", state.current_player()))
         } else {
             state.toggle_pull_style();
-            let preview_png = active.preview_png.lock().unwrap().clone();
-            Ok(tower_card(&state, preview_png))
+            let preview_png = Arc::clone(&active.preview_png.lock().unwrap());
+            Ok(tower_card(&state, preview_png.as_slice()))
         }
     };
     let card = match updated {
@@ -336,6 +343,7 @@ async fn handle_toggle_style(
     interaction
         .create_response(bot, Response::UpdateMessage(card))
         .await?;
+    *active.updated_at.lock().unwrap() = Instant::now();
     Ok(())
 }
 
@@ -353,8 +361,8 @@ async fn handle_toggle_direction(
             Err(format!("It's <@{}>'s turn!", state.current_player()))
         } else {
             state.toggle_move_direction();
-            let preview_png = active.preview_png.lock().unwrap().clone();
-            Ok(tower_card(&state, preview_png))
+            let preview_png = Arc::clone(&active.preview_png.lock().unwrap());
+            Ok(tower_card(&state, preview_png.as_slice()))
         }
     };
     let card = match updated {
@@ -365,6 +373,7 @@ async fn handle_toggle_direction(
     interaction
         .create_response(bot, Response::UpdateMessage(card))
         .await?;
+    *active.updated_at.lock().unwrap() = Instant::now();
     Ok(())
 }
 
@@ -416,11 +425,11 @@ async fn handle_select_row(
             Ok(res) => res,
             Err(err) => {
                 warn!("Jenga row-select preview failed: {err:#}");
-                let prev_png = active.preview_png.lock().unwrap().clone();
+                let prev_png = Arc::clone(&active.preview_png.lock().unwrap());
                 let restored = {
                     let mut state = active.state.lock().unwrap();
                     state.selected_row = prev_row;
-                    tower_card(&state, prev_png)
+                    tower_card(&state, prev_png.as_slice())
                 };
                 let _ = interaction.edit_response(bot, restored).await;
                 interaction
@@ -435,12 +444,14 @@ async fn handle_select_row(
             }
         };
 
-    *active.preview_png.lock().unwrap() = preview_png.clone();
+    let preview_png = Arc::new(preview_png);
+    *active.preview_png.lock().unwrap() = Arc::clone(&preview_png);
     let card = {
         let state = active.state.lock().unwrap();
-        tower_card(&state, preview_png)
+        tower_card(&state, preview_png.as_slice())
     };
     interaction.edit_response(bot, card).await?;
+    *active.updated_at.lock().unwrap() = Instant::now();
     Ok(())
 }
 
@@ -488,11 +499,11 @@ async fn handle_rotate(
             Ok(res) => res,
             Err(err) => {
                 warn!("Jenga camera rotate preview failed: {err:#}");
-                let prev_png = active.preview_png.lock().unwrap().clone();
+                let prev_png = Arc::clone(&active.preview_png.lock().unwrap());
                 let restored = {
                     let mut state = active.state.lock().unwrap();
                     state.angle_index = prev_angle;
-                    tower_card(&state, prev_png)
+                    tower_card(&state, prev_png.as_slice())
                 };
                 let _ = interaction.edit_response(bot, restored).await;
                 interaction
@@ -507,12 +518,14 @@ async fn handle_rotate(
             }
         };
 
-    *active.preview_png.lock().unwrap() = preview_png.clone();
+    let preview_png = Arc::new(preview_png);
+    *active.preview_png.lock().unwrap() = Arc::clone(&preview_png);
     let card = {
         let state = active.state.lock().unwrap();
-        tower_card(&state, preview_png)
+        tower_card(&state, preview_png.as_slice())
     };
     interaction.edit_response(bot, card).await?;
+    *active.updated_at.lock().unwrap() = Instant::now();
     Ok(())
 }
 
@@ -587,10 +600,10 @@ async fn handle_pull(
         Err(err) => {
             warn!("Jenga pull simulation failed: {err:#}");
             // Restore the previous tower card so the game isn't left on the temporary loading view.
-            let prev_png = active.preview_png.lock().unwrap().clone();
+            let prev_png = Arc::clone(&active.preview_png.lock().unwrap());
             let restored = {
                 let state = active.state.lock().unwrap();
-                tower_card(&state, prev_png)
+                tower_card(&state, prev_png.as_slice())
             };
             let _ = interaction.edit_response(bot, restored).await;
             interaction
@@ -652,18 +665,14 @@ async fn handle_pull(
         warn!("Jenga pull Discord edit_response failed: {err:#}");
         let restored = {
             let state = active.state.lock().unwrap_or_else(|e| e.into_inner());
-            let png = active
-                .preview_png
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            tower_card(&state, png)
+            let png = Arc::clone(&active.preview_png.lock().unwrap_or_else(|e| e.into_inner()));
+            tower_card(&state, png.as_slice())
         };
         let _ = interaction.edit_response(bot, restored).await;
         return Err(err);
     }
 
-    *active.preview_png.lock().unwrap_or_else(|e| e.into_inner()) = pull.preview_png;
+    *active.preview_png.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(pull.preview_png);
     *active.state.lock().unwrap_or_else(|e| e.into_inner()) = next_state;
     *active.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 
@@ -688,8 +697,8 @@ async fn handle_join(
         } else if state.is_player(user_id) {
             Err("You're already Player 1! Wait for someone else to join.".to_string())
         } else if state.join_as_player2(user_id) {
-            let preview_png = active.preview_png.lock().unwrap().clone();
-            Ok(tower_card(&state, preview_png))
+            let preview_png = Arc::clone(&active.preview_png.lock().unwrap());
+            Ok(tower_card(&state, preview_png.as_slice()))
         } else {
             Err("Couldn't join this Jenga tower right now.".to_string())
         }
@@ -702,6 +711,7 @@ async fn handle_join(
     interaction
         .create_response(bot, Response::UpdateMessage(card))
         .await?;
+    *active.updated_at.lock().unwrap() = Instant::now();
     Ok(())
 }
 
@@ -722,8 +732,8 @@ async fn handle_next_turn(
             ))
         } else {
             state.begin_next_turn();
-            let preview_png = active.preview_png.lock().unwrap().clone();
-            Ok(tower_card(&state, preview_png))
+            let preview_png = Arc::clone(&active.preview_png.lock().unwrap());
+            Ok(tower_card(&state, preview_png.as_slice()))
         }
     };
     let card = match next {
@@ -734,6 +744,7 @@ async fn handle_next_turn(
     interaction
         .create_response(bot, Response::UpdateMessage(card))
         .await?;
+    *active.updated_at.lock().unwrap() = Instant::now();
     Ok(())
 }
 
@@ -797,6 +808,8 @@ async fn handle_confirm_resign(
     {
         warn!("couldn't update Jenga board after confirmed resign: {err:#}");
     }
+
+    *active.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 
     if let Some(finished) = finished_state {
         record_finished(bot, interaction, finished).await;
@@ -867,6 +880,7 @@ async fn handle_new_tower(
         return Ok(());
     }
 
+    let preview_png = Arc::new(preview_png);
     let (next_state, card) = {
         let mut cloned = active
             .state
@@ -874,7 +888,7 @@ async fn handle_new_tower(
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         cloned.reset_for_rematch(new_game_id, blocks);
-        let card = tower_card(&cloned, preview_png.clone());
+        let card = tower_card(&cloned, preview_png.as_slice());
         (cloned, card)
     };
 
@@ -1095,7 +1109,7 @@ mod tests {
         let channel = ChannelId::new(9_001_001);
         let active1 = Arc::new(ActiveGame {
             state: Mutex::new(GameState::new(101, 1, None)),
-            preview_png: Mutex::new(Vec::new()),
+            preview_png: Mutex::new(Arc::new(Vec::new())),
             updated_at: Mutex::new(Instant::now()),
             busy: AtomicBool::new(true),
         });
@@ -1104,7 +1118,7 @@ mod tests {
         // A second attempt while the first is reserved/active must be rejected.
         let active2 = Arc::new(ActiveGame {
             state: Mutex::new(GameState::new(102, 2, None)),
-            preview_png: Mutex::new(Vec::new()),
+            preview_png: Mutex::new(Arc::new(Vec::new())),
             updated_at: Mutex::new(Instant::now()),
             busy: AtomicBool::new(true),
         });
@@ -1114,7 +1128,7 @@ mod tests {
         drop(guard1);
         let active3 = Arc::new(ActiveGame {
             state: Mutex::new(GameState::new(103, 3, None)),
-            preview_png: Mutex::new(Vec::new()),
+            preview_png: Mutex::new(Arc::new(Vec::new())),
             updated_at: Mutex::new(Instant::now()),
             busy: AtomicBool::new(false),
         });
@@ -1123,5 +1137,54 @@ mod tests {
         drop(guard3);
         assert!(GAMES.lock().unwrap().contains_key(&channel));
         GAMES.lock().unwrap().remove(&channel);
+    }
+
+    #[test]
+    fn prunes_inactive_unfinished_and_stale_finished_games() {
+        let now = Instant::now();
+        let ch_abandoned = ChannelId::new(9_001_101);
+        let ch_recent = ChannelId::new(9_001_102);
+        let ch_finished = ChannelId::new(9_001_103);
+        let ch_busy_old = ChannelId::new(9_001_104);
+
+        let abandoned = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(110, 1, None)),
+            preview_png: Mutex::new(Arc::new(Vec::new())),
+            updated_at: Mutex::new(now - INACTIVE_GAME_TTL - Duration::from_secs(5)),
+            busy: AtomicBool::new(false),
+        });
+        let recent = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(111, 2, None)),
+            preview_png: Mutex::new(Arc::new(Vec::new())),
+            updated_at: Mutex::new(now - Duration::from_secs(2 * 3600)),
+            busy: AtomicBool::new(false),
+        });
+        let mut finished_state = GameState::new(112, 3, None);
+        finished_state.resign(3);
+        let finished = Arc::new(ActiveGame {
+            state: Mutex::new(finished_state),
+            preview_png: Mutex::new(Arc::new(Vec::new())),
+            updated_at: Mutex::new(now - FINISHED_GAME_TTL - Duration::from_secs(5)),
+            busy: AtomicBool::new(false),
+        });
+        let busy_old = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(113, 4, None)),
+            preview_png: Mutex::new(Arc::new(Vec::new())),
+            updated_at: Mutex::new(now - INACTIVE_GAME_TTL - Duration::from_secs(5)),
+            busy: AtomicBool::new(true),
+        });
+
+        let mut map = HashMap::from([
+            (ch_abandoned, abandoned),
+            (ch_recent, recent),
+            (ch_finished, finished),
+            (ch_busy_old, busy_old),
+        ]);
+        prune_stale_games(&mut map, now);
+
+        assert!(!map.contains_key(&ch_abandoned));
+        assert!(map.contains_key(&ch_recent));
+        assert!(!map.contains_key(&ch_finished));
+        assert!(map.contains_key(&ch_busy_old));
     }
 }

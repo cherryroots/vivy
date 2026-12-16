@@ -45,6 +45,26 @@ pub struct Reminders {
     wake: Arc<Notify>,
 }
 
+fn reminders_tab() -> DashboardTab {
+    DashboardTab {
+        key: "reminders",
+        emoji: "⏰",
+        label: "Reminders",
+        order: 10,
+        group: DashboardGroup::Personal,
+    }
+}
+
+fn timezone_tab() -> DashboardTab {
+    DashboardTab {
+        key: "timezone",
+        emoji: "🌍",
+        label: "Timezone",
+        order: 50,
+        group: DashboardGroup::Personal,
+    }
+}
+
 #[async_trait]
 impl Feature for Reminders {
     fn name(&self) -> &'static str {
@@ -53,6 +73,10 @@ impl Feature for Reminders {
 
     fn commands(&self) -> Vec<Command> {
         vec![commands::timezone()]
+    }
+
+    fn dashboard_tabs(&self, _ctx: &BotCtx, _req: &DashboardCtx) -> Vec<DashboardTab> {
+        vec![reminders_tab(), timezone_tab()]
     }
 
     async fn dashboard_summaries(
@@ -81,23 +105,11 @@ impl Feature for Reminders {
         };
         Ok(vec![
             DashboardSummary {
-                tab: DashboardTab {
-                    key: "reminders",
-                    emoji: "⏰",
-                    label: "Reminders",
-                    order: 10,
-                    group: DashboardGroup::Personal,
-                },
+                tab: reminders_tab(),
                 detail: rem_detail,
             },
             DashboardSummary {
-                tab: DashboardTab {
-                    key: "timezone",
-                    emoji: "🌍",
-                    label: "Timezone",
-                    order: 50,
-                    group: DashboardGroup::Personal,
-                },
+                tab: timezone_tab(),
                 detail: tz_detail,
             },
         ])
@@ -1159,5 +1171,16 @@ mod tests {
             rbtns[1]["custom_id"].as_str(),
             Some("reminders:stoprepeat:42:1800086400")
         );
+    }
+
+    #[test]
+    fn dashboard_tabs_descriptor_matches_reminders_and_timezone() {
+        let tabs = [reminders_tab(), timezone_tab()];
+        assert_eq!(tabs[0].key, "reminders");
+        assert_eq!(tabs[0].order, 10);
+        assert_eq!(tabs[0].group, DashboardGroup::Personal);
+        assert_eq!(tabs[1].key, "timezone");
+        assert_eq!(tabs[1].order, 50);
+        assert_eq!(tabs[1].group, DashboardGroup::Personal);
     }
 }

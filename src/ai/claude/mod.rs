@@ -29,7 +29,7 @@ mod messages;
 mod price;
 mod uploads;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -183,6 +183,41 @@ impl ContentKey {
     }
 }
 
+/// Maximum number of per-channel container IDs retained in memory.
+const MAX_CONTAINERS: usize = 128;
+
+#[derive(Default)]
+struct ContainerCache {
+    by_key: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl ContainerCache {
+    fn get(&self, key: &str) -> Option<String> {
+        self.by_key.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, id: String) {
+        if self.by_key.insert(key.clone(), id).is_some() {
+            self.order.retain(|k| k != &key);
+            self.order.push_back(key);
+            return;
+        }
+        self.order.push_back(key);
+        while self.by_key.len() > MAX_CONTAINERS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_key.remove(&oldest);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.by_key.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
 pub struct Claude {
     http: reqwest::Client,
     key: String,
@@ -191,7 +226,7 @@ pub struct Claude {
     /// Files uploaded so far, saved in the database.
     uploads: Uploads,
     /// The code execution container each cache key (a channel) used last.
-    containers: Arc<Mutex<HashMap<String, String>>>,
+    containers: Arc<Mutex<ContainerCache>>,
     /// Where what each response cost is added up; `None` in tests.
     spend: Option<Spend>,
     /// Keeps chat's cached prompt warm; each chat request reports to it.
@@ -316,7 +351,7 @@ impl Claude {
             base_url,
             config,
             uploads: Uploads::new(db),
-            containers: Arc::new(Mutex::new(HashMap::new())),
+            containers: Arc::new(Mutex::new(ContainerCache::default())),
             spend,
             warm,
         }
@@ -428,7 +463,7 @@ impl Claude {
         if run.code
             && let Some(id) = self.containers.lock().unwrap().get(&request.cache_key)
         {
-            set_container(&mut body, Some(id));
+            set_container(&mut body, Some(&id));
         }
         body
     }
@@ -476,11 +511,11 @@ impl Claude {
             Part::Image(_) => shrink_image(data.clone()).await,
             _ => None,
         };
-        let (mime, data) = match &smaller {
+        let (mime, upload_bytes): (&str, &[u8]) = match &smaller {
             Some(small) => (small.mime, &small.data),
-            None => (mime, data),
+            None => (mime, data.as_slice()),
         };
-        match self.upload(key, &name, mime, data).await {
+        match self.upload(key, &name, mime, upload_bytes).await {
             Ok(id) => Some((key, id)),
             Err(err) => {
                 warn!("couldn't upload {name} to Claude: {err:#}");
@@ -638,7 +673,7 @@ fn missing_files(
 
 /// A copy of a picture that fits [`MAX_IMAGE_SIDE`] and [`MAX_IMAGE_BYTES`], or `None`
 /// when it already does (or can't be read, in which case Claude says so).
-async fn shrink_image(data: Vec<u8>) -> Option<ModelImage> {
+async fn shrink_image(data: Arc<Vec<u8>>) -> Option<ModelImage> {
     if !too_big(&data) {
         return None;
     }
@@ -657,10 +692,7 @@ async fn shrink_image(data: Vec<u8>) -> Option<ModelImage> {
             .to_rgb8()
             .write_to(&mut out, image::ImageFormat::Jpeg)
             .ok()?;
-        Some(ModelImage {
-            mime: "image/jpeg",
-            data: out.into_inner(),
-        })
+        Some(ModelImage::new("image/jpeg", out.into_inner()))
     })
     .await
     .ok()
@@ -840,6 +872,10 @@ impl ChatProvider for Claude {
             );
         }
         Ok(response.bytes().await?.to_vec())
+    }
+
+    async fn maintain_uploads(&self, now: DateTime<Utc>) {
+        self.uploads.prune_expired(now).await;
     }
 }
 
@@ -1223,22 +1259,22 @@ mod tests {
                 .unwrap();
             out.into_inner()
         };
-        assert_eq!(shrink_image(encode(100, 50)).await, None);
+        assert_eq!(shrink_image(Arc::new(encode(100, 50))).await, None);
         // The name says what's uploaded: the picture as it is, or a smaller JPEG.
         let named = |data| {
-            let name = image_name(&ModelImage {
-                mime: "image/png",
-                data,
-            });
+            let name = image_name(&ModelImage::new("image/png", data));
             name.rsplit_once('.').unwrap().1.to_string()
         };
         assert_eq!(named(encode(100, 50)), "png");
         assert_eq!(named(encode(4000, 1000)), "jpeg");
-        let smaller = shrink_image(encode(4000, 1000)).await.unwrap();
+        let smaller = shrink_image(Arc::new(encode(4000, 1000))).await.unwrap();
         assert_eq!(smaller.mime, "image/jpeg");
         let read = image::load_from_memory(&smaller.data).unwrap();
         assert_eq!((read.width(), read.height()), (2000, 500));
-        assert_eq!(shrink_image(b"not a picture".to_vec()).await, None);
+        assert_eq!(
+            shrink_image(Arc::new(b"not a picture".to_vec())).await,
+            None
+        );
 
         // Too many bytes but small enough sides: saved as JPEG at the same size. Random
         // pixels keep the PNG big.
@@ -1255,7 +1291,7 @@ mod tests {
         noise.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let png = png.into_inner();
         assert!(png.len() > MAX_IMAGE_BYTES);
-        let smaller = shrink_image(png).await.unwrap();
+        let smaller = shrink_image(Arc::new(png)).await.unwrap();
         let read = image::load_from_memory(&smaller.data).unwrap();
         assert_eq!((read.width(), read.height()), (1800, 1200));
     }
@@ -1419,5 +1455,20 @@ mod tests {
             recovery_needed(&both, true, &uploaded, true, true),
             (false, None)
         );
+    }
+
+    #[test]
+    fn container_cache_caps_at_128_evicting_oldest() {
+        let mut cache = ContainerCache::default();
+        for i in 0..(MAX_CONTAINERS + 5) {
+            cache.insert(format!("k{i}"), format!("c{i}"));
+        }
+        assert_eq!(cache.by_key.len(), MAX_CONTAINERS);
+        for i in 0..5 {
+            assert_eq!(cache.get(&format!("k{i}")), None);
+        }
+        for i in 5..(MAX_CONTAINERS + 5) {
+            assert_eq!(cache.get(&format!("k{i}")), Some(format!("c{i}")));
+        }
     }
 }

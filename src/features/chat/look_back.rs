@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tracing::debug;
 
 use super::channels;
-use super::store::{self, StoredPart, Turn};
+use super::store::{self, AnswerSummary, StoredPart, Turn};
 use super::tools::{can_read, home_zone, message_link, parse_link};
 use crate::ai::{NativeRound, ToolDef};
 use crate::core::{Asker, BotCtx, Result, user_error};
@@ -78,7 +78,7 @@ async fn find_answer(ctx: &BotCtx, asker: &Asker, which: &str) -> Result<Turn> {
     let found = if which.eq_ignore_ascii_case("replied") {
         let message = asker.message.get();
         ctx.db
-            .call(move |conn| {
+            .read(move |conn| {
                 let Some(question) = store::turn_for_message(conn, message)? else {
                     return Ok(None);
                 };
@@ -103,7 +103,7 @@ async fn find_answer(ctx: &BotCtx, asker: &Asker, which: &str) -> Result<Turn> {
         };
         let number: i64 = which.parse().unwrap_or_default();
         ctx.db
-            .call(move |conn| {
+            .read(move |conn| {
                 let Some(message) = message else {
                     return store::get_turn(conn, number);
                 };
@@ -165,10 +165,11 @@ async fn list(
     };
 
     let answers = if everywhere {
-        // Look through the newest answers anywhere, and keep those the asker may see.
+        // Look through the newest answers anywhere (metadata only, without loading
+        // `native_json` blobs for discarded rows), and keep those the asker may see.
         let found = ctx
             .db
-            .call(move |conn| store::recent_answers(conn, None, before, SCAN))
+            .read(move |conn| store::recent_answer_summaries(conn, None, before, SCAN))
             .await?;
         let mut allowed: HashMap<u64, bool> = HashMap::new();
         let mut kept = Vec::new();
@@ -200,25 +201,22 @@ async fn list(
         kept
     } else {
         ctx.db
-            .call(move |conn| store::recent_answers(conn, Some(channel), before, count))
+            .read(move |conn| store::recent_answer_summaries(conn, Some(channel), before, count))
             .await?
     };
     if answers.is_empty() {
         return Ok("No saved answers there.".to_string());
     }
 
-    // Each answer's question, for the first words of it.
+    // Batch-load each kept answer's question and `native_json` (for tool-call names) in one read.
     let parents: Vec<i64> = answers.iter().filter_map(|a| a.parent_id).collect();
-    let questions: HashMap<i64, Turn> = ctx
+    let answer_ids: Vec<i64> = answers.iter().map(|a| a.id).collect();
+    let (questions, natives): (HashMap<i64, Turn>, HashMap<i64, String>) = ctx
         .db
-        .call(move |conn| {
-            let mut found = HashMap::new();
-            for id in parents {
-                if let Some(turn) = store::get_turn(conn, id)? {
-                    found.insert(id, turn);
-                }
-            }
-            Ok(found)
+        .read(move |conn| {
+            let questions = store::turns_by_ids(conn, &parents)?;
+            let natives = store::native_jsons_by_ids(conn, &answer_ids)?;
+            Ok((questions, natives))
         })
         .await?;
 
@@ -227,12 +225,20 @@ async fn list(
     ];
     for answer in &answers {
         let question = answer.parent_id.and_then(|id| questions.get(&id));
+        let native = natives.get(&answer.id).map(String::as_str);
         let place = if everywhere {
             Some(channels::describe(ctx, asker.guild, ChannelId::new(answer.channel_id)).await)
         } else {
             None
         };
-        lines.push(list_line(answer, question, ctx.bot_id.get(), place, zone));
+        lines.push(list_line(
+            answer,
+            native,
+            question,
+            ctx.bot_id.get(),
+            place,
+            zone,
+        ));
     }
     Ok(lines.join("\n"))
 }
@@ -254,7 +260,8 @@ fn parse_channel(text: &str) -> Option<u64> {
 /// One answer in a list:
 /// "#42 · 2026-10-12 14:02 · 12s · claude · tools: get_current_time · Cherry: what time… → It's two."
 fn list_line(
-    answer: &Turn,
+    answer: &AnswerSummary,
+    native_json: Option<&str>,
     question: Option<&Turn>,
     bot_id: u64,
     place: Option<String>,
@@ -265,15 +272,13 @@ fn list_line(
         local_time(answer.created_at, zone),
     ];
     bits.extend(place);
-    if let Some(took) = took(answer) {
+    if let Some(took) = took_duration(answer.started_at, answer.created_at) {
         bits.push(took);
     }
     if let Some(provider) = &answer.provider {
         bits.push(provider.clone());
     }
-    let calls = answer
-        .native_json
-        .as_deref()
+    let calls = native_json
         .map(steps)
         .unwrap_or_default()
         .into_iter()
@@ -293,7 +298,7 @@ fn list_line(
         Some(q) => shorten(&one_line(&plain_question(&turn_text(q))), 80),
         None => "(no saved question)".to_string(),
     };
-    let said = shorten(&one_line(&turn_text(answer)), 100);
+    let said = shorten(&one_line(&parts_text(&answer.parts)), 100);
     format!("{} · {asked} → {said}", bits.join(" · "))
 }
 
@@ -324,7 +329,7 @@ async fn detail(ctx: &BotCtx, asker: &Asker, answer: &Turn, zone: Tz) -> Result<
         let parent = answer.parent_id;
         let id = answer.id;
         ctx.db
-            .call(move |conn| {
+            .read(move |conn| {
                 let question = match parent {
                     Some(parent) => store::get_turn(conn, parent)?,
                     None => None,
@@ -768,7 +773,11 @@ fn claude_result(content: &Value) -> String {
 
 /// The text parts of a turn (not the features' context).
 fn turn_text(turn: &Turn) -> String {
-    turn.parts
+    parts_text(&turn.parts)
+}
+
+fn parts_text(parts: &[StoredPart]) -> String {
+    parts
         .iter()
         .filter_map(|p| match p {
             StoredPart::Text { text } => Some(text.as_str()),
@@ -800,7 +809,11 @@ pub(super) fn one_line(text: &str) -> String {
 
 /// How long the answer took: from when work began to when it was saved.
 fn took(answer: &Turn) -> Option<String> {
-    let seconds = answer.created_at - answer.started_at?;
+    took_duration(answer.started_at, answer.created_at)
+}
+
+fn took_duration(started_at: Option<i64>, created_at: i64) -> Option<String> {
+    let seconds = created_at - started_at?;
     Some(if seconds < 60 {
         format!("{seconds}s")
     } else {
@@ -999,23 +1012,45 @@ mod tests {
             7,
             "<user name=\"Cherry\" id=\"7\">time?</user>",
         );
-        let mut answer = turn(2, Role::Assistant, 9, "It's\nnoon.");
-        answer.provider = Some("claude".into());
-        answer.started_at = Some(answer.created_at - 75);
-        answer.native_json = Some(
+        let answer = AnswerSummary {
+            id: 2,
+            parent_id: Some(1),
+            author_id: 9,
+            channel_id: 5,
+            parts: vec![StoredPart::Text {
+                text: "It's\nnoon.".into(),
+            }],
+            provider: Some("claude".into()),
+            started_at: Some(1_791_500_000 - 75),
+            error: Some("stopped with ❌".into()),
+            created_at: 1_791_500_000,
+        };
+        let native =
             json!([{"output": [{"type": "tool_use", "id": "t", "name": "get_current_time", "input": {}}]}])
-                .to_string(),
-        );
-        answer.error = Some("stopped with ❌".into());
+                .to_string();
         assert_eq!(
-            list_line(&answer, Some(&question), 9, None, Tz::Europe__Oslo),
+            list_line(
+                &answer,
+                Some(&native),
+                Some(&question),
+                9,
+                None,
+                Tz::Europe__Oslo
+            ),
             "#2 · 2026-10-09 00:53 · 1m15s · claude · tools: get_current_time · ENDED: stopped with ❌ · Cherry: time? → It's noon."
         );
         // Her own question means she chimed in.
         let read = turn(1, Role::User, 9, "chat log");
         assert!(
-            list_line(&answer, Some(&read), 9, Some("#general".into()), Tz::UTC)
-                .contains("#general · 1m15s")
+            list_line(
+                &answer,
+                Some(&native),
+                Some(&read),
+                9,
+                Some("#general".into()),
+                Tz::UTC
+            )
+            .contains("#general · 1m15s")
         );
     }
 

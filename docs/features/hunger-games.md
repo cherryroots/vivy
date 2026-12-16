@@ -165,7 +165,7 @@ Through the games feature (`games/mod.rs`): the `hungergames` and `leaderboard` 
 
 - `games_hunger_games`: one row per finished game: server, channel, winner, how many rounds, when.
 - `games_hunger_tributes`: one row per tribute in it: place (1 is the victor), kills, Octagons won (`octagons`, added by migration 2), and days lived through (the highest day of the rounds before the one they died in, so the Scatter is 0, dying on day 2 is 1 and on night 2 is 2). Deleting a game deletes its rows.
-- `games_hunger_kills` (migration 3): one row per kill in a finished game: the killer and the victim, for grudges and nemeses. Migration 4 adds `weapon` (NULL for kills saved before it, '' for bare hands), `place_id` and `octagon`. Deleting a game deletes its rows.
+- `games_hunger_kills` (migration 3): one row per kill in a finished game: the killer and the victim, for grudges and nemeses. Migration 4 adds `weapon` (NULL for kills saved before it, '' for bare hands), `place_id` and `octagon`. Deleting a game deletes its rows. Games migration 8 adds the `games_hunger_kills_victim` index on `(victim_id)` for fast nemesis lookups.
 
 ## Background loops
 

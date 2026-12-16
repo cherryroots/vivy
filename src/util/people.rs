@@ -89,10 +89,7 @@ pub async fn profile_picture(
         user,
         name,
         for_server,
-        image: ModelImage {
-            mime: "image/png",
-            data,
-        },
+        image: ModelImage::new("image/png", data),
     })
 }
 

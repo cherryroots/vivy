@@ -25,6 +25,8 @@ use crate::util::discord::{ChannelId, Draft, MessageId, member_name, no_pings};
 
 /// Finished Connect 4 games older than this are pruned from memory.
 const FINISHED_GAME_TTL: Duration = Duration::from_secs(3600);
+/// Unfinished Connect 4 games with no activity for this long are pruned from memory.
+const INACTIVE_GAME_TTL: Duration = Duration::from_secs(24 * 3600);
 
 struct ActiveGame {
     state: Mutex<GameState>,
@@ -69,14 +71,23 @@ impl Drop for ChannelSlotGuard {
     }
 }
 
-fn prune_stale_finished(games: &mut HashMap<ChannelId, Arc<ActiveGame>>, now: Instant) {
+fn prune_stale_games(games: &mut HashMap<ChannelId, Arc<ActiveGame>>, now: Instant) {
     games.retain(|_, active| {
-        let finished = active.state.lock().unwrap().is_finished();
-        if !finished {
+        if active.busy.load(Ordering::Acquire) {
             return true;
         }
-        let updated = *active.updated_at.lock().unwrap();
-        now.saturating_duration_since(updated) < FINISHED_GAME_TTL
+        let finished = active
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_finished();
+        let updated = *active.updated_at.lock().unwrap_or_else(|e| e.into_inner());
+        let ttl = if finished {
+            FINISHED_GAME_TTL
+        } else {
+            INACTIVE_GAME_TTL
+        };
+        now.saturating_duration_since(updated) < ttl
     });
 }
 
@@ -86,7 +97,7 @@ fn reserve_channel_slot(
     game_id: u32,
 ) -> std::result::Result<ChannelSlotGuard, &'static str> {
     let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
-    prune_stale_finished(&mut games, Instant::now());
+    prune_stale_games(&mut games, Instant::now());
     if let Some(existing) = games.get(&channel)
         && (!existing
             .state
@@ -569,7 +580,7 @@ async fn handle_rematch(
         busy: AtomicBool::new(false),
     });
     let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
-    prune_stale_finished(&mut games, Instant::now());
+    prune_stale_games(&mut games, Instant::now());
     // Only replace the channel's slot if another `/games connect4` hasn't superseded `active`.
     if games
         .get(&interaction.channel_id)
@@ -712,5 +723,43 @@ mod tests {
         assert!(reserve_channel_slot(ch_active, dup_active, 203).is_err());
 
         GAMES.lock().unwrap().remove(&ch_active);
+    }
+
+    #[test]
+    fn prunes_inactive_unfinished_games_after_24h_while_keeping_recent_ones() {
+        let now = Instant::now();
+        let ch_abandoned = ChannelId::new(9_002_101);
+        let ch_recent = ChannelId::new(9_002_102);
+
+        let abandoned = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(
+                210,
+                Some(1),
+                "A".into(),
+                Some(2),
+                "B".into(),
+                Difficulty::Easy,
+            )),
+            updated_at: Mutex::new(now - INACTIVE_GAME_TTL - Duration::from_secs(5)),
+            busy: AtomicBool::new(false),
+        });
+        let recent = Arc::new(ActiveGame {
+            state: Mutex::new(GameState::new(
+                211,
+                Some(3),
+                "C".into(),
+                Some(4),
+                "D".into(),
+                Difficulty::Easy,
+            )),
+            updated_at: Mutex::new(now - Duration::from_secs(2 * 3600)),
+            busy: AtomicBool::new(false),
+        });
+
+        let mut map = HashMap::from([(ch_abandoned, abandoned), (ch_recent, recent)]);
+        prune_stale_games(&mut map, now);
+
+        assert!(!map.contains_key(&ch_abandoned));
+        assert!(map.contains_key(&ch_recent));
     }
 }

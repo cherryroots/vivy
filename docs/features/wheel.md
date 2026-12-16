@@ -19,7 +19,7 @@ All in `src/features/wheel/`, starting with the pure logic.
 | File | What it holds |
 |---|---|
 | `ledger.rs` | The money rules. Pure functions over plain structs (`Season`, `Round`, `Bet`), no Discord or database, with most of the unit tests. |
-| `store.rs` | The migrations and every SQL query, as synchronous `rusqlite` functions. `load_season` reads a season into the `ledger` structs. |
+| `store.rs` | The migrations and every SQL query, as synchronous `rusqlite` functions. `load_season` reads a season into the `ledger` structs (batching all claims and bets across rounds in two joined queries; read-only callers use `ctx.db.read`). |
 | `ui.rs` | The custom IDs (the `Action` enum), the status buttons, the pick menus, the bet slip, the modals, the Help text and the name check. Builds messages from plain values; never calls Discord. |
 | `render.rs` | The round as a picture: `round_svg` writes SVG text, `round_png` turns it into a PNG with the shared helpers in `src/util/svg.rs`. An open round is drawn as two columns (`side_by_side`, using `Svg::group`). |
 | `graph.rs` | The season balance history line chart (`history_svg`, `history_png`): colorblind-friendly lines per player, Y-axis money gridlines, X-axis round labels (`Start`, `R1`, …), and a legend sorted by final balance. |
@@ -68,7 +68,7 @@ Each season has **rules** (`Rules` in `ledger.rs`, stored as `classic` or `pool`
 
 ### One action, one transaction
 
-Every handler in `actions.rs` and `commands.rs` loads the season, checks the action and writes the change inside one database transaction, and only talks to Discord after it committed. `/wheel add`, `/wheel movie` and `/wheel bet` defer after input validation (just like `/wheel status`) so DB writes, uncached name lookups and picture redraws can't trip Discord's 3-second reply limit. Nothing about the game is kept in memory between actions, so there is no global game lock. Redrawing a status message after a change is the one thing done under a lock: one per status message (`redraw_lock`, pruned with `Weak` references once idle), held while the season is read again, drawn and the message edited (`fresh_status`). When two people bet at once on the same message, the second redraw waits and shows both bets, so an older picture can't land last. When several redraws for the same message and round are already waiting (ten claims at movie-night start), only the last one in the queue draws: each waiting redraw reads the season fresh, so it shows the earlier changes too, and the message doesn't flicker through ten pictures; redraws for different messages or different rounds never coalesce over each other. Buttons and bet modals carry the round's database ID, and `open_round` refuses any interaction whose round is no longer the open, latest round of the active season ("This message shows an older round. Tap below to update it."). So a button or modal from an old message can never change a newer round. That error comes with a **View Current Round** button (`wheel:refresh`) on both components and the bet amount modal, which shows the current round on the status message the interaction was about.
+Every handler in `actions.rs` and `commands.rs` loads the season, checks the action and writes the change inside one database transaction, and only talks to Discord after it committed. `/wheel add`, `/wheel movie` and `/wheel bet` defer after input validation (just like `/wheel status`) so DB writes, uncached name lookups and picture redraws can't trip Discord's 3-second reply limit. Nothing about the game is kept in memory between actions, so there is no global game lock (only small bounded maps such as `NEXT_ROUND_MESSAGES`, capped at 128 entries). Redrawing a status message after a change is the one thing done under a lock: one per status message (`redraw_lock`, pruned with `Weak` references once idle), held while the season is read again, drawn and the message edited (`fresh_status`). When two people bet at once on the same message, the second redraw waits and shows both bets, so an older picture can't land last. When several redraws for the same message and round are already waiting (ten claims at movie-night start), only the last one in the queue draws: each waiting redraw reads the season fresh, so it shows the earlier changes too, and the message doesn't flicker through ten pictures; redraws for different messages or different rounds never coalesce over each other. Buttons and bet modals carry the round's database ID, and `open_round` refuses any interaction whose round is no longer the open, latest round of the active season ("This message shows an older round. Tap below to update it."). So a button or modal from an old message can never change a newer round. That error comes with a **View Current Round** button (`wheel:refresh`) on both components and the bet amount modal, which shows the current round on the status message the interaction was about.
 
 ### Playing a round
 
@@ -88,7 +88,7 @@ When a private menu changes the game, the public status message is edited by its
 
 ### Names
 
-The database stores only user IDs. `names::lookup` turns them into names when something is shown: the name the player chose with Change Name (`wheel_names`) wins, then the server nickname, global name or username, and for someone who left the server their user name or `Unknown (<id>)`. Names are cached in memory per server. A cached name older than 10 minutes is still shown, and looked up again in the background for next time; only users never seen before are waited for. This matters because Discord waits only 3 seconds for an interaction answer. On `start`, the feature looks up the names of every active game's players ahead of time.
+The database stores only user IDs. `names::lookup` turns them into names when something is shown: the name the player chose with Change Name (`wheel_names`) wins, then the server nickname, global name or username, and for someone who left the server their user name or `Unknown (<id>)`. Names are cached in memory per server (`KNOWN`, capped at `MAX_KNOWN_NAMES = 2048` entries with a 6-hour `KNOWN_TTL`). A cached name older than 10 minutes is still shown, and looked up again in the background for next time; only users never seen before are waited for. This matters because Discord waits only 3 seconds for an interaction answer. On `start`, the feature looks up the names of every active game's players ahead of time.
 
 ### The status picture (`render.rs`)
 
@@ -171,6 +171,8 @@ From `store::MIGRATIONS`. Every child table uses `ON DELETE CASCADE`.
 **Migration 4** adds `wheel_round_ids`, a single row holding the highest round ID ever used. Undo Winner deletes the newest round, and SQLite would hand its ID to the next round, so a button made for the deleted round would work on its replacement. `store::add_round` takes new IDs from this counter instead.
 
 **Migration 5** adds `movie` to `wheel_options`: the movie that option picked, NULL when none is set.
+
+**Migration 7** adds the index `wheel_seasons_guild` on `wheel_seasons (guild_id)`.
 
 ## Background loops
 

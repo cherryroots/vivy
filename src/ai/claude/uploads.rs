@@ -12,7 +12,7 @@
 //!
 //! In tests (no database) the IDs are only kept in memory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -35,24 +35,84 @@ pub const MIGRATIONS: &[&str] = &[
     // what they're called in the code execution container. Forget the old uploads so
     // they're uploaded again under the new names.
     "DELETE FROM claude_uploads;",
+    // 3: indexes for forget-by-file-id and expiration pruning.
+    "CREATE INDEX IF NOT EXISTS claude_uploads_file_id ON claude_uploads (file_id);
+     CREATE INDEX IF NOT EXISTS claude_uploads_expires ON claude_uploads (expires_at);",
 ];
 
 /// An upload isn't reused in the last day before it expires, so it can't expire halfway
 /// through an answer.
 const REUSE_MARGIN: TimeDelta = TimeDelta::days(1);
+/// Maximum number of upload entries retained in memory.
+const MAX_KNOWN_UPLOADS: usize = 2048;
+
+#[derive(Default)]
+struct KnownUploads {
+    entries: HashMap<ContentKey, (String, DateTime<Utc>)>,
+    order: VecDeque<ContentKey>,
+}
+
+impl KnownUploads {
+    fn get(&self, key: &ContentKey) -> Option<&(String, DateTime<Utc>)> {
+        self.entries.get(key)
+    }
+
+    fn insert(
+        &mut self,
+        key: ContentKey,
+        id: String,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) {
+        if self.entries.insert(key, (id, expires_at)).is_some() {
+            self.order.retain(|k| k != &key);
+            self.order.push_back(key);
+            return;
+        }
+        self.order.push_back(key);
+        if self.entries.len() > MAX_KNOWN_UPLOADS {
+            self.entries.retain(|_, (_, exp)| *exp > now);
+            while self.entries.len() > MAX_KNOWN_UPLOADS {
+                if let Some(oldest) = self.order.pop_front() {
+                    if oldest != key {
+                        self.entries.remove(&oldest);
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
+    }
+
+    fn retain_by_id(&mut self, ids: &[String]) {
+        self.entries.retain(|_, (id, _)| !ids.contains(id));
+        self.order.retain(|k| self.entries.contains_key(k));
+    }
+
+    fn prune_expired(&mut self, now: DateTime<Utc>) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
+        removed
+    }
+}
 
 pub struct Uploads {
     db: Option<Db>,
     /// IDs already looked up or uploaded since the start, with when they expire, so most
     /// lookups don't need the database.
-    known: Mutex<HashMap<ContentKey, (String, DateTime<Utc>)>>,
+    known: Mutex<KnownUploads>,
 }
 
 impl Uploads {
     pub fn new(db: Option<Db>) -> Uploads {
         Uploads {
             db,
-            known: Mutex::new(HashMap::new()),
+            known: Mutex::new(KnownUploads::default()),
         }
     }
 
@@ -67,7 +127,7 @@ impl Uploads {
         let db = self.db.as_ref()?;
         let content = key.to_text();
         let found = db
-            .call(move |conn| {
+            .read(move |conn| {
                 Ok(conn
                     .query_row(
                         "SELECT file_id, expires_at FROM claude_uploads WHERE content = ?1",
@@ -92,7 +152,7 @@ impl Uploads {
         self.known
             .lock()
             .unwrap()
-            .insert(key, (id.clone(), expires_at));
+            .insert(key, id.clone(), expires_at, now);
         Some(id)
     }
 
@@ -102,7 +162,7 @@ impl Uploads {
         self.known
             .lock()
             .unwrap()
-            .insert(key, (id.to_string(), expires_at));
+            .insert(key, id.to_string(), expires_at, Utc::now());
         let Some(db) = self.db.as_ref() else {
             return;
         };
@@ -125,24 +185,51 @@ impl Uploads {
 
     /// Drops uploads Claude says are gone, so they're uploaded again.
     pub async fn forget(&self, ids: &[String]) {
-        self.known
-            .lock()
-            .unwrap()
-            .retain(|_, (id, _)| !ids.contains(id));
+        self.known.lock().unwrap().retain_by_id(ids);
         let Some(db) = self.db.as_ref() else {
             return;
         };
+        if ids.is_empty() {
+            return;
+        }
         let ids = ids.to_vec();
         let deleted = db
             .call(move |conn| {
-                for id in &ids {
-                    conn.execute("DELETE FROM claude_uploads WHERE file_id = ?1", [id])?;
+                let tx = conn.transaction()?;
+                {
+                    let mut stmt =
+                        tx.prepare_cached("DELETE FROM claude_uploads WHERE file_id = ?1")?;
+                    for id in &ids {
+                        stmt.execute([id])?;
+                    }
                 }
+                tx.commit()?;
                 Ok(())
             })
             .await;
         if let Err(err) = deleted {
             warn!("couldn't drop a Claude upload: {err:#}");
+        }
+    }
+
+    /// Evicts expired uploads from the in-memory cache and SQLite.
+    pub async fn prune_expired(&self, now: DateTime<Utc>) -> usize {
+        let mem_removed = self.known.lock().unwrap().prune_expired(now);
+        let Some(db) = self.db.as_ref() else {
+            return mem_removed;
+        };
+        let cutoff = now.timestamp();
+        match db
+            .call(move |conn| {
+                Ok(conn.execute("DELETE FROM claude_uploads WHERE expires_at < ?1", [cutoff])?)
+            })
+            .await
+        {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                warn!("couldn't prune expired Claude uploads: {err:#}");
+                mem_removed
+            }
         }
     }
 }
@@ -194,5 +281,53 @@ mod tests {
         assert_eq!(uploads.get(key, now).await.as_deref(), Some("file_1"));
         uploads.forget(&["file_1".to_string()]).await;
         assert_eq!(uploads.get(key, now).await, None);
+    }
+
+    #[tokio::test]
+    async fn prune_expired_removes_db_and_memory_and_bounds_cache() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.call(|conn| {
+            crate::core::db::migrate(conn, "claude", MIGRATIONS)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let now = Utc::now();
+        let uploads = Uploads::new(Some(db.clone()));
+        let expired_key = ContentKey::of(b"expired");
+        let fresh_key = ContentKey::of(b"fresh");
+        uploads
+            .put(expired_key, "file_old", now - TimeDelta::hours(1))
+            .await;
+        uploads
+            .put(fresh_key, "file_new", now + TimeDelta::days(10))
+            .await;
+
+        let pruned = uploads.prune_expired(now).await;
+        assert_eq!(pruned, 1);
+        assert!(uploads.known.lock().unwrap().get(&expired_key).is_none());
+        assert!(uploads.known.lock().unwrap().get(&fresh_key).is_some());
+
+        // DB row was removed too.
+        let restarted = Uploads::new(Some(db));
+        assert_eq!(
+            restarted.get(expired_key, now - TimeDelta::days(5)).await,
+            None
+        );
+        assert_eq!(
+            restarted.get(fresh_key, now).await.as_deref(),
+            Some("file_new")
+        );
+
+        // In-memory cache stays bounded at MAX_KNOWN_UPLOADS.
+        let mem_only = Uploads::new(None);
+        for i in 0..(MAX_KNOWN_UPLOADS + 50) {
+            let key = ContentKey::of(&i.to_le_bytes());
+            mem_only
+                .put(key, &format!("f_{i}"), now + TimeDelta::days(10))
+                .await;
+        }
+        assert!(mem_only.known.lock().unwrap().entries.len() <= MAX_KNOWN_UPLOADS);
     }
 }

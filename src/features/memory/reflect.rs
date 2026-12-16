@@ -8,7 +8,7 @@
 //! her mood changes, `face.rs` turns its `face:` line into her avatar in that server.
 
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::util::discord::GuildId;
 use chrono::Utc;
@@ -35,6 +35,10 @@ const MAX_STATUS: usize = 128;
 
 /// How long the log of memory changes keeps each change (unless a reflection still needs it).
 const KEEP_CHANGES_SECS: i64 = 90 * 24 * 60 * 60;
+/// Hard ceiling on unreflected/inactive guild change history so `memory_changes` never grows unbounded.
+const STALE_UNREFLECTED_SECS: i64 = 180 * 24 * 60 * 60;
+/// How often `memory_fts` is optimized.
+const OPTIMIZE_FTS_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Folders whose last reflection failed, and when they may try again.
 static RETRY: RetryLater = RetryLater::new();
@@ -71,6 +75,7 @@ async fn run(ctx: BotCtx) {
     timer.running();
     update_status(&ctx).await;
     face::sync_all(&ctx).await;
+    let mut last_fts_optimize: Option<Instant> = None;
     loop {
         timer.running();
         if let Err(err) = reflect_due(&ctx).await {
@@ -85,6 +90,12 @@ async fn run(ctx: BotCtx) {
         }
         if let Err(err) = prune_changes(&ctx).await {
             error!("pruning old memory changes: {err:#}");
+        }
+        if last_fts_optimize.is_none_or(|at| at.elapsed() >= OPTIMIZE_FTS_EVERY) {
+            match ctx.db.call(|conn| Ok(store::optimize_fts(conn)?)).await {
+                Ok(()) => last_fts_optimize = Some(Instant::now()),
+                Err(err) => error!("optimizing memory FTS: {err:#}"),
+            }
         }
         if let Err(err) = recall::backfill_upkeep(&ctx).await {
             error!("backfilling memory embeddings: {err:#}");
@@ -104,7 +115,7 @@ async fn reflect_due(ctx: &BotCtx) -> Result<()> {
     let (now, bot) = (Utc::now().timestamp(), ctx.bot_id.get());
     let due = ctx
         .db
-        .call(move |conn| Ok(store::due_reflections(conn, now, EVERY_SECS, bot)?))
+        .read(move |conn| Ok(store::due_reflections(conn, now, EVERY_SECS, bot)?))
         .await?;
     for scope in due {
         let allowed = scope
@@ -141,12 +152,21 @@ async fn reflect_due(ctx: &BotCtx) -> Result<()> {
     Ok(())
 }
 
-/// Deletes logged changes older than [`KEEP_CHANGES_SECS`].
+/// Deletes logged changes older than [`KEEP_CHANGES_SECS`] (for reflected servers and DMs),
+/// and any stale unreflected server changes older than [`STALE_UNREFLECTED_SECS`].
 async fn prune_changes(ctx: &BotCtx) -> Result<()> {
-    let before = Utc::now().timestamp() - KEEP_CHANGES_SECS;
+    let now = Utc::now().timestamp();
+    let reflected_before = now - KEEP_CHANGES_SECS;
+    let stale_before = now - STALE_UNREFLECTED_SECS;
     let deleted = ctx
         .db
-        .call(move |conn| Ok(store::prune_changes(conn, before)?))
+        .call(move |conn| {
+            Ok(store::prune_stale_changes(
+                conn,
+                reflected_before,
+                stale_before,
+            )?)
+        })
         .await?;
     if deleted > 0 {
         info!("deleted {deleted} old memory changes");
@@ -164,7 +184,7 @@ async fn reflect(ctx: &BotCtx, scope: &str) -> Result<()> {
     let (folder, changes, files, spot) = {
         let (scope, bot) = (scope.to_string(), ctx.bot_id.get());
         ctx.db
-            .call(move |conn| {
+            .read(move |conn| {
                 Ok((
                     store::load(conn, &scope)?,
                     store::changes_since_reflection(conn, &scope, bot)?,
@@ -283,7 +303,7 @@ fn newest_allowed_mood_in(
     }
     let mut stmt = conn.prepare(
         "SELECT scope, content FROM memory_files
-         WHERE path = ?1 AND scope LIKE 'server:%'
+         WHERE path = ?1 AND scope GLOB 'server:*'
          ORDER BY updated_at DESC, scope ASC",
     )?;
     let rows = stmt.query_map([MOOD_FILE], |row| {
@@ -302,7 +322,7 @@ fn newest_allowed_mood_in(
 pub(super) async fn newest_allowed_mood(ctx: &BotCtx) -> Result<Option<(String, String)>> {
     let gate = ctx.gate("memory").clone();
     ctx.db
-        .call(move |conn| {
+        .read(move |conn| {
             Ok(newest_allowed_mood_in(conn, |guild| {
                 gate.allows_guild(guild)
             })?)
@@ -332,21 +352,19 @@ pub async fn apply_mood(ctx: &BotCtx, scope: &str) {
         return;
     }
     let owned = scope.to_string();
-    let folder = ctx
+    let mood = ctx
         .db
-        .call(move |conn| Ok(store::load(conn, &owned)?))
+        .read(move |conn| Ok(store::load_one(conn, &owned, MOOD_FILE)?))
         .await;
-    match folder {
-        Ok(folder) => {
-            let Some(mood) = folder.get(MOOD_FILE) else {
-                return;
-            };
-            if let Some(status) = parse_status(mood) {
+    match mood {
+        Ok(Some(mood)) => {
+            if let Some(status) = parse_status(&mood) {
                 info!("status: {status}");
                 ctx.set_status(&status).await;
             }
-            face::update(ctx, scope, mood).await;
+            face::update(ctx, scope, &mood).await;
         }
+        Ok(None) => {}
         Err(err) => warn!("reading her mood: {err:#}"),
     }
 }

@@ -673,6 +673,7 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             .filter(|s| !s.is_empty())
             .ok_or_else(|| user_error("give a prompt: what to draw"))?
             .to_string();
+        let handed_back = args.get("post").and_then(Value::as_bool) == Some(false);
         let save_workspace_path = match args
             .get("save_to_workspace")
             .and_then(Value::as_str)
@@ -688,7 +689,19 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
                         "saving generated images to `/workspace` isn't allowed here because the sandbox feature is disabled in this channel.",
                     ));
                 }
-                Some(normalize_workspace_image_path(raw, &settings.format)?)
+                let normalized = normalize_workspace_image_path(raw, &settings.format)?;
+                let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+                if !client.is_configured_and_present() {
+                    return Err(user_error(
+                        "saving generated images to `/workspace` isn't available right now because the sandbox daemon socket isn't present.",
+                    ));
+                }
+                client.health().await.map_err(|err| {
+                    user_error(format!(
+                        "saving generated images to `/workspace` isn't available right now because the sandbox daemon isn't reachable: {err:#}"
+                    ))
+                })?;
+                Some(normalized)
             }
             None => None,
         };
@@ -696,6 +709,11 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             .get("attach")
             .and_then(Value::as_bool)
             .unwrap_or(save_workspace_path.is_none());
+        if !attach && !handed_back && save_workspace_path.is_none() {
+            return Err(user_error(
+                "`attach` cannot be `false` unless `save_to_workspace` is set — otherwise the drawn image would be discarded.",
+            ));
+        }
 
         let now = Utc::now();
         let since = month_start(now);
@@ -705,7 +723,7 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             let _gate = self.reservations.gate.lock().await;
             let ((drawn, usd), by_asker) = ctx
                 .db
-                .call(move |conn| {
+                .read(move |conn| {
                     Ok((
                         store::drawn_since(conn, since)?,
                         store::drawn_for_since(conn, user, since)?,
@@ -746,8 +764,26 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
         let picture = images.draw(&request).await?;
         info!(channel = %asker.channel, model, usd = picture.usd, "drew a picture");
 
-        // Another feature posts the picture itself, with its own message.
-        let handed_back = args.get("post").and_then(Value::as_bool) == Some(false);
+        // Record the drawn picture and release the in-flight reservation immediately after
+        // billing succeeds, before attempting any optional workspace write, so a sandbox
+        // write error can never bypass monthly limits.
+        let drawn_record = store::Drawn {
+            message_id: snowflake_at(Utc::now()) + fastrand::u64(..1 << 22),
+            guild_id: asker.guild.map(|g| g.get()),
+            channel_id: asker.channel.get(),
+            user_id: asker.user.get(),
+            prompt: prompt.clone(),
+            usd: picture.usd,
+            at: Utc::now().timestamp(),
+        };
+        {
+            let _gate = self.reservations.gate.lock().await;
+            ctx.db
+                .call(move |conn| Ok(store::record(conn, &drawn_record)?))
+                .await?;
+            drop(reservation);
+        }
+
         let spoiler = args
             .get("spoiler")
             .and_then(Value::as_bool)
@@ -784,10 +820,7 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             };
             ToolReply {
                 text: format!("The picture is drawn and handed back, not posted.{allowance}"),
-                images: vec![ModelImage {
-                    mime,
-                    data: picture.data,
-                }],
+                images: vec![ModelImage::new(mime, picture.data)],
                 files: Vec::new(),
                 opened: Vec::new(),
             }
@@ -822,24 +855,6 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             }
         };
 
-        // The picture's message isn't sent yet (chat sends it with the answer), so the row
-        // gets a made-up ID from the time, unique enough to count it.
-        let drawn = store::Drawn {
-            message_id: snowflake_at(Utc::now()) + fastrand::u64(..1 << 22),
-            guild_id: asker.guild.map(|g| g.get()),
-            channel_id: asker.channel.get(),
-            user_id: asker.user.get(),
-            prompt,
-            usd: picture.usd,
-            at: Utc::now().timestamp(),
-        };
-        {
-            let _gate = self.reservations.gate.lock().await;
-            ctx.db
-                .call(move |conn| Ok(store::record(conn, &drawn)?))
-                .await?;
-            drop(reservation);
-        }
         Ok(reply)
     }
 
@@ -851,7 +866,7 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
         let since = month_start(Utc::now());
         let (drawn, usd) = ctx
             .db
-            .call(move |conn| Ok(store::drawn_since(conn, since)?))
+            .read(move |conn| Ok(store::drawn_since(conn, since)?))
             .await?;
         let pictures = match settings.monthly_pictures {
             0 => drawn.to_string(),
@@ -1224,5 +1239,102 @@ mod tests {
             u1 <= 3 && u2 <= 3,
             "per-user cap 3 violated: u1={u1}, u2={u2}"
         );
+    }
+
+    async fn drawing_test_ctx(config_toml: &str) -> BotCtx {
+        use tokio::sync::broadcast;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+
+        let db = crate::core::db::Db::open_in_memory().await.unwrap();
+        db.call(|conn| {
+            crate::core::db::migrate(conn, "drawing", store::MIGRATIONS)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let config = Arc::new(crate::core::config::Config::parse(config_toml).unwrap());
+        let http = Arc::new(
+            crate::util::discord::Http::builder()
+                .token("Bot test".to_string())
+                .ratelimiter(None)
+                .build(),
+        );
+        let cache = Arc::new(
+            DefaultInMemoryCache::builder()
+                .resource_types(ResourceType::empty())
+                .build(),
+        );
+        let (events, _) = broadcast::channel(8);
+        let images = crate::ai::Images::new(reqwest::Client::new(), "test-key".into(), None);
+        BotCtx {
+            http,
+            cache,
+            gateway: Arc::new(crate::core::gateway::Gateway::new(Vec::new())),
+            application_id: crate::util::discord::ApplicationId::new(1),
+            commands: Arc::new(Vec::new()),
+            db,
+            config,
+            ai: crate::ai::Ai::new(None, None, Vec::new(), Vec::new(), Some(images), None),
+            web: reqwest::Client::new(),
+            events,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: crate::core::Timers::default(),
+            features: Arc::new(Vec::new()),
+            bot_id: crate::util::discord::UserId::new(2),
+            bot_name: "VivyTest".to_string(),
+            app_owners: Arc::new(Vec::new()),
+            started_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_false_without_workspace_and_missing_sandbox_fail_before_db_or_api() {
+        let ctx = drawing_test_ctx(
+            r#"
+[features.sandbox]
+enabled = true
+socket = "/tmp/vivy-nonexistent-sandbox-socket.sock"
+"#,
+        )
+        .await;
+        let asker = Asker {
+            user: crate::util::discord::UserId::new(42),
+            guild: Some(crate::util::discord::GuildId::new(10)),
+            channel: crate::util::discord::ChannelId::new(20),
+            message: crate::util::discord::MessageId::new(30),
+            posted: Default::default(),
+        };
+
+        // 1. `attach: false` without `save_to_workspace` is rejected upfront with 0 DB reads.
+        let err = Drawing::default()
+            .run_tool_with_pictures(
+                &ctx,
+                &asker,
+                TOOL,
+                &json!({"prompt": "a lantern", "attach": false}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("attach"), "{err:#}");
+        assert_eq!(ctx.db.stats_snapshot().reads, 0);
+
+        // 2. `save_to_workspace` with unreachable/missing sandbox socket fails before quota check or billing.
+        let ws_err = Drawing::default()
+            .run_tool_with_pictures(
+                &ctx,
+                &asker,
+                TOOL,
+                &json!({"prompt": "a lantern", "save_to_workspace": "art/lantern.png"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            ws_err.to_string().to_lowercase().contains("sandbox"),
+            "{ws_err:#}"
+        );
+        assert_eq!(ctx.db.stats_snapshot().reads, 0);
     }
 }

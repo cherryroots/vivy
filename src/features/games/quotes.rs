@@ -193,6 +193,20 @@ pub async fn use_nicknames(ctx: &BotCtx, guild: GuildId, people: &mut [&mut Pers
 
 /// A server member's nickname, or `None` when they aren't in the server.
 async fn member(ctx: &BotCtx, guild: GuildId, user: UserId) -> Option<Person> {
+    if let Some(member) = ctx.cache.member(guild, user) {
+        if let Some(nick) = member.nick() {
+            return Some(Person {
+                id: user.get(),
+                name: nick.to_string(),
+            });
+        }
+        if let Some(cached) = ctx.cache.user(user) {
+            return Some(Person {
+                id: user.get(),
+                name: display_name(&cached).to_string(),
+            });
+        }
+    }
     match get_member(&ctx.http, guild, user).await {
         Ok(member) => Some(Person {
             id: user.get(),

@@ -5,6 +5,7 @@ Interactive **Discord Components V2** command browser that lists every command c
 ## Commands
 
 - `/help [category]` — opens an ephemeral overview card listing every available command category (with autocomplete to jump straight to a category) and a quick **🎛️ Open Dashboard** button when `/dashboard` is enabled.
+- `/dashboard [section]` — opens the unified Components V2 hub; its `section:` autocomplete uses synchronous `Feature::dashboard_tabs` discovery (`collect_tabs`) gated by role and channel permissions (`allows_with_parent_async`) so suggestions respond instantly with zero SQLite queries, disk scans, or sandbox daemon RPCs.
 - Also embedded directly as the **❓ Help** tab inside `/dashboard`.
 
 ## How it works

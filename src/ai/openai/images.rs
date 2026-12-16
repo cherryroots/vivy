@@ -178,10 +178,7 @@ mod tests {
 
     #[test]
     fn pictures_make_it_an_edit() {
-        let picture = ModelImage {
-            mime: "image/png",
-            data: vec![1],
-        };
+        let picture = ModelImage::new("image/png", vec![1]);
         let pictures = vec![picture; MAX_PICTURES + 2];
         let (path, body) = request_body(&drawing(&pictures));
         assert_eq!(path, "/images/edits");

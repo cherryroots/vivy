@@ -116,6 +116,14 @@ impl Feature for Sandbox {
         Ok(())
     }
 
+    fn dashboard_tabs(&self, ctx: &BotCtx, req: &DashboardCtx) -> Vec<DashboardTab> {
+        let mut out = vec![pages_tab()];
+        if workspace_ui::is_authorized(ctx, req.user) {
+            out.push(workspace_ui::workspace_tab());
+        }
+        out
+    }
+
     async fn dashboard_summaries(
         &self,
         ctx: &BotCtx,
@@ -135,24 +143,12 @@ impl Feature for Sandbox {
             }
         };
         let mut out = vec![DashboardSummary {
-            tab: DashboardTab {
-                key: "pages",
-                emoji: "🌐",
-                label: "Pages",
-                order: 30,
-                group: DashboardGroup::Personal,
-            },
+            tab: pages_tab(),
             detail,
         }];
         if workspace_ui::is_authorized(ctx, req.user) {
             out.push(DashboardSummary {
-                tab: DashboardTab {
-                    key: "workspace",
-                    emoji: "📁",
-                    label: "Workspace",
-                    order: 80,
-                    group: DashboardGroup::Admin,
-                },
+                tab: workspace_ui::workspace_tab(),
                 detail: workspace_ui::dashboard_summary(ctx, req).await,
             });
         }
@@ -481,6 +477,16 @@ matter.min.js, panzoom.min.js, confetti.browser.min.js, marked.min.js, katex.min
     }
 }
 
+fn pages_tab() -> DashboardTab {
+    DashboardTab {
+        key: "pages",
+        emoji: "🌐",
+        label: "Pages",
+        order: 30,
+        group: DashboardGroup::Personal,
+    }
+}
+
 fn workspace_id_for(asker: &Asker) -> String {
     crate::util::sandbox::workspace_id_for(asker.guild.map(|g| g.get()), asker.user.get())
 }
@@ -618,25 +624,8 @@ async fn run_sandbox(
 
     let max_attach = ctx.upload_limit(asker.guild);
     let (reply_files, skipped_files) = collect_send_files(&send_files, &files_by_path, max_attach);
-
-    let mut reply_images = Vec::new();
-    let mut skipped_inspect = Vec::new();
-    for path in &inspect_images {
-        let Some(data) = files_by_path.remove(path) else {
-            continue;
-        };
-        if data.len() > MAX_INSPECT_IMAGE_BYTES {
-            skipped_inspect.push(format!(
-                "{path} ({} > {} inspect cap)",
-                pages::format_bytes(data.len() as u64),
-                pages::format_bytes(MAX_INSPECT_IMAGE_BYTES as u64),
-            ));
-            continue;
-        }
-        if let Some(mime) = image_mime_for(path) {
-            reply_images.push(ModelImage { mime, data });
-        }
-    }
+    let (reply_images, skipped_inspect) =
+        collect_inspect_images(&inspect_images, &mut files_by_path).await;
 
     // Optionally publish/update `/work/out/page/` straight from disk without re-emitting HTML.
     let mut page_notice: Option<String> = None;
@@ -790,7 +779,7 @@ async fn run_sandbox(
     }
     if !skipped_inspect.is_empty() {
         lines.push(format!(
-            "Skipped oversized inspect_images: {}",
+            "Skipped inspect_images: {}",
             skipped_inspect.join(", ")
         ));
     }
@@ -864,6 +853,40 @@ fn collect_send_files(
         });
     }
     (reply_files, skipped_files)
+}
+
+async fn collect_inspect_images(
+    inspect_images: &[String],
+    files_by_path: &mut HashMap<String, Vec<u8>>,
+) -> (Vec<ModelImage>, Vec<String>) {
+    let mut reply_images = Vec::new();
+    let mut skipped_inspect = Vec::new();
+    for path in inspect_images {
+        let Some(data) = files_by_path.remove(path) else {
+            continue;
+        };
+        if data.len() > MAX_INSPECT_IMAGE_BYTES {
+            skipped_inspect.push(format!(
+                "{path} ({} > {} inspect cap)",
+                pages::format_bytes(data.len() as u64),
+                pages::format_bytes(MAX_INSPECT_IMAGE_BYTES as u64),
+            ));
+            continue;
+        }
+        let Some(mime) = image_mime_for(path) else {
+            warn!(path = %path, "skipping inspect_image with unsupported extension");
+            skipped_inspect.push(format!("{path} (unsupported image format)"));
+            continue;
+        };
+        match crate::util::media::prepare_for_model(ModelImage::new(mime, data)).await {
+            Ok(prepared) => reply_images.push(prepared),
+            Err(err) => {
+                warn!(path = %path, "couldn't prepare inspect_image for model: {err:#}");
+                skipped_inspect.push(format!("{path} (failed to prepare image: {err:#})"));
+            }
+        }
+    }
+    (reply_images, skipped_inspect)
 }
 
 async fn run_workspace(settings: &Settings, asker: &Asker, args: &Value) -> Result<String> {
@@ -1826,6 +1849,43 @@ mod tests {
         assert!(skipped[1].contains("huge.mp4"));
     }
 
+    #[tokio::test]
+    async fn collect_inspect_images_resizes_oversized_and_skips_corrupt() {
+        let mut big_png = Vec::new();
+        image::DynamicImage::new_rgb8(
+            crate::util::media::MAX_TOOL_IMAGE_SIDE * 2,
+            crate::util::media::MAX_TOOL_IMAGE_SIDE,
+        )
+        .write_to(
+            &mut std::io::Cursor::new(&mut big_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let mut by_path = HashMap::new();
+        by_path.insert("big.png".to_string(), big_png);
+        by_path.insert("bad.png".to_string(), b"not an image".to_vec());
+        by_path.insert(
+            "too_big.png".to_string(),
+            vec![0u8; MAX_INSPECT_IMAGE_BYTES + 1],
+        );
+
+        let inspect = vec![
+            "big.png".to_string(),
+            "bad.png".to_string(),
+            "too_big.png".to_string(),
+        ];
+        let (images, skipped) = collect_inspect_images(&inspect, &mut by_path).await;
+        assert_eq!(images.len(), 1);
+        let decoded = crate::util::media::decode_bounded(&images[0].data).unwrap();
+        assert!(decoded.width() <= crate::util::media::MAX_TOOL_IMAGE_SIDE);
+        assert!(decoded.height() <= crate::util::media::MAX_TOOL_IMAGE_SIDE);
+        assert!(images[0].data.len() <= crate::util::media::MAX_TOOL_IMAGE_BYTES);
+        assert_eq!(skipped.len(), 2);
+        assert!(skipped[0].contains("bad.png"));
+        assert!(skipped[1].contains("too_big.png"));
+    }
+
     #[test]
     fn tool_definitions_expose_direct_page_publishing_and_csp_warning() {
         let tools = Sandbox.tools();
@@ -2051,5 +2111,83 @@ mod tests {
             Sandbox.dynamic_tool_status(TOOL_PUBLISH_PAGE, &json!({"action": "delete"})),
             Some("🗑️ Deleting published page…".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn dashboard_tabs_gates_workspace_by_admin_without_sandbox_rpc() {
+        use std::sync::Arc;
+        use tokio::sync::broadcast;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+
+        let db = crate::core::db::Db::open_in_memory().await.unwrap();
+        let config = Arc::new(
+            crate::core::config::Config::parse(
+                r#"
+admins = [100]
+[features.sandbox]
+enabled = true
+socket = "/tmp/vivy-nonexistent-sandbox-socket.sock"
+"#,
+            )
+            .unwrap(),
+        );
+        let http = Arc::new(
+            crate::util::discord::Http::builder()
+                .token("Bot test".to_string())
+                .ratelimiter(None)
+                .build(),
+        );
+        let cache = Arc::new(
+            DefaultInMemoryCache::builder()
+                .resource_types(ResourceType::empty())
+                .build(),
+        );
+        let (events, _) = broadcast::channel(8);
+        let ctx = BotCtx {
+            http,
+            cache,
+            gateway: Arc::new(crate::core::gateway::Gateway::new(Vec::new())),
+            application_id: crate::util::discord::ApplicationId::new(1),
+            commands: Arc::new(Vec::new()),
+            db,
+            config,
+            ai: crate::ai::Ai::new(None, None, Vec::new(), Vec::new(), None, None),
+            web: reqwest::Client::new(),
+            events,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: crate::core::Timers::default(),
+            features: Arc::new(Vec::new()),
+            bot_id: UserId::new(2),
+            bot_name: "VivyTest".to_string(),
+            app_owners: Arc::new(Vec::new()),
+            started_at: chrono::Utc::now(),
+        };
+
+        let admin_req = DashboardCtx {
+            user: UserId::new(100),
+            guild: Some(GuildId::new(10)),
+            channel: crate::util::discord::ChannelId::new(20),
+            thread_parent: None,
+        };
+        let admin_tabs: Vec<&str> = Sandbox
+            .dashboard_tabs(&ctx, &admin_req)
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(admin_tabs, vec!["pages", "workspace"]);
+
+        let user_req = DashboardCtx {
+            user: UserId::new(999),
+            ..admin_req
+        };
+        let user_tabs: Vec<&str> = Sandbox
+            .dashboard_tabs(&ctx, &user_req)
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(user_tabs, vec!["pages"]);
     }
 }

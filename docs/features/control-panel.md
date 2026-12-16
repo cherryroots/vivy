@@ -4,7 +4,7 @@ The control panel lets admins watch the bot from two Discord channels. The **log
 
 ## Using it
 
-There are no slash commands of its own (though the bot owner can inspect live stats, Timers, and Vivy's mind right inside **`/dashboard` → `📊 Bot Status`**, with parallel feature stat gathering). Both channels are set in `config.toml`:
+There are no slash commands of its own, though the bot owner can inspect live stats, Timers, Vivy's mind, and **Database Health** right inside **`/dashboard` → `👑 Bot Status`** (using `gather_owner` via `tokio::join!` with parallel feature stat gathering, plus a **`🧹 Checkpoint & Optimize`** button backed by `Db::checkpoint_and_vacuum_online`). Both channels are set in `config.toml`:
 
 - the log channel under `[logging]` (`log_channel`, `log_level`; the old names `discord_channel` and `discord_level` still work);
 - the status channel under `[features.control_panel]` (`status_channel`, `status_interval_seconds`; the old `status_interval_secs` still works).
@@ -62,10 +62,12 @@ The layer also counts errors for the status picture: `record_error` keeps the ti
 
 Each tick:
 
-1. `gather` reads everything into a `Dashboard`: uptime, server count, gateway latency (the slowest shard), the process's memory (with the `sysinfo` crate), the database file size plus its `-wal` file, the error stats, the AI view, the spend view, every enabled feature's `stats()` and `panels()`, and the timers. `run` adds the graph history it keeps (see "Graph history" below).
+1. `gather` reads everything into a `Dashboard`: uptime, server count, gateway latency (the slowest shard), the process's memory (using a persistent `LazyLock<Mutex<sysinfo::System>>` that refreshes only the current PID's memory inside `spawn_blocking`), the database file size plus its `-wal` file (via `tokio::fs::metadata`), the error stats, the AI view, the spend view, every enabled feature's `stats()` and `panels()`, and the timers. `run` adds the graph history it keeps (see "Graph history" below).
 2. Once per 15-minute slot, `save_samples` saves the numbers for the graphs (see below).
-3. `online` draws the picture with `render::online_svg` and `svg::to_png` inside `spawn_blocking` (it takes CPU and reads font files, so it runs on a separate thread pool, not on the async threads that answer Discord). The fallback embed is built first, so if drawing fails, or even panics, the message shows the same information as an embed.
+3. `online` draws the picture with `render::online_svg` and `svg::to_png` inside `spawn_blocking` (it takes CPU and reads font files, so it runs on a separate thread pool, not on the async threads that answer Discord). If drawing fails or panics, the fallback embed (`online_embed`) is built lazily on the error path to show the same information as an embed.
 4. `show` edits the message: it replaces the text, removes the old picture or embed, and clears any old components. If the message was deleted (Discord error 10008, Unknown Message), it posts a new one.
+
+Owner **`/dashboard` → `👑 Bot Status`** also renders a **Database Health** section from `Db::health_snapshot`: main DB and `-wal` sizes, freelist size/percentage and `auto_vacuum` mode, read/write query counts with `p50`/`p95`/`max` millisecond latencies and slow-query count (`> 100 ms`), and the top-5 largest tables from `dbstat` (cached for 15 minutes). Clicking **`🧹 Checkpoint & Optimize`** (`control_panel:db_maintain`) runs `Db::checkpoint_and_vacuum_online` (`TRUNCATE` WAL checkpoint, full `incremental_vacuum`, and `PRAGMA optimize`) and refreshes the tab.
 
 The text above the picture is `-# Updated <t:…:R>`. Discord renders that timestamp as "12 seconds ago" and keeps counting on its own, so if the bot dies without a goodbye, the message visibly goes stale.
 
@@ -118,6 +120,8 @@ Only loops that actually started are listed, so a turned-off feature's loop does
 |---|---|
 | `name` | `"control_panel"` |
 | `migrations` | `status::MIGRATIONS` |
+| `dashboard_tabs` / `render_dashboard_tab` | Registers the owner-only `👑 Bot Status` tab in `/dashboard` and renders live stats, Timers, Vivy's mind, and Database Health. |
+| `on_component` | Handles `control_panel:db_maintain` (`🧹 Checkpoint & Optimize`, owner-only) and refreshes the Bot Status tab. |
 | `start` | Reads `Settings` and spawns the status loop when there is a `status_channel`. |
 
 It doesn't implement `stats` or `panels` itself. Instead it calls them on every other feature. The log channel uses no hooks at all: it is core code, set up in `src/main.rs`.
@@ -138,7 +142,7 @@ The cache hit rate and cost per job are read from the core `ai_spend_jobs` table
 |---|---|---|
 | `Status graphs` | `every 15m` | Marks when the status loop saves graph samples. |
 
-The status refresh itself (every `status_interval_seconds`) and the log poster (every 5 seconds) are background tasks without a timer.
+The status refresh itself (every `status_interval_seconds`) and the log poster (every 5 seconds) are background tasks without a timer. Core's hourly `DB maintenance` timer (in `src/main.rs`) handles periodic WAL checkpoints, incremental vacuums, daily `PRAGMA optimize`, and expired upload pruning.
 
 ## Adding to the status picture
 

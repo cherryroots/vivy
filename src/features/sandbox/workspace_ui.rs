@@ -15,7 +15,7 @@ use twilight_model::channel::message::component::{ButtonStyle, Component};
 
 use super::Settings;
 use crate::core::interaction::{ComponentInteraction, Respond as _};
-use crate::core::{BotCtx, DashboardCtx, Result, user_error};
+use crate::core::{BotCtx, DashboardCtx, DashboardGroup, DashboardTab, Result, user_error};
 use crate::util::discord::{
     Draft, GuildId, UserId, button, buttons, dashboard_back_button, emoji, menu, menu_option,
     menu_row, no_pings, v2_container, v2_separator, v2_text,
@@ -46,6 +46,17 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// Whether `user` is allowed to see and use the Workspace browser (bot admins + bot owner).
 pub fn is_authorized(ctx: &BotCtx, user: UserId) -> bool {
     ctx.can_admin(user)
+}
+
+/// Tab descriptor for the `/workspace` browser in `/dashboard`.
+pub fn workspace_tab() -> DashboardTab {
+    DashboardTab {
+        key: "workspace",
+        emoji: "📁",
+        label: "Workspace",
+        order: 80,
+        group: DashboardGroup::Admin,
+    }
 }
 
 fn client_from_ctx(ctx: &BotCtx) -> SandboxClient {

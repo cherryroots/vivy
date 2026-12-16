@@ -270,10 +270,7 @@ For clean Filament PBR renders: `<option integrator=\"implicitfast\"/>`, gradien
         let images: Vec<ModelImage> = rendered
             .keyframes
             .into_iter()
-            .map(|data| ModelImage {
-                mime: "image/png",
-                data,
-            })
+            .map(|data| ModelImage::new("image/png", data))
             .collect();
 
         Ok(ToolReply {
