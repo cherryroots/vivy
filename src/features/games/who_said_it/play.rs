@@ -15,7 +15,8 @@ use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::application::interaction::InteractionChannel;
 
 use super::game::{Game, Pick, make_rounds};
-use super::ui;
+use super::{stats, ui};
+use crate::core::events::BotEvent;
 use crate::core::{
     BotCtx, CommandCtx, ComponentInteraction, Respond, Response, Result, user_error,
 };
@@ -27,6 +28,7 @@ use crate::util::discord::{ChannelId, Draft, GuildId, UserId, get_channel, membe
 struct Running {
     /// Tells this game's buttons from an older game's in the same channel.
     id: u32,
+    guild: GuildId,
     host: UserId,
     game: Mutex<Game>,
     /// Which round was posted and when, for how long each answer took.
@@ -78,7 +80,7 @@ pub struct WhoSaidIt {
     channel: Option<InteractionChannel>,
     /// Take quotes from every channel everyone can read
     whole_server: Option<bool>,
-    /// How many years back quotes can come from (default: lookback_days in the config, 1 year)
+    /// How many years back quotes can come from (default: 1 year)
     #[command(min_value = 1, max_value = 20)]
     years: Option<i64>,
 }
@@ -202,6 +204,7 @@ pub async fn who_said_it(ctx: &CommandCtx, args: WhoSaidIt) -> Result<()> {
 
     let running = Arc::new(Running {
         id: fastrand::u32(..),
+        guild,
         host: ctx.author_id(),
         game: Mutex::new(Game::new(rounds, settings.answer_seconds)),
         asked_at: Mutex::new((0, Instant::now())),
@@ -301,7 +304,14 @@ async fn play(
     if bot.shutdown.is_cancelled() {
         return;
     }
-    let standings = running.game.lock().unwrap().standings();
+    let (standings, player_results, rounds_played) = {
+        let game = running.game.lock().unwrap();
+        (
+            game.standings(),
+            game.player_results(),
+            game.rounds_played(),
+        )
+    };
     let stopped_by = *running.stopped_by.lock().unwrap();
     let early_note = if let Some(uid) = stopped_by {
         Some(format!("Stopped early by <@{uid}>."))
@@ -319,6 +329,39 @@ async fn play(
         .await
     {
         warn!("couldn't post the Who said it? scores: {err}");
+    }
+    if !player_results.is_empty() && rounds_played > 0 {
+        let guild_id = running.guild.get();
+        let channel_id = channel.get();
+        let db_rows: Vec<(u64, u32, u32)> = player_results
+            .iter()
+            .map(|&(uid, _, score, correct)| (uid, score, correct))
+            .collect();
+        let saved = bot
+            .db
+            .call(move |conn| {
+                Ok(stats::record(
+                    conn,
+                    guild_id,
+                    channel_id,
+                    rounds_played,
+                    &db_rows,
+                )?)
+            })
+            .await;
+        match saved {
+            Ok(true) => {
+                if let Some(summary) = format_highlight(&player_results, rounds_played) {
+                    bot.publish(BotEvent::GameFinished {
+                        guild_id: running.guild,
+                        game: "Who Said It?",
+                        summary,
+                    });
+                }
+            }
+            Ok(false) => {}
+            Err(err) => warn!("couldn't save Who Said It? stats: {err:#}"),
+        }
     }
     info!("Who said it? ended with {} players", standings.len());
 }
@@ -430,6 +473,7 @@ async fn start_replay(
 
     let running = Arc::new(Running {
         id: fastrand::u32(..),
+        guild: cfg.guild,
         host: interaction.user.id,
         game: Mutex::new(Game::new(rounds, settings.answer_seconds)),
         asked_at: Mutex::new((0, Instant::now())),
@@ -502,13 +546,65 @@ pub async fn on_component(
                     .create_response(bot, Response::Message(response))
                     .await;
             }
+            interaction
+                .create_response(bot, Response::Message(ui::stop_confirm_card(id)))
+                .await
+        }
+        ui::Action::StopCancel => {
+            interaction
+                .create_response(
+                    bot,
+                    Response::UpdateMessage(
+                        Draft::new()
+                            .content("Game continues!")
+                            .components(Vec::new()),
+                    ),
+                )
+                .await
+        }
+        ui::Action::StopConfirm(id) => {
+            let running = GAMES
+                .lock()
+                .unwrap()
+                .get(&interaction.channel_id)
+                .cloned()
+                .flatten()
+                .filter(|r| r.id == id);
+            let Some(running) = running else {
+                return interaction
+                    .create_response(
+                        bot,
+                        Response::UpdateMessage(
+                            Draft::new()
+                                .content("This game is already over.")
+                                .components(Vec::new()),
+                        ),
+                    )
+                    .await;
+            };
+            if interaction.user.id != running.host && !bot.can_admin(interaction.user.id) {
+                return interaction
+                    .create_response(
+                        bot,
+                        Response::UpdateMessage(
+                            Draft::new()
+                                .content("Only the host or an admin can stop this game.")
+                                .components(Vec::new()),
+                        ),
+                    )
+                    .await;
+            }
             *running.stopped_by.lock().unwrap() = Some(interaction.user.id.get());
             running.stop.notify_one();
-            let response = Draft::new()
-                .content("⏹️ Stopping the game and tallying scores…")
-                .ephemeral();
             interaction
-                .create_response(bot, Response::Message(response))
+                .create_response(
+                    bot,
+                    Response::UpdateMessage(
+                        Draft::new()
+                            .content("⏹️ Stopping the game and tallying scores…")
+                            .components(Vec::new()),
+                    ),
+                )
                 .await
         }
         ui::Action::Pick {
@@ -552,6 +648,31 @@ pub async fn on_component(
                 .create_response(bot, Response::Message(response))
                 .await
         }
+    }
+}
+
+/// Summarizes a finished Who Said It? match for server game highlights.
+fn format_highlight(results: &[(u64, String, u32, u32)], rounds: usize) -> Option<String> {
+    let top_score = results.first().map(|r| r.2)?;
+    if top_score == 0 {
+        return None;
+    }
+    let winners: Vec<&str> = results
+        .iter()
+        .take_while(|r| r.2 == top_score)
+        .map(|r| r.1.as_str())
+        .collect();
+    let players = results.len();
+    if winners.len() == 1 {
+        Some(format!(
+            "{} won Who Said It? with {top_score} pts ({players} players, {rounds} rounds)",
+            winners[0],
+        ))
+    } else {
+        Some(format!(
+            "{} tied for 1st in Who Said It? with {top_score} pts ({players} players, {rounds} rounds)",
+            winners.join(" & "),
+        ))
     }
 }
 

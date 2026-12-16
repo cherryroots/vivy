@@ -584,9 +584,9 @@ fn prop_physics_dice_parser_and_buttons() {
             }
         }
     });
-    // Regression check: `2d2 adv` must apply KeepMode::Highest, not coin-flip fast path.
+    // Regression check: `2d2 adv` must apply KeepMode::KeepHighest(1), not coin-flip fast path.
     let spec = dice::parse_dice_expr("2d2 adv").unwrap();
-    assert_eq!(spec.keep, KeepMode::Highest);
+    assert_eq!(spec.keep, KeepMode::KeepHighest(1));
     let rolls = vec![
         dice::DieResult {
             sides: 2,
@@ -604,6 +604,64 @@ fn prop_physics_dice_parser_and_buttons() {
         formatted.contains("Advantage") || formatted.contains("2"),
         "expected Advantage formatting, got: {formatted}"
     );
+
+    // Wave 5: Infix `adv`/`dis`, percentile `d100`, and `kh`/`dl` property invariants.
+    run("physics_dice_infix_percentile_keep_drop", |rng| {
+        let bonus = rng.i32(-50..=50);
+        let sign = if bonus >= 0 { "+" } else { "-" };
+        let infix_adv = format!("d20 adv {sign} {}", bonus.unsigned_abs());
+        let parsed = dice::parse_dice_expr(&infix_adv).unwrap();
+        assert_eq!(parsed.dice, vec![20, 20]);
+        assert_eq!(parsed.keep, KeepMode::KeepHighest(1));
+        assert_eq!(parsed.modifier, bonus);
+
+        let infix_dis = format!("d20 dis {sign} {}", bonus.unsigned_abs());
+        let parsed_dis = dice::parse_dice_expr(&infix_dis).unwrap();
+        assert_eq!(parsed_dis.dice, vec![20, 20]);
+        assert_eq!(parsed_dis.keep, KeepMode::KeepLowest(1));
+        assert_eq!(parsed_dis.modifier, bonus);
+
+        // `4d6kh3` and `4d6dl1` must produce identical totals = sum of top 3 + modifier.
+        let vals = [
+            rng.u32(1..=6),
+            rng.u32(1..=6),
+            rng.u32(1..=6),
+            rng.u32(1..=6),
+        ];
+        let rolls4: Vec<dice::DieResult> = vals
+            .iter()
+            .map(|&v| dice::DieResult {
+                sides: 6,
+                value: v,
+                label: v.to_string(),
+            })
+            .collect();
+        let mut sorted = vals;
+        sorted.sort_unstable();
+        let expected_top3: i64 = i64::from(sorted[1] + sorted[2] + sorted[3]) + i64::from(bonus);
+        let kh_spec =
+            dice::parse_dice_expr(&format!("4d6kh3 {sign} {}", bonus.unsigned_abs())).unwrap();
+        let dl_spec =
+            dice::parse_dice_expr(&format!("4d6dl1 {sign} {}", bonus.unsigned_abs())).unwrap();
+        let kh_out = dice::format_roll_result(&kh_spec, &rolls4);
+        let dl_out = dice::format_roll_result(&dl_spec, &rolls4);
+        assert!(kh_out.contains(&format!("**{expected_top3}**")), "{kh_out}");
+        assert!(dl_out.contains(&format!("**{expected_top3}**")), "{dl_out}");
+    });
+
+    // `d100` percentile bijection: all 100 `(tens, ones)` pairs map uniquely onto `1..=100`.
+    let mut seen_pct = HashSet::new();
+    let pct_spec = dice::parse_dice_expr("d100").unwrap();
+    assert_eq!(pct_spec.dice, vec![10, 10]);
+    assert_eq!(pct_spec.percentile_starts, vec![0]);
+    for tens in 1..=10u32 {
+        for ones in 1..=10u32 {
+            let v = dice::percentile_value(tens, ones);
+            assert!((1..=100).contains(&v));
+            assert!(seen_pct.insert(v), "duplicate percentile value {v}");
+        }
+    }
+    assert_eq!(seen_pct.len(), 100);
 }
 
 // ---------------------------------------------------------------------------

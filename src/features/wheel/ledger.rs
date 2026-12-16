@@ -501,7 +501,7 @@ pub fn outcomes(round: &Round, numbers: &RoundLedger) -> Vec<Outcome> {
     lines
 }
 
-/// Reads a bet amount: "50", or "25%" of `money` rounded up.
+/// Reads a bet amount: "50", "1,000", or "25%" of `money` rounded up.
 pub fn parse_amount(input: &str, money: i64) -> Option<i64> {
     let input = input.trim();
     match input.strip_suffix('%') {
@@ -514,7 +514,10 @@ pub fn parse_amount(input: &str, money: i64) -> Option<i64> {
             let amount = (i128::from(money) * i128::from(percent) + 99) / 100;
             i64::try_from(amount).ok()
         }
-        None => input.parse().ok(),
+        None => {
+            let cleaned: String = input.chars().filter(|&c| c != ',' && c != '_').collect();
+            cleaned.parse().ok()
+        }
     }
 }
 

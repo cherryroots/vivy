@@ -116,7 +116,10 @@ If snails was turned off in that channel since, the failure is pushed back an ho
 
 ### The backfill (`backfill.rs`)
 
-`/snails backfill start` lists every channel with messages that `[features.snails]` allows (respecting `channels` and `deny_channels`, including threads by parent): text, news, voice and stage chats, active threads, and public and private archived threads (forum posts are threads). Private archived threads need the Manage Threads permission; without it they are skipped. `archived_threads` pages through them 100 at a time, passing the oldest thread's archive time (ISO 8601) as `before`. Each allowed channel gets a row in `snail_crawl`, and the server is marked running in `snail_backfills`. `crawl` also skips any previously queued channel that is no longer allowed by `[features.snails]`.
+Managed by admins in **`/dashboard` → `🐌 Snails Backfill`**:
+
+- **Start / Resume / Check New Channels**: Lists every channel with messages that `[features.snails]` allows (respecting `channels` and `deny_channels`, including threads by parent): text, news, voice and stage chats, active threads, and public and private archived threads (forum posts are threads). Private archived threads need the Manage Threads permission; without it they are skipped. `archived_threads` pages through them 100 at a time, passing the oldest thread's archive time (ISO 8601) as `before`. Each allowed channel gets a row in `snail_crawl`, and the server is marked running in `snail_backfills`. `crawl` also skips any previously queued channel that is no longer allowed by `[features.snails]`.
+- **Unreadable channels & Retry Dropped**: Lists channels that couldn't be read (`NoAccess`), offers `🔁 Retry Dropped` to re-queue failed channels and waiting downloads + clear dropped host counters, and includes the admin-only `🗑️ Reset Leaderboard` control (with 2-step confirmation) so public `/snails` boards stay clutter-free.
 
 `crawl` then reads one channel at a time (lowest channel ID first), 100 messages per page (`PAGE`), from the newest back. `read_page` indexes up to 8 messages at once (`PARALLEL`) with `index::index_message`, which skips messages read before and does **not** count snails: old reposts are history, not new catches. After every page it saves its place (`before_id`), so pausing, a restart or a network failure loses nothing. A channel the bot can't read is marked finished with its error. Any other failure waits 60 seconds (`RETRY_AFTER`) and tries the page again.
 
@@ -131,7 +134,9 @@ On every start, `spawn_catch_up` reads what was posted while the bot was offline
 | Method | What it does here |
 |---|---|
 | `name` | `"snails"` |
-| `commands` | Check Snail (`check::check_snail`) and `/snails` (`board::snails`), whose subcommands are `top` (`board::top`), `recent` (`board::recent`), `reset` (`board::reset`) and `backfill` (`backfill::snail_backfill`). |
+| `commands` | Check Snail (`check::check_snail`, with `Call Out in Channel` deleted-message fallback) and `/snails [tab] [user]` (`board::snails`, deferred Components V2 leaderboard with This Week / All Time / Recent tabs, member filter, and Prev/Next pagination). |
+| `dashboard_summaries` / `render_dashboard_tab` | Admin-only `🐌 Snails Backfill` tab inside `/dashboard` (backfill status, Start/Pause/Check New Channels, unreadable channels, Retry Dropped, and Leaderboard Reset). |
+| `tools` / `run_tool` | Read-only `get_snails_leaderboard` chat & routine tool (`tab`, optional `user_id`, `limit`). |
 | `migrations` | `store::MIGRATIONS` |
 | `start` | Resumes crawls that were running (in servers the gate allows), starts the catch-up, and starts the retry loop. Never starts a new crawl. |
 | `on_message` | Saves and checks a new message, then reads it again after 12 seconds for late previews, unless every link already has one or an edit was read first. |

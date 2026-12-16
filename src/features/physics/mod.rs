@@ -12,10 +12,11 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
-use crate::core::interaction::ComponentInteraction;
+use crate::core::interaction::{ComponentInteraction, ModalInteraction};
 use crate::core::{Asker, BotCtx, Command, Feature, Result, Stat, user_error};
 use crate::util::media::ModelImage;
 use crate::util::mujoco::{self, RenderRequest, Runner};
+use crate::util::shorten;
 
 const TOOL: &str = "simulate_physics";
 const DEFAULT_DURATION_SECS: f64 = 5.0;
@@ -115,6 +116,27 @@ For clean Filament PBR renders: `<option integrator=\"implicitfast\"/>`, gradien
         })
     }
 
+    fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
+        match tool {
+            dice::TOOL_NAME => {
+                let expr = args
+                    .get("expr")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(format!("🎲 Rolling {}…", shorten(expr, 32)))
+            }
+            TOOL => {
+                let dur = args
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .filter(|d| d.is_finite())?;
+                Some(format!("🧪 Simulating physics ({dur:.1}s)…"))
+            }
+            _ => None,
+        }
+    }
+
     async fn stats(&self, _ctx: &BotCtx) -> Result<Vec<Stat>> {
         let health = mujoco::remote_health().await;
         Ok(vec![Stat::new("GPU Worker", health.display_stat())])
@@ -128,6 +150,13 @@ For clean Filament PBR renders: `<option integrator=\"implicitfast\"/>`, gradien
     ) -> Result<()> {
         if let Some(expr) = action.strip_prefix("roll:") {
             return dice::handle_component(ctx, interaction, expr).await;
+        }
+        Ok(())
+    }
+
+    async fn on_modal(&self, ctx: &BotCtx, modal: &ModalInteraction, action: &str) -> Result<()> {
+        if action == "roll_modal" {
+            return dice::handle_modal(ctx, modal).await;
         }
         Ok(())
     }
@@ -206,9 +235,22 @@ For clean Filament PBR renders: `<option integrator=\"implicitfast\"/>`, gradien
             Err(err) => {
                 let msg = format!("{err:#}");
                 warn!(channel = %asker.channel, "simulate_physics failed: {msg}");
-                // Surface MuJoCo XML/runtime errors to Vivy so she can fix her MJCF and retry.
+                let lower = msg.to_ascii_lowercase();
+                let is_infra_error = lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("unreachable")
+                    || lower.contains("connection")
+                    || lower.contains("worker")
+                    || lower.contains("too large")
+                    || lower.contains("http")
+                    || lower.contains("dns");
+                let hint = if is_infra_error {
+                    ""
+                } else {
+                    " Check the MJCF XML and try again."
+                };
                 return Err(user_error(format!(
-                    "Physics simulation failed: {msg}. Check the MJCF XML and try again."
+                    "Physics simulation failed: {msg}.{hint}"
                 )));
             }
         };

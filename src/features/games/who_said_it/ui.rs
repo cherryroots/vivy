@@ -6,8 +6,8 @@ use twilight_model::channel::message::component::{ButtonStyle, Component};
 use twilight_util::builder::embed::{EmbedBuilder, EmbedFooterBuilder};
 
 use super::game::{Outcome, Quote, Round};
-use crate::features::games::{COLOR, escape};
-use crate::util::discord::{button, buttons, emoji};
+use crate::features::games::{COLOR, escape, rank_badge};
+use crate::util::discord::{Draft, button, buttons, emoji, no_pings};
 use crate::util::shorten;
 
 /// A button's ID: `games:who_said_it:pick:<game>:<round>:<person>`. `game` tells a running game
@@ -19,6 +19,16 @@ pub fn button_id(game: u32, round: usize, person: u64) -> String {
 /// Host/admin stop button ID for an active Who Said It game.
 pub fn stop_button_id(game: u32) -> String {
     format!("games:who_said_it:stop:{game}")
+}
+
+/// Ephemeral confirmation button ID to confirm stopping an active Who Said It game.
+pub fn stop_confirm_button_id(game: u32) -> String {
+    format!("games:who_said_it:stop_ok:{game}")
+}
+
+/// Ephemeral cancel button ID for the stop confirmation prompt.
+pub fn stop_cancel_button_id() -> &'static str {
+    "games:who_said_it:stop_no"
 }
 
 /// Play Again button ID on the final scores embed.
@@ -35,6 +45,8 @@ pub enum Action {
         person: u64,
     },
     Stop(u32),
+    StopConfirm(u32),
+    StopCancel,
     Replay,
 }
 
@@ -43,6 +55,12 @@ pub enum Action {
 pub fn parse_action(action: &str) -> Option<Action> {
     if action == "replay" {
         return Some(Action::Replay);
+    }
+    if action == "stop_no" {
+        return Some(Action::StopCancel);
+    }
+    if let Some(game_str) = action.strip_prefix("stop_ok:") {
+        return Some(Action::StopConfirm(game_str.parse().ok()?));
     }
     if let Some(game_str) = action.strip_prefix("stop:") {
         return Some(Action::Stop(game_str.parse().ok()?));
@@ -53,6 +71,28 @@ pub fn parse_action(action: &str) -> Option<Action> {
         round,
         person,
     })
+}
+
+/// Ephemeral 2-step confirmation shown when the host or an admin clicks `Stop`.
+pub fn stop_confirm_card(game: u32) -> Draft {
+    let row = buttons([
+        button(
+            stop_confirm_button_id(game),
+            "Confirm Stop",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("⏹️")),
+        button(
+            stop_cancel_button_id(),
+            "Keep Playing",
+            ButtonStyle::Secondary,
+        ),
+    ]);
+    Draft::new()
+        .content("⏹️ **Stop this Who Said It? game early?**\n-# Scores from completed rounds will still be tallied.")
+        .components(vec![row])
+        .allowed_mentions(no_pings())
+        .ephemeral()
 }
 
 /// Reads what [`button_id`] made, without the `games:who_said_it:` the dispatcher and the
@@ -167,17 +207,11 @@ pub fn answer(
 /// The final scores, best first, with a `🔁 Play Again` button.
 /// `early_note` explains if the game stopped early (unanswered or host-stopped).
 pub fn scores(standings: &[(String, u32)], early_note: Option<&str>) -> (Embed, Vec<Component>) {
-    let medals = ["🥇", "🥈", "🥉"];
     let mut lines: Vec<String> = standings
         .iter()
         .take(15)
         .enumerate()
-        .map(|(i, (name, score))| {
-            let place = medals
-                .get(i)
-                .map_or(format!("{}.", i + 1), |m| m.to_string());
-            format!("{place} **{}** {score}", escape(name))
-        })
+        .map(|(i, (name, score))| format!("{} **{}** {score}", rank_badge(i), escape(name)))
         .collect();
     if lines.is_empty() {
         lines.push("Nobody played this time.".to_string());

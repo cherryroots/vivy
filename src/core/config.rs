@@ -289,7 +289,7 @@ Copy config.example.toml to start one.",
         if self.admins.is_empty() && !warnings.iter().any(|w| w.contains("not found")) {
             warnings.push(
                 "config.toml: `admins` is empty, so only the bot application owner can use admin commands \
-(Memory delete in /dashboard, leaderboard resets, /snails backfill, /wheel admin). Add admin user IDs if you want to delegate them."
+(Memory delete in /dashboard, leaderboard resets, /dashboard → Snails Backfill, /wheel admin). Add admin user IDs if you want to delegate them."
                     .to_string(),
             );
         }

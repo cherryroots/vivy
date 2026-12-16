@@ -542,6 +542,16 @@ impl Feature for MediaStudio {
         vec![apps::media_studio_app()]
     }
 
+    async fn stats(&self, ctx: &BotCtx) -> Result<Vec<crate::core::Stat>> {
+        let settings: Settings = ctx.config.feature("media_studio")?;
+        let mode = if settings.use_sandbox {
+            "gVisor sandbox"
+        } else {
+            "local"
+        };
+        Ok(vec![crate::core::Stat::new("Runner", mode)])
+    }
+
     async fn on_component(
         &self,
         ctx: &BotCtx,

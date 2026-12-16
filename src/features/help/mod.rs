@@ -16,8 +16,8 @@ use twilight_model::channel::message::component::ButtonStyle;
 
 use crate::core::interaction::{Choice, Typed, choice};
 use crate::core::{
-    BotCtx, Command, CommandCtx, ComponentInteraction, DashboardCtx, DashboardSummary,
-    DashboardTab, Feature, Respond as _, Response, Result,
+    BotCtx, Command, CommandCtx, ComponentInteraction, DashboardCtx, DashboardGroup,
+    DashboardSummary, DashboardTab, Feature, Respond as _, Response, Result,
 };
 use crate::util::count;
 use crate::util::discord::{
@@ -55,7 +55,8 @@ impl Feature for Help {
                 key: "help",
                 emoji: "❓",
                 label: "Help",
-                order: 60,
+                order: 55,
+                group: DashboardGroup::Personal,
             },
             detail: "Browse commands, apps, and chat tools".to_string(),
         }])
@@ -70,7 +71,10 @@ impl Feature for Help {
         if tab != "help" {
             return Ok(None);
         }
-        let categories = build_categories(ctx, req.guild, req.channel, req.thread_parent, req.user);
+        let parent = ctx
+            .resolve_thread_parent_async(req.guild, req.channel, req.thread_parent)
+            .await;
+        let categories = build_categories(ctx, req.guild, req.channel, parent, req.user);
         Ok(Some(render_card(
             &ctx.bot_name,
             &categories,
@@ -103,11 +107,18 @@ impl Feature for Help {
             return Err(crate::core::user_error("That help button is out of date."));
         };
 
+        let parent = ctx
+            .resolve_thread_parent_async(
+                interaction.guild_id,
+                interaction.channel_id,
+                interaction.thread_parent_id,
+            )
+            .await;
         let categories = build_categories(
             ctx,
             interaction.guild_id,
             interaction.channel_id,
-            interaction.thread_parent_id,
+            parent,
             interaction.user.id,
         );
         let card = render_card(&ctx.bot_name, &categories, selected, in_dashboard);
@@ -131,11 +142,15 @@ pub struct HelpCommand {
 }
 
 async fn autocomplete(ctx: CommandCtx, typed: Typed) -> Result<Vec<Choice>> {
+    let parent = ctx
+        .bot
+        .resolve_thread_parent_async(ctx.guild_id(), ctx.channel_id(), ctx.thread_parent_id())
+        .await;
     let categories = build_categories(
         &ctx.bot,
         ctx.guild_id(),
         ctx.channel_id(),
-        ctx.thread_parent_id(),
+        parent,
         ctx.author_id(),
     );
     Ok(category_choices(&categories, &typed.value))
@@ -178,11 +193,15 @@ fn resolve_category_selection<'a>(categories: &'a [Category], requested: Option<
 
 async fn run(ctx: CommandCtx) -> Result<()> {
     let HelpCommand { category } = ctx.parse()?;
+    let parent = ctx
+        .bot
+        .resolve_thread_parent_async(ctx.guild_id(), ctx.channel_id(), ctx.thread_parent_id())
+        .await;
     let categories = build_categories(
         &ctx.bot,
         ctx.guild_id(),
         ctx.channel_id(),
-        ctx.thread_parent_id(),
+        parent,
         ctx.author_id(),
     );
     let selected = resolve_category_selection(&categories, category.as_deref());
@@ -229,12 +248,12 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
         key: "dashboard",
         emoji: "🎛️",
         title: "Dashboard",
-        summary: "Manage reminders, routines, pages, memory, timezone, and help in one panel",
+        summary: "Manage reminders, routines, pages, memory, cards, music, timezone, and help",
         tip: Some(
             "Run `/dashboard` to see live counts across everything, or `/dashboard section:` to jump straight in.",
         ),
         admin_tip: Some(
-            "Run `/dashboard` for your personal tools plus server-wide Routines, Memory, Pages, and Wheel Admin panels.",
+            "Run `/dashboard` for your personal tools plus server-wide Routines, Memory, Pages, Cards, Wheel Admin, Snails Backfill, Workspace (and Owner Bot Status) panels.",
         ),
     },
     CategoryMeta {
@@ -513,7 +532,12 @@ fn build_categories(
 }
 
 /// Metadata for features that contribute chat tools to `✨ Ask Vivy (Chat Tools)`.
-const CHAT_TOOL_CANDIDATES: &[(&str, &str, &str)] = &[
+pub const CHAT_TOOL_CANDIDATES: &[(&str, &str, &str)] = &[
+    (
+        "chat",
+        "Server Search, Polls & Info",
+        "Search server history, read recent/pinned messages & events, inspect avatars/emoji, react, and create native Discord polls",
+    ),
     (
         "cards",
         "Interactive Cards",
@@ -522,12 +546,12 @@ const CHAT_TOOL_CANDIDATES: &[(&str, &str, &str)] = &[
     (
         "sandbox",
         "Code Sandbox & Live Pages",
-        "Run Python/Bash/Node in an isolated gVisor workspace for charts, media edits, PDFs, web scraping, and publish interactive web pages",
+        "Run Python/Bash/Node in an isolated gVisor workspace for charts, audio/video/MIDI DSP, offline Kokoro TTS, PDFs, Playwright browsing, and live interactive web pages",
     ),
     (
         "drawing",
         "Draw & Edit Pictures",
-        "Generate new artwork or edit images posted in chat",
+        "Generate new artwork or edit images posted in chat or saved in `/workspace`",
     ),
     (
         "music",
@@ -536,8 +560,8 @@ const CHAT_TOOL_CANDIDATES: &[(&str, &str, &str)] = &[
     ),
     (
         "voice",
-        "Voice Messages",
-        "Send spoken Discord voice messages in Vivy's own voice",
+        "Voice Messages & MP3s",
+        "Send spoken Discord voice messages, attach MP3s, or save voiceovers straight into `/workspace`",
     ),
     (
         "physics",
@@ -562,7 +586,12 @@ const CHAT_TOOL_CANDIDATES: &[(&str, &str, &str)] = &[
     (
         "games",
         "Game Leaderboards",
-        "Check server leaderboards or personal records for Hunger Games, Connect 4, and Jenga",
+        "Check server leaderboards or personal records for Hunger Games, Connect 4, Jenga, and Who Said It?",
+    ),
+    (
+        "snails",
+        "Snail Leaderboard",
+        "Check the server's repost (snail) leaderboard, member counts, or recent caught snails",
     ),
     (
         "memory",
@@ -842,7 +871,9 @@ fn render_overview_text(bot_name: &str, categories: &[Category]) -> String {
             cat.emoji, cat.title, cat.summary
         ));
     }
-    out.push_str("\n-# `<arg>` = required · `[arg]` = optional");
+    out.push_str(
+        "\n-# `<arg>` = required · `[arg]` = optional · React ❌ to delete or 🔁 to retry a reply",
+    );
     out
 }
 
@@ -957,7 +988,7 @@ mod tests {
             user_snails
                 .entries
                 .iter()
-                .any(|e| e.syntax == "/snails [tab]"),
+                .any(|e| e.syntax == "/snails [tab] [user]"),
             "snails should be a single flat command: {:?}",
             user_snails.entries
         );

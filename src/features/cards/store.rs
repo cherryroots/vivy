@@ -112,7 +112,24 @@ impl CardState {
 pub enum RevealNav {
     Prev,
     Next,
+    GoToPage(usize),
     ToggleReveal,
+}
+
+/// Compact summary row used by `/dashboard → Cards` and `list_interactive_cards`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardSummary {
+    pub id: i64,
+    pub guild_id: Option<u64>,
+    pub channel_id: u64,
+    pub message_id: Option<u64>,
+    pub creator_id: u64,
+    pub kind: CardKind,
+    pub title: String,
+    pub closed: bool,
+    pub created_at: i64,
+    pub response_count: usize,
+    pub unique_respondents: usize,
 }
 
 /// Parameters required to insert a new interactive card.
@@ -610,6 +627,9 @@ pub fn apply_reveal_nav(
         RevealNav::Next => {
             card.state.page = (card.state.page + 1) % card.options.len();
         }
+        RevealNav::GoToPage(page) => {
+            card.state.page = page.min(card.options.len().saturating_sub(1));
+        }
     }
 
     let state_json = serde_json::to_string(&card.state).unwrap_or_else(|_| "{}".to_string());
@@ -711,6 +731,174 @@ pub fn reopen_card(
     let responses = load_responses(&tx, card_id)?;
     tx.commit()?;
     Ok(ReopenOutcome::Reopened(CardView { card, responses }))
+}
+
+/// Atomically closes `card_id` within a guild (any channel) or a specific DM channel,
+/// requiring `actor_id` to be the creator or a bot admin.
+#[allow(clippy::too_many_arguments)]
+pub fn close_card_in_scope(
+    conn: &mut Connection,
+    card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: Option<u64>,
+    actor_id: u64,
+    is_admin: bool,
+    now: i64,
+) -> rusqlite::Result<CloseOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut card) = get_card(&tx, card_id)? else {
+        return Ok(CloseOutcome::NotFound);
+    };
+    if card.guild_id != expected_guild {
+        return Ok(CloseOutcome::NotFound);
+    }
+    if expected_guild.is_none()
+        && let Some(ch) = expected_channel
+        && card.channel_id != ch
+    {
+        return Ok(CloseOutcome::NotFound);
+    }
+    if card.closed {
+        return Ok(CloseOutcome::AlreadyClosed);
+    }
+    if actor_id != card.creator_id && !is_admin {
+        return Ok(CloseOutcome::NotAuthorized {
+            creator_id: card.creator_id,
+        });
+    }
+    tx.execute(
+        "UPDATE cards_cards SET closed = 1, closed_at = ?2 WHERE id = ?1",
+        params![card_id, now],
+    )?;
+    card.closed = true;
+    card.closed_at = Some(now);
+    let responses = load_responses(&tx, card_id)?;
+    tx.commit()?;
+    Ok(CloseOutcome::Closed(CardView { card, responses }))
+}
+
+/// Atomically reopens `card_id` within a guild (any channel) or a specific DM channel,
+/// requiring `actor_id` to be the creator or a bot admin.
+pub fn reopen_card_in_scope(
+    conn: &mut Connection,
+    card_id: i64,
+    expected_guild: Option<u64>,
+    expected_channel: Option<u64>,
+    actor_id: u64,
+    is_admin: bool,
+) -> rusqlite::Result<ReopenOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut card) = get_card(&tx, card_id)? else {
+        return Ok(ReopenOutcome::NotFound);
+    };
+    if card.guild_id != expected_guild {
+        return Ok(ReopenOutcome::NotFound);
+    }
+    if expected_guild.is_none()
+        && let Some(ch) = expected_channel
+        && card.channel_id != ch
+    {
+        return Ok(ReopenOutcome::NotFound);
+    }
+    if !card.closed {
+        return Ok(ReopenOutcome::AlreadyOpen);
+    }
+    if actor_id != card.creator_id && !is_admin {
+        return Ok(ReopenOutcome::NotAuthorized {
+            creator_id: card.creator_id,
+        });
+    }
+    tx.execute(
+        "UPDATE cards_cards SET closed = 0, closed_at = NULL WHERE id = ?1",
+        [card_id],
+    )?;
+    card.closed = false;
+    card.closed_at = None;
+    let responses = load_responses(&tx, card_id)?;
+    tx.commit()?;
+    Ok(ReopenOutcome::Reopened(CardView { card, responses }))
+}
+
+/// Lists cards in a guild (all channels) or in a single DM channel, open cards first then newest.
+pub fn list_cards(
+    conn: &Connection,
+    guild_id: Option<u64>,
+    channel_id: u64,
+    include_closed: bool,
+    limit: usize,
+) -> rusqlite::Result<Vec<CardSummary>> {
+    let limit = limit.clamp(1, 100) as i64;
+    let closed_filter = if include_closed {
+        ""
+    } else {
+        "AND c.closed = 0"
+    };
+    let (sql, scope_param) = match guild_id {
+        Some(g) => (
+            format!(
+                "SELECT c.id, c.guild_id, c.channel_id, c.message_id, c.creator_id, c.kind,
+                        c.title, c.closed, c.created_at,
+                        (SELECT count(*) FROM cards_responses r WHERE r.card_id = c.id),
+                        (SELECT count(DISTINCT r.user_id) FROM cards_responses r WHERE r.card_id = c.id)
+                 FROM cards_cards c
+                 WHERE c.guild_id = ?1 {closed_filter}
+                 ORDER BY c.closed ASC, c.id DESC
+                 LIMIT ?2"
+            ),
+            g,
+        ),
+        None => (
+            format!(
+                "SELECT c.id, c.guild_id, c.channel_id, c.message_id, c.creator_id, c.kind,
+                        c.title, c.closed, c.created_at,
+                        (SELECT count(*) FROM cards_responses r WHERE r.card_id = c.id),
+                        (SELECT count(DISTINCT r.user_id) FROM cards_responses r WHERE r.card_id = c.id)
+                 FROM cards_cards c
+                 WHERE c.guild_id IS NULL AND c.channel_id = ?1 {closed_filter}
+                 ORDER BY c.closed ASC, c.id DESC
+                 LIMIT ?2"
+            ),
+            channel_id,
+        ),
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    stmt.query_map(params![scope_param, limit], |row| {
+        let kind_raw: String = row.get(5)?;
+        let kind = CardKind::parse(&kind_raw).unwrap_or(CardKind::Poll);
+        Ok(CardSummary {
+            id: row.get(0)?,
+            guild_id: row.get(1)?,
+            channel_id: row.get(2)?,
+            message_id: row.get(3)?,
+            creator_id: row.get(4)?,
+            kind,
+            title: row.get(6)?,
+            closed: row.get::<_, i32>(7)? != 0,
+            created_at: row.get(8)?,
+            response_count: row.get(9)?,
+            unique_respondents: row.get(10)?,
+        })
+    })?
+    .collect()
+}
+
+/// Counts `(open_cards, total_cards)` in a guild or DM channel for `/dashboard`.
+pub fn scope_counts(
+    conn: &Connection,
+    guild_id: Option<u64>,
+    channel_id: u64,
+) -> rusqlite::Result<(usize, usize)> {
+    let (sql, scope_param) = match guild_id {
+        Some(g) => (
+            "SELECT count(*) FILTER (WHERE closed = 0), count(*) FROM cards_cards WHERE guild_id = ?1",
+            g,
+        ),
+        None => (
+            "SELECT count(*) FILTER (WHERE closed = 0), count(*) FROM cards_cards WHERE guild_id IS NULL AND channel_id = ?1",
+            channel_id,
+        ),
+    };
+    conn.query_row(sql, [scope_param], |row| Ok((row.get(0)?, row.get(1)?)))
 }
 
 /// Counts open cards and total responses for the control panel.

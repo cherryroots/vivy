@@ -17,8 +17,8 @@ use tracing::{Instrument as _, info_span};
 
 use crate::core::logging::error_stats;
 use crate::core::{
-    BotCtx, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab, Feature,
-    Respond as _, Response, Result, user_error,
+    BotCtx, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary, DashboardTab,
+    Feature, Respond as _, Response, Result, user_error,
 };
 use crate::util::discord::{ChannelId, Draft};
 
@@ -70,7 +70,8 @@ impl Feature for ControlPanel {
                 key: "status",
                 emoji: "👑",
                 label: "Bot Status",
-                order: 70,
+                order: 90,
+                group: DashboardGroup::Owner,
             },
             detail: status::owner_summary_line(ctx),
         }])
@@ -82,8 +83,11 @@ impl Feature for ControlPanel {
         req: &DashboardCtx,
         tab: &str,
     ) -> Result<Option<Draft>> {
-        if tab != "status" || !ctx.is_owner(req.user) {
+        if tab != "status" {
             return Ok(None);
+        }
+        if !ctx.is_owner(req.user) {
+            return Err(user_error("Only the bot owner can view Bot Status."));
         }
         Ok(Some(status::render_owner_status_v2(ctx).await))
     }

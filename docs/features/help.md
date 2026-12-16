@@ -14,7 +14,7 @@ Interactive **Discord Components V2** command browser that lists every command c
 3. **Interactive menu navigation**:
    - Selecting any category in the dropdown updates the card in-place to show every slash command, subcommand, right-click App command, and usage tip for that category.
    - A **🏠 All Categories** button (and the **🏠 All Categories (Overview)** menu option) returns to the category list in one click.
-   - When `chat` is enabled, an **✨ Ask Vivy (Chat Tools)** category also summarizes the enabled tools you can trigger by mentioning `@Vivy` (Interactive Cards, Media Studio, Drawing, Voice Messages, 3D Physics, Routines, Reminders, Memory, and Web Search).
+   - When `chat` is enabled, an **✨ Ask Vivy (Chat Tools)** category also summarizes every enabled tool-providing feature you can trigger by mentioning `@Vivy` (Server Search/Polls/Info, Interactive Cards, Code Sandbox & Live Pages, Drawing, Music, Voice Messages, 3D Physics & Dice, Routines, Reminders, Movie Wheel, Game Leaderboards, Snail Leaderboard, Memory & Recall, Web & Reddit Search, and owner-only Antigravity).
 
 ## Configuration
 

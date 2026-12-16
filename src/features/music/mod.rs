@@ -26,11 +26,18 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::ai::{AudioReference, MusicRequest, ReplyFile, ToolDef, ToolReply};
-use crate::core::{Asker, BotCtx, Feature, Result, Stat, user_error};
-use crate::util::discord::{Message, Page, get_message, get_messages};
+use crate::core::{
+    Asker, BotCtx, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
+    DashboardTab, Feature, Respond as _, Result, Stat, user_error,
+};
+use crate::util::discord::{
+    Draft, Message, Page, VIVY_TEAL, button, buttons, dashboard_back_button, emoji, get_message,
+    get_messages, menu, menu_option, menu_row, no_pings, v2_container, v2_separator, v2_text,
+};
 use crate::util::media;
 use crate::util::message_links::{linked_message, parse_link};
-use crate::util::{env_key, month_start};
+use crate::util::{count, env_key, month_start, shorten};
+use twilight_model::channel::message::component::ButtonStyle;
 
 const GENERATE_TOOL: &str = "generate_music";
 const LIST_TOOL: &str = "list_music_tracks";
@@ -431,6 +438,33 @@ enum ReferenceInput {
     MatchedBotTrack(store::TrackDetail),
 }
 
+/// Normalizes and validates a `save_to_workspace` path for generated audio before billing.
+fn normalize_workspace_audio_path(raw: &str, format: &str) -> Result<String> {
+    let clean = crate::util::sandbox::sanitize_rel_path(raw)
+        .map_err(|err| user_error(format!("invalid `save_to_workspace` path `{raw}`: {err}")))?
+        .to_string_lossy()
+        .into_owned();
+    let ext = if format.eq_ignore_ascii_case("wav") {
+        "wav"
+    } else {
+        "mp3"
+    };
+    let lower = clean.to_ascii_lowercase();
+    let with_ext = if lower.ends_with(".mp3") || lower.ends_with(".wav") {
+        clean
+    } else {
+        format!("{clean}.{ext}")
+    };
+    Ok(crate::util::sandbox::sanitize_rel_path(&with_ext)
+        .map_err(|err| {
+            user_error(format!(
+                "invalid `save_to_workspace` path `{with_ext}`: {err}"
+            ))
+        })?
+        .to_string_lossy()
+        .into_owned())
+}
+
 async fn load_reference_audio(
     ctx: &BotCtx,
     asker: &Asker,
@@ -438,6 +472,52 @@ async fn load_reference_audio(
     allow_bot_chain_upgrade: bool,
 ) -> Result<ReferenceInput> {
     let source = source.trim();
+    if let Some(rel) = source
+        .strip_prefix("workspace:")
+        .or_else(|| source.strip_prefix("WORKSPACE:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !ctx
+            .allows_async("sandbox", asker.guild, asker.channel)
+            .await
+        {
+            return Err(user_error(
+                "reading `workspace:` audio isn't allowed here because the sandbox feature is disabled in this channel.",
+            ));
+        }
+        let clean = crate::util::sandbox::sanitize_rel_path(rel)
+            .map_err(|err| user_error(format!("invalid workspace audio path `{rel}`: {err}")))?
+            .to_string_lossy()
+            .into_owned();
+        let lower = clean.to_ascii_lowercase();
+        let mime = if lower.ends_with(".mp3") {
+            "audio/mpeg"
+        } else if lower.ends_with(".wav") {
+            "audio/wav"
+        } else {
+            return Err(user_error(
+                "Lyria 4 only accepts `.mp3` or `.wav` files as `reference_audio`.",
+            ));
+        };
+        let ws_id =
+            crate::util::sandbox::workspace_id_for(asker.guild.map(|g| g.get()), asker.user.get());
+        let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+        let data = client
+            .read_workspace_bytes(&ws_id, &clean, MAX_REFERENCE_AUDIO_BYTES as u64)
+            .await
+            .map_err(|err| {
+                user_error(format!(
+                    "couldn't read `/workspace/{clean}` for `reference_audio`: {err:#}"
+                ))
+            })?;
+        let name = std::path::Path::new(&clean)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("reference.mp3")
+            .to_string();
+        return Ok(ReferenceInput::Uploaded { name, mime, data });
+    }
     let (attachment, saw_other_audio) = if source.eq_ignore_ascii_case(FROM_MESSAGE) {
         let msg = get_message(&ctx.http, asker.channel, asker.message)
             .await
@@ -451,7 +531,7 @@ async fn load_reference_audio(
         )
     } else {
         return Err(user_error(
-            "`reference_audio` must be \"message\" or a Discord message link with an MP3 or WAV attachment.",
+            "`reference_audio` must be \"message\", \"workspace:<rel_path>\", or a Discord message link with an MP3 or WAV attachment.",
         ));
     };
 
@@ -758,6 +838,104 @@ impl Feature for Music {
         store::MIGRATIONS
     }
 
+    async fn dashboard_summaries(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+    ) -> Result<Vec<DashboardSummary>> {
+        if ctx.ai.music.is_none() {
+            return Ok(Vec::new());
+        }
+        let guild = req.guild.map(|g| g.get());
+        let user = req.user.get();
+        let since = month_start(Utc::now());
+        let settings: Settings = ctx.config.feature("music")?;
+        let (total, by_user) = ctx
+            .db
+            .call(move |conn| {
+                Ok((
+                    store::count_for_scope(conn, guild, user)?,
+                    store::generated_for_since(conn, user, since)?,
+                ))
+            })
+            .await?;
+        let quota = if settings.per_user_monthly_songs > 0 {
+            format!(
+                " · {by_user}/{} this month",
+                settings.per_user_monthly_songs
+            )
+        } else {
+            String::new()
+        };
+        let detail = if total == 0 {
+            format!("No tracks yet{quota}")
+        } else {
+            format!("{}{quota}", count(total, "track"))
+        };
+        Ok(vec![DashboardSummary {
+            tab: DashboardTab {
+                key: "music",
+                emoji: "🎵",
+                label: "Music",
+                order: 48,
+                group: DashboardGroup::Personal,
+            },
+            detail,
+        }])
+    }
+
+    async fn render_dashboard_tab(
+        &self,
+        ctx: &BotCtx,
+        req: &DashboardCtx,
+        tab: &str,
+    ) -> Result<Option<Draft>> {
+        if tab != "music" {
+            return Ok(None);
+        }
+        if ctx.ai.music.is_none() {
+            return Err(user_error(
+                "Music generation isn't set up (no GEMINI_API_KEY).",
+            ));
+        }
+        Ok(Some(
+            render_music_dashboard(ctx, req.guild.map(|g| g.get()), req.user.get(), 0).await?,
+        ))
+    }
+
+    async fn on_component(
+        &self,
+        ctx: &BotCtx,
+        i: &ComponentInteraction,
+        action: &str,
+    ) -> Result<()> {
+        let guild = i.guild_id.map(|g| g.get());
+        let user = i.user.id.get();
+        let parts: Vec<&str> = action.split(':').collect();
+        match parts.as_slice() {
+            ["page", p] | ["refresh", p] => {
+                let page: usize = p.parse().unwrap_or(0);
+                i.defer(ctx).await?;
+                let draft = render_music_dashboard(ctx, guild, user, page).await?;
+                i.edit_response(ctx, draft).await?;
+                Ok(())
+            }
+            ["sel", p] => {
+                let page: usize = p.parse().unwrap_or(0);
+                let id: i64 = i
+                    .values
+                    .first()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| user_error("Pick a track from the menu."))?;
+                i.defer(ctx).await?;
+                let draft = render_music_detail(ctx, guild, user, id, page).await?;
+                i.edit_response(ctx, draft).await?;
+                Ok(())
+            }
+            _ => Err(user_error("That music button is out of date.")),
+        }
+    }
+
     fn tools(&self) -> Vec<ToolDef> {
         if !has_key() {
             return Vec::new();
@@ -791,12 +969,20 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
                         },
                         "reference_audio": {
                             "type": "string",
-                            "description": "Optional purely instrumental MP3/WAV clip (3s–5min): `\"message\"` (asker's or replied-to message) or a Discord message link. Must contain NO singing, speech, or humming."
+                            "description": "Optional purely instrumental MP3/WAV clip (3s–5min): `\"message\"` (asker's or replied-to message), `\"workspace:<rel_path>\"` (file under sandbox `/workspace`), or a Discord message link. Must contain NO singing, speech, or humming."
                         },
                         "reference_mode": {
                             "type": "string",
                             "enum": ["style", "arrange"],
                             "description": "When `reference_audio` is set: `style` (compose a new track inspired by the clip's groove/palette) or `arrange` (lock to the uploaded timeline to build a band, add vocals, or swap instruments)."
+                        },
+                        "save_to_workspace": {
+                            "type": "string",
+                            "description": "Optional relative path under `/workspace` (e.g. `\"music/beat.mp3\"`) to save the generated audio directly for `sandbox_run` mixing/mastering or `pages.kirei.moe` pages without needing to re-download from Discord."
+                        },
+                        "attach": {
+                            "type": "boolean",
+                            "description": "Whether to attach the generated audio file to your Discord reply (defaults to true, or false when `save_to_workspace` is set)."
                         },
                         "title": {
                             "type": "string",
@@ -846,7 +1032,18 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
 
     fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String> {
         if tool == LIST_TOOL {
-            return Some("🎵 Checking track Song Plan…".to_string());
+            let has_id = args
+                .get("track_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            return Some(
+                if has_id {
+                    "🎵 Checking track Song Plan…"
+                } else {
+                    "🎵 Checking recent tracks…"
+                }
+                .to_string(),
+            );
         }
         let has_prev = args
             .get("previous_track_id")
@@ -909,6 +1106,37 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             .filter(|s| !s.is_empty());
         let edit_mode = parse_edit_mode(args);
         let reference_mode = parse_reference_mode(args);
+
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|f| f.eq_ignore_ascii_case("mp3") || f.eq_ignore_ascii_case("wav"))
+            .unwrap_or(&settings.format);
+
+        let save_workspace_path = match args
+            .get("save_to_workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                if !ctx
+                    .allows_async("sandbox", asker.guild, asker.channel)
+                    .await
+                {
+                    return Err(user_error(
+                        "saving generated music to `/workspace` isn't allowed here because the sandbox feature is disabled in this channel.",
+                    ));
+                }
+                Some(normalize_workspace_audio_path(raw, format)?)
+            }
+            None => None,
+        };
+        let attach = args
+            .get("attach")
+            .and_then(Value::as_bool)
+            .unwrap_or(save_workspace_path.is_none());
 
         let now = Utc::now();
         let since = month_start(now);
@@ -977,13 +1205,6 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             reference_mode,
             loaded_audio.is_some(),
         );
-
-        let format = args
-            .get("format")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|f| f.eq_ignore_ascii_case("mp3") || f.eq_ignore_ascii_case("wav"))
-            .unwrap_or(&settings.format);
 
         let title = args
             .get("title")
@@ -1074,20 +1295,73 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             reset_at,
         );
 
+        let mut saved_ws_note: Option<String> = None;
+        if let Some(rel) = save_workspace_path.as_deref() {
+            let ws_id = crate::util::sandbox::workspace_id_for(
+                asker.guild.map(|g| g.get()),
+                asker.user.get(),
+            );
+            let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+            client
+                .write_workspace_file(&ws_id, rel, &track.data)
+                .await
+                .map_err(|err| {
+                    user_error(format!(
+                        "generated track #{row_id}, but couldn't save it to `/workspace/{rel}`: {err:#}"
+                    ))
+                })?;
+            saved_ws_note = Some(format!("/workspace/{rel}"));
+        }
+
         let upload_limit = ctx.upload_limit(asker.guild);
-        if track.data.len() > upload_limit {
+        let mut will_attach = attach;
+        if will_attach && track.data.len() > upload_limit {
             let size_mb = track.data.len() as f64 / (1024.0 * 1024.0);
             let limit_mb = upload_limit as f64 / (1024.0 * 1024.0);
-            let hint = if track.format == "wav" {
-                " Try calling `generate_music` again with `format: \"mp3\"` (much smaller) or a shorter duration."
+            // Preserve the billed track in `/workspace/music/<filename>` if sandbox is available.
+            if saved_ws_note.is_none()
+                && ctx
+                    .allows_async("sandbox", asker.guild, asker.channel)
+                    .await
+            {
+                let fallback_rel = format!("music/{filename}");
+                if let Ok(clean_pb) = crate::util::sandbox::sanitize_rel_path(&fallback_rel) {
+                    let clean_rel = clean_pb.to_string_lossy().into_owned();
+                    let ws_id = crate::util::sandbox::workspace_id_for(
+                        asker.guild.map(|g| g.get()),
+                        asker.user.get(),
+                    );
+                    let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
+                    if client
+                        .write_workspace_file(&ws_id, &clean_rel, &track.data)
+                        .await
+                        .is_ok()
+                    {
+                        saved_ws_note = Some(format!("/workspace/{clean_rel}"));
+                    }
+                }
+            }
+            if let Some(saved) = &saved_ws_note {
+                will_attach = false;
+                warn!(
+                    row_id,
+                    size_mb,
+                    limit_mb,
+                    saved = %saved,
+                    "music track exceeded Discord upload limit; saved to workspace instead"
+                );
             } else {
-                " Try a shorter target duration."
-            };
-            return Err(user_error(format!(
-                "the generated {} file ({size_mb:.1} MB) is larger than this server's {limit_mb:.0} MB Discord upload limit (track #{row_id}, `track_id`: `{}`).{hint}{allowance}",
-                track.format.to_uppercase(),
-                track.interaction_id,
-            )));
+                let hint = if track.format == "wav" {
+                    " Try calling `generate_music` again with `format: \"mp3\"` (much smaller) or `save_to_workspace`."
+                } else {
+                    " Try a shorter target duration or `save_to_workspace`."
+                };
+                return Err(user_error(format!(
+                    "the generated {} file ({size_mb:.1} MB) is larger than this server's {limit_mb:.0} MB Discord upload limit (track #{row_id}, `track_id`: `{}`).{hint}{allowance}",
+                    track.format.to_uppercase(),
+                    track.interaction_id,
+                )));
+            }
         }
 
         let note_label = title.as_deref().unwrap_or(raw_prompt);
@@ -1100,10 +1374,22 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             )
         };
 
-        let mut text = format!(
-            "Track #{row_id} (`{filename}`, {:.1} MB) is ready and goes out attached to your answer.",
-            track.data.len() as f64 / (1024.0 * 1024.0)
-        );
+        let size_mb = track.data.len() as f64 / (1024.0 * 1024.0);
+        let mut text = match (will_attach, saved_ws_note.as_deref()) {
+            (true, Some(ws)) => format!(
+                "Track #{row_id} (`{filename}`, {size_mb:.1} MB) is ready — attached to your answer and saved to `{ws}`."
+            ),
+            (true, None) => format!(
+                "Track #{row_id} (`{filename}`, {size_mb:.1} MB) is ready and goes out attached to your answer."
+            ),
+            (false, Some(ws)) if attach => format!(
+                "Track #{row_id} (`{filename}`, {size_mb:.1} MB) exceeded Discord's upload limit, so it was saved to `{ws}` instead (transcode or trim it via `sandbox_run` to attach)."
+            ),
+            (false, Some(ws)) => format!(
+                "Track #{row_id} (`{filename}`, {size_mb:.1} MB) was saved to `{ws}` without posting to Discord (ready for `sandbox_run` or `antigravity_task`)."
+            ),
+            (false, None) => format!("Track #{row_id} (`{filename}`, {size_mb:.1} MB) is ready."),
+        };
         if let Some(parent) = &parent_track {
             text.push_str(&format!(" Edited from #{}.", parent.id));
         }
@@ -1132,14 +1418,20 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             text.push_str(&format!("\n\nSong Plan / Lyrics:\n{trimmed}{extra}"));
         }
 
-        Ok(ToolReply {
-            text,
-            images: Vec::new(),
-            files: vec![ReplyFile {
+        let files = if will_attach {
+            vec![ReplyFile {
                 name: filename,
                 data: track.data,
                 note,
-            }],
+            }]
+        } else {
+            Vec::new()
+        };
+
+        Ok(ToolReply {
+            text,
+            images: Vec::new(),
+            files,
             opened: Vec::new(),
         })
     }
@@ -1163,6 +1455,217 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             Stat::new("Cost", format!("${usd:.2}")),
         ])
     }
+}
+
+const DASHBOARD_PAGE_SIZE: usize = 8;
+
+async fn render_music_dashboard(
+    ctx: &BotCtx,
+    guild: Option<u64>,
+    user: u64,
+    page: usize,
+) -> Result<Draft> {
+    let settings: Settings = ctx.config.feature("music")?;
+    let now = Utc::now();
+    let since = month_start(now);
+    let reset_at = next_month_start(now);
+    let (tracks, (global_used, _), user_used) = ctx
+        .db
+        .call(move |conn| {
+            Ok((
+                store::recent_for_scope(conn, guild, user, 40)?,
+                store::generated_since(conn, since)?,
+                store::generated_for_since(conn, user, since)?,
+            ))
+        })
+        .await?;
+
+    let mut quota_parts = Vec::new();
+    if settings.per_user_monthly_songs > 0 {
+        quota_parts.push(format!(
+            "You: {user_used}/{}",
+            settings.per_user_monthly_songs
+        ));
+    }
+    if settings.monthly_songs > 0 {
+        quota_parts.push(format!(
+            "Server-wide: {global_used}/{}",
+            settings.monthly_songs
+        ));
+    }
+    let quota_line = if quota_parts.is_empty() {
+        format!("-# Model: `{}`", settings.model)
+    } else {
+        format!("-# {} · resets <t:{reset_at}:R>", quota_parts.join(" · "))
+    };
+
+    let total_pages = tracks.len().div_ceil(DASHBOARD_PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * DASHBOARD_PAGE_SIZE;
+    let slice = &tracks[start..(start + DASHBOARD_PAGE_SIZE).min(tracks.len())];
+
+    let mut lines = vec!["## 🎵 Music Tracks".to_string(), quota_line];
+    if tracks.is_empty() {
+        lines.push(
+            "\nNo Lyria 4 tracks recorded here yet.\nMention `@Vivy` in chat to compose a song!"
+                .to_string(),
+        );
+    } else {
+        lines.push(String::new());
+        for t in slice {
+            let label = t
+                .title
+                .as_deref()
+                .or(t.filename.as_deref())
+                .unwrap_or("Untitled track");
+            let mode = t
+                .edit_mode
+                .as_deref()
+                .map(|m| format!(" *({m})*"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "• **#{}** **{}**{mode} — <t:{}:R> · <@{}>",
+                t.id,
+                shorten(label, 50),
+                t.at,
+                t.user_id,
+            ));
+        }
+        if total_pages > 1 {
+            lines.push(format!(
+                "\n-# Page {} of {total_pages} · {} total",
+                page + 1,
+                count(tracks.len(), "recent track")
+            ));
+        }
+    }
+
+    let mut children = vec![v2_text(shorten(&lines.join("\n"), 3900)), v2_separator()];
+
+    if !slice.is_empty() {
+        let options = slice.iter().map(|t| {
+            let label = t
+                .title
+                .as_deref()
+                .or(t.filename.as_deref())
+                .unwrap_or("Untitled track");
+            let desc = shorten(&t.prompt.replace('\n', " "), 95);
+            menu_option(
+                shorten(&format!("#{} · {label}", t.id), 100),
+                t.id.to_string(),
+            )
+            .description(desc)
+        });
+        let select = menu(format!("music:sel:{page}"), options)
+            .placeholder("Inspect a track's Song Plan & lyrics…");
+        children.push(menu_row(select));
+    }
+
+    let mut nav = Vec::new();
+    if total_pages > 1 {
+        nav.push(
+            button(
+                format!("music:page:{}", page.saturating_sub(1)),
+                "Prev",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("◀️"))
+            .disabled(page == 0),
+        );
+        nav.push(
+            button(
+                format!("music:page:{}", (page + 1).min(total_pages - 1)),
+                "Next",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("▶️"))
+            .disabled(page + 1 >= total_pages),
+        );
+    }
+    nav.push(
+        button(
+            format!("music:refresh:{page}"),
+            "Refresh",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🔄")),
+    );
+    nav.push(dashboard_back_button());
+    children.push(buttons(nav));
+
+    Ok(Draft::new()
+        .v2()
+        .ephemeral()
+        .allowed_mentions(no_pings())
+        .components(vec![v2_container(Some(VIVY_TEAL), children)]))
+}
+
+async fn render_music_detail(
+    ctx: &BotCtx,
+    guild: Option<u64>,
+    user: u64,
+    id: i64,
+    return_page: usize,
+) -> Result<Draft> {
+    let track = ctx
+        .db
+        .call(move |conn| Ok(store::find_by_id_in_scope(conn, guild, user, id)?))
+        .await?
+        .ok_or_else(|| user_error(format!("Track #{id} wasn't found here.")))?;
+
+    let title = track
+        .title
+        .as_deref()
+        .or(track.filename.as_deref())
+        .unwrap_or("Untitled track");
+    let mut lines = vec![
+        format!("## 🎵 Track #{} — {}", track.id, shorten(title, 60)),
+        format!(
+            "**By:** <@{}> · **Created:** <t:{}:R> · **Model:** `{}`",
+            track.user_id, track.at, track.model
+        ),
+    ];
+    if let Some(mode) = &track.edit_mode {
+        lines.push(format!("**Mode:** `{mode}`"));
+    }
+    if let Some(parent) = &track.parent_interaction_id {
+        lines.push(format!("**Branched from:** `{}`", shorten(parent, 40)));
+    }
+    if !track.interaction_id.is_empty() {
+        lines.push(format!(
+            "-# Pass `#{}` to `@Vivy` in the same channel to edit or branch this track.",
+            track.id
+        ));
+    }
+    lines.push(format!("\n**Prompt**\n{}", shorten(&track.prompt, 700)));
+    if let Some(lyrics) = &track.lyrics {
+        lines.push(format!(
+            "\n**Song Plan / Lyrics**\n{}",
+            shorten(lyrics, 2400)
+        ));
+    }
+
+    let nav = vec![
+        button(
+            format!("music:page:{return_page}"),
+            "Back",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("⬅️")),
+        dashboard_back_button(),
+    ];
+    Ok(Draft::new()
+        .v2()
+        .ephemeral()
+        .allowed_mentions(no_pings())
+        .components(vec![v2_container(
+            Some(VIVY_TEAL),
+            vec![
+                v2_text(shorten(&lines.join("\n"), 3900)),
+                v2_separator(),
+                buttons(nav),
+            ],
+        )]))
 }
 
 #[cfg(test)]
@@ -1326,6 +1829,12 @@ mod tests {
         assert_eq!(
             feature
                 .dynamic_tool_status(LIST_TOOL, &json!({}))
+                .as_deref(),
+            Some("🎵 Checking recent tracks…")
+        );
+        assert_eq!(
+            feature
+                .dynamic_tool_status(LIST_TOOL, &json!({"track_id": "#3"}))
                 .as_deref(),
             Some("🎵 Checking track Song Plan…")
         );

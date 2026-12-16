@@ -223,6 +223,86 @@ pub fn recent_in_channel(
     rows.collect()
 }
 
+/// Recent tracks in the server (or for `user_id` in DMs), newest first, for `/dashboard`.
+pub fn recent_for_scope(
+    conn: &Connection,
+    guild_id: Option<u64>,
+    user_id: u64,
+    limit: usize,
+) -> rusqlite::Result<Vec<TrackDetail>> {
+    let mut stmt = match guild_id {
+        Some(_) => conn.prepare(&format!(
+            "{SELECT_DETAIL}
+             WHERE guild_id = ?1
+             ORDER BY at DESC, id DESC
+             LIMIT ?2"
+        ))?,
+        None => conn.prepare(&format!(
+            "{SELECT_DETAIL}
+             WHERE guild_id IS NULL AND user_id = ?1
+             ORDER BY at DESC, id DESC
+             LIMIT ?2"
+        ))?,
+    };
+    let scope_id = guild_id.unwrap_or(user_id);
+    let rows = stmt.query_map(params![scope_id, limit as i64], map_detail)?;
+    rows.collect()
+}
+
+/// Total recorded tracks in the server (or for `user_id` in DMs), for `/dashboard`.
+pub fn count_for_scope(
+    conn: &Connection,
+    guild_id: Option<u64>,
+    user_id: u64,
+) -> rusqlite::Result<usize> {
+    let count: usize = match guild_id {
+        Some(gid) => conn.query_row(
+            "SELECT COUNT(*) FROM music_tracks WHERE guild_id = ?1",
+            [gid],
+            |row| row.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT COUNT(*) FROM music_tracks WHERE guild_id IS NULL AND user_id = ?1",
+            [user_id],
+            |row| row.get(0),
+        )?,
+    };
+    Ok(count)
+}
+
+/// Looks up one track by `#id` within the server (or the caller's DMs), for `/dashboard`.
+pub fn find_by_id_in_scope(
+    conn: &Connection,
+    guild_id: Option<u64>,
+    user_id: u64,
+    id: i64,
+) -> rusqlite::Result<Option<TrackDetail>> {
+    match guild_id {
+        Some(gid) => conn
+            .query_row(
+                &format!(
+                    "{SELECT_DETAIL}
+                     WHERE guild_id = ?1 AND id = ?2
+                     LIMIT 1"
+                ),
+                params![gid, id],
+                map_detail,
+            )
+            .optional(),
+        None => conn
+            .query_row(
+                &format!(
+                    "{SELECT_DETAIL}
+                     WHERE guild_id IS NULL AND user_id = ?1 AND id = ?2
+                     LIMIT 1"
+                ),
+                params![user_id, id],
+                map_detail,
+            )
+            .optional(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

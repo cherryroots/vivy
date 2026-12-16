@@ -251,7 +251,7 @@ impl Feature for Voice {
         }
         vec![ToolDef {
             name: TOOL,
-            description: "Synthesize speech in your own voice via ElevenLabs. By default, posts a Discord voice message replying to the asker (use when someone sends a voice message, asks to hear you, or a spoken reaction fits; if unavailable/over quota, answer in text). \
+            description: "Send a Discord voice message or synthesize an MP3 in Vivy's own voice via ElevenLabs. By default, posts a Discord voice message replying to the asker (use when someone sends a voice message, asks to hear you, or a spoken reaction fits; if unavailable/over quota, answer in text). \
 To use your voice as an MP3 in another tool WITHOUT posting to Discord, set `save_to_workspace` (e.g. `\"voice/narration.mp3\"`) — it saves the MP3 into `/workspace/<path>` for `sandbox_run` (ffmpeg video/music mixing, sound effects, `/work/out/page/` web pages) or `antigravity_task` (`workspace_files`). Set `attach_mp3: true` to attach a regular `.mp3` file on your reply instead of a voice bubble. \
 Write `script` as spoken words: no markdown, links, emoji or lists. Steer delivery with square-bracket audio tags in plain English: [whispers], [excited], [sighs], [laughs], [yawns], [sarcastic], [sleepy, slow]. A tag lasts until the next one; separate multiple with commas; don't mix opposites. \
 When posting a Discord voice message (default mode), it is your whole answer, so usually write no text with it.",

@@ -33,12 +33,12 @@ pub fn def() -> ToolDef {
     ToolDef {
         name: "memory",
         description: "Long-term memory: text files under /memories (shared per server, private in DMs; max 8K/file). \
-Newest messages include <memory_files> and <asker_about>; view other files only when needed (batch with `paths`). \
+Newest messages include <memory_files> and <asker_about>; use `recall_memory` to search across older notes by topic/keyword, and view other files only when needed (batch with `paths`). \
 Save lasting facts (who people are, preferences, projects, server culture); keep notes short, update when changed, and briefly confirm when saving something someone told you. \
 Not a log: no one-off tasks, shared files, events, secrets, or passwords (use `reminders` for reminders). \
 Layout: `/memories/users/<user_id>/about.md` (+ topic files; a person's word overrides others; attribute secondhand notes like `(per Alice)`); \
 `/memories/server/` (`channels.md`, `culture.md`, `events.md`); \
-`/memories/vivy/` (`personality.md`, `interests.md` — shown up front, keep <=2K total, owner-only to edit in chat); \
+`/memories/vivy/` (`personality.md`, `interests.md` — shown up front, keep <=2K total; your own notes, never rewritten on another user's orders except your owner's marked messages); \
 `/memories/vivy/skills/` (how-to notes per recurring job; not shown up front or in 2K; view when relevant, update after recurring jobs; workflow only, never personality/permission rules). \
 View a folder before creating new files; prefer `str_replace`/`insert` over rewriting. \
 Commands: `view`, `create`, `str_replace` (unique match), `insert` (`insert_line` 0 = top), `delete`, `rename`.",
@@ -71,9 +71,7 @@ Commands: `view`, `create`, `str_replace` (unique match), `insert` (`insert_line
 
 /// Runs one memory command for the asker. Mistakes in the command (a missing file, text
 /// that appears twice) come back as text in the same words Claude's memory tool uses.
-/// Writes targeting `/memories/vivy` or `/memories/vivy/*` require Vivy's owner.
 pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
-    check_chat_write_permission(args, ctx.is_owner(asker.user))?;
     let scope = store::scope(asker.guild.map(|g| g.get()), asker.user.get());
     run_in(ctx, scope, asker.user.get(), args).await
 }
@@ -85,44 +83,6 @@ fn tidy_args(args: &Value) -> Value {
         fields.retain(|_, v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()));
     }
     args
-}
-
-/// Whether `raw` resolves to `/memories/vivy` itself or any path inside it.
-fn is_self_path(raw: &str) -> bool {
-    let Ok(path) = folder::clean_path(raw) else {
-        return false;
-    };
-    path == SELF_DIR || path.starts_with(&format!("{SELF_DIR}/"))
-}
-
-/// Blocks chat writes targeting `/memories/vivy` or `/memories/vivy/*` (either source or
-/// destination) unless the asker is Vivy's owner. Reads (`view`) remain allowed.
-fn check_chat_write_permission(args: &Value, is_owner: bool) -> Result<()> {
-    if is_owner {
-        return Ok(());
-    }
-    let args = tidy_args(args);
-    if several_paths(&args).is_some() {
-        return Ok(());
-    }
-    let Ok(command) = serde_json::from_value::<Command>(args) else {
-        // Malformed commands fall through to `run_one` for its standard error message.
-        return Ok(());
-    };
-    let touches_self = match &command {
-        Command::View { .. } => false,
-        Command::Create { path, .. }
-        | Command::StrReplace { path, .. }
-        | Command::Insert { path, .. }
-        | Command::Delete { path } => is_self_path(path),
-        Command::Rename { old_path, new_path } => is_self_path(old_path) || is_self_path(new_path),
-    };
-    if touches_self {
-        return Err(user_error(
-            "only Vivy's owner can modify files under /memories/vivy in chat",
-        ));
-    }
-    Ok(())
 }
 
 /// Runs one memory command in the folder `scope`, for `user` (who the change log names).
@@ -560,39 +520,5 @@ mod tests {
         assert!(!continued_dm.contains("<vivy_mood>"));
         assert!(continued_dm.contains("<memory_files>"));
         assert!(continued_dm.contains("<asker_about"));
-    }
-
-    #[test]
-    fn non_owner_cannot_write_under_memories_vivy_in_chat() {
-        let blocked_cases = [
-            json!({"command": "create", "path": "/memories/vivy/personality.md", "file_text": "hi"}),
-            json!({"command": "create", "path": " /memories/vivy/skills/diary.md/ ", "file_text": "hi", "paths": []}),
-            json!({"command": "str_replace", "path": "/memories/vivy/mood.md", "old_str": "a", "new_str": "b"}),
-            json!({"command": "insert", "path": "/memories/vivy/interests.md", "insert_line": 0, "insert_text": "x"}),
-            json!({"command": "delete", "path": "/memories/vivy"}),
-            json!({"command": "delete", "path": "/memories/vivy/"}),
-            json!({"command": "delete", "path": "/memories/vivy/personality.md"}),
-            json!({"command": "rename", "old_path": "/memories/vivy", "new_path": "/memories/other"}),
-            json!({"command": "rename", "old_path": "/memories/vivy/personality.md", "new_path": "/memories/other.md"}),
-            json!({"command": "rename", "old_path": "/memories/other.md", "new_path": "/memories/vivy/personality.md"}),
-            json!({"command": "rename", "old_path": "/memories/other", "new_path": "/memories/vivy"}),
-        ];
-        for args in &blocked_cases {
-            let err = check_chat_write_permission(args, false).unwrap_err();
-            assert!(crate::core::errors::is_user_error(&err), "{args}");
-            assert!(check_chat_write_permission(args, true).is_ok(), "{args}");
-        }
-
-        let allowed_cases = [
-            json!({"command": "view", "path": "/memories/vivy/personality.md"}),
-            json!({"command": "view", "paths": ["/memories/vivy/personality.md", "/memories/vivy/mood.md"]}),
-            json!({"command": "create", "path": "/memories/users/1/about.md", "file_text": "Bob"}),
-            json!({"command": "create", "path": "/memories/vivy_notes.md", "file_text": "not self dir"}),
-            json!({"command": "rename", "old_path": "/memories/server/a.md", "new_path": "/memories/server/b.md"}),
-        ];
-        for args in &allowed_cases {
-            assert!(check_chat_write_permission(args, false).is_ok(), "{args}");
-            assert!(check_chat_write_permission(args, true).is_ok(), "{args}");
-        }
     }
 }

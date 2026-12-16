@@ -44,7 +44,7 @@ const LEADERBOARD_TOP: usize = 10;
 
 /// All SQL migrations owned by the `games` feature.
 /// Migrations 1–4 belong to Hunger Games (shipped; never edit); migration 5 adds Connect 4
-/// stats; migration 6 adds Jenga stats.
+/// stats; migration 6 adds Jenga stats; migration 7 adds Who Said It? stats.
 const MIGRATIONS: &[&str] = &[
     hunger_games::MIGRATIONS[0],
     hunger_games::MIGRATIONS[1],
@@ -52,6 +52,7 @@ const MIGRATIONS: &[&str] = &[
     hunger_games::MIGRATIONS[3],
     connect4::MIGRATION,
     jenga::MIGRATION,
+    who_said_it::MIGRATION,
 ];
 
 /// `[features.games]` settings: one table per game.
@@ -82,17 +83,46 @@ impl Feature for Games {
         MIGRATIONS
     }
 
+    async fn stats(&self, ctx: &BotCtx) -> Result<Vec<crate::core::Stat>> {
+        let (hg, c4, jenga, wsi): (i64, i64, i64, i64) = ctx
+            .db
+            .call(|conn| {
+                let hg: i64 =
+                    conn.query_row("SELECT count(*) FROM games_hunger_games", [], |r| r.get(0))?;
+                let c4: i64 =
+                    conn.query_row("SELECT count(*) FROM games_connect4_matches", [], |r| {
+                        r.get(0)
+                    })?;
+                let jenga: i64 =
+                    conn.query_row("SELECT count(*) FROM games_jenga_matches", [], |r| r.get(0))?;
+                let wsi: i64 =
+                    conn.query_row("SELECT count(*) FROM games_who_said_it_matches", [], |r| {
+                        r.get(0)
+                    })?;
+                Ok((hg, c4, jenga, wsi))
+            })
+            .await?;
+        let total = hg + c4 + jenga + wsi;
+        Ok(vec![
+            crate::core::Stat::new("Matches", total),
+            crate::core::Stat::new(
+                "Breakdown",
+                format!("HG {hg} · C4 {c4} · Jenga {jenga} · WSI {wsi}"),
+            ),
+        ])
+    }
+
     fn tools(&self) -> Vec<ToolDef> {
         vec![ToolDef {
             name: LEADERBOARD_TOOL,
-            description: "Check the server's game leaderboard or one member's stats for Hunger Games, Connect 4, or Jenga (read-only). Use when someone asks about game rankings, wins, kills, or server records.",
+            description: "Check the server's game leaderboard or one member's stats for Hunger Games, Connect 4, Jenga, or Who Said It? (read-only). Use when someone asks about game rankings, wins, kills, or server records.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "game": {
                         "type": "string",
-                        "enum": ["hungergames", "connect4", "jenga", "all"],
-                        "description": "Which game's leaderboard to read (default: \"all\" for a summary across all three games)."
+                        "enum": ["hungergames", "connect4", "jenga", "whosaidit", "all"],
+                        "description": "Which game's leaderboard to read (default: \"all\" for a summary across all four games)."
                     },
                     "user_id": {
                         "type": "string",
@@ -203,6 +233,7 @@ pub(crate) enum LeaderboardTab {
     HungerGames,
     Connect4,
     Jenga,
+    WhoSaidIt,
     MyStats,
 }
 
@@ -212,6 +243,7 @@ impl LeaderboardTab {
             Self::HungerGames => "hg",
             Self::Connect4 => "c4",
             Self::Jenga => "jenga",
+            Self::WhoSaidIt => "wsi",
             Self::MyStats => "me",
         }
     }
@@ -221,6 +253,7 @@ impl LeaderboardTab {
             "hg" => Some(Self::HungerGames),
             "c4" => Some(Self::Connect4),
             "jenga" => Some(Self::Jenga),
+            "wsi" => Some(Self::WhoSaidIt),
             "me" => Some(Self::MyStats),
             _ => None,
         }
@@ -231,6 +264,7 @@ impl LeaderboardTab {
             Self::HungerGames => "Hunger Games",
             Self::Connect4 => "Connect 4",
             Self::Jenga => "Jenga",
+            Self::WhoSaidIt => "Who Said It?",
             Self::MyStats => "My Stats",
         }
     }
@@ -247,10 +281,12 @@ pub(crate) fn rank_badge(index: usize) -> String {
 }
 
 /// Builds the unified tabbed Components V2 `/games leaderboard` card.
+/// `show_reset` adds an admin-only `Reset` row below the tabs when viewing a game leaderboard.
 pub(crate) fn leaderboard_v2_card(
     active: LeaderboardTab,
     body: String,
     footer: Option<String>,
+    show_reset: bool,
 ) -> Draft {
     let mut children = vec![v2_text(body)];
     if let Some(foot) = footer
@@ -267,30 +303,29 @@ pub(crate) fn leaderboard_v2_card(
         } else {
             ButtonStyle::Secondary
         };
-        // Keep `My Stats` clickable even when already on `My Stats` so another user viewing
-        // the public card can click it to see their own stats.
+        // Keep `My Stats` always clickable since it replies ephemerally with the clicker's stats.
         let disabled = is_active && tab != LeaderboardTab::MyStats;
         button(format!("games:lb:{}", tab.key()), label, style)
             .emoji(emoji(icon))
             .disabled(disabled)
     };
-    let mut row = vec![
+    let tabs_row = vec![
         tab_btn(LeaderboardTab::HungerGames, "Hunger Games", "🏹"),
         tab_btn(LeaderboardTab::Connect4, "Connect 4", "🔴"),
         tab_btn(LeaderboardTab::Jenga, "Jenga", "🧱"),
+        tab_btn(LeaderboardTab::WhoSaidIt, "Who Said It?", "🗨️"),
         tab_btn(LeaderboardTab::MyStats, "My Stats", "👤"),
     ];
-    if active != LeaderboardTab::MyStats {
-        row.push(
-            button(
-                format!("games:lbreset:{}", active.key()),
-                "Reset",
-                ButtonStyle::Danger,
-            )
-            .emoji(emoji("🗑")),
-        );
+    children.push(buttons(tabs_row));
+
+    if show_reset && active != LeaderboardTab::MyStats {
+        children.push(buttons([button(
+            format!("games:lbreset:{}", active.key()),
+            format!("Reset {}", active.label()),
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🗑️"))]));
     }
-    children.push(buttons(row));
 
     Draft::new()
         .v2()
@@ -312,6 +347,23 @@ async fn handle_leaderboard_tab(
     let guild_id = guild.get();
     let caller = interaction.user.id.get();
 
+    // `My Stats` replies ephemerally so clicking it never clobbers the shared public leaderboard.
+    if tab == LeaderboardTab::MyStats {
+        let body = ctx
+            .db
+            .call(move |conn| Ok(load_all_member_stats(conn, guild_id, caller)?))
+            .await?;
+        let reply = Draft::new()
+            .v2()
+            .ephemeral()
+            .components(vec![v2_container(Some(COLOR), vec![v2_text(body)])])
+            .allowed_mentions(no_pings());
+        return interaction
+            .create_response(ctx, Response::Message(reply))
+            .await;
+    }
+
+    let show_reset = ctx.can_admin(interaction.user.id);
     let card = ctx
         .db
         .call(move |conn| {
@@ -329,9 +381,14 @@ async fn handle_leaderboard_tab(
                     let (b, f) = jenga::stats::load_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
                     (b, Some(f))
                 }
-                LeaderboardTab::MyStats => (load_all_member_stats(conn, guild_id, caller)?, None),
+                LeaderboardTab::WhoSaidIt => {
+                    let (b, f) =
+                        who_said_it::stats::load_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
+                    (b, Some(f))
+                }
+                LeaderboardTab::MyStats => unreachable!(),
             };
-            Ok(leaderboard_v2_card(tab, body, footer))
+            Ok(leaderboard_v2_card(tab, body, footer, show_reset))
         })
         .await?;
 
@@ -372,7 +429,7 @@ async fn handle_leaderboard_reset_ask(
                         format!("Confirm Reset ({})", tab.label()),
                         ButtonStyle::Danger,
                     )
-                    .emoji(emoji("🗑")),
+                    .emoji(emoji("🗑️")),
                     button("games:lbresetno", "Cancel", ButtonStyle::Secondary),
                 ]),
             ],
@@ -415,6 +472,7 @@ async fn handle_leaderboard_reset_confirm(
                 LeaderboardTab::HungerGames => hunger_games::reset_stats(conn, guild_id)?,
                 LeaderboardTab::Connect4 => connect4::stats::reset(conn, guild_id)?,
                 LeaderboardTab::Jenga => jenga::stats::reset(conn, guild_id)?,
+                LeaderboardTab::WhoSaidIt => who_said_it::stats::reset(conn, guild_id)?,
                 LeaderboardTab::MyStats => 0,
             };
             let (body, footer) = match tab {
@@ -431,9 +489,14 @@ async fn handle_leaderboard_reset_confirm(
                     let (b, f) = jenga::stats::load_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
                     (b, Some(f))
                 }
+                LeaderboardTab::WhoSaidIt => {
+                    let (b, f) =
+                        who_said_it::stats::load_board(conn, guild_id, caller, LEADERBOARD_TOP)?;
+                    (b, Some(f))
+                }
                 LeaderboardTab::MyStats => (load_all_member_stats(conn, guild_id, caller)?, None),
             };
-            Ok((cleared, leaderboard_v2_card(tab, body, footer)))
+            Ok((cleared, leaderboard_v2_card(tab, body, footer, true)))
         })
         .await?;
 
@@ -629,7 +692,20 @@ fn load_all_member_stats(conn: &Connection, guild: u64, user: u64) -> rusqlite::
         ),
         None => "🧱 **Jenga:** No finished towers yet.".to_string(),
     };
-    Ok(format!("## 👤 Game Stats for <@{user}>\n{hg}\n{c4}\n{jg}"))
+    let wsi = match who_said_it::stats::record_of(conn, guild, user)? {
+        Some(r) => format!(
+            "🗨️ **Who Said It?:** **{}** in {} · ⭐ {} pts (best {} · ✅ {})",
+            count(r.wins as usize, "win"),
+            count(r.games as usize, "game"),
+            r.total_score,
+            r.best_score,
+            r.correct,
+        ),
+        None => "🗨️ **Who Said It?:** No finished games yet.".to_string(),
+    };
+    Ok(format!(
+        "## 👤 Game Stats for <@{user}>\n{hg}\n{c4}\n{jg}\n{wsi}"
+    ))
 }
 
 fn run_leaderboard_tool_query(
@@ -645,6 +721,9 @@ fn run_leaderboard_tool_query(
             "hungergames" | "hunger_games" => load_hunger_games_member(conn, guild, uid),
             "connect4" | "c4" => connect4::stats::load_member(conn, guild, uid),
             "jenga" => jenga::stats::load_member(conn, guild, uid),
+            "whosaidit" | "who_said_it" | "wsi" => {
+                who_said_it::stats::load_member(conn, guild, uid)
+            }
             _ => load_all_member_stats(conn, guild, uid),
         };
     }
@@ -661,12 +740,17 @@ fn run_leaderboard_tool_query(
             let (body, foot) = jenga::stats::load_board(conn, guild, caller, limit)?;
             Ok(format!("{body}\n{foot}"))
         }
+        "whosaidit" | "who_said_it" | "wsi" => {
+            let (body, foot) = who_said_it::stats::load_board(conn, guild, caller, limit)?;
+            Ok(format!("{body}\n{foot}"))
+        }
         _ => {
             let (hg_b, hg_f) = load_hunger_games_board(conn, guild, caller, limit.min(5))?;
             let (c4_b, c4_f) = connect4::stats::load_board(conn, guild, caller, limit.min(5))?;
             let (jg_b, jg_f) = jenga::stats::load_board(conn, guild, caller, limit.min(5))?;
+            let (wsi_b, wsi_f) = who_said_it::stats::load_board(conn, guild, caller, limit.min(5))?;
             Ok(format!(
-                "{hg_b}\n{hg_f}\n\n{c4_b}\n{c4_f}\n\n{jg_b}\n{jg_f}"
+                "{hg_b}\n{hg_f}\n\n{c4_b}\n{c4_f}\n\n{jg_b}\n{jg_f}\n\n{wsi_b}\n{wsi_f}"
             ))
         }
     }
@@ -681,6 +765,8 @@ pub enum LeaderboardGame {
     Connect4,
     #[option(name = "Jenga", value = "jenga")]
     Jenga,
+    #[option(name = "Who Said It?", value = "whosaidit")]
+    WhoSaidIt,
 }
 
 /// `/games leaderboard`
@@ -736,8 +822,13 @@ async fn run(ctx: CommandCtx) -> Result<()> {
                     .db
                     .call(move |conn| Ok(load_all_member_stats(conn, guild, uid)?))
                     .await?;
-                ctx.send(leaderboard_v2_card(LeaderboardTab::MyStats, body, None))
-                    .await?;
+                ctx.send(leaderboard_v2_card(
+                    LeaderboardTab::MyStats,
+                    body,
+                    None,
+                    ctx.bot.can_admin(ctx.author_id()),
+                ))
+                .await?;
                 Ok(())
             }
             (Some(LeaderboardGame::HungerGames) | None, member) => {
@@ -745,6 +836,9 @@ async fn run(ctx: CommandCtx) -> Result<()> {
             }
             (Some(LeaderboardGame::Connect4), member) => connect4::leaderboard(&ctx, member).await,
             (Some(LeaderboardGame::Jenga), member) => jenga::leaderboard(&ctx, member).await,
+            (Some(LeaderboardGame::WhoSaidIt), member) => {
+                who_said_it::leaderboard(&ctx, member).await
+            }
         },
         GamesCommand::Jenga(args) => jenga::jenga(&ctx, args).await,
         GamesCommand::Connect4(args) => connect4::connect4(&ctx, args).await,
@@ -808,6 +902,7 @@ mod tests {
             LeaderboardTab::Connect4,
             "## 🔴 Connect 4 Leaderboard\n🥇 <@1> — **3W-1L** (75%)".into(),
             Some("4 games played · Your rank: #1 of 2".into()),
+            true,
         );
         assert!(
             card.flags
@@ -820,18 +915,32 @@ mod tests {
         assert_eq!(tabs[1]["label"], "Connect 4");
         assert_eq!(tabs[1]["disabled"], true);
         assert_eq!(tabs[2]["label"], "Jenga");
-        assert_eq!(tabs[3]["label"], "My Stats");
-        assert!(!tabs[3]["disabled"].as_bool().unwrap_or(false));
-        assert_eq!(tabs[4]["label"], "Reset");
-        assert_eq!(tabs[4]["custom_id"], "games:lbreset:c4");
+        assert_eq!(tabs[3]["label"], "Who Said It?");
+        assert_eq!(tabs[4]["label"], "My Stats");
+        assert!(!tabs[4]["disabled"].as_bool().unwrap_or(false));
+        let reset_row = j[0]["components"][4]["components"].as_array().unwrap();
+        assert_eq!(reset_row.len(), 1);
+        assert_eq!(reset_row[0]["label"], "Reset Connect 4");
+        assert_eq!(reset_row[0]["custom_id"], "games:lbreset:c4");
 
-        // My Stats tab omits the per-game Reset button.
-        let me_card = leaderboard_v2_card(LeaderboardTab::MyStats, "My stats".into(), None);
+        // Non-admin card omits the red Reset row so non-admins aren't baited.
+        let non_admin = leaderboard_v2_card(
+            LeaderboardTab::Connect4,
+            "## 🔴 Connect 4 Leaderboard".into(),
+            None,
+            false,
+        );
+        let na_json = serde_json::to_value(non_admin.components.unwrap()).unwrap();
+        assert_eq!(na_json[0]["components"].as_array().unwrap().len(), 3);
+
+        // My Stats tab omits the per-game Reset row even for admins.
+        let me_card = leaderboard_v2_card(LeaderboardTab::MyStats, "My stats".into(), None, true);
         let me_json = serde_json::to_value(me_card.components.unwrap()).unwrap();
         let me_tabs = me_json[0]["components"][2]["components"]
             .as_array()
             .unwrap();
-        assert_eq!(me_tabs.len(), 4);
+        assert_eq!(me_tabs.len(), 5);
+        assert_eq!(me_json[0]["components"].as_array().unwrap().len(), 3);
 
         // `/games` no longer exposes `resetleaderboard`.
         let cmd = games().definition;
@@ -852,7 +961,9 @@ mod tests {
         assert!(all.contains("Hunger Games Leaderboard"), "{all}");
         assert!(all.contains("Connect 4 Leaderboard"), "{all}");
         assert!(all.contains("Jenga Leaderboard"), "{all}");
+        assert!(all.contains("Who Said It? Leaderboard"), "{all}");
         let me = run_leaderboard_tool_query(&conn, 42, 1, "all", Some(1), 5).unwrap();
         assert!(me.contains("Game Stats for <@1>"), "{me}");
+        assert!(me.contains("Who Said It?"), "{me}");
     }
 }

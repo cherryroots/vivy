@@ -45,6 +45,14 @@ pub trait Feature: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Provider-aware variant of [`Feature::tools`]: features whose tool schemas depend on
+    /// provider capabilities (e.g. `get_message`'s `open_files` when `opens_files` is true)
+    /// override this method so both `chat` and `routines` stay in sync without cross-feature
+    /// imports.
+    fn tools_for_provider(&self, _opens_files: bool) -> Vec<ToolDef> {
+        self.tools()
+    }
+
     /// The line chat shows under its answer while one of [`Feature::tools`] runs, like
     /// "🎨 Drawing, this can take a minute…". `args` are the call's arguments, for tools
     /// that do different things ("📖 Checking my notes…" vs "📝 Remembering…"). `None`
@@ -203,6 +211,15 @@ pub trait Feature: Send + Sync + 'static {
     }
 }
 
+/// Visual grouping for `/dashboard` tabs so personal tools stay separate from admin/owner panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum DashboardGroup {
+    #[default]
+    Personal,
+    Admin,
+    Owner,
+}
+
 /// Identifies a tab contributed by a feature to the unified `/dashboard` V2 hub.
 #[derive(Debug, Clone)]
 pub struct DashboardTab {
@@ -210,6 +227,7 @@ pub struct DashboardTab {
     pub emoji: &'static str,
     pub label: &'static str,
     pub order: u8,
+    pub group: DashboardGroup,
 }
 
 /// One live summary row shown on the `/dashboard` overview card.

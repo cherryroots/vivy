@@ -523,7 +523,7 @@ fn is_heif_or_avif(data: &[u8]) -> bool {
 /// and returns it in a format models accept: PNG, JPEG and WebP stay as they are, a GIF
 /// gives its first frame as PNG, and HEIC/HEIF/AVIF/BMP/TIFF are converted to PNG via
 /// ffmpeg. Refuses HTML, text or other non-image bytes.
-async fn decode_or_convert_image(data: Vec<u8>) -> anyhow::Result<ModelImage> {
+pub async fn decode_or_convert_image(data: Vec<u8>) -> anyhow::Result<ModelImage> {
     match image::guess_format(&data) {
         Ok(image::ImageFormat::Png) => Ok(ModelImage {
             mime: "image/png",

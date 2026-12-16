@@ -13,7 +13,7 @@ use super::game::{Blow, Endgame, FEWEST_FOR_TEAMS, Game, Kind, Reward, fill};
 use super::last_words::LastWords;
 use super::writer::title;
 use crate::features::games::{COLOR, escape};
-use crate::util::discord::{UserId, button, buttons, emoji, menu_row};
+use crate::util::discord::{Draft, UserId, button, buttons, emoji, menu_row, no_pings};
 use crate::util::shorten_at_word;
 use crate::util::split::{DISCORD_LIMIT, split_message};
 
@@ -25,6 +25,8 @@ pub enum Action {
     Volunteer,
     Start,
     Cancel,
+    CancelConfirm(u64),
+    CancelKeep,
     /// The host turns Vivy's memory notes about the tributes on or off.
     Memories,
     /// The host turns the pictures she draws during the game on or off.
@@ -35,8 +37,14 @@ pub enum Action {
     Prize(usize, Reward),
     /// Host/admin advances immediately to the next round instead of waiting for the timer.
     NextRound,
-    /// Host/admin ends an active Hunger Games early.
+    /// Host/admin asks to end an active Hunger Games early (opens confirmation).
     EndGame,
+    /// Host/admin confirms ending an active Hunger Games early.
+    EndConfirm(u64),
+    /// Host/admin cancels the end-game confirmation.
+    EndKeep,
+    /// Starts a fresh Hunger Games Reaping from the victor message.
+    Replay,
 }
 
 /// A button's or menu's ID: `games:hunger:<game>:<action>`. `game` tells a game from
@@ -47,12 +55,17 @@ pub fn custom_id(game: u32, action: Action) -> String {
         Action::Volunteer => "volunteer".to_string(),
         Action::Start => "start".to_string(),
         Action::Cancel => "cancel".to_string(),
+        Action::CancelConfirm(msg_id) => format!("cancel_ok:{msg_id}"),
+        Action::CancelKeep => "cancel_no".to_string(),
         Action::Memories => "memories".to_string(),
         Action::Pictures => "pictures".to_string(),
         Action::Teams => "teams".to_string(),
         Action::Prize(round, reward) => format!("prize:{round}:{}", reward_key(reward)),
         Action::NextRound => "next".to_string(),
         Action::EndGame => "end".to_string(),
+        Action::EndConfirm(msg_id) => format!("end_ok:{msg_id}"),
+        Action::EndKeep => "end_no".to_string(),
+        Action::Replay => "replay".to_string(),
     };
     format!("games:hunger:{game}:{action}")
 }
@@ -67,20 +80,85 @@ pub fn parse_id(action: &str) -> Option<(u32, Action)> {
         "volunteer" => Action::Volunteer,
         "start" => Action::Start,
         "cancel" => Action::Cancel,
+        "cancel_no" => Action::CancelKeep,
         "memories" => Action::Memories,
         "pictures" => Action::Pictures,
         "teams" => Action::Teams,
         "next" => Action::NextRound,
         "end" => Action::EndGame,
+        "end_no" => Action::EndKeep,
+        "replay" => Action::Replay,
         _ => {
-            let rest = what.strip_prefix("prize:")?;
-            let (round, reward) = rest.split_once(':')?;
-            let round = round.parse().ok()?;
-            let reward = Reward::ALL.into_iter().find(|&r| reward == reward_key(r))?;
-            Action::Prize(round, reward)
+            if let Some(msg_str) = what.strip_prefix("cancel_ok:") {
+                let msg_id = msg_str.parse::<u64>().ok().filter(|&id| id > 0)?;
+                Action::CancelConfirm(msg_id)
+            } else if let Some(msg_str) = what.strip_prefix("end_ok:") {
+                let msg_id = msg_str.parse::<u64>().ok().filter(|&id| id > 0)?;
+                Action::EndConfirm(msg_id)
+            } else {
+                let rest = what.strip_prefix("prize:")?;
+                let (round, reward) = rest.split_once(':')?;
+                let round = round.parse().ok()?;
+                let reward = Reward::ALL.into_iter().find(|&r| reward == reward_key(r))?;
+                Action::Prize(round, reward)
+            }
         }
     };
     Some((game, action))
+}
+
+/// Ephemeral 2-step confirmation shown when the host/admin clicks `Cancel` in the Reaping.
+pub fn cancel_confirm_card(game: u32, lobby_msg_id: u64) -> Draft {
+    let row = buttons([
+        button(
+            custom_id(game, Action::CancelConfirm(lobby_msg_id)),
+            "Confirm Cancel",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🛑")),
+        button(
+            custom_id(game, Action::CancelKeep),
+            "Keep Lobby Open",
+            ButtonStyle::Secondary,
+        ),
+    ]);
+    Draft::new()
+        .content("🛑 **Cancel this Hunger Games Reaping?**")
+        .components(vec![row])
+        .allowed_mentions(no_pings())
+        .ephemeral()
+}
+
+/// Ephemeral 2-step confirmation shown when the host/admin clicks `End Game` mid-match.
+pub fn end_confirm_card(game: u32, round_msg_id: u64) -> Draft {
+    let row = buttons([
+        button(
+            custom_id(game, Action::EndConfirm(round_msg_id)),
+            "Confirm End Game",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🛑")),
+        button(
+            custom_id(game, Action::EndKeep),
+            "Keep Playing",
+            ButtonStyle::Secondary,
+        ),
+    ]);
+    Draft::new()
+        .content("🛑 **End this Hunger Games early?**\n-# Unfinished Games are not counted on the leaderboard.")
+        .components(vec![row])
+        .allowed_mentions(no_pings())
+        .ephemeral()
+}
+
+/// `🔁 Play Again` button row attached to the victor message.
+pub fn replay_controls(game: u32) -> Vec<Component> {
+    vec![buttons([button(
+        custom_id(game, Action::Replay),
+        "Play Again",
+        ButtonStyle::Primary,
+    )
+    .emoji(emoji("🔁"))])]
 }
 
 /// Host/admin controls attached to the latest active round message while waiting between rounds.
@@ -224,6 +302,11 @@ pub fn lobby(
     } else {
         "👥 Teams **off**: every tribute for themselves.".to_string()
     });
+    if extras.teams && tributes.len() < FEWEST_FOR_TEAMS {
+        lines.push(format!(
+            "⚠️ Teams need at least {FEWEST_FOR_TEAMS} tributes (currently solo until {FEWEST_FOR_TEAMS}+ join)."
+        ));
+    }
     lines.push(format!("The Reaping closes <t:{closes_at}:R>."));
     let mut menu = SelectMenuBuilder::new(custom_id(game, Action::Pick), SelectMenuType::User)
         .placeholder("Host: pick the tributes")
@@ -259,13 +342,12 @@ pub fn lobby(
         ),
     ];
     let toggle = |action, emoji_text, on: bool, name: &str| {
-        let state = if on { "on" } else { "off" };
-        button(
-            custom_id(game, action),
-            format!("{name}: {state}"),
-            ButtonStyle::Secondary,
-        )
-        .emoji(emoji(emoji_text))
+        let (state, style) = if on {
+            ("on", ButtonStyle::Success)
+        } else {
+            ("off", ButtonStyle::Secondary)
+        };
+        button(custom_id(game, action), format!("{name}: {state}"), style).emoji(emoji(emoji_text))
     };
     let toggles = [
         toggle(Action::Memories, "🧠", extras.memories, "Memories"),

@@ -25,7 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(150);
 pub fn def() -> ToolDef {
     ToolDef {
         name: TOOL,
-        description: "Reads whole web pages with TinyFish and returns their text as markdown: articles, Reddit threads with their comments, docs, PDFs. It opens pages in a real browser when they need one, so it reads sites a plain fetch can't. Use it on links from tinyfish_search or links people post. Long pages are cut off.",
+        description: "Reads whole web pages via TinyFish browser-backed extraction and returns their text as markdown: Reddit threads with comments, JS-rendered pages, articles, docs, PDFs. Prefer built-in web fetch for simple static pages, use `tinyfish_fetch` for Reddit or blocked/JS pages, and use `sandbox_run` (`vivy_browse`) when you need screenshots or custom DOM interaction. Long pages are cut off.",
         parameters: json!({
             "type": "object",
             "properties": {

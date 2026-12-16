@@ -25,9 +25,9 @@ pub const DEFAULT_PAGES_BASE_URL: &str = "https://pages.kirei.moe";
 pub const DEFAULT_PAGE_TTL_DAYS: u64 = 30;
 pub const DEFAULT_MAX_PAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_FILES_PER_PAGE: usize = 50;
-const MAX_TOTAL_PAGES: usize = 200;
-const MAX_PAGES_PER_GUILD: usize = 60;
-const MAX_PAGES_PER_USER: usize = 25;
+pub const MAX_TOTAL_PAGES: usize = 200;
+pub const MAX_PAGES_PER_GUILD: usize = 60;
+pub const MAX_PAGES_PER_USER: usize = 25;
 
 /// Process-wide per-root mutexes serializing `PageStore` mutations even across cloned/rebuilt
 /// `PageStore` handles pointing at the same `pages_dir`.
@@ -45,7 +45,7 @@ fn lock_store(root: &Path) -> Arc<Mutex<()>> {
 /// Static file extensions permitted inside a published page directory.
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "html", "css", "js", "mjs", "json", "svg", "txt", "csv", "png", "jpg", "jpeg", "webp", "gif",
-    "woff2",
+    "woff2", "mp3", "ogg", "wav", "mp4", "webm",
 ];
 
 /// Caller identity and privileges used to enforce DM isolation and guild modification rules.
@@ -281,6 +281,13 @@ impl PageStore {
             return Err(err);
         }
         Ok(meta)
+    }
+
+    /// Total number of currently published pages across all servers and DMs (for `stats()`).
+    pub fn total_count(&self) -> Result<usize> {
+        let lock = lock_store(&self.root);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self.list_all()?.len())
     }
 
     pub fn list(&self, caller: &PageCaller) -> Result<Vec<PageMeta>> {
@@ -591,15 +598,20 @@ fn random_u64() -> Result<u64> {
 /// Spawns an hourly background sweeper to clean up expired unpinned pages until shutdown.
 pub fn spawn_cleanup(
     tasks: &tokio_util::task::TaskTracker,
+    timers: crate::core::Timers,
     shutdown: tokio_util::sync::CancellationToken,
     store: PageStore,
 ) {
     tasks.spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let timer = timers.add("Page cleanup", "every 1h");
+        let every = Duration::from_secs(3600);
+        let mut tick = tokio::time::interval(every);
         loop {
+            timer.sleeping(every);
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => {
+                    timer.running();
                     let st = store.clone();
                     match tokio::task::spawn_blocking(move || st.sweep_expired()).await {
                         Ok(Ok(n)) if n > 0 => info!(removed = n, "swept expired published pages"),

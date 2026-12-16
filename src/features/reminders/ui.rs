@@ -27,11 +27,12 @@ pub const MAX_REMINDER_MESSAGE_CHARS: usize = 1500;
 pub const PAGE_SIZE: usize = 10;
 /// Safe ceiling for a Components V2 TextDisplay block.
 const MAX_V2_TEXT: usize = 3850;
-/// Accent colors for Components V2 containers.
-const ACCENT_ACTIVE: u32 = 0x5865F2;
+/// Accent colors for Components V2 containers (unified on `VIVY_TEAL`).
+const ACCENT_ACTIVE: u32 = crate::util::discord::VIVY_TEAL;
 const ACCENT_DANGER: u32 = 0xED4245;
-/// Muted hint shown in `/reminders` when the user has not set a timezone yet.
-pub const UTC_HINT: &str = "-# Showing UTC — run /timezone to set your local time.";
+/// Muted hint shown in `/dashboard` Reminders when the user has not set a timezone yet.
+pub const UTC_HINT: &str =
+    "-# Showing UTC — click 🌍 Set Timezone below (or run /timezone) to set your local time.";
 
 /// 15 common timezones offered in `/timezone` quick-pick when unset.
 pub const COMMON_TIMEZONES: [Tz; 15] = [
@@ -93,6 +94,10 @@ pub enum Action {
     OpenTimezoneModal,
     /// Custom timezone modal submission from `/dashboard` Timezone tab.
     SetTimezoneModal,
+    /// Opens the New Reminder modal from `/dashboard` Reminders tab.
+    NewModal,
+    /// New Reminder modal submission from `/dashboard` Reminders tab.
+    CreateModal,
     /// Paginated `/dashboard` reminders V2 manager actions.
     Page {
         page: usize,
@@ -140,6 +145,8 @@ impl Action {
             Action::PickDashboardTimezone => "reminders:tzdash".to_string(),
             Action::OpenTimezoneModal => "reminders:tzmodal".to_string(),
             Action::SetTimezoneModal => "reminders:tzset".to_string(),
+            Action::NewModal => "reminders:newmodal".to_string(),
+            Action::CreateModal => "reminders:create".to_string(),
             Action::Page { page } => format!("reminders:page:{page}"),
             Action::Select { page } => format!("reminders:select:{page}"),
             Action::Detail { id, page } => format!("reminders:detail:{id}:{page}"),
@@ -180,6 +187,8 @@ impl Action {
             ["tzdash"] => Some(Action::PickDashboardTimezone),
             ["tzmodal"] => Some(Action::OpenTimezoneModal),
             ["tzset"] => Some(Action::SetTimezoneModal),
+            ["newmodal"] => Some(Action::NewModal),
+            ["create"] => Some(Action::CreateModal),
             ["page", page] => Some(Action::Page {
                 page: page.parse().ok()?,
             }),
@@ -354,13 +363,22 @@ pub fn cancel_button(id: i64) -> Component {
     )])
 }
 
-/// The `[Cancel snooze]` button attached after snoozing a delivered reminder.
-pub fn cancel_snooze_button(id: i64) -> Component {
-    buttons(vec![button(
+/// The `[Cancel snooze]` button attached after snoozing a delivered reminder, preserving
+/// `🛑 Stop repeating` when the delivered reminder was recurring.
+pub fn cancel_snooze_button(id: i64, stop_repeat_next: Option<i64>) -> Component {
+    let mut row = vec![button(
         Action::CancelSnooze { id }.custom_id(),
         "Cancel snooze",
         ButtonStyle::Secondary,
-    )])
+    )];
+    if let Some(next) = stop_repeat_next {
+        row.push(button(
+            Action::StopRepeat { id, next }.custom_id(),
+            "🛑 Stop repeating",
+            ButtonStyle::Danger,
+        ));
+    }
+    buttons(row)
 }
 
 /// The snooze buttons row for a delivered reminder (plus optional `🛑 Stop repeating`).
@@ -545,6 +563,44 @@ fn with_line(original: &str, line: &str) -> String {
     format!("{}{line}", shorten(original, room))
 }
 
+/// 2-field modal (`When` + `Message`) for creating a new reminder from `/dashboard`.
+pub fn create_modal() -> Modal {
+    let mut modal = Modal::new(Action::CreateModal.custom_id(), "New Reminder").input(
+        "When",
+        TextBox::short("when")
+            .placeholder("in 2h, tomorrow at 9am, every monday at 9:00")
+            .max_length(100)
+            .required(true),
+    );
+    #[allow(deprecated, reason = "the label goes on the Label around it instead")]
+    let message_input = TextInput {
+        id: None,
+        custom_id: "message".to_string(),
+        label: None,
+        max_length: Some(MAX_REMINDER_MESSAGE_CHARS as u16),
+        min_length: Some(1),
+        placeholder: Some("What should I remind you about?".to_string()),
+        required: Some(true),
+        style: TextInputStyle::Paragraph,
+        value: None,
+    };
+    modal.components.push(Component::Label(Label {
+        id: None,
+        label: "Message".to_string(),
+        description: None,
+        component: Box::new(Component::TextInput(message_input)),
+    }));
+    modal
+}
+
+/// Formats where a reminder will be delivered (`<#channel>` or `DM`).
+pub fn destination_label(summary: &Summary) -> String {
+    match summary.guild_id {
+        Some(_) => format!("<#{}>", summary.channel_id),
+        None => "DM".to_string(),
+    }
+}
+
 /// Paginated Components V2 list view for `/reminders` (10 reminders per page + Select Menu).
 pub fn list_draft(
     reminders: &[Summary],
@@ -560,7 +616,21 @@ pub fn list_draft(
             text.push('\n');
             text.push_str(UTC_HINT);
         }
-        let mut row = vec![dashboard_back_button()];
+        let mut row = vec![
+            button(
+                Action::NewModal.custom_id(),
+                "New Reminder",
+                ButtonStyle::Primary,
+            )
+            .emoji(emoji("➕")),
+            button(
+                Action::Page { page: 0 }.custom_id(),
+                "Refresh",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🔄")),
+            dashboard_back_button(),
+        ];
         if tz_unset {
             row.push(dashboard_tz_button());
         }
@@ -604,8 +674,9 @@ pub fn list_draft(
             Some(repeat) => format!(" 🔁 {}", parse::repeat_for_display(repeat, zone)),
             None => String::new(),
         };
+        let where_str = destination_label(reminder);
         text.push_str(&format!(
-            "{num}. <t:{}:R> (<t:{}:f>){repeat}: {}{images}\n",
+            "{num}. <t:{}:R> (<t:{}:f>) · {where_str}{repeat}: {}{images}\n",
             reminder.fire_at,
             reminder.fire_at,
             shorten(&one_line(&reminder.message), 60)
@@ -648,9 +719,8 @@ pub fn list_draft(
         menu_row(select),
     ];
 
-    let mut nav = Vec::new();
     if total_pages > 1 {
-        nav.push(
+        children.push(buttons([
             button(
                 Action::Page {
                     page: page.saturating_sub(1),
@@ -660,16 +730,12 @@ pub fn list_draft(
                 ButtonStyle::Secondary,
             )
             .disabled(page == 0),
-        );
-        nav.push(
             button(
                 format!("reminders:noop:{page}"),
                 format!("Page {} / {total_pages}", page + 1),
                 ButtonStyle::Secondary,
             )
             .disabled(true),
-        );
-        nav.push(
             button(
                 Action::Page {
                     page: (page + 1).min(total_pages - 1),
@@ -679,13 +745,27 @@ pub fn list_draft(
                 ButtonStyle::Secondary,
             )
             .disabled(page + 1 >= total_pages),
-        );
+        ]));
     }
-    nav.push(dashboard_back_button());
+    let mut actions = vec![
+        button(
+            Action::NewModal.custom_id(),
+            "New Reminder",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("➕")),
+        button(
+            Action::Page { page }.custom_id(),
+            "Refresh",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🔄")),
+        dashboard_back_button(),
+    ];
     if tz_unset {
-        nav.push(dashboard_tz_button());
+        actions.push(dashboard_tz_button());
     }
-    children.push(buttons(nav));
+    children.push(buttons(actions));
 
     Draft::new()
         .v2()
@@ -695,7 +775,7 @@ pub fn list_draft(
 }
 
 /// Components V2 detail view for a single pending reminder: full text, `<t:fire_at:f>`,
-/// repeat rule, image count, and `[✏️ Edit] [⏰ +1h] [🗑 Delete] [← Back]` (or confirm delete).
+/// destination channel/DM, repeat rule, image count, and management buttons.
 pub fn detail_draft(
     summary: &Summary,
     page: usize,
@@ -712,8 +792,10 @@ pub fn detail_draft(
     let mut text = note.map(|n| format!("{n}\n\n")).unwrap_or_default();
     text.push_str("### ⏰ Reminder details\n");
     text.push_str(&format!(
-        "**When:** <t:{}:f> (<t:{}:R>)\n",
-        summary.fire_at, summary.fire_at
+        "**When:** <t:{}:f> (<t:{}:R>)\n**Where:** {}\n",
+        summary.fire_at,
+        summary.fire_at,
+        destination_label(summary)
     ));
     let repeat_label = match &summary.repeat {
         Some(repeat) => format!("🔁 {}", parse::repeat_for_display(repeat, zone)),
@@ -910,18 +992,21 @@ mod tests {
         let reminders: Vec<Summary> = (1..=12)
             .map(|id| Summary {
                 id,
+                channel_id: 99,
+                guild_id: Some(10),
                 message: format!("Reminder #{id}"),
                 fire_at: 1_800_000_000 + id * 60,
                 image_count: usize::from(id == 1),
                 repeat: (id == 2).then(|| "every monday at 9:00 UTC".into()),
             })
             .collect();
-        let draft = list_draft(&reminders, 0, Some("🗑 Reminder deleted."), Tz::UTC, true);
+        let draft = list_draft(&reminders, 0, Some("🗑️ Reminder deleted."), Tz::UTC, true);
         let json = serde_json::to_value(&draft).unwrap();
         assert!(json.get("content").is_none());
         let children = json["components"][0]["components"].as_array().unwrap();
         let body = children[0]["content"].as_str().unwrap();
         assert!(body.contains("Page 1/2 (12 total)"));
+        assert!(body.contains("<#99>"));
         assert!(body.contains(UTC_HINT));
 
         let opts = children[2]["components"][0]["options"].as_array().unwrap();
@@ -938,6 +1023,8 @@ mod tests {
     fn detail_draft_renders_buttons_and_confirm_delete() {
         let summary = Summary {
             id: 7,
+            channel_id: 55,
+            guild_id: None,
             message: "Buy groceries and water plants".into(),
             fire_at: 1_800_000_000,
             image_count: 2,
@@ -948,6 +1035,7 @@ mod tests {
         let children = json["components"][0]["components"].as_array().unwrap();
         let body = children[0]["content"].as_str().unwrap();
         assert!(body.contains("Buy groceries and water plants"));
+        assert!(body.contains("**Where:** DM"));
         assert!(body.contains("<t:1800000000:f>"));
         assert!(body.contains("2 images"));
         let labels: Vec<&str> = children[2]["components"]

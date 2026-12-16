@@ -5,7 +5,7 @@ Vivy remembers people and places between conversations. She keeps a folder of sh
 ## Using it
 
 - **In chat**, nothing special is needed. The chat model reads and writes the folder with the `memory` tool, searches across notes by meaning and keywords with `recall_memory`, and changes her mood with `set_mood` (see [Chat tools](#chat-tools)). People can ask "remember that I ..." or "what do you know about me?".
-- **Memory in `/dashboard`**: opens an ephemeral Components V2 browser starting on your own folder (or all DM notes). Browse scopes and files via the dropdown, paginate long notes, download `.md`, edit via modal (enforcing `folder::check_limits` byte/file caps and file/directory exclusivity), delete a file/folder, or press **🧹 Forget Me** (with 2-step confirmation) to erase everything Vivy saved about you. Edit and delete buttons are shown only on paths you're allowed to change: your own notes for regular users, any non-`/memories/vivy/*` path for admins (`BotCtx::can_admin`), and any path including `/memories/vivy/*` for the bot owner.
+- **Memory in `/dashboard`**: opens an ephemeral Components V2 browser starting on your own folder (auto-opening sole `about.md` files, resolving cached Discord display names for `/memories/users/<id>/...`, and paginating menus past 25 items). Browse scopes and files via the dropdown, paginate long notes, download `.md`, create new notes via **➕ Add Note**, edit via modal (enforcing `folder::check_limits` byte/file caps and explaining disabled Edit on >4,000-char files), delete a file/folder (with preview/file-list context in the 2-step confirmation), or press **🧹 Forget Me** (with 2-step confirmation) to erase everything Vivy saved about you. Edit and delete buttons are shown only on paths you're allowed to change: your own notes for regular users, any non-`/memories/vivy/*` path for admins (`BotCtx::can_admin`), and any path including `/memories/vivy/*` for the bot owner.
 
 Settings live under `[features.memory]`: `diary_channels`, `mood_checks_per_day`, `timezone`, `faces_dir`, `face_zoom`, `face_center`, `banners_dir`, `nickname`, `sweep_chars`, `semantic_recall` and `embed_model`, plus the usual gate keys like `guilds`. `config.example.toml` explains each one. Setup is in the README.
 
@@ -30,7 +30,8 @@ All under `src/features/memory/`.
 | `diary.rs` | The weekly diary. |
 | `sweep.rs` | The slice of older notes each reflection rereads, and the line saying where each came from. Pure. |
 | `check.rs` | `check_messages`, the reflection's read-only search of what people wrote, and `ReflectRunner`, its two tools. |
-| `movies.rs` | Listens for `BotEvent::WheelRoundResolved` and logs watched movies into `/memories/server/movies-watched.md`. |
+| `movies.rs` | Listens for `BotEvent::WheelRoundResolved` and `BotEvent::WheelRoundUndone` to log and retract watched movies in `/memories/server/movies-watched.md`. |
+| `games.rs` | Listens for `BotEvent::GameFinished` across all four games and logs highlights into `/memories/server/game-highlights.md` (guild-gated, 8 KB cap). |
 | `recall.rs` | The `recall_memory` chat tool: markdown chunking, safe FTS5 query sanitization, lazy/background Gemini embedding indexing, and hybrid Reciprocal Rank Fusion (RRF) search. |
 
 ## How it works

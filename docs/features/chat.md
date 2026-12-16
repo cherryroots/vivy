@@ -161,18 +161,16 @@ In answers she reacts with the `react_to_message` tool (`react.rs`): `emoji`, a 
 
 ## The Apps menu helpers
 
-`apps.rs`. Four commands that answer only the person who used them (ephemeral), so nothing appears in the channel. Each is one request without tools to `ctx.ai.chat()`, with its own job (`catch_up`, `explain`, `translate`), which defaults to Claude Haiku at low effort with no web or code (`Job::builtin`; `[ai.claude.jobs.catch_up]` and so on change it). Nothing is saved: these aren't conversations with Vivy and don't go in `chat_turns`. They run where chat is allowed, like every chat command.
+`apps.rs`. Two right-click message commands (`Explain this` and `Translate this`) that answer only the person who used them (ephemeral), with a `📢 Share in channel` button that posts the result publicly with a jump link back to the original message (`-# Explanation of [message](<link>)` / `-# Translation of [message](<link>)`). Each is one request without tools to `ctx.ai.chat()`, with its own job (`explain`, `translate`), which defaults to Claude Haiku / Gemini Hydrogen at low effort with no web or code (`Job::builtin`; `[ai.claude.jobs.explain]` and so on change it). Nothing is saved: these aren't conversations with Vivy and don't go in `chat_turns`. They run where chat is allowed, like every chat command.
 
 | Command | Reads | Asks for |
 |---|---|---|
-| Catch me up (on a message) | That message and up to 500 after it, 100 a page | A short summary in bullet points, grouped by topic, linking the one or two messages most worth reading. With more than 500, it says where it stopped, so Catch me up on that message gives the rest |
-| `/catchup` | Back from the newest message until your own last message here, or until `hours` ago, at most 500 | The same. If you haven't written in the last 500 messages, it summarizes those and says so |
 | Explain this | The 15 messages before it, the message it replies to, the message (marked →) and up to 3 of its pictures, GIFs or videos, made small (1024 px, one frame grid each) | A few sentences on what it means, in your Discord language |
-| Translate this | The 5 messages before it, the message and its pictures | The translation into your Discord language (the interaction's `locale`, named by `language_name`), with an optional line on a phrase that doesn't carry over |
+| Translate this | The 5 messages before it, the message and its pictures | The translation into your Discord language (the interaction's `locale`, named by `language_name`), with a language-switcher dropdown (leaving no false default selected for unlisted locales) and an optional line on a phrase that doesn't carry over |
 
-The messages go inside `<messages>` tags (with boundary tags escaped via `util::text::break_boundary_tags`), and everything about the request (who asks, their language, how many messages) goes in the system prompt with untrusted display and channel names sanitized onto one line (`util::text::sanitize_label`), never after the messages: Haiku once read such a line as part of the last message and explained it too (#165). Each message is one line from `format_message` (time in your timezone, name, text cut to 600 characters, attachments, stickers, embeds), with its link for a catch-up. On Haiku 5.5 ($0.10 per million input tokens) 500 messages cost about a fifth of a cent. Answers longer than Discord's 2000 characters are split with `split_message`. Spend counts under the jobs' names on the status picture.
+The messages go inside `<messages>` tags (with boundary tags escaped via `util::text::break_boundary_tags`), and everything about the request (who asks, their language, how many messages) goes in the system prompt with untrusted display and channel names sanitized onto one line (`util::text::sanitize_label`), never after the messages: Haiku once read such a line as part of the last message and explained it too (#165). Each message is one line from `format_message` (time in your timezone, name, text cut to 600 characters, attachments, stickers, embeds). Answers longer than Discord's 2000 characters are split with `split_message`. Spend counts under the jobs' names on the status picture.
 
-Discord allows 5 message commands per app: Check Snail and these three make 4.
+Discord allows 5 message commands per app: Check Snail, Media Studio, Explain this, and Translate this make 4.
 
 ## Chat tools
 
@@ -246,7 +244,7 @@ A tool that posts its own message (like the voice tool) records it in `Asker::po
 | Hook | What chat does with it |
 |---|---|
 | `name` | `"chat"` |
-| `commands` | The Apps menu helpers: Catch me up, Explain this, Translate this, `/catchup` (`apps.rs`) |
+| `commands` | The Apps menu helpers: Explain this and Translate this (`apps.rs`) |
 | `migrations` | `store::MIGRATIONS` (six migrations, see below) |
 | `mention_prefixes` | `[""]`: every mention no other feature claimed |
 | `stats` | "Answers" (answer turns so far) for the status message |

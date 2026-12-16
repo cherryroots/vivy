@@ -26,7 +26,7 @@ use crate::core::{
 };
 use crate::util::discord::{
     ChannelId, Draft, Message, MessageId, Page, UserId, button, buttons, display_name, emoji,
-    get_message, get_messages, menu, menu_option, menu_row, no_pings,
+    get_message, get_messages, menu, menu_option, menu_row, message_link, no_pings,
 };
 use crate::util::media;
 use crate::util::split::{DISCORD_LIMIT, split_message};
@@ -61,6 +61,8 @@ const TRANSLATE_LANGUAGES: &[(&str, &str)] = &[
 struct ShareEntry {
     author_id: UserId,
     channel_id: ChannelId,
+    label: &'static str,
+    message_link: String,
     text: String,
     shared: bool,
 }
@@ -107,7 +109,11 @@ impl ShareCache {
             return ShareClaim::AlreadyShared;
         }
         entry.shared = true;
-        ShareClaim::Claimed(entry.text.clone())
+        ShareClaim::Claimed {
+            label: entry.label,
+            message_link: entry.message_link.clone(),
+            text: entry.text.clone(),
+        }
     }
 
     fn unclaim_share(&mut self, token: &str) {
@@ -121,17 +127,29 @@ enum ShareClaim {
     Missing,
     Forbidden,
     AlreadyShared,
-    Claimed(String),
+    Claimed {
+        label: &'static str,
+        message_link: String,
+        text: String,
+    },
 }
 
 static SHARE_CACHE: LazyLock<Mutex<ShareCache>> = LazyLock::new(Default::default);
 
-fn cache_share(author_id: UserId, channel_id: ChannelId, text: String) -> String {
+fn cache_share(
+    author_id: UserId,
+    channel_id: ChannelId,
+    label: &'static str,
+    message_link: String,
+    text: String,
+) -> String {
     let mut cache = SHARE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(
         ShareEntry {
             author_id,
             channel_id,
+            label,
+            message_link,
             text,
             shared: false,
         },
@@ -184,7 +202,14 @@ async fn explain(ctx: CommandCtx) -> Result<()> {
     .await?;
     let system = explain_system(display_name(ctx.author()), language);
     let answer = ask(&ctx.bot, "explain", &system, parts).await?;
-    let token = cache_share(ctx.author_id(), ctx.channel_id(), answer.clone());
+    let link = message_link(ctx.guild_id(), ctx.channel_id(), msg.id);
+    let token = cache_share(
+        ctx.author_id(),
+        ctx.channel_id(),
+        "Explanation",
+        link,
+        answer.clone(),
+    );
     send_long(&ctx, &answer, share_only_components(&token)).await
 }
 
@@ -214,8 +239,15 @@ async fn translate(ctx: CommandCtx) -> Result<()> {
     .await?;
     let system = format!("{TRANSLATE_SYSTEM}\n\nTranslate into {language}.");
     let answer = ask(&ctx.bot, "translate", &system, parts).await?;
-    let token = cache_share(ctx.author_id(), ctx.channel_id(), answer.clone());
-    let rows = translate_components(&token, msg.id, Some(canonical_translate_choice(language)));
+    let link = message_link(ctx.guild_id(), ctx.channel_id(), msg.id);
+    let token = cache_share(
+        ctx.author_id(),
+        ctx.channel_id(),
+        "Translation",
+        link,
+        answer.clone(),
+    );
+    let rows = translate_components(&token, msg.id, canonical_translate_choice(language));
     send_long(&ctx, &answer, rows).await
 }
 
@@ -276,7 +308,7 @@ async fn handle_share(ctx: &BotCtx, interaction: &ComponentInteraction, token: &
         let mut cache = SHARE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.claim_share(token, interaction.user.id, interaction.channel_id)
     };
-    let text = match claim {
+    let (label, link, text) = match claim {
         ShareClaim::Missing => {
             return Err(user_error(
                 "This result has expired — run the command again to share it.",
@@ -291,7 +323,11 @@ async fn handle_share(ctx: &BotCtx, interaction: &ComponentInteraction, token: &
                 .await?;
             return Ok(());
         }
-        ShareClaim::Claimed(text) => text,
+        ShareClaim::Claimed {
+            label,
+            message_link,
+            text,
+        } => (label, message_link, text),
     };
 
     if let Err(err) = interaction.defer(ctx).await {
@@ -302,7 +338,7 @@ async fn handle_share(ctx: &BotCtx, interaction: &ComponentInteraction, token: &
         return Err(err);
     }
     let mut posted_any = false;
-    for part in shared_parts(&text, interaction.user.id) {
+    for part in shared_parts(&text, interaction.user.id, label, &link) {
         if let Err(err) = Draft::new()
             .content(part)
             .allowed_mentions(no_pings())
@@ -364,7 +400,14 @@ async fn handle_retranslate(
     .await?;
     let system = format!("{TRANSLATE_SYSTEM}\n\nTranslate into {chosen}.");
     let answer = ask(ctx, "translate", &system, parts).await?;
-    let token = cache_share(interaction.user.id, interaction.channel_id, answer.clone());
+    let link = message_link(interaction.guild_id, interaction.channel_id, msg_id);
+    let token = cache_share(
+        interaction.user.id,
+        interaction.channel_id,
+        "Translation",
+        link,
+        answer.clone(),
+    );
     let rows = translate_components(&token, msg_id, Some(chosen));
     send_long_component(ctx, interaction, &answer, rows).await
 }
@@ -402,26 +445,37 @@ fn translate_components(token: &str, msg_id: MessageId, selected: Option<&str>) 
     vec![buttons([share_button(token)]), menu_row(select)]
 }
 
-fn canonical_translate_choice(language: &str) -> &'static str {
+/// Maps a Discord locale's language name to its dropdown option in `TRANSLATE_LANGUAGES`,
+/// returning `None` for locales not in the list (e.g. Polish, Russian, Swedish) so users
+/// are not blocked from picking `🇬🇧 English` from the menu.
+pub(crate) fn canonical_translate_choice(language: &str) -> Option<&'static str> {
     match language {
-        "Japanese" => "Japanese",
-        "Spanish" | "Latin American Spanish" => "Spanish",
-        "French" => "French",
-        "German" => "German",
-        "Chinese" | "Simplified Chinese" | "Traditional Chinese" => "Chinese",
-        "Korean" => "Korean",
-        "Portuguese" | "Brazilian Portuguese" => "Portuguese",
-        "Norwegian" => "Norwegian",
-        _ => "English",
+        "English" | "British English" => Some("English"),
+        "Japanese" => Some("Japanese"),
+        "Spanish" | "Latin American Spanish" => Some("Spanish"),
+        "French" => Some("French"),
+        "German" => Some("German"),
+        "Chinese" | "Simplified Chinese" | "Traditional Chinese" => Some("Chinese"),
+        "Korean" => Some("Korean"),
+        "Portuguese" | "Brazilian Portuguese" => Some("Portuguese"),
+        "Norwegian" => Some("Norwegian"),
+        _ => None,
     }
 }
 
-/// Splits `text` for public sharing and appends `-# Shared by <@user>` to the last message
-/// while staying within Discord's 2,000-character limit.
-fn shared_parts(text: &str, user: UserId) -> Vec<String> {
+/// Splits `text` for public sharing, prepends a compact link to the target message, and
+/// appends `-# Shared by <@user>` to the last message while staying within Discord's
+/// 2,000-character limit.
+fn shared_parts(text: &str, user: UserId, label: &str, link: &str) -> Vec<String> {
+    let header = if link.is_empty() {
+        String::new()
+    } else {
+        format!("-# {label} of [message](<{link}>)\n")
+    };
     let footer = format!("-# Shared by <@{user}>");
+    let combined = format!("{header}{text}");
     let room = DISCORD_LIMIT.saturating_sub(footer.chars().count() + 1);
-    let mut parts = split_message(text, DISCORD_LIMIT);
+    let mut parts = split_message(&combined, DISCORD_LIMIT);
     if let Some(last) = parts.pop() {
         parts.extend(split_message(&last, room));
     }
@@ -647,6 +701,8 @@ mod tests {
             ShareEntry {
                 author_id: u,
                 channel_id: ch,
+                label: "Explanation",
+                message_link: "https://discord.com/channels/1/2/3".into(),
                 text: "first".into(),
                 shared: false,
             },
@@ -656,6 +712,8 @@ mod tests {
             ShareEntry {
                 author_id: u,
                 channel_id: ch,
+                label: "Translation",
+                message_link: "https://discord.com/channels/1/2/4".into(),
                 text: "second".into(),
                 shared: false,
             },
@@ -665,6 +723,8 @@ mod tests {
             ShareEntry {
                 author_id: u,
                 channel_id: ch,
+                label: "Explanation",
+                message_link: "https://discord.com/channels/1/2/5".into(),
                 text: "third".into(),
                 shared: false,
             },
@@ -680,16 +740,52 @@ mod tests {
     #[test]
     fn shared_parts_fit_discord_limit_and_include_attribution() {
         let user = UserId::new(42);
-        let short = shared_parts("Hello world", user);
-        assert_eq!(short, vec!["Hello world\n-# Shared by <@42>"]);
+        let link = "https://discord.com/channels/1/2/3";
+        let short = shared_parts("Hello world", user, "Translation", link);
+        assert_eq!(
+            short,
+            vec![format!(
+                "-# Translation of [message](<{link}>)\nHello world\n-# Shared by <@42>"
+            )]
+        );
 
         let long = "word ".repeat(500);
-        let parts = shared_parts(&long, user);
+        let parts = shared_parts(&long, user, "Explanation", link);
         assert!(parts.len() > 1);
         for part in &parts {
             assert!(part.chars().count() <= DISCORD_LIMIT);
         }
+        assert!(parts[0].starts_with("-# Explanation of [message](<"));
         assert!(parts.last().unwrap().ends_with("-# Shared by <@42>"));
+    }
+
+    #[test]
+    fn canonical_translate_choice_returns_none_for_unlisted_locales() {
+        assert_eq!(canonical_translate_choice("English"), Some("English"));
+        assert_eq!(
+            canonical_translate_choice("British English"),
+            Some("English")
+        );
+        assert_eq!(canonical_translate_choice("Japanese"), Some("Japanese"));
+        assert_eq!(canonical_translate_choice("Polish"), None);
+        assert_eq!(canonical_translate_choice("Russian"), None);
+        assert_eq!(canonical_translate_choice("Swedish"), None);
+
+        let rows = translate_components(
+            "tok",
+            MessageId::new(9),
+            canonical_translate_choice("Polish"),
+        );
+        let Component::ActionRow(menu_row) = &rows[1] else {
+            panic!("expected select menu row");
+        };
+        let Component::SelectMenu(menu) = &menu_row.components[0] else {
+            panic!("expected select menu");
+        };
+        assert!(
+            menu.options.as_ref().unwrap().iter().all(|o| !o.default),
+            "unlisted locale should not pre-select English"
+        );
     }
 
     #[test]

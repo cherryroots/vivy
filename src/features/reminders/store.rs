@@ -79,6 +79,8 @@ pub struct Reminder {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
     pub id: i64,
+    pub channel_id: u64,
+    pub guild_id: Option<u64>,
     pub message: String,
     pub fire_at: i64,
     pub image_count: usize,
@@ -370,7 +372,7 @@ pub fn purge_sent(conn: &Connection, before: i64) -> rusqlite::Result<usize> {
 /// A user's pending reminders, soonest first.
 pub fn list_pending(conn: &Connection, user_id: u64) -> rusqlite::Result<Vec<Summary>> {
     let mut stmt = conn.prepare(
-        "SELECT r.id, r.message, r.fire_at,
+        "SELECT r.id, r.channel_id, r.guild_id, r.message, r.fire_at,
                 (SELECT count(*) FROM reminder_images i WHERE i.reminder_id = r.id), r.repeat
          FROM reminders r WHERE r.user_id = ?1 AND r.sent_at IS NULL
          ORDER BY r.fire_at",
@@ -378,10 +380,12 @@ pub fn list_pending(conn: &Connection, user_id: u64) -> rusqlite::Result<Vec<Sum
     stmt.query_map([user_id], |row| {
         Ok(Summary {
             id: row.get(0)?,
-            message: row.get(1)?,
-            fire_at: row.get(2)?,
-            image_count: row.get(3)?,
-            repeat: row.get(4)?,
+            channel_id: row.get(1)?,
+            guild_id: row.get(2)?,
+            message: row.get(3)?,
+            fire_at: row.get(4)?,
+            image_count: row.get(5)?,
+            repeat: row.get(6)?,
         })
     })?
     .collect()
@@ -395,7 +399,7 @@ pub fn list_pending_in_scope(
     guild_id: Option<u64>,
 ) -> rusqlite::Result<Vec<Summary>> {
     let mut stmt = conn.prepare(
-        "SELECT r.id, r.message, r.fire_at,
+        "SELECT r.id, r.channel_id, r.guild_id, r.message, r.fire_at,
                 (SELECT count(*) FROM reminder_images i WHERE i.reminder_id = r.id), r.repeat
          FROM reminders r
          WHERE r.user_id = ?1 AND r.guild_id IS ?2 AND r.sent_at IS NULL
@@ -404,10 +408,12 @@ pub fn list_pending_in_scope(
     stmt.query_map(params![user_id, guild_id], |row| {
         Ok(Summary {
             id: row.get(0)?,
-            message: row.get(1)?,
-            fire_at: row.get(2)?,
-            image_count: row.get(3)?,
-            repeat: row.get(4)?,
+            channel_id: row.get(1)?,
+            guild_id: row.get(2)?,
+            message: row.get(3)?,
+            fire_at: row.get(4)?,
+            image_count: row.get(5)?,
+            repeat: row.get(6)?,
         })
     })?
     .collect()

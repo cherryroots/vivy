@@ -4,11 +4,11 @@ Play a real-physics 12-layer (36-block) wooden Jenga tower right inside Discord 
 
 ## Commands
 
-- `/games jenga` — start a solo practice tower in the current channel.
+- `/games jenga` — start a solo practice tower in the current channel (anyone else can click **🤝 Join as Player 2** on an active solo tower to turn it into a 1v1 duel).
 - `/games jenga opponent:@someone` — challenge another server member to a turn-based 1v1 duel.
-- `/games leaderboard [game:Jenga] [member]` — view the server's Jenga leaderboard (duel wins, completed pulls, best tower, collapses) or a member's record. Admins can reset directly from the card's **🗑 Reset** button.
+- `/games leaderboard [game:Jenga] [member]` — view the server's Jenga leaderboard (duel wins, completed pulls, best tower, collapses) or a member's record. Admins see an admin-only **🗑️ Reset** row on the card; **👤 My Stats** replies ephemerally without clobbering the public board.
 
-Only one active tower can stand in a channel at a time; finished games (collapsed or resigned) can be replaced immediately or restarted in-place with **🧱 New Tower**.
+Only one active tower can stand in a channel at a time; finished games (collapsed or resigned) can be replaced immediately or restarted in-place with **🧱 New Tower** (by either player or an admin), and finished towers publish `BotEvent::GameFinished` into `/memories/server/game-highlights.md`. All Jenga cards set `allowed_mentions(no_pings())`, and **🔄 Rotate** and **➡️ Next Turn** are locked to the active player whose turn it is.
 
 ## How it works
 

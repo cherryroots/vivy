@@ -28,4 +28,16 @@ pub enum BotEvent {
         winner_name: String,
         movie: Option<String>,
     },
+    /// A movie wheel round's winner was undone by an admin.
+    WheelRoundUndone {
+        guild_id: GuildId,
+        season: i64,
+        round: i64,
+    },
+    /// A multiplayer game finished in a server.
+    GameFinished {
+        guild_id: GuildId,
+        game: &'static str,
+        summary: String,
+    },
 }

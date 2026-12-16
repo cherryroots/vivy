@@ -65,11 +65,20 @@ async fn wheel_status(ctx: CommandCtx, args: WheelStatus) -> Result<()> {
                 None => (store::ensure_season(&tx, guild.get(), now)?, true),
                 Some(number) => {
                     let list = store::seasons(&tx, guild.get())?;
+                    if list.is_empty() {
+                        return Err(user_error(
+                            "No wheel seasons yet. Run `/wheel status` to start Season 1.",
+                        ));
+                    }
                     let found = usize::try_from(number - 1)
                         .ok()
                         .and_then(|n| list.get(n))
                         .ok_or_else(|| {
-                            user_error(format!("This server has {} seasons.", list.len()))
+                            user_error(format!(
+                                "This server has {} {}.",
+                                list.len(),
+                                if list.len() == 1 { "season" } else { "seasons" }
+                            ))
                         })?;
                     (found.id, found.ended_at.is_none())
                 }
@@ -142,7 +151,11 @@ async fn wheel_history(ctx: CommandCtx, args: WheelHistory) -> Result<()> {
                         .and_then(|n| list.get(n))
                         .map(|s| s.id)
                         .ok_or_else(|| {
-                            user_error(format!("This server has {} seasons.", list.len()))
+                            user_error(format!(
+                                "This server has {} {}.",
+                                list.len(),
+                                if list.len() == 1 { "season" } else { "seasons" }
+                            ))
                         })?
                 }
             };

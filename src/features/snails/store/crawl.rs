@@ -127,6 +127,29 @@ pub fn crawl_failed(conn: &Connection, channel: u64, error: &str) -> rusqlite::R
     Ok(())
 }
 
+/// Channels the backfill couldn't read (no access): `(channel_id, name)`.
+pub fn failed_crawl_channels(
+    conn: &Connection,
+    guild: u64,
+) -> rusqlite::Result<Vec<(u64, String)>> {
+    conn.prepare(
+        "SELECT channel_id, name FROM snail_crawl
+         WHERE guild_id = ?1 AND error IS NOT NULL
+         ORDER BY name, channel_id",
+    )?
+    .query_map([guild], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// Re-queues channels that previously failed with no-access so the worker retries them.
+pub fn retry_failed_crawl_channels(conn: &Connection, guild: u64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE snail_crawl SET finished = 0, error = NULL
+         WHERE guild_id = ?1 AND error IS NOT NULL",
+        [guild],
+    )
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct CrawlStatus {
     pub running: bool,

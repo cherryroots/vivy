@@ -55,7 +55,9 @@ pub trait Feature: Send + Sync + 'static {
     fn migrations(&self) -> &'static [&'static str];             // its tables
     fn mention_prefixes(&self) -> &'static [&'static str];       // "remind me", ...
     fn tools(&self) -> Vec<ToolDef>;                             // functions the chat model may call
+    fn tools_for_provider(&self, _opens_files: bool) -> Vec<ToolDef>; // provider-aware tool defs
     fn tool_status(&self, tool: &str, args: &Value) -> Option<&'static str>;  // "🎨 Drawing…" while one runs
+    fn dynamic_tool_status(&self, tool: &str, args: &Value) -> Option<String>; // arg-specific live status
     async fn run_tool(&self, ctx, asker: &Asker, name, args) -> Result<String>;
     async fn run_tool_with_pictures(&self, ctx, asker, name, args) -> Result<ToolReply>; // text + pictures
     async fn chat_context(&self, ctx, asker: &Asker, fresh: bool) -> Result<Option<String>>;
@@ -248,7 +250,7 @@ Since features never import each other, the core gives them four ways to work to
 
 - **Chat tools.** A feature lists functions in `tools()` and runs them in `run_tool`. Chat offers the model the tools of every feature allowed in that channel and sends each call back to the feature that owns it. A tool runs as the person who asked (`Asker`: user, server, channel, message), so it only sees what they can see and only changes their own things. A tool's error goes back to the model as the result, so it can fix its call. Example: reminders offers `create_reminder`; memory offers `memory` and `set_mood`; voice offers `send_voice_message`; drawing offers `draw_picture`; tinyfish offers `tinyfish_search` and `tinyfish_fetch`.
 - **Chat context.** `chat_context` returns a few lines chat saves with the newest question. Memory uses it for the list of memory files and Vivy's mood. All features' texts go in one `<context>` block just before the question (`history::context_block`): reference first and question last is what Claude's and Gemini's guides advise, and the tag marks it as the bot's, not a person's. It sits in the question, not the system prompt, so the system prompt and earlier turns stay the same and the prompt cache keeps working.
-- **Bot events.** `ctx.publish(BotEvent::...)` sends an event to every feature's `on_bot_event` (`src/core/events.rs`, a `tokio::sync::broadcast` channel). Reminders publishes `ReminderFired` (no listener yet) and the wheel publishes `WheelRoundResolved`, which memory listens to in order to log watched movies into `/memories/server/movies-watched.md`.
+- **Bot events.** `ctx.publish(BotEvent::...)` sends an event to every feature's `on_bot_event` (`src/core/events.rs`, a `tokio::sync::broadcast` channel). Reminders publishes `ReminderFired` (no listener yet); the wheel publishes `WheelRoundResolved` and `WheelRoundUndone` (which memory uses to log and retract entries in `/memories/server/movies-watched.md`); and all four games publish `GameFinished` (which memory logs into `/memories/server/game-highlights.md`).
 - **The status picture.** `stats` and `panels` let each feature add its own numbers and text to the control panel without the control panel knowing about it. See [control-panel.md](features/control-panel.md).
 
 ## Logging

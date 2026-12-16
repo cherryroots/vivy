@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use chrono::DateTime;
 use chrono_tz::Tz;
 use twilight_model::channel::message::component::{
     ButtonStyle, Component, Label, TextInput, TextInputStyle,
@@ -29,13 +30,14 @@ const FOOTER_ROOM: usize = 220;
 const MAX_NOTE_CHARS: usize = 350;
 /// Safe ceiling for a Components V2 TextDisplay block (Discord allows 4,000 across the message).
 const MAX_V2_TEXT: usize = 3850;
-/// Accent colors for Components V2 containers.
-const ACCENT_ACTIVE: u32 = 0x5865F2;
+/// Accent colors for Components V2 containers (unified on `VIVY_TEAL`).
+const ACCENT_ACTIVE: u32 = crate::util::discord::VIVY_TEAL;
 const ACCENT_PAUSED: u32 = 0x6B7280;
 const ACCENT_DANGER: u32 = 0xED4245;
 
 /// Muted hint shown when the user has not configured a timezone yet.
-pub const UTC_HINT: &str = "-# Showing UTC — run /timezone to set your local time.";
+pub const UTC_HINT: &str =
+    "-# Showing UTC — click 🌍 Set Timezone below (or run /timezone) to set your local time.";
 
 /// Every button/menu this feature makes. Custom IDs are built and parsed only here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +46,11 @@ pub enum Action {
     Pause { id: i64 },
     Resume { id: i64 },
     Cancel { id: i64 },
+    CancelConfirm { id: i64 },
+    CancelKeep { id: i64 },
     Run { id: i64 },
     // Ephemeral V2 manager actions
+    NewModal,
     Page { page: usize },
     Select { page: usize },
     Detail { id: i64, page: usize },
@@ -53,6 +58,7 @@ pub enum Action {
     DetailResume { id: i64, page: usize },
     DetailRun { id: i64, page: usize },
     DetailEdit { id: i64, page: usize },
+    DetailPrompt { id: i64, page: usize },
     DetailCancelAsk { id: i64, page: usize },
     DetailCancelConfirm { id: i64, page: usize },
 }
@@ -63,7 +69,10 @@ impl Action {
             Action::Pause { id } => format!("routines:pause:{id}"),
             Action::Resume { id } => format!("routines:resume:{id}"),
             Action::Cancel { id } => format!("routines:cancel:{id}"),
+            Action::CancelConfirm { id } => format!("routines:cancel_yes:{id}"),
+            Action::CancelKeep { id } => format!("routines:cancel_no:{id}"),
             Action::Run { id } => format!("routines:run:{id}"),
+            Action::NewModal => "routines:newmodal".to_string(),
             Action::Page { page } => format!("routines:page:{page}"),
             Action::Select { page } => format!("routines:select:{page}"),
             Action::Detail { id, page } => format!("routines:detail:{id}:{page}"),
@@ -71,6 +80,7 @@ impl Action {
             Action::DetailResume { id, page } => format!("routines:dresume:{id}:{page}"),
             Action::DetailRun { id, page } => format!("routines:drun:{id}:{page}"),
             Action::DetailEdit { id, page } => format!("routines:dedit:{id}:{page}"),
+            Action::DetailPrompt { id, page } => format!("routines:dprompt:{id}:{page}"),
             Action::DetailCancelAsk { id, page } => format!("routines:dcancel_ask:{id}:{page}"),
             Action::DetailCancelConfirm { id, page } => format!("routines:dcancel_yes:{id}:{page}"),
         }
@@ -89,9 +99,16 @@ impl Action {
             ["cancel", id] => Some(Action::Cancel {
                 id: id.parse().ok()?,
             }),
+            ["cancel_yes", id] => Some(Action::CancelConfirm {
+                id: id.parse().ok()?,
+            }),
+            ["cancel_no", id] => Some(Action::CancelKeep {
+                id: id.parse().ok()?,
+            }),
             ["run", id] => Some(Action::Run {
                 id: id.parse().ok()?,
             }),
+            ["newmodal"] => Some(Action::NewModal),
             ["page", page] => Some(Action::Page {
                 page: page.parse().ok()?,
             }),
@@ -115,6 +132,10 @@ impl Action {
                 page: page.parse().ok()?,
             }),
             ["dedit", id, page] => Some(Action::DetailEdit {
+                id: id.parse().ok()?,
+                page: page.parse().ok()?,
+            }),
+            ["dprompt", id, page] => Some(Action::DetailPrompt {
                 id: id.parse().ok()?,
                 page: page.parse().ok()?,
             }),
@@ -144,11 +165,66 @@ pub fn parse_edit_modal(action: &str) -> Option<(i64, usize)> {
 pub fn editable_when(task: &RoutineTask, zone: Tz) -> String {
     match &task.repeat_rule {
         Some(rule) => schedule::repeat_for_display(rule, zone),
-        None => task.schedule_text.clone(),
+        None => DateTime::from_timestamp(task.next_run_at, 0)
+            .map(|t| t.with_timezone(&zone).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| task.schedule_text.clone()),
     }
 }
 
-/// Discord modal for editing an existing routine's schedule, prompt, watch URL, and run cap.
+/// Discord modal for creating a new routine directly from `/dashboard`.
+pub fn create_modal() -> Modal {
+    let mut modal = Modal::new("routines:create", "New Routine").input(
+        "When (schedule)",
+        TextBox::short("when")
+            .placeholder("e.g. every day at 9:00, every 2 hours, in 30m")
+            .max_length(200)
+            .required(true),
+    );
+    #[allow(deprecated, reason = "the label goes on the Label around it instead")]
+    let prompt_input = TextInput {
+        id: None,
+        custom_id: "prompt".to_string(),
+        label: None,
+        max_length: Some(super::tools::MAX_PROMPT_CHARS as u16),
+        min_length: Some(1),
+        placeholder: Some("What should Vivy check, research, or do?".to_string()),
+        required: Some(true),
+        style: TextInputStyle::Paragraph,
+        value: None,
+    };
+    modal.components.push(Component::Label(Label {
+        id: None,
+        label: "Prompt".to_string(),
+        description: None,
+        component: Box::new(Component::TextInput(prompt_input)),
+    }));
+    modal
+        .input(
+            "Watch URL (optional)",
+            TextBox::short("watch_url")
+                .placeholder("Optional https:// URL for zero-cost change checks")
+                .max_length(500)
+                .required(false),
+        )
+        .input(
+            "Max runs (optional)",
+            TextBox::short("max_runs")
+                .placeholder("Optional positive integer (blank for unlimited)")
+                .max_length(16)
+                .required(false),
+        )
+        .input(
+            "Quiet watcher? (yes / no)",
+            TextBox::short("quiet")
+                .placeholder("yes = only notify when triggered; no = always notify")
+                .value("no")
+                .max_length(16)
+                .required(false),
+        )
+}
+
+/// Discord modal for editing an existing routine's schedule, prompt, watch URL, run cap,
+/// and quiet watcher mode.
 pub fn edit_modal(task: &RoutineTask, page: usize, zone: Tz) -> Modal {
     let when_value = shorten(&editable_when(task, zone), 200);
     let prompt_value = shorten(&task.prompt, super::tools::MAX_PROMPT_CHARS);
@@ -168,6 +244,12 @@ pub fn edit_modal(task: &RoutineTask, page: usize, zone: Tz) -> Modal {
     if let Some(max) = task.max_runs {
         max_runs_box = max_runs_box.value(max.to_string());
     }
+
+    let quiet_box = TextBox::short("quiet")
+        .placeholder("yes = quiet watcher (NO_NOTIFY), no = always notify")
+        .value(if task.only_if_triggered { "yes" } else { "no" })
+        .max_length(16)
+        .required(false);
 
     let mut modal = Modal::new(
         format!("routines:edit:{}:{page}", task.id),
@@ -204,6 +286,7 @@ pub fn edit_modal(task: &RoutineTask, page: usize, zone: Tz) -> Modal {
     modal
         .input("Watch URL (optional)", watch_box)
         .input("Max runs (optional)", max_runs_box)
+        .input("Quiet watcher? (yes / no)", quiet_box)
 }
 
 /// Paginated Components V2 list view for `/routines` (8 routines per page + select menu).
@@ -231,7 +314,21 @@ pub fn list_draft(
             text.push('\n');
             text.push_str(UTC_HINT);
         }
-        let mut row = vec![dashboard_back_button()];
+        let mut row = vec![
+            button(
+                Action::NewModal.custom_id(),
+                "New Routine",
+                ButtonStyle::Primary,
+            )
+            .emoji(emoji("➕")),
+            button(
+                Action::Page { page: 0 }.custom_id(),
+                "Refresh",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🔄")),
+            dashboard_back_button(),
+        ];
         if tz_unset {
             row.push(dashboard_tz_button());
         }
@@ -322,9 +419,8 @@ pub fn list_draft(
         menu_row(select),
     ];
 
-    let mut nav = Vec::new();
     if total_pages > 1 {
-        nav.push(
+        children.push(buttons([
             button(
                 Action::Page {
                     page: page.saturating_sub(1),
@@ -334,16 +430,12 @@ pub fn list_draft(
                 ButtonStyle::Secondary,
             )
             .disabled(page == 0),
-        );
-        nav.push(
             button(
                 format!("routines:noop:{page}"),
                 format!("Page {} / {total_pages}", page + 1),
                 ButtonStyle::Secondary,
             )
             .disabled(true),
-        );
-        nav.push(
             button(
                 Action::Page {
                     page: (page + 1).min(total_pages - 1),
@@ -353,13 +445,27 @@ pub fn list_draft(
                 ButtonStyle::Secondary,
             )
             .disabled(page + 1 >= total_pages),
-        );
+        ]));
     }
-    nav.push(dashboard_back_button());
+    let mut actions = vec![
+        button(
+            Action::NewModal.custom_id(),
+            "New Routine",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("➕")),
+        button(
+            Action::Page { page }.custom_id(),
+            "Refresh",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🔄")),
+        dashboard_back_button(),
+    ];
     if tz_unset {
-        nav.push(dashboard_tz_button());
+        actions.push(dashboard_tz_button());
     }
-    children.push(buttons(nav));
+    children.push(buttons(actions));
 
     Draft::new()
         .v2()
@@ -478,6 +584,7 @@ pub fn detail_draft(
     text.push_str("\n**Prompt**\n");
     let used = text.chars().count() + tail.chars().count();
     let prompt_budget = MAX_V2_TEXT.saturating_sub(used).max(200);
+    let prompt_truncated = task.prompt.chars().count() > prompt_budget;
     text.push_str(&shorten(&task.prompt, prompt_budget));
     text.push_str(&tail);
 
@@ -507,12 +614,14 @@ pub fn detail_draft(
                 "▶ Resume",
                 ButtonStyle::Success,
             )
+            .disabled(is_running)
         } else {
             button(
                 Action::DetailPause { id, page }.custom_id(),
                 "⏸ Pause",
                 ButtonStyle::Secondary,
             )
+            .disabled(is_running)
         };
         let mut row = vec![toggle];
         if can_trigger {
@@ -542,23 +651,68 @@ pub fn detail_draft(
                 .disabled(is_running),
             );
         }
-        row.push(button(
-            Action::DetailCancelAsk { id, page }.custom_id(),
-            "🗑 Cancel",
-            ButtonStyle::Danger,
-        ));
+        row.push(
+            button(
+                Action::DetailCancelAsk { id, page }.custom_id(),
+                "🗑️ Cancel",
+                ButtonStyle::Danger,
+            )
+            .disabled(is_running),
+        );
         row.push(button(
             Action::Page { page }.custom_id(),
             "← Back",
             ButtonStyle::Secondary,
         ));
-        children.push(buttons(row));
+        for chunk in row.chunks(5) {
+            children.push(buttons(chunk.to_vec()));
+        }
+        if prompt_truncated {
+            children.push(buttons([button(
+                Action::DetailPrompt { id, page }.custom_id(),
+                "View Full Prompt",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("📄"))]));
+        }
     }
 
     Draft::new()
         .v2()
         .ephemeral()
         .components(vec![v2_container(Some(accent), children)])
+        .allowed_mentions(no_pings())
+}
+
+/// Ephemeral 2-step confirmation card shown when clicking `Cancel` on a channel notification.
+pub fn channel_cancel_confirm_draft(task: &RoutineTask) -> Draft {
+    let preview = shorten(&one_line(&task.prompt), 140);
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(
+            Some(ACCENT_DANGER),
+            vec![
+                v2_text(format!(
+                    "### ⚠️ Cancel Routine #{}?\nThis permanently deletes the routine.\n-# {preview}",
+                    task.id
+                )),
+                v2_separator(),
+                buttons([
+                    button(
+                        Action::CancelConfirm { id: task.id }.custom_id(),
+                        "Confirm Cancel",
+                        ButtonStyle::Danger,
+                    )
+                    .emoji(emoji("🗑️")),
+                    button(
+                        Action::CancelKeep { id: task.id }.custom_id(),
+                        "Keep",
+                        ButtonStyle::Secondary,
+                    ),
+                ]),
+            ],
+        )])
         .allowed_mentions(no_pings())
 }
 
@@ -1011,7 +1165,7 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["⏸ Pause", "⚡ Run", "✏️ Edit", "🗑 Cancel", "← Back"]
+            ["⏸ Pause", "⚡ Run", "✏️ Edit", "🗑️ Cancel", "← Back"]
         );
 
         // When viewer cannot edit or trigger (e.g. admin viewing an owner's routine),
@@ -1036,7 +1190,7 @@ mod tests {
             .iter()
             .map(|b| b["label"].as_str().unwrap())
             .collect();
-        assert_eq!(rlabels, ["⏸ Pause", "🗑 Cancel", "← Back"]);
+        assert_eq!(rlabels, ["⏸ Pause", "🗑️ Cancel", "← Back"]);
 
         let confirm = detail_draft(
             &task,
@@ -1063,12 +1217,12 @@ mod tests {
     }
 
     #[test]
-    fn edit_modal_prefills_all_four_fields() {
+    fn edit_modal_prefills_all_five_fields() {
         let mut task = sample_task(4);
         task.watch_url = Some("https://example.com/rss".into());
         let modal = edit_modal(&task, 2, Tz::UTC);
         assert_eq!(modal.custom_id, "routines:edit:4:2");
-        assert_eq!(modal.components.len(), 4);
+        assert_eq!(modal.components.len(), 5);
     }
 
     #[test]

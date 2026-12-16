@@ -32,8 +32,8 @@ use tracing::warn;
 
 use crate::ai::ToolDef;
 use crate::core::{
-    Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab,
-    Feature, ModalInteraction, Result, Stat,
+    Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
+    DashboardTab, Feature, ModalInteraction, Result, Stat, user_error,
 };
 use crate::util::discord::{Draft, GuildId};
 
@@ -57,7 +57,7 @@ impl Feature for Wheel {
         let Some(guild) = req.guild else {
             return Ok(Vec::new());
         };
-        if !(ctx.is_admin(req.user) || ctx.is_owner(req.user)) {
+        if !ctx.can_admin(req.user) {
             return Ok(Vec::new());
         }
         let detail = admin::dashboard_summary(ctx, guild).await?;
@@ -66,7 +66,8 @@ impl Feature for Wheel {
                 key: "wheel_admin",
                 emoji: "🎡",
                 label: "Wheel Admin",
-                order: 55,
+                order: 70,
+                group: DashboardGroup::Admin,
             },
             detail,
         }])
@@ -82,10 +83,10 @@ impl Feature for Wheel {
             return Ok(None);
         }
         let Some(guild) = req.guild else {
-            return Ok(None);
+            return Err(user_error("Wheel Admin is only available in a server."));
         };
-        if !(ctx.is_admin(req.user) || ctx.is_owner(req.user)) {
-            return Ok(None);
+        if !ctx.can_admin(req.user) {
+            return Err(user_error("Only bot admins can open Wheel Admin."));
         }
         Ok(Some(admin::render_home_for_dashboard(ctx, guild).await?))
     }

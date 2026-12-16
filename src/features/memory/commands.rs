@@ -17,8 +17,8 @@ use crate::core::{
     BotCtx, ComponentInteraction, ModalInteraction, Respond, Response, Result, user_error,
 };
 use crate::util::discord::{
-    Draft, Modal, button, buttons, dashboard_back_button, emoji, menu, menu_option, menu_row,
-    no_pings, v2_container, v2_separator, v2_text,
+    Draft, Modal, UserId, button, buttons, dashboard_back_button, display_name, emoji, menu,
+    menu_option, menu_row, no_pings, v2_container, v2_separator, v2_text,
 };
 use crate::util::{count, shorten};
 
@@ -26,8 +26,8 @@ use crate::util::{count, shorten};
 const PAGE_CHUNK_CHARS: usize = 1800;
 /// Maximum file length editable inside a Discord modal TextInput.
 const MAX_MODAL_EDIT_CHARS: usize = 4000;
-/// Accent color for the Memory Components V2 card.
-const ACCENT_MEMORY: u32 = 0x5865F2;
+/// Accent color for the Memory Components V2 card (unified on `VIVY_TEAL`).
+const ACCENT_MEMORY: u32 = crate::util::discord::VIVY_TEAL;
 const ACCENT_DANGER: u32 = 0xED4245;
 /// Maximum inline path length embedded directly in a custom_id before falling back to a token.
 const MAX_INLINE_PATH_BYTES: usize = 64;
@@ -83,6 +83,34 @@ pub async fn dashboard_summary(bot: &BotCtx, guild: Option<u64>, user: u64) -> R
     }
 }
 
+/// Resolves cached Discord display names for all user IDs appearing under `/memories/users/<id>/`.
+fn resolve_user_names(bot: &BotCtx, folder: &Folder) -> HashMap<u64, String> {
+    let mut names = HashMap::new();
+    for path in folder.keys() {
+        if let Some(rest) = path.strip_prefix("/memories/users/")
+            && let Some(uid_str) = rest.split('/').next()
+            && let Ok(uid) = uid_str.parse::<u64>()
+            && !names.contains_key(&uid)
+            && let Some(cached) = bot.cache.user(UserId::new(uid))
+        {
+            names.insert(uid, display_name(&cached).to_string());
+        }
+    }
+    names
+}
+
+/// Returns the initial path for `/dashboard → Memory`: auto-opens `about.md` when it is
+/// the sole file in `About you` so the user immediately sees the Edit button.
+fn default_browse_path(folder: &Folder, guild: Option<u64>, user: u64) -> String {
+    let own = own_area_for(guild, user);
+    let about = format!("{own}/about.md");
+    if matching_count(folder, &own) == 1 && folder.contains_key(&about) {
+        about
+    } else {
+        own
+    }
+}
+
 /// Renders the Memory tab inside `/dashboard`.
 pub async fn render_dashboard(
     bot: &BotCtx,
@@ -92,9 +120,10 @@ pub async fn render_dashboard(
     is_owner: bool,
 ) -> Result<Draft> {
     let folder = load_in(bot, guild, user).await?;
-    let path = own_area_for(guild, user);
-    Ok(render_browser_draft(
-        &folder, &path, 0, guild, user, is_admin, is_owner, None,
+    let names = resolve_user_names(bot, &folder);
+    let path = default_browse_path(&folder, guild, user);
+    Ok(render_browser_draft_with(
+        &folder, &path, 0, 0, guild, user, is_admin, is_owner, None, &names,
     ))
 }
 
@@ -121,12 +150,37 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
             .values
             .first()
             .ok_or_else(|| user_error("Pick a file or folder first."))?;
+        let folder = load_in(bot, guild, user).await?;
+        let names = resolve_user_names(bot, &folder);
+        if let Some(rest) = raw.strip_prefix("__mpage:") {
+            let Some((mp_str, path_ref)) = rest.split_once(':') else {
+                return Err(user_error(
+                    "That menu expired. Reopen Memory in `/dashboard`.",
+                ));
+            };
+            let menu_page: usize = mp_str.parse().unwrap_or(0);
+            let path = decode_path_ref(path_ref)
+                .unwrap_or_else(|| default_browse_path(&folder, guild, user));
+            let draft = render_browser_draft_with(
+                &folder, &path, 0, menu_page, guild, user, is_admin, is_owner, None, &names,
+            );
+            i.create_response(bot, Response::UpdateMessage(draft))
+                .await?;
+            return Ok(());
+        }
         let path = decode_path_ref(raw)
             .ok_or_else(|| user_error("That menu expired. Reopen Memory in `/dashboard`."))?;
-        let folder = load_in(bot, guild, user).await?;
-        let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, is_owner, None);
+        let draft = render_browser_draft_with(
+            &folder, &path, 0, 0, guild, user, is_admin, is_owner, None, &names,
+        );
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
+        return Ok(());
+    }
+
+    if action == "bnew" {
+        let modal = build_new_note_modal(guild, user);
+        i.create_response(bot, Response::Modal(modal)).await?;
         return Ok(());
     }
 
@@ -140,8 +194,10 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
         let path = decode_path_ref(path_ref)
             .ok_or_else(|| user_error("That button expired. Reopen Memory in `/dashboard`."))?;
         let folder = load_in(bot, guild, user).await?;
-        let draft =
-            render_browser_draft(&folder, &path, page, guild, user, is_admin, is_owner, None);
+        let names = resolve_user_names(bot, &folder);
+        let draft = render_browser_draft_with(
+            &folder, &path, page, 0, guild, user, is_admin, is_owner, None, &names,
+        );
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
         return Ok(());
@@ -174,23 +230,26 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
             return Err(user_error(delete_permission_error(&path)));
         }
         let folder = load_in(bot, guild, user).await?;
+        let names = resolve_user_names(bot, &folder);
         let files = matching_count(&folder, &path);
         if files == 0 {
-            let draft = render_browser_draft(
+            let draft = render_browser_draft_with(
                 &folder,
                 &path,
+                0,
                 0,
                 guild,
                 user,
                 is_admin,
                 is_owner,
                 Some("There is nothing left to delete here."),
+                &names,
             );
             i.create_response(bot, Response::UpdateMessage(draft))
                 .await?;
             return Ok(());
         }
-        let draft = render_delete_confirm_v2(&path, files, guild, user);
+        let draft = render_delete_confirm_v2(&folder, &path, files, guild, user, &names);
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
         return Ok(());
@@ -210,25 +269,28 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
         } else {
             match removed {
                 0 => format!("There was nothing at `{path}`."),
-                1 => format!("🗑 Deleted `{path}`."),
-                n => format!("🗑 Deleted `{path}` ({n} files)."),
+                1 => format!("🗑️ Deleted `{path}`."),
+                n => format!("🗑️ Deleted `{path}` ({n} files)."),
             }
         };
         let folder = load_in(bot, guild, user).await?;
+        let names = resolve_user_names(bot, &folder);
         let next_path = if folder.contains_key(&path) || matching_count(&folder, &path) > 0 {
             path
         } else {
-            own
+            default_browse_path(&folder, guild, user)
         };
-        let draft = render_browser_draft(
+        let draft = render_browser_draft_with(
             &folder,
             &next_path,
+            0,
             0,
             guild,
             user,
             is_admin,
             is_owner,
             Some(&note),
+            &names,
         );
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
@@ -236,9 +298,13 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
     }
 
     if let Some(path_ref) = action.strip_prefix("bdel_no:") {
-        let path = decode_path_ref(path_ref).unwrap_or_else(|| own_area_for(guild, user));
         let folder = load_in(bot, guild, user).await?;
-        let draft = render_browser_draft(&folder, &path, 0, guild, user, is_admin, is_owner, None);
+        let names = resolve_user_names(bot, &folder);
+        let path =
+            decode_path_ref(path_ref).unwrap_or_else(|| default_browse_path(&folder, guild, user));
+        let draft = render_browser_draft_with(
+            &folder, &path, 0, 0, guild, user, is_admin, is_owner, None, &names,
+        );
         i.create_response(bot, Response::UpdateMessage(draft))
             .await?;
         return Ok(());
@@ -331,17 +397,43 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
     Ok(())
 }
 
-/// Handles the `/memory show` `✏️ Edit` modal submission (`edit:<path_ref>`).
+/// Handles Memory modal submissions: `edit:<path_ref>` and `new`.
 pub async fn on_modal(bot: &BotCtx, m: &ModalInteraction, action: &str) -> Result<()> {
-    let Some(path_ref) = action.strip_prefix("edit:") else {
-        return Err(user_error("Unknown memory form."));
-    };
-    let path = decode_path_ref(path_ref)
-        .ok_or_else(|| user_error("That form expired. Reopen Memory in `/dashboard`."))?;
     let user = m.user.id.get();
     let guild = m.guild_id.map(|g| g.get());
     let is_owner = bot.is_owner(m.user.id);
     let is_admin = bot.can_admin(m.user.id);
+
+    let (path, is_new) = if action == "new" {
+        let raw_name = m
+            .inputs
+            .iter()
+            .find(|(k, _)| k == "name")
+            .map(|(_, v)| v.trim())
+            .unwrap_or_default();
+        if raw_name.is_empty() {
+            return Err(user_error(
+                "Enter a note filename (e.g. `about.md` or `games.md`).",
+            ));
+        }
+        let name = if raw_name.contains('.') {
+            raw_name.to_string()
+        } else {
+            format!("{raw_name}.md")
+        };
+        if name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err(user_error("Use a simple filename without `/` or `..`."));
+        }
+        let own = own_area_for(guild, user);
+        let full = folder::clean_path(&format!("{own}/{name}")).map_err(user_error)?;
+        (full, true)
+    } else if let Some(path_ref) = action.strip_prefix("edit:") {
+        let path = decode_path_ref(path_ref)
+            .ok_or_else(|| user_error("That form expired. Reopen Memory in `/dashboard`."))?;
+        (path, false)
+    } else {
+        return Err(user_error("Unknown memory form."));
+    };
 
     if !can_edit_path(guild, user, is_admin, is_owner, &path) {
         return Err(user_error(edit_permission_error(&path)));
@@ -406,24 +498,71 @@ pub async fn on_modal(bot: &BotCtx, m: &ModalInteraction, action: &str) -> Resul
         recall::refresh_paths_bg(bot, scope, vec![path.clone()]);
     }
 
-    let note = if changed > 0 {
+    let note = if is_new {
+        "➕ Saved new note."
+    } else if changed > 0 {
         "✏️ Saved changes."
     } else {
         "No changes made."
     };
-    let draft = render_browser_draft(
+    let names = resolve_user_names(bot, &fresh_folder);
+    let draft = render_browser_draft_with(
         &fresh_folder,
         &path,
+        0,
         0,
         guild,
         user,
         is_admin,
         is_owner,
         Some(note),
+        &names,
     );
     m.create_response(bot, Response::UpdateMessage(draft))
         .await?;
     Ok(())
+}
+
+fn build_new_note_modal(guild: Option<u64>, user: u64) -> Modal {
+    let own = own_area_for(guild, user);
+    let mut modal = Modal::new("memory:new", "Add Memory Note");
+    #[allow(deprecated, reason = "the label goes on the Label around it instead")]
+    let name_input = TextInput {
+        id: None,
+        custom_id: "name".to_string(),
+        label: None,
+        max_length: Some(64),
+        min_length: Some(1),
+        placeholder: Some("about.md, games.md, preferences.md…".to_string()),
+        required: Some(true),
+        style: TextInputStyle::Short,
+        value: Some("about.md".to_string()),
+    };
+    modal.components.push(Component::Label(Label {
+        id: None,
+        label: shorten(&format!("Filename (under {own}/)"), 45),
+        description: None,
+        component: Box::new(Component::TextInput(name_input)),
+    }));
+    #[allow(deprecated, reason = "the label goes on the Label around it instead")]
+    let content_input = TextInput {
+        id: None,
+        custom_id: "content".to_string(),
+        label: None,
+        max_length: Some(MAX_MODAL_EDIT_CHARS as u16),
+        min_length: Some(1),
+        placeholder: Some("Write a short note for Vivy to remember about you…".to_string()),
+        required: Some(true),
+        style: TextInputStyle::Paragraph,
+        value: None,
+    };
+    modal.components.push(Component::Label(Label {
+        id: None,
+        label: "Note content".to_string(),
+        description: None,
+        component: Box::new(Component::TextInput(content_input)),
+    }));
+    modal
 }
 
 fn build_edit_modal(path: &str, content: &str) -> Modal {
@@ -451,7 +590,7 @@ fn build_edit_modal(path: &str, content: &str) -> Modal {
     modal
 }
 
-/// Renders the `/memory show` paginated Components V2 browser for `path` at `page`.
+/// Renders the `/dashboard → Memory` paginated Components V2 browser for `path` at `page`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_browser_draft(
     folder: &Folder,
@@ -463,6 +602,25 @@ pub fn render_browser_draft(
     is_owner: bool,
     note: Option<&str>,
 ) -> Draft {
+    let empty = HashMap::new();
+    render_browser_draft_with(
+        folder, path, page, 0, guild, user, is_admin, is_owner, note, &empty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_browser_draft_with(
+    folder: &Folder,
+    path: &str,
+    page: usize,
+    menu_page: usize,
+    guild: Option<u64>,
+    user: u64,
+    is_admin: bool,
+    is_owner: bool,
+    note: Option<&str>,
+    user_names: &HashMap<u64, String>,
+) -> Draft {
     let is_single_file = folder.contains_key(path);
     let raw_text = if is_single_file {
         folder.get(path).cloned().unwrap_or_default()
@@ -470,7 +628,7 @@ pub fn render_browser_draft(
         dump(folder, path)
     };
 
-    let (label_emoji, title) = friendly_label(path, guild, user);
+    let (label_emoji, title) = friendly_label(path, guild, user, user_names);
     let chunks = if raw_text.is_empty() {
         Vec::new()
     } else {
@@ -489,23 +647,33 @@ pub fn render_browser_draft(
         header.push_str(&format!("### {label_emoji} {title}\n-# `{path}`"));
     }
 
-    let body = match chunks.get(page) {
+    let can_edit = can_edit_path(guild, user, is_admin, is_owner, path);
+    let too_long_for_modal =
+        is_single_file && can_edit && raw_text.chars().count() > MAX_MODAL_EDIT_CHARS;
+    let mut body = match chunks.get(page) {
         Some(chunk) => format!("```md\n{}\n```", fence_safe(chunk)),
         None => {
             if path == own_area_for(guild, user) {
-                "I haven't saved anything about you here yet.".to_string()
+                "I haven't saved anything about you here yet. Click **Add Note** to add one!"
+                    .to_string()
             } else {
                 format!("There's nothing at `{path}`.")
             }
         }
     };
+    if too_long_for_modal {
+        body.push_str(&format!(
+            "\n-# ✏️ Edit is disabled because this file exceeds Discord's {MAX_MODAL_EDIT_CHARS}-character modal limit — use Download .md or ask Vivy to edit a section."
+        ));
+    }
 
     let mut children = vec![v2_text(shorten(&format!("{header}\n\n{body}"), 3900))];
+    children.push(v2_separator());
 
-    let options = build_browser_options(folder, path, guild, user);
+    let (options, placeholder) =
+        build_browser_options(folder, path, menu_page, guild, user, user_names);
     if !options.is_empty() {
-        children.push(v2_separator());
-        let select = menu("memory:bsel", options).placeholder("Browse a scope or file…");
+        let select = menu("memory:bsel", options).placeholder(placeholder);
         children.push(menu_row(select));
     }
 
@@ -543,21 +711,26 @@ pub fn render_browser_draft(
 
     let own = own_area_for(guild, user);
     let mut action_buttons = Vec::new();
-    if is_single_file && can_edit_path(guild, user, is_admin, is_owner, path) {
+    if is_single_file && can_edit {
         action_buttons.push(
             button(
                 format!("memory:bedit:{path_ref}"),
-                "✏️ Edit",
+                "Edit",
                 ButtonStyle::Primary,
             )
-            .disabled(raw_text.chars().count() > MAX_MODAL_EDIT_CHARS),
+            .emoji(emoji("✏️"))
+            .disabled(too_long_for_modal),
         );
     }
-    if !raw_text.is_empty() && can_edit_path(guild, user, is_admin, is_owner, path) {
+    if path == own || path.starts_with(&format!("{own}/")) {
+        action_buttons
+            .push(button("memory:bnew", "Add Note", ButtonStyle::Secondary).emoji(emoji("➕")));
+    }
+    if !raw_text.is_empty() && can_edit {
         let (label, icon) = if path == own {
             ("Forget Me", "🧹")
         } else {
-            ("Delete", "🗑")
+            ("Delete", "🗑️")
         };
         action_buttons.push(
             button(
@@ -569,15 +742,18 @@ pub fn render_browser_draft(
         );
     }
     if !raw_text.is_empty() {
-        action_buttons.push(button(
-            format!("memory:bdl:{path_ref}"),
-            "📎 Download .md",
-            ButtonStyle::Secondary,
-        ));
+        action_buttons.push(
+            button(
+                format!("memory:bdl:{path_ref}"),
+                "Download .md",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("📎")),
+        );
     }
     action_buttons.push(dashboard_back_button());
 
-    // Pack into 1 row if <= 5 buttons total, otherwise 2 clean rows.
+    // Pack cleanly with <= 5 buttons per row.
     if !nav_buttons.is_empty() && nav_buttons.len() + action_buttons.len() <= 5 {
         nav_buttons.extend(action_buttons);
         children.push(buttons(nav_buttons));
@@ -585,8 +761,8 @@ pub fn render_browser_draft(
         if !nav_buttons.is_empty() {
             children.push(buttons(nav_buttons));
         }
-        if !action_buttons.is_empty() {
-            children.push(buttons(action_buttons));
+        for chunk in action_buttons.chunks(5) {
+            children.push(buttons(chunk.to_vec()));
         }
     }
 
@@ -597,15 +773,49 @@ pub fn render_browser_draft(
         .allowed_mentions(no_pings())
 }
 
-/// Inline Components V2 2-step confirmation card for deleting a memory file or folder.
-fn render_delete_confirm_v2(path: &str, files: usize, guild: Option<u64>, user: u64) -> Draft {
+/// Inline Components V2 2-step confirmation card for deleting a memory file or folder,
+/// keeping a short preview of what will be deleted visible above the buttons.
+fn render_delete_confirm_v2(
+    folder: &Folder,
+    path: &str,
+    files: usize,
+    guild: Option<u64>,
+    user: u64,
+    user_names: &HashMap<u64, String>,
+) -> Draft {
     let token = encode_path_ref(path);
-    let (ic, title) = friendly_label(path, guild, user);
+    let (ic, title) = friendly_label(path, guild, user, user_names);
     let own = own_area_for(guild, user);
     let confirm_label = if path == own {
         format!("Confirm Forget ({})", count(files, "file"))
     } else {
         format!("Confirm Delete ({})", count(files, "file"))
+    };
+    let preview = if let Some(content) = folder.get(path) {
+        let snippet = shorten(content.trim(), 240);
+        format!("\n\n```md\n{}\n```", fence_safe(&snippet))
+    } else {
+        let prefix = format!("{path}/");
+        let mut names: Vec<&str> = folder
+            .keys()
+            .filter(|p| **p == path || p.starts_with(&prefix) || path == ROOT)
+            .map(String::as_str)
+            .take(5)
+            .collect();
+        names.sort_unstable();
+        if names.is_empty() {
+            String::new()
+        } else {
+            let mut list = names
+                .iter()
+                .map(|p| format!("- `{p}`"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if files > names.len() {
+                list.push_str(&format!("\n- …and {} more", files - names.len()));
+            }
+            format!("\n\n{list}")
+        }
     };
     let row = buttons([
         button(
@@ -613,7 +823,7 @@ fn render_delete_confirm_v2(path: &str, files: usize, guild: Option<u64>, user: 
             confirm_label,
             ButtonStyle::Danger,
         )
-        .emoji(emoji("🗑")),
+        .emoji(emoji("🗑️")),
         button(
             format!("memory:bdel_no:{token}"),
             "Cancel",
@@ -627,7 +837,7 @@ fn render_delete_confirm_v2(path: &str, files: usize, guild: Option<u64>, user: 
             Some(ACCENT_DANGER),
             vec![
                 v2_text(format!(
-                    "### ⚠️ Delete {ic} {title}?\nThis permanently removes **{}** under `{path}`.",
+                    "### ⚠️ Delete {ic} {title}?\nThis permanently removes **{}** under `{path}`.{preview}",
                     count(files, "file")
                 )),
                 v2_separator(),
@@ -637,13 +847,19 @@ fn render_delete_confirm_v2(path: &str, files: usize, guild: Option<u64>, user: 
         .allowed_mentions(no_pings())
 }
 
-/// Builds up to 25 friendly Select Menu options (top scopes first, then files).
+/// Builds up to 25 friendly Select Menu options (top scopes first, then files),
+/// paginating cleanly when there are more than 25 entries.
 fn build_browser_options(
     folder: &Folder,
     active_path: &str,
+    menu_page: usize,
     guild: Option<u64>,
     user: u64,
-) -> Vec<twilight_util::builder::message::SelectMenuOptionBuilder> {
+    user_names: &HashMap<u64, String>,
+) -> (
+    Vec<twilight_util::builder::message::SelectMenuOptionBuilder>,
+    String,
+) {
     let mut entries: Vec<(String, &'static str, String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -714,19 +930,6 @@ fn build_browser_options(
         );
     }
 
-    // Ensure active path itself is present if it isn't one of the scopes above.
-    if !seen.contains(active_path) && folder.contains_key(active_path) {
-        let (ic, label) = friendly_label(active_path, guild, user);
-        push_entry(
-            &mut entries,
-            &mut seen,
-            active_path.to_string(),
-            ic,
-            label,
-            active_path.to_string(),
-        );
-    }
-
     // Prioritize caller's own files, then server/vivy files, then any remaining files.
     let own_prefix = format!("{own}/");
     let mut paths: Vec<&String> = folder.keys().collect();
@@ -744,28 +947,74 @@ fn build_browser_options(
     });
 
     for p in paths {
-        if entries.len() >= 25 {
-            break;
-        }
-        let (ic, label) = friendly_label(p, guild, user);
+        let (ic, label) = friendly_label(p, guild, user, user_names);
         push_entry(&mut entries, &mut seen, p.clone(), ic, label, p.clone());
     }
 
-    entries
-        .into_iter()
-        .take(25)
-        .map(|(path, ic, label, desc)| {
-            let value = encode_path_ref(&path);
-            menu_option(shorten(&label, 100), value)
+    let total = entries.len();
+    if total <= 25 {
+        let opts = entries
+            .into_iter()
+            .map(|(path, ic, label, desc)| {
+                let value = encode_path_ref(&path);
+                menu_option(shorten(&label, 100), value)
+                    .emoji(emoji(ic))
+                    .description(shorten(&desc, 100))
+                    .default(path == active_path)
+            })
+            .collect();
+        return (opts, "Browse a scope or file…".to_string());
+    }
+
+    // Paginate cleanly in slices of 23 so Prev/Next menu options always fit inside 25.
+    const MENU_PAGE_SIZE: usize = 23;
+    let total_pages = total.div_ceil(MENU_PAGE_SIZE);
+    let page = menu_page.min(total_pages - 1);
+    let start = page * MENU_PAGE_SIZE;
+    let end = (start + MENU_PAGE_SIZE).min(total);
+    let active_ref = encode_path_ref(active_path);
+
+    let mut opts = Vec::with_capacity(25);
+    if page > 0 {
+        opts.push(
+            menu_option(
+                format!("Earlier files (page {}/{total_pages})", page),
+                format!("__mpage:{}:{active_ref}", page - 1),
+            )
+            .emoji(emoji("⬅️"))
+            .description("Show previous files in the menu"),
+        );
+    }
+    for (path, ic, label, desc) in &entries[start..end] {
+        let value = encode_path_ref(path);
+        opts.push(
+            menu_option(shorten(label, 100), value)
                 .emoji(emoji(ic))
-                .description(shorten(&desc, 100))
-                .default(path == active_path)
-        })
-        .collect()
+                .description(shorten(desc, 100))
+                .default(path == active_path),
+        );
+    }
+    if page + 1 < total_pages {
+        opts.push(
+            menu_option(
+                format!("More files (page {}/{total_pages})", page + 2),
+                format!("__mpage:{}:{active_ref}", page + 1),
+            )
+            .emoji(emoji("➡️"))
+            .description(format!("{} more files available", total - end)),
+        );
+    }
+    let placeholder = format!("Browse a scope or file ({}–{} of {total})…", start + 1, end);
+    (opts, placeholder)
 }
 
-/// Human-friendly `(emoji, title)` for a memory path, hiding raw user IDs where possible.
-fn friendly_label(path: &str, guild: Option<u64>, user: u64) -> (&'static str, String) {
+/// Human-friendly `(emoji, title)` for a memory path, resolving cached Discord display names.
+fn friendly_label(
+    path: &str,
+    guild: Option<u64>,
+    user: u64,
+    user_names: &HashMap<u64, String>,
+) -> (&'static str, String) {
     let own = own_area_for(guild, user);
     if path == own {
         return ("👤", "About you".to_string());
@@ -790,14 +1039,21 @@ fn friendly_label(path: &str, guild: Option<u64>, user: u64) -> (&'static str, S
     }
     if let Some(rest) = path.strip_prefix("/memories/users/") {
         if let Some((uid, rel)) = rest.split_once('/') {
-            let chars: Vec<char> = uid.chars().collect();
-            let short_id = if chars.len() > 4 {
-                let tail: String = chars[chars.len() - 4..].iter().collect();
-                format!("…{tail}")
-            } else {
-                uid.to_string()
-            };
-            return ("👥", format!("User {short_id} · {rel}"));
+            let who = uid
+                .parse::<u64>()
+                .ok()
+                .and_then(|id| user_names.get(&id))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let chars: Vec<char> = uid.chars().collect();
+                    if chars.len() > 4 {
+                        let tail: String = chars[chars.len() - 4..].iter().collect();
+                        format!("User …{tail}")
+                    } else {
+                        format!("User {uid}")
+                    }
+                });
+            return ("👥", format!("{who} · {rel}"));
         }
         return ("👥", format!("User {rest}"));
     }
@@ -1056,7 +1312,7 @@ mod tests {
             .collect();
         assert_eq!(
             btn_labels,
-            ["✏️ Edit", "Delete", "📎 Download .md", "Dashboard"]
+            ["Edit", "Add Note", "Delete", "Download .md", "Dashboard"]
         );
 
         // Own folder root offers "Forget Me" instead of generic "Delete".
@@ -1077,7 +1333,10 @@ mod tests {
             .iter()
             .map(|b| b["label"].as_str().unwrap())
             .collect();
-        assert_eq!(rbtns, ["Forget Me", "📎 Download .md", "Dashboard"]);
+        assert_eq!(
+            rbtns,
+            ["Add Note", "Forget Me", "Download .md", "Dashboard"]
+        );
 
         // Non-admin viewing server file: no Edit or Delete button, only Download + Dashboard.
         let server_view = render_browser_draft(
@@ -1097,17 +1356,33 @@ mod tests {
             .iter()
             .map(|b| b["label"].as_str().unwrap())
             .collect();
-        assert_eq!(sbtns, ["📎 Download .md", "Dashboard"]);
+        assert_eq!(sbtns, ["Download .md", "Dashboard"]);
     }
 
     #[test]
     fn delete_confirm_v2_shows_file_count() {
-        let draft = render_delete_confirm_v2("/memories/server", 3, Some(10), 42);
+        let folder: Folder = [
+            ("/memories/server/a.md", "a"),
+            ("/memories/server/b.md", "b"),
+            ("/memories/server/c.md", "c"),
+        ]
+        .iter()
+        .map(|(p, c)| (p.to_string(), c.to_string()))
+        .collect();
+        let draft = render_delete_confirm_v2(
+            &folder,
+            "/memories/server",
+            3,
+            Some(10),
+            42,
+            &HashMap::new(),
+        );
         let json = serde_json::to_value(&draft).unwrap();
         let body = json["components"][0]["components"][0]["content"]
             .as_str()
             .unwrap();
         assert!(body.contains("3 files"));
+        assert!(body.contains("/memories/server/a.md"));
         let labels: Vec<&str> = json["components"][0]["components"][2]["components"]
             .as_array()
             .unwrap()

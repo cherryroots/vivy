@@ -112,15 +112,20 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "get_channel_info",
     "list_channels",
     "get_user_info",
+    "look_at_profile_picture",
     "get_pinned_messages",
     "list_server_events",
     "get_message",
     "read_recent_messages",
     "search_messages",
+    "look_back_at_answers",
     "list_server_emoji",
     "describe_server_emoji",
     "get_wheel_status",
     "get_game_leaderboard",
+    "get_snails_leaderboard",
+    "list_music_tracks",
+    "list_interactive_cards",
     "recall_memory",
     "sandbox_run",
     "sandbox_workspace",
@@ -728,7 +733,7 @@ async fn run_agent_turn(
         posted: Default::default(),
     };
     let is_owner = ctx.is_owner(asker.user);
-    let (tools, owners) = safe_tools_for(ctx, &asker).await;
+    let (tools, owners) = safe_tools_for(ctx, &asker, provider.opens_files()).await;
     let zone = task_zone(ctx, task).await;
     let user_prompt = build_user_prompt(task, now, zone, watch_snapshot);
 
@@ -855,6 +860,7 @@ pub fn filter_safe_tools(tools: Vec<ToolDef>, is_owner: bool) -> Vec<ToolDef> {
 async fn safe_tools_for(
     ctx: &BotCtx,
     asker: &Asker,
+    opens_files: bool,
 ) -> (Vec<ToolDef>, HashMap<&'static str, Arc<dyn Feature>>) {
     let is_owner = ctx.is_owner(asker.user);
     let parent = ctx
@@ -866,7 +872,7 @@ async fn safe_tools_for(
         if !ctx.allows_with_parent(feature.name(), asker.guild, asker.channel, parent) {
             continue;
         }
-        for tool in filter_safe_tools(feature.tools(), is_owner) {
+        for tool in filter_safe_tools(feature.tools_for_provider(opens_files), is_owner) {
             owners.insert(tool.name, feature.clone());
             tools.push(tool);
         }

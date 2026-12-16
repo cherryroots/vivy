@@ -10,12 +10,14 @@
 
 pub mod game;
 mod play;
+pub mod stats;
 mod ui;
 
 use serde::Deserialize;
 
 use crate::features::games::quotes::QuoteRules;
 pub use play::{WhoSaidIt, on_component, who_said_it};
+pub use stats::{MIGRATION, leaderboard};
 
 /// `[features.games.who_said_it]` settings.
 #[derive(Debug, Clone, Deserialize)]

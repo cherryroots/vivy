@@ -5,15 +5,17 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use super::store::{
-    self, Card, CardKind, CardState, CardView, CloseOutcome, NewCard, RSVP_OPTIONS,
+    self, Card, CardKind, CardState, CardView, CloseOutcome, NewCard, RSVP_OPTIONS, ReopenOutcome,
 };
 use super::ui;
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, user_error};
-use crate::util::discord::{ChannelId, MessageId, message_link};
+use crate::util::discord::{ChannelId, GuildId, MessageId, message_link};
 
 pub const CREATE_TOOL: &str = "create_interactive_card";
 pub const CLOSE_TOOL: &str = "close_interactive_card";
+pub const REOPEN_TOOL: &str = "reopen_interactive_card";
+pub const LIST_TOOL: &str = "list_interactive_cards";
 
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
@@ -35,7 +37,7 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: CREATE_TOOL,
-            description: "Post a live interactive Components V2 card directly into this channel (`poll`, `rsvp`, `checklist`, `counter`, `reveal`, or `teams`). \
+            description: "Create a live interactive poll, RSVP, checklist, counter/scoreboard, spoiler/paged reveal, or team signup card directly in this channel (`poll`, `rsvp`, `checklist`, `counter`, `reveal`, `teams`). \
 Prefer `create_poll` for quick timed native polls; use `kind: \"poll\"` here for anonymous voting, manual close/reopen, or a live visual card. \
 Posts immediately—keep your reply short and don't repeat the card's contents.",
             parameters: json!({
@@ -77,7 +79,7 @@ Posts immediately—keep your reply short and don't repeat the card's contents."
         },
         ToolDef {
             name: CLOSE_TOOL,
-            description: "Closes an interactive card by its card_id, locking its buttons and showing the final tally. Only the card's creator or a bot admin can close it.",
+            description: "Closes an interactive card by its card_id (works across channels in the same server), locking its buttons and showing the final tally. Only the card's creator or a bot admin can close it.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -89,6 +91,37 @@ Posts immediately—keep your reply short and don't repeat the card's contents."
                 "required": ["card_id"],
             }),
         },
+        ToolDef {
+            name: REOPEN_TOOL,
+            description: "Reopens a previously closed interactive card by its card_id (works across channels in the same server), re-enabling its buttons. Only the card's creator or a bot admin can reopen it.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "card_id": {
+                        "type": "integer",
+                        "description": "The numeric card ID to reopen."
+                    }
+                },
+                "required": ["card_id"],
+            }),
+        },
+        ToolDef {
+            name: LIST_TOOL,
+            description: "Lists open (or recent) interactive cards (polls, RSVPs, checklists, counters, reveals, teams) in this server or DM with their card IDs, response counts, and jump links.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "include_closed": {
+                        "type": "boolean",
+                        "description": "Include closed cards too (default false)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum cards to return (1–25, default 15)."
+                    }
+                }
+            }),
+        },
     ]
 }
 
@@ -96,6 +129,8 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
     match name {
         CREATE_TOOL => run_create(ctx, asker, args).await,
         CLOSE_TOOL => run_close(ctx, asker, args).await,
+        REOPEN_TOOL => run_reopen(ctx, asker, args).await,
+        LIST_TOOL => run_list(ctx, asker, args).await,
         _ => Err(user_error(format!("cards has no tool named {name}"))),
     }
 }
@@ -171,8 +206,40 @@ async fn run_create(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String>
     );
 
     let link = message_link(asker.guild, asker.channel, posted.id);
+    let mut ignored = Vec::new();
+    if new_card.kind == CardKind::Rsvp
+        && args
+            .get("options")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        ignored.push("`options` (RSVP always uses Going / Maybe / Can't make it)");
+    }
+    if !matches!(new_card.kind, CardKind::Poll | CardKind::Teams)
+        && args.get("multi_select").and_then(Value::as_bool) == Some(true)
+    {
+        ignored.push("`multi_select` (only applies to poll/teams)");
+    }
+    if new_card.kind != CardKind::Poll
+        && args.get("anonymous").and_then(Value::as_bool) == Some(true)
+    {
+        ignored.push("`anonymous` (only applies to poll)");
+    }
+    if !matches!(new_card.kind, CardKind::Rsvp | CardKind::Teams)
+        && args.get("capacity").is_some_and(|v| !v.is_null())
+    {
+        ignored.push("`capacity` (only applies to rsvp/teams)");
+    }
+    let ignored_note = if ignored.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Note: ignored inapplicable parameters: {}.",
+            ignored.join(", ")
+        )
+    };
     Ok(format!(
-        "Posted {} card #{card_id} ({link}). The interactive card is already visible in the channel — keep your reply short and don't repeat the card's title or options.",
+        "Posted {} card #{card_id} ({link}). The interactive card is already visible in the channel — keep your reply short and don't repeat the card's title or options.{ignored_note}",
         new_card.kind.as_str()
     ))
 }
@@ -180,7 +247,11 @@ async fn run_create(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String>
 async fn run_close(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     let card_id = parse_card_id(args).map_err(user_error)?;
     let expected_guild = asker.guild.map(|g| g.get());
-    let expected_channel = asker.channel.get();
+    let expected_channel = if expected_guild.is_some() {
+        None
+    } else {
+        Some(asker.channel.get())
+    };
     let actor_id = asker.user.get();
     let is_admin = ctx.can_admin(asker.user);
     let now = Utc::now().timestamp();
@@ -191,12 +262,11 @@ async fn run_close(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> 
     let outcome = ctx
         .db
         .call(move |conn| {
-            Ok(store::close_card(
+            Ok(store::close_card_in_scope(
                 conn,
                 card_id,
                 expected_guild,
                 expected_channel,
-                None,
                 actor_id,
                 is_admin,
                 now,
@@ -206,7 +276,12 @@ async fn run_close(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> 
 
     match outcome {
         CloseOutcome::NotFound => Err(user_error(format!(
-            "No interactive card with ID #{card_id}."
+            "No interactive card with ID #{card_id} in this {}.",
+            if expected_guild.is_some() {
+                "server"
+            } else {
+                "DM"
+            }
         ))),
         CloseOutcome::AlreadyClosed => {
             Err(user_error(format!("Card #{card_id} is already closed.")))
@@ -245,6 +320,144 @@ async fn run_close(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> 
             ))
         }
     }
+}
+
+async fn run_reopen(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
+    let card_id = parse_card_id(args).map_err(user_error)?;
+    let expected_guild = asker.guild.map(|g| g.get());
+    let expected_channel = if expected_guild.is_some() {
+        None
+    } else {
+        Some(asker.channel.get())
+    };
+    let actor_id = asker.user.get();
+    let is_admin = ctx.can_admin(asker.user);
+
+    let lock = super::card_lock(card_id);
+    let _card_guard = lock.lock().await;
+
+    let outcome = ctx
+        .db
+        .call(move |conn| {
+            Ok(store::reopen_card_in_scope(
+                conn,
+                card_id,
+                expected_guild,
+                expected_channel,
+                actor_id,
+                is_admin,
+            )?)
+        })
+        .await?;
+
+    match outcome {
+        ReopenOutcome::NotFound => Err(user_error(format!(
+            "No interactive card with ID #{card_id} in this {}.",
+            if expected_guild.is_some() {
+                "server"
+            } else {
+                "DM"
+            }
+        ))),
+        ReopenOutcome::AlreadyOpen => Err(user_error(format!("Card #{card_id} is already open."))),
+        ReopenOutcome::NotAuthorized { .. } => Err(user_error(
+            "Only the card's creator or a bot admin can reopen this card.",
+        )),
+        ReopenOutcome::Reopened(view) => {
+            let mut note = String::new();
+            if let Some(msg_id) = view.card.message_id {
+                let draft = ui::render_card(&view);
+                if let Err(err) = draft
+                    .edit(
+                        &ctx.http,
+                        ChannelId::new(view.card.channel_id),
+                        MessageId::new(msg_id),
+                    )
+                    .await
+                {
+                    warn!(
+                        card_id,
+                        message_id = msg_id,
+                        "couldn't edit reopened card message: {err:#}"
+                    );
+                    note = " (The original Discord message could not be edited.)".to_string();
+                }
+            }
+            info!(
+                card_id,
+                actor = actor_id,
+                "reopened interactive card via tool"
+            );
+            Ok(format!(
+                "Reopened card #{card_id} (\"{}\").{note}",
+                view.card.title
+            ))
+        }
+    }
+}
+
+async fn run_list(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
+    let include_closed = args
+        .get("include_closed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 25) as usize)
+        .unwrap_or(15);
+    let guild_id = asker.guild.map(|g| g.get());
+    let channel_id = asker.channel.get();
+    let cards = ctx
+        .db
+        .call(move |conn| {
+            Ok(store::list_cards(
+                conn,
+                guild_id,
+                channel_id,
+                include_closed,
+                limit,
+            )?)
+        })
+        .await?;
+    if cards.is_empty() {
+        return Ok(if include_closed {
+            "No interactive cards found here.".to_string()
+        } else {
+            "No open interactive cards found here (pass `include_closed: true` to see closed ones)."
+                .to_string()
+        });
+    }
+    let lines: Vec<String> = cards
+        .into_iter()
+        .map(|c| {
+            let status = if c.closed { "closed" } else { "open" };
+            let link = c
+                .message_id
+                .map(|mid| {
+                    format!(
+                        " — {}",
+                        message_link(
+                            c.guild_id.map(GuildId::new),
+                            ChannelId::new(c.channel_id),
+                            MessageId::new(mid),
+                        )
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "- #{} [{} · {}] \"{}\" (by <@{}>, {} responses from {} users){link}",
+                c.id,
+                c.kind.as_str(),
+                status,
+                c.title,
+                c.creator_id,
+                c.response_count,
+                c.unique_respondents
+            )
+        })
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 /// Validates and normalizes `create_interactive_card` arguments into a [`NewCard`].

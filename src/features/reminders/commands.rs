@@ -11,7 +11,7 @@ use crate::util::schedule as parse;
 #[derive(CommandModel, CreateCommand)]
 #[command(
     name = "timezone",
-    desc = "Set your timezone, used for reminders and when Vivy talks about times"
+    desc = "Set your timezone, used for reminders, routines, and when Vivy talks about times"
 )]
 pub struct TimezoneCommand {
     /// A zone like Europe/Oslo or an abbreviation like CET. Leave empty to see yours.
@@ -32,12 +32,13 @@ async fn set_timezone(ctx: CommandCtx) -> Result<()> {
 
     let Some(name) = zone else {
         let saved = settings::timezone(db, user).await?;
-        let show_dash = ctx.bot.allows_with_parent(
-            "dashboard",
-            ctx.guild_id(),
-            ctx.channel_id(),
-            ctx.thread_parent_id(),
-        );
+        let parent = ctx
+            .bot
+            .resolve_thread_parent_async(ctx.guild_id(), ctx.channel_id(), ctx.thread_parent_id())
+            .await;
+        let show_dash =
+            ctx.bot
+                .allows_with_parent("dashboard", ctx.guild_id(), ctx.channel_id(), parent);
         ctx.send(ui::timezone_dashboard_draft(
             saved,
             Utc::now(),

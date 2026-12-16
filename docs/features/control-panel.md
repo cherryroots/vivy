@@ -4,7 +4,7 @@ The control panel lets admins watch the bot from two Discord channels. The **log
 
 ## Using it
 
-There are no commands or buttons. Both channels are set in `config.toml`:
+There are no slash commands of its own (though the bot owner can inspect live stats, Timers, and Vivy's mind right inside **`/dashboard` → `📊 Bot Status`**, with parallel feature stat gathering). Both channels are set in `config.toml`:
 
 - the log channel under `[logging]` (`log_channel`, `log_level`; the old names `discord_channel` and `discord_level` still work);
 - the status channel under `[features.control_panel]` (`status_channel`, `status_interval_seconds`; the old `status_interval_secs` still works).

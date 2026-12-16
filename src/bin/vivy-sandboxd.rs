@@ -648,6 +648,52 @@ async fn handle_workspace(
     let quota = state.config.workspace_quota_bytes;
 
     let (resp, payload): (WorkspaceResponse, Option<Vec<u8>>) = match req.action {
+        WorkspaceAction::Stat { path } => {
+            let rel = sanitize_rel_path(&path)?;
+            let ws_stat = ws_root.clone();
+            let rel_stat = rel.clone();
+            let (entry, used) =
+                tokio::task::spawn_blocking(move || -> Result<(Option<WorkspaceEntry>, u64)> {
+                    let target = resolve_no_symlinks(&ws_stat, &rel_stat)?;
+                    let entry = match std::fs::symlink_metadata(&target) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                anyhow::bail!("symlinks are not permitted in /workspace");
+                            }
+                            let modified_at = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            Some(WorkspaceEntry {
+                                path: rel_stat.to_string_lossy().replace('\\', "/"),
+                                is_dir: meta.is_dir(),
+                                size: if meta.is_dir() { 0 } else { meta.len() },
+                                modified_at,
+                            })
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e.into()),
+                    };
+                    let used = dir_size_no_symlinks(&ws_stat)?;
+                    Ok((entry, used))
+                })
+                .await
+                .context("workspace stat task failed")??;
+            (
+                WorkspaceResponse {
+                    used_bytes: used,
+                    quota_bytes: quota,
+                    entries: entry.into_iter().collect(),
+                    content: None,
+                    truncated: false,
+                    deleted: false,
+                    byte_size: 0,
+                },
+                None,
+            )
+        }
         WorkspaceAction::Usage => {
             let ws_for_size = ws_root.clone();
             let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))

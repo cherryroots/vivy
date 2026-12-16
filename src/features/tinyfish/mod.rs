@@ -70,8 +70,13 @@ async fn read_answer(request: reqwest::RequestBuilder) -> Result<Value> {
         .context("reading TinyFish response")?;
     let text = String::from_utf8(bytes).context("TinyFish response was not valid UTF-8")?;
     if !status.is_success() {
+        let hint = if status.as_u16() == 402 || status.as_u16() == 429 {
+            " (TinyFish quota/rate limit reached — fall back to built-in web tools or `sandbox_run` with `vivy_browse` if available.)"
+        } else {
+            ""
+        };
         return Err(user_error(format!(
-            "TinyFish answered {status}: {}",
+            "TinyFish answered {status}: {}{hint}",
             shorten(text.trim(), 300)
         )));
     }

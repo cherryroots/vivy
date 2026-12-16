@@ -27,7 +27,7 @@ use crate::util::sandbox::{
 };
 use crate::util::{count, shorten};
 
-const ACCENT_WORKSPACE: u32 = 0x2bc4b4;
+const ACCENT_WORKSPACE: u32 = crate::util::discord::VIVY_TEAL;
 const ACCENT_DANGER: u32 = 0xED4245;
 
 /// Direct children shown per directory page (must stay <= 25 for Discord select menus).
@@ -45,7 +45,7 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Whether `user` is allowed to see and use the Workspace browser (bot admins + bot owner).
 pub fn is_authorized(ctx: &BotCtx, user: UserId) -> bool {
-    ctx.is_admin(user) || ctx.is_owner(user)
+    ctx.can_admin(user)
 }
 
 fn client_from_ctx(ctx: &BotCtx) -> SandboxClient {
@@ -68,8 +68,11 @@ fn encode_ref(path: &str) -> String {
     if path.len() <= MAX_INLINE_REF_BYTES && !path.contains(':') && !path.starts_with('@') {
         return path.to_string();
     }
-    let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let mut map = PATH_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((&existing_id, _)) = map.iter().find(|(_, p)| p.as_str() == path) {
+        return format!("@{existing_id}");
+    }
+    let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     if map.len() > 512 {
         let cutoff = id.saturating_sub(256);
         map.retain(|&k, _| k >= cutoff);
@@ -171,6 +174,8 @@ enum WsAction {
     File { path: String, page: usize },
     /// Download/open a file as an ephemeral Discord attachment (`path`).
     Download { path: String },
+    /// Share a workspace file publicly into the current Discord channel (`path`).
+    Share { path: String },
     /// Prompt 2-step delete confirmation for a file or folder.
     DeleteAsk { is_dir: bool, path: String },
     /// Execute confirmed deletion of a file or folder.
@@ -197,6 +202,13 @@ fn parse_ws_action(action: &str) -> Option<WsAction> {
             return None;
         }
         return Some(WsAction::Download { path });
+    }
+    if let Some(file_ref) = rest.strip_prefix("share:") {
+        let path = decode_ref(file_ref)?;
+        if path.is_empty() {
+            return None;
+        }
+        return Some(WsAction::Share { path });
     }
 
     let (op, tail) = rest.split_once(':')?;
@@ -264,6 +276,9 @@ pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &s
 
     if let WsAction::Download { path } = parsed {
         return handle_download(ctx, i, &client, &ws_id, &path, upload_limit).await;
+    }
+    if let WsAction::Share { path } = parsed {
+        return handle_share(ctx, i, &client, &ws_id, &path, upload_limit).await;
     }
 
     // Acknowledge the component update first so slow disk/lock waits never trip Discord's 3s cap.
@@ -375,7 +390,7 @@ pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &s
                 load_and_render_file(&client, &ws_id, is_guild, &path, 0, upload_limit, None).await
             }
         }
-        WsAction::Download { .. } => unreachable!("handled above"),
+        WsAction::Download { .. } | WsAction::Share { .. } => unreachable!("handled above"),
     };
 
     i.edit_response(ctx, draft).await?;
@@ -433,6 +448,86 @@ async fn handle_download(
         .allowed_mentions(no_pings())
         .ephemeral();
     i.edit_response(ctx, draft).await?;
+    Ok(())
+}
+
+async fn handle_share(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    client: &SandboxClient,
+    ws_id: &str,
+    path: &str,
+    upload_limit: u64,
+) -> Result<()> {
+    i.defer_ephemeral(ctx).await?;
+    let bytes = match client.read_workspace_bytes(ws_id, path, upload_limit).await {
+        Ok(data) => data,
+        Err(err) => {
+            let draft = Draft::new()
+                .content(shorten(
+                    &format!(
+                        "⚠️ Could not share `{}`: {err:#}",
+                        display_path(path, false)
+                    ),
+                    1950,
+                ))
+                .allowed_mentions(no_pings())
+                .ephemeral();
+            i.edit_response(ctx, draft).await?;
+            return Ok(());
+        }
+    };
+    if bytes.is_empty() {
+        let draft = Draft::new()
+            .content(format!(
+                "📄 `{}` is empty (0 B), so there's nothing to share.",
+                display_path(path, false)
+            ))
+            .allowed_mentions(no_pings())
+            .ephemeral();
+        i.edit_response(ctx, draft).await?;
+        return Ok(());
+    }
+    let fname = file_name_of(path).to_string();
+    let caption = format!(
+        "-# Shared from `{}` by <@{}>",
+        display_path(path, false),
+        i.user.id
+    );
+    match Draft::new()
+        .content(caption)
+        .file(fname, bytes)
+        .allowed_mentions(no_pings())
+        .send(&ctx.http, i.channel_id)
+        .await
+    {
+        Ok(_) => {
+            i.edit_response(
+                ctx,
+                Draft::new()
+                    .content(format!(
+                        "✅ Shared `{}` to this channel.",
+                        display_path(path, false)
+                    ))
+                    .allowed_mentions(no_pings())
+                    .ephemeral(),
+            )
+            .await?;
+        }
+        Err(err) => {
+            i.edit_response(
+                ctx,
+                Draft::new()
+                    .content(shorten(
+                        &format!("⚠️ Couldn't share to channel: {err:#}"),
+                        1950,
+                    ))
+                    .allowed_mentions(no_pings())
+                    .ephemeral(),
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -679,25 +774,25 @@ async fn load_and_render_file(
     notice: Option<&str>,
 ) -> Draft {
     let parent = parent_dir(path);
-    let list_req = WorkspaceRequest {
+    let stat_req = WorkspaceRequest {
         workspace_id: ws_id.to_string(),
-        action: WorkspaceAction::List {
-            path: (!parent.is_empty()).then(|| parent.clone()),
+        action: WorkspaceAction::Stat {
+            path: path.to_string(),
         },
     };
-    let list_resp = match client.workspace(list_req).await {
+    let stat_resp = match client.workspace(stat_req).await {
         Ok(r) => r,
         Err(err) => return render_unavailable_view(is_guild, &format!("{err:#}")),
     };
 
-    let Some(entry) = list_resp
+    let Some(entry) = stat_resp
         .entries
         .iter()
         .find(|e| !e.is_dir && e.path == path)
         .cloned()
     else {
         let msg = format!("⚠️ `{}` no longer exists.", display_path(path, false));
-        return render_dir_view(is_guild, &parent, &list_resp, 0, Some(&msg));
+        return load_and_render_dir(client, ws_id, is_guild, &parent, 0, Some(&msg)).await;
     };
 
     let kind = FileKind::from_path(path);
@@ -723,8 +818,8 @@ async fn load_and_render_file(
     render_file_view(
         is_guild,
         &entry,
-        list_resp.used_bytes,
-        list_resp.quota_bytes,
+        stat_resp.used_bytes,
+        stat_resp.quota_bytes,
         preview.as_ref(),
         page,
         upload_limit,
@@ -739,19 +834,15 @@ async fn load_and_render_delete_confirm(
     is_dir: bool,
     path: &str,
 ) -> Draft {
-    let query_path = if is_dir {
-        Some(path.to_string())
-    } else {
-        let p = parent_dir(path);
-        (!p.is_empty()).then_some(p)
-    };
-    let list_req = WorkspaceRequest {
-        workspace_id: ws_id.to_string(),
-        action: WorkspaceAction::List { path: query_path },
-    };
-    let summary = match client.workspace(list_req).await {
-        Ok(resp) => {
-            if is_dir {
+    let summary = if is_dir {
+        let list_req = WorkspaceRequest {
+            workspace_id: ws_id.to_string(),
+            action: WorkspaceAction::List {
+                path: Some(path.to_string()),
+            },
+        };
+        match client.workspace(list_req).await {
+            Ok(resp) => {
                 let files = resp.entries.iter().filter(|e| !e.is_dir).count();
                 let bytes: u64 = resp
                     .entries
@@ -765,15 +856,29 @@ async fn load_and_render_delete_confirm(
                     let plus = if resp.truncated { "+" } else { "" };
                     format!("{files}{plus} file(s) · {}", format_bytes(bytes))
                 }
-            } else if let Some(entry) = resp.entries.iter().find(|e| !e.is_dir && e.path == path) {
-                format_bytes(entry.size)
-            } else {
-                let parent = parent_dir(path);
-                let msg = format!("⚠️ `{}` no longer exists.", display_path(path, false));
-                return render_dir_view(is_guild, &parent, &resp, 0, Some(&msg));
             }
+            Err(err) => return render_unavailable_view(is_guild, &format!("{err:#}")),
         }
-        Err(err) => return render_unavailable_view(is_guild, &format!("{err:#}")),
+    } else {
+        let stat_req = WorkspaceRequest {
+            workspace_id: ws_id.to_string(),
+            action: WorkspaceAction::Stat {
+                path: path.to_string(),
+            },
+        };
+        match client.workspace(stat_req).await {
+            Ok(resp) => {
+                if let Some(entry) = resp.entries.iter().find(|e| !e.is_dir && e.path == path) {
+                    format_bytes(entry.size)
+                } else {
+                    let parent = parent_dir(path);
+                    let msg = format!("⚠️ `{}` no longer exists.", display_path(path, false));
+                    return load_and_render_dir(client, ws_id, is_guild, &parent, 0, Some(&msg))
+                        .await;
+                }
+            }
+            Err(err) => return render_unavailable_view(is_guild, &format!("{err:#}")),
+        }
     };
 
     render_delete_confirm_view(is_dir, path, &summary)
@@ -1195,11 +1300,18 @@ fn render_file_view(
         .emoji(emoji("📎"))
         .disabled(!can_download),
         button(
+            format!("sandbox:ws:share:{file_ref}"),
+            "Share",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("📢"))
+        .disabled(!can_download),
+        button(
             format!("sandbox:ws:del_ask:f:{file_ref}"),
             "Delete",
             ButtonStyle::Danger,
         )
-        .emoji(emoji("🗑")),
+        .emoji(emoji("🗑️")),
         button(
             format!("sandbox:ws:frefresh:{current_page}:{file_ref}"),
             "Refresh",

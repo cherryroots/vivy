@@ -47,10 +47,11 @@ const READ_MESSAGES: u16 = 15;
 /// Rounds of tool calls (saving to memory) before she has to decide.
 const MAX_ROUNDS: usize = 6;
 
-/// The lean set of tools she may use when nobody asked (6 tools — below Gemini's
+/// The lean set of tools she may use when nobody asked (7 tools — below Gemini's
 /// `DEFER_FROM = 8` threshold so `tool_search` stays off, while the schemas ride inside
 /// the 12-hour cached chime starter):
 /// - `memory`: save lasting notes about the server, its people or herself.
+/// - `recall_memory`: search older notes semantically/by keyword before updating memory.
 /// - `get_message`: open a linked message or inspect its attachments/pictures.
 /// - `read_recent_messages`: scroll further up when 15 messages aren't enough context.
 /// - `search_messages`: look up an in-joke or running bit in server history.
@@ -59,6 +60,7 @@ const MAX_ROUNDS: usize = 6;
 ///   reacting, since the chime-in starter only includes short glosses.
 const UNPROMPTED_TOOLS: &[&str] = &[
     "memory",
+    "recall_memory",
     "get_message",
     "read_recent_messages",
     "search_messages",
@@ -240,8 +242,9 @@ async fn read_and_react(
     let instructions = instructions.to_string();
     parts.push(Part::System(instructions.clone()));
     stored.push(StoredPart::Text { text: instructions });
-    // Only send the tools chime-ins may use (`UNPROMPTED_TOOLS`), keeping the request lean.
-    let (all_tools, owners) = answer::tools_for(ctx, asker, provider.opens_files());
+    // Only send the tools chime-ins may use (`UNPROMPTED_TOOLS`), keeping the request lean,
+    // and never expose `open_files` (50 MiB attachment reads) on unprompted background turns.
+    let (all_tools, owners) = answer::tools_for(ctx, asker, false);
     let tools = chime_tools(all_tools);
     let request = ChatRequest {
         system,

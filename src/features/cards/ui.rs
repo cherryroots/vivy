@@ -7,10 +7,12 @@ use std::collections::HashSet;
 
 use twilight_model::channel::message::component::{ButtonStyle, Component};
 
-use super::store::{Card, CardKind, CardResponse, CardView};
+use super::store::{Card, CardKind, CardResponse, CardSummary, CardView};
 use crate::util::discord::{
-    Draft, button, buttons, emoji, no_pings, v2_container, v2_separator, v2_text,
+    Draft, GuildId, MessageId, VIVY_TEAL, button, buttons, dashboard_back_button, emoji, menu,
+    menu_option, menu_row, message_link, no_pings, v2_container, v2_separator, v2_text,
 };
+use crate::util::shorten;
 
 /// Blurple accent for an open poll card.
 pub const ACCENT_POLL: u32 = 0x5865F2;
@@ -45,15 +47,21 @@ pub enum Action {
     ResetCancel { card_id: i64 },
     PrevPage { card_id: i64 },
     NextPage { card_id: i64 },
+    JumpPage { card_id: i64 },
     ToggleReveal { card_id: i64 },
+    Peek { card_id: i64 },
     Close { card_id: i64 },
     Reopen { card_id: i64 },
     MyVote { card_id: i64 },
     Voters { card_id: i64 },
+    DashPage { page: usize },
+    DashSelect { page: usize },
+    DashClose { card_id: i64, page: usize },
+    DashReopen { card_id: i64, page: usize },
 }
 
 impl Action {
-    pub fn card_id(self) -> i64 {
+    pub fn card_id(self) -> Option<i64> {
         match self {
             Action::Option { card_id, .. }
             | Action::Increment { card_id, .. }
@@ -63,11 +71,16 @@ impl Action {
             | Action::ResetCancel { card_id }
             | Action::PrevPage { card_id }
             | Action::NextPage { card_id }
+            | Action::JumpPage { card_id }
             | Action::ToggleReveal { card_id }
+            | Action::Peek { card_id }
             | Action::Close { card_id }
             | Action::Reopen { card_id }
             | Action::MyVote { card_id }
-            | Action::Voters { card_id } => card_id,
+            | Action::Voters { card_id }
+            | Action::DashClose { card_id, .. }
+            | Action::DashReopen { card_id, .. } => Some(card_id),
+            Action::DashPage { .. } | Action::DashSelect { .. } => None,
         }
     }
 }
@@ -115,6 +128,16 @@ pub fn next_button_id(card_id: i64) -> String {
 /// Full `custom_id` for toggling a single-item reveal card: `cards:rev:<card_id>`.
 pub fn reveal_button_id(card_id: i64) -> String {
     format!("cards:rev:{card_id}")
+}
+
+/// Full `custom_id` for privately peeking a hidden reveal card: `cards:peek:<card_id>`.
+pub fn peek_button_id(card_id: i64) -> String {
+    format!("cards:peek:{card_id}")
+}
+
+/// Full `custom_id` for jumping to a page on a 6–12 page reveal deck: `cards:jump:<card_id>`.
+pub fn jump_menu_id(card_id: i64) -> String {
+    format!("cards:jump:{card_id}")
 }
 
 /// Full `custom_id` for the close button: `cards:close:<card_id>`.
@@ -168,6 +191,29 @@ pub fn parse_action(action: &str) -> Option<Action> {
     }
     if let Some(card_str) = action.strip_prefix("rev:") {
         return parse_positive_card_id(card_str).map(|card_id| Action::ToggleReveal { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("peek:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::Peek { card_id });
+    }
+    if let Some(card_str) = action.strip_prefix("jump:") {
+        return parse_positive_card_id(card_str).map(|card_id| Action::JumpPage { card_id });
+    }
+    if let Some(page_str) = action.strip_prefix("dpage:") {
+        return page_str.parse().ok().map(|page| Action::DashPage { page });
+    }
+    if let Some(page_str) = action.strip_prefix("dsel:") {
+        return page_str
+            .parse()
+            .ok()
+            .map(|page| Action::DashSelect { page });
+    }
+    if let Some(rest) = action.strip_prefix("dclose:") {
+        let (card_id, page) = parse_card_idx(rest)?;
+        return Some(Action::DashClose { card_id, page });
+    }
+    if let Some(rest) = action.strip_prefix("dreopen:") {
+        let (card_id, page) = parse_card_idx(rest)?;
+        return Some(Action::DashReopen { card_id, page });
     }
     if let Some(card_str) = action.strip_prefix("close:") {
         return parse_positive_card_id(card_str).map(|card_id| Action::Close { card_id });
@@ -230,7 +276,7 @@ pub fn render_card(view: &CardView) -> Draft {
 }
 
 fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component> {
-    let mut header = format!("## 📊 {}", sanitize_inline(&card.title));
+    let mut header = format!("## 📊 {}", escape_inline_md(&card.title));
     if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
         header.push('\n');
         header.push_str(desc.trim());
@@ -263,13 +309,18 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
     let any_truncated =
         !card.anonymous && voters_per_option.iter().any(|v| v.len() > MAX_NAMES_SHOWN);
 
+    let pct_denom = if card.multi_select {
+        unique_voters.len()
+    } else {
+        total_votes
+    };
     let option_rows: Vec<(String, Vec<&str>)> = card
         .options
         .iter()
         .enumerate()
         .zip(voters_per_option)
         .map(|((idx, option), voters)| {
-            let (bar, pct) = progress_bar(voters.len(), total_votes, BAR_WIDTH);
+            let (bar, pct) = progress_bar(voters.len(), pct_denom, BAR_WIDTH);
             let winner = if card.closed && max_votes > 0 && voters.len() == max_votes {
                 "🏆 "
             } else {
@@ -278,7 +329,7 @@ fn build_poll_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
             let line = format!(
                 "{}. {winner}**{}** — `{bar}` {pct}% ({})",
                 idx + 1,
-                sanitize_inline(option),
+                escape_inline_md(option),
                 voters.len()
             );
             (line, voters)
@@ -373,7 +424,7 @@ fn build_rsvp_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
         .map(|r| r.user_name.as_str())
         .collect();
 
-    let mut header = format!("## 📅 {}", sanitize_inline(&card.title));
+    let mut header = format!("## 📅 {}", escape_inline_md(&card.title));
     if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
         header.push('\n');
         header.push_str(desc.trim());
@@ -429,11 +480,14 @@ fn build_rsvp_children(card: &Card, responses: &[CardResponse]) -> Vec<Component
     let any_truncated = any_truncated || body_truncated;
     clamp_v2_texts(&mut header, &mut body, &footer);
 
+    let going_full = card
+        .max_per_option
+        .is_some_and(|cap| going.len() >= cap as usize);
     let rsvp_row = buttons([
         button(
             option_button_id(card.id, 0),
-            "Going",
-            if card.closed {
+            if going_full { "Going (Full)" } else { "Going" },
+            if card.closed || going_full {
                 ButtonStyle::Secondary
             } else {
                 ButtonStyle::Success
@@ -484,7 +538,7 @@ fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Comp
         .filter(|&idx| responses.iter().any(|r| r.option_idx == idx))
         .count();
 
-    let mut header = format!("## 📋 {}", sanitize_inline(&card.title));
+    let mut header = format!("## 📋 {}", escape_inline_md(&card.title));
     if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
         header.push('\n');
         header.push_str(desc.trim());
@@ -503,7 +557,7 @@ fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Comp
     let mut lines = Vec::with_capacity(card.options.len() + 2);
     for (idx, item) in card.options.iter().enumerate() {
         let claimant = responses.iter().find(|r| r.option_idx == idx);
-        let item_clean = sanitize_inline(item);
+        let item_clean = escape_inline_md(item);
         match claimant {
             Some(resp) => {
                 lines.push(format!(
@@ -570,7 +624,7 @@ fn build_checklist_children(card: &Card, responses: &[CardResponse]) -> Vec<Comp
 }
 
 fn build_counter_children(card: &Card) -> Vec<Component> {
-    let mut header = format!("## 🔢 {}", sanitize_inline(&card.title));
+    let mut header = format!("## 🔢 {}", escape_inline_md(&card.title));
     if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
         header.push('\n');
         header.push_str(desc.trim());
@@ -590,7 +644,7 @@ fn build_counter_children(card: &Card) -> Vec<Component> {
     let mut lines = Vec::with_capacity(card.options.len() + 3);
     for (idx, label) in card.options.iter().enumerate() {
         let count = counts[idx];
-        let clean = sanitize_inline(label);
+        let clean = escape_inline_md(label);
         if show_bars {
             let filled_val = count.max(0) as usize;
             let (bar, _) = progress_bar(filled_val, max_pos, BAR_WIDTH);
@@ -630,14 +684,15 @@ fn build_counter_children(card: &Card) -> Vec<Component> {
         v2_separator(),
     ];
 
-    // Pack pairs of (- / +) buttons for up to 6 counters (2 counters = 4 buttons per row -> max 3 rows).
+    // Use 1 counter per row for <= 3 counters (clean mobile layout), 2 per row for 4–6.
     let single = card.options.len() == 1;
-    for chunk in balanced_chunks(card.options.len(), 2) {
+    let per_row = if card.options.len() <= 3 { 1 } else { 2 };
+    for chunk in balanced_chunks(card.options.len(), per_row) {
         let mut row_btns = Vec::with_capacity(chunk.len() * 2);
         for idx in chunk {
             let short = sanitize_inline(&card.options[idx]);
             let dec_label = if single {
-                "-1".to_string()
+                "−1".to_string()
             } else {
                 truncate_label(&format!("− {short}"), 28)
             };
@@ -688,7 +743,7 @@ fn build_reveal_children(card: &Card) -> Vec<Component> {
     let mut header = format!(
         "## {} {}",
         if is_single_spoiler { "👁️" } else { "📖" },
-        sanitize_inline(&card.title)
+        escape_inline_md(&card.title)
     );
     if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
         header.push('\n');
@@ -764,12 +819,18 @@ fn build_reveal_children(card: &Card) -> Vec<Component> {
                 },
             )
         };
-        buttons([
+        let mut row = vec![
             button(reveal_button_id(card.id), rev_label, rev_style)
                 .emoji(emoji(rev_emoji))
                 .disabled(card.closed),
-            close_or_reopen_button(card),
-        ])
+        ];
+        if !card.state.revealed && !card.closed {
+            row.push(
+                button(peek_button_id(card.id), "Peek", ButtonStyle::Secondary).emoji(emoji("🔍")),
+            );
+        }
+        row.push(close_or_reopen_button(card));
+        buttons(row)
     } else {
         buttons([
             button(prev_button_id(card.id), "Prev", ButtonStyle::Secondary)
@@ -790,17 +851,47 @@ fn build_reveal_children(card: &Card) -> Vec<Component> {
         ])
     };
 
-    vec![
+    let mut children = vec![
         v2_text(header),
         v2_separator(),
         v2_text(body),
         v2_separator(),
         controls,
-    ]
+    ];
+    if !is_single_spoiler && total_pages >= 6 && !card.closed {
+        let opts = card.options.iter().enumerate().map(|(idx, text)| {
+            let snippet = shorten(&sanitize_inline(text), 80);
+            menu_option(format!("Page {}", idx + 1), idx.to_string())
+                .description(snippet)
+                .default(idx == page)
+        });
+        let select = menu(jump_menu_id(card.id), opts).placeholder("Jump to page…");
+        children.push(menu_row(select));
+    }
+    children
+}
+
+/// Ephemeral preview of a hidden single-item `reveal` card so a user can peek privately
+/// without spoiling the channel.
+pub fn render_peek_ephemeral(card: &Card) -> Draft {
+    let secret = card
+        .options
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("*Nothing to reveal*");
+    let text = format!(
+        "🔍 **{}** *(private peek)*\n\n{secret}",
+        escape_inline_md(&card.title)
+    );
+    Draft::new()
+        .content(truncate_chars(&text, 2000))
+        .allowed_mentions(no_pings())
+        .ephemeral()
 }
 
 fn build_teams_children(card: &Card, responses: &[CardResponse]) -> Vec<Component> {
-    let mut header = format!("## 🛡️ {}", sanitize_inline(&card.title));
+    let mut header = format!("## 🛡️ {}", escape_inline_md(&card.title));
     if let Some(desc) = card.description.as_deref().filter(|d| !d.trim().is_empty()) {
         header.push('\n');
         header.push_str(desc.trim());
@@ -836,7 +927,7 @@ fn build_teams_children(card: &Card, responses: &[CardResponse]) -> Vec<Componen
                 Some(cap) => format!("**({}/{cap})**", members.len()),
                 None => format!("**({})**", members.len()),
             };
-            let line = format!("{}. **{}** {count_tag}", idx + 1, sanitize_inline(team));
+            let line = format!("{}. **{}** {count_tag}", idx + 1, escape_inline_md(team));
             (line, members)
         })
         .collect();
@@ -1059,8 +1150,213 @@ pub fn truncate_label(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Renders the `/dashboard → 🃏 Cards` tab (paginated list of open & recent cards with
+/// jump links, tallies, and creator/admin Close/Reopen controls).
+pub fn render_dashboard_list(
+    cards: &[CardSummary],
+    page: usize,
+    selected: Option<&CardSummary>,
+    caller_id: u64,
+    is_admin: bool,
+    note: Option<&str>,
+) -> Draft {
+    const DASH_PAGE_SIZE: usize = 8;
+    let mut text = note.map(|n| format!("{n}\n\n")).unwrap_or_default();
+    if cards.is_empty() {
+        text.push_str(
+            "### 🃏 Interactive Cards\nNo interactive cards here yet. Ask Vivy in chat to create a poll, RSVP, checklist, counter, reveal, or team signup!",
+        );
+        return Draft::new()
+            .v2()
+            .ephemeral()
+            .components(vec![v2_container(
+                Some(VIVY_TEAL),
+                vec![
+                    v2_text(text),
+                    v2_separator(),
+                    buttons([
+                        button("cards:dpage:0", "Refresh", ButtonStyle::Secondary)
+                            .emoji(emoji("🔄")),
+                        dashboard_back_button(),
+                    ]),
+                ],
+            )])
+            .allowed_mentions(no_pings());
+    }
+
+    let total = cards.len();
+    let total_pages = total.div_ceil(DASH_PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * DASH_PAGE_SIZE;
+    let slice = &cards[start..(start + DASH_PAGE_SIZE).min(total)];
+
+    if total_pages > 1 {
+        text.push_str(&format!(
+            "### 🃏 Interactive Cards — Page {}/{total_pages} ({total} total)\n",
+            page + 1
+        ));
+    } else {
+        text.push_str(&format!("### 🃏 Interactive Cards ({total})\n"));
+    }
+
+    for card in slice {
+        let icon = kind_emoji(card.kind);
+        let status = if card.closed { "🔒" } else { "🟢" };
+        let title = escape_inline_md(&shorten(&card.title, 60));
+        let jump = card
+            .message_id
+            .map(|mid| {
+                let url = message_link(
+                    card.guild_id.map(GuildId::new),
+                    crate::util::discord::ChannelId::new(card.channel_id),
+                    MessageId::new(mid),
+                );
+                format!(" · [jump](<{url}>)")
+            })
+            .unwrap_or_default();
+        let tally = if card.response_count > 0 {
+            format!(
+                " · {} {}",
+                card.unique_respondents,
+                plural(card.unique_respondents, "user", "users")
+            )
+        } else {
+            String::new()
+        };
+        text.push_str(&format!(
+            "{status} {icon} **#{}** {title}{tally}{jump}\n",
+            card.id
+        ));
+    }
+
+    if let Some(sel) = selected {
+        let status = if sel.closed { "Closed" } else { "Open" };
+        text.push_str(&format!(
+            "\n**Selected:** #{} — **{}** ({}, {status}, by <@{}>, created <t:{}:R>)",
+            sel.id,
+            escape_inline_md(&shorten(&sel.title, 80)),
+            sel.kind.as_str(),
+            sel.creator_id,
+            sel.created_at
+        ));
+    }
+
+    let opts = slice.iter().map(|c| {
+        let status = if c.closed { "Closed" } else { "Open" };
+        menu_option(
+            shorten(&format!("#{} · {}", c.id, sanitize_inline(&c.title)), 100),
+            c.id.to_string(),
+        )
+        .emoji(emoji(kind_emoji(c.kind)))
+        .description(format!(
+            "{} · {status} · {} responses",
+            c.kind.as_str(),
+            c.response_count
+        ))
+        .default(selected.is_some_and(|s| s.id == c.id))
+    });
+    let select =
+        menu(format!("cards:dsel:{page}"), opts).placeholder("Select a card to close or reopen…");
+
+    let mut children = vec![
+        v2_text(truncate_chars(&text, MAX_V2_TEXT_CHARS)),
+        v2_separator(),
+        menu_row(select),
+    ];
+
+    if total_pages > 1 {
+        children.push(buttons([
+            button(
+                format!("cards:dpage:{}", page.saturating_sub(1)),
+                "◀ Prev",
+                ButtonStyle::Secondary,
+            )
+            .disabled(page == 0),
+            button(
+                format!("cards:dnoop:{page}"),
+                format!("Page {} / {total_pages}", page + 1),
+                ButtonStyle::Secondary,
+            )
+            .disabled(true),
+            button(
+                format!("cards:dpage:{}", (page + 1).min(total_pages - 1)),
+                "Next ▶",
+                ButtonStyle::Secondary,
+            )
+            .disabled(page + 1 >= total_pages),
+        ]));
+    }
+
+    let mut action_btns = Vec::new();
+    if let Some(sel) = selected {
+        let can_toggle = caller_id == sel.creator_id || is_admin;
+        if can_toggle {
+            if sel.closed {
+                action_btns.push(
+                    button(
+                        format!("cards:dreopen:{}:{page}", sel.id),
+                        format!("Reopen #{}", sel.id),
+                        ButtonStyle::Success,
+                    )
+                    .emoji(emoji("🔓")),
+                );
+            } else {
+                action_btns.push(
+                    button(
+                        format!("cards:dclose:{}:{page}", sel.id),
+                        format!("Close #{}", sel.id),
+                        ButtonStyle::Danger,
+                    )
+                    .emoji(emoji("🔒")),
+                );
+            }
+        }
+    }
+    action_btns.push(
+        button(
+            format!("cards:dpage:{page}"),
+            "Refresh",
+            ButtonStyle::Secondary,
+        )
+        .emoji(emoji("🔄")),
+    );
+    action_btns.push(dashboard_back_button());
+    children.push(buttons(action_btns));
+
+    Draft::new()
+        .v2()
+        .ephemeral()
+        .components(vec![v2_container(Some(VIVY_TEAL), children)])
+        .allowed_mentions(no_pings())
+}
+
+fn kind_emoji(kind: CardKind) -> &'static str {
+    match kind {
+        CardKind::Poll => "📊",
+        CardKind::Rsvp => "📅",
+        CardKind::Checklist => "📋",
+        CardKind::Counter => "🔢",
+        CardKind::Reveal => "📖",
+        CardKind::Teams => "🛡️",
+    }
+}
+
 fn sanitize_inline(text: &str) -> String {
     text.replace(['\n', '\r'], " ").trim().to_string()
+}
+
+/// Escapes inline Markdown emphasis/formatting (`*`, `_`, `` ` ``, `~`) in user-provided
+/// card titles and options so they render cleanly inside `**bold**` and `## headings`.
+fn escape_inline_md(text: &str) -> String {
+    let clean = sanitize_inline(text);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '~' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Sanitizes an untrusted display name for inline Markdown so characters like `*`, `_`,
@@ -1736,7 +2032,7 @@ mod tests {
         };
         let (_, s_hidden, s_accent, s_disabled) = assert_v2_invariants(&render_card(&spoiler));
         assert_eq!(s_accent, Some(ACCENT_REVEAL));
-        assert_eq!(s_disabled.len(), 2);
+        assert_eq!(s_disabled.len(), 3); // Reveal + Peek + Close
         assert!(!s_hidden.join("\n").contains("Saturn!"));
 
         spoiler.card.state.revealed = true;

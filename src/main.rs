@@ -80,7 +80,7 @@ async fn run(config: Config, log_queue: mpsc::Receiver<LogLine>) -> anyhow::Resu
     // (even if the `sandbox` feature is disabled and only `antigravity` or `[pages]` is set).
     if config.has_pages() {
         let store = util::pages::PageStore::from_config(&config);
-        util::pages::spawn_cleanup(&tasks, shutdown.clone(), store);
+        util::pages::spawn_cleanup(&tasks, timers.clone(), shutdown.clone(), store);
     }
     // With an Admin API key, a provider's spend comes from its real bill (see ai/spend.rs).
     // Google has no Admin API for the bill, so Gemini's spend is always the estimate.

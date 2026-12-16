@@ -42,12 +42,14 @@ use chrono::Utc;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
+use crate::ai::ToolDef;
 use crate::core::{
-    BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardSummary, DashboardTab, Feature,
-    Result, Stat,
+    Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
+    DashboardTab, Feature, Result, Stat, user_error,
 };
 use crate::util::discord::Draft;
 use crate::util::media;
+use serde_json::Value;
 
 /// How long after a new message it's read again for late link previews.
 const PREVIEW_RECHECK: Duration = Duration::from_secs(12);
@@ -108,6 +110,32 @@ impl Feature for Snails {
         vec![check::check_snail(), board::snails()]
     }
 
+    fn tools(&self) -> Vec<ToolDef> {
+        vec![board::leaderboard_tool_def()]
+    }
+
+    fn tool_status(&self, tool: &str, _args: &Value) -> Option<&'static str> {
+        (tool == board::LEADERBOARD_TOOL).then_some("🐌 Checking snail leaderboard…")
+    }
+
+    async fn run_tool(
+        &self,
+        ctx: &BotCtx,
+        asker: &Asker,
+        name: &str,
+        args: &Value,
+    ) -> Result<String> {
+        if name != board::LEADERBOARD_TOOL {
+            anyhow::bail!("snails has no tool named {name}");
+        }
+        let Some(guild) = asker.guild else {
+            return Err(user_error(
+                "Snail leaderboards are only tracked in servers.",
+            ));
+        };
+        board::run_leaderboard_tool(ctx, guild, args).await
+    }
+
     async fn dashboard_summaries(
         &self,
         ctx: &BotCtx,
@@ -116,7 +144,7 @@ impl Feature for Snails {
         let Some(guild) = req.guild else {
             return Ok(Vec::new());
         };
-        if !(ctx.is_admin(req.user) || ctx.is_owner(req.user)) {
+        if !ctx.can_admin(req.user) {
             return Ok(Vec::new());
         }
         let detail = backfill::dashboard_summary(ctx, guild).await?;
@@ -125,7 +153,8 @@ impl Feature for Snails {
                 key: "snails_backfill",
                 emoji: "🐌",
                 label: "Snails Backfill",
-                order: 58,
+                order: 75,
+                group: DashboardGroup::Admin,
             },
             detail,
         }])
@@ -141,10 +170,10 @@ impl Feature for Snails {
             return Ok(None);
         }
         let Some(guild) = req.guild else {
-            return Ok(None);
+            return Err(user_error("Snails Backfill is only available in a server."));
         };
-        if !(ctx.is_admin(req.user) || ctx.is_owner(req.user)) {
-            return Ok(None);
+        if !ctx.can_admin(req.user) {
+            return Err(user_error("Only bot admins can open Snails Backfill."));
         }
         Ok(Some(backfill::render_dashboard(ctx, guild, None).await?))
     }
