@@ -171,7 +171,7 @@ fn describe(season: &Season, index: usize, names: &Names, asker: u64) -> String 
             lines.push(format!(
                 "- {} {what} {} ({} → {})",
                 n(o.user),
-                o.amount.abs(),
+                o.amount.unsigned_abs(),
                 o.before,
                 o.after
             ));

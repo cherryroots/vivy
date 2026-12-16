@@ -138,18 +138,41 @@ async fn load_tab_card(ctx: &BotCtx, guild: u64, tab: BoardTab) -> Result<Draft>
             tab_body_all_time(&all_time)
         }
         BoardTab::Recent => {
-            let bot = ctx.clone();
             let guild_id = GuildId::new(guild);
-            let catches = ctx
+            let candidates = ctx
                 .db
                 .call(move |conn| {
-                    Ok(store::recent_caught_matching(conn, guild, RECENT, |c| {
-                        recent_catch_allowed(c, |ch| {
-                            bot.allows("snails", Some(guild_id), ChannelId::new(ch))
-                        })
-                    })?)
+                    Ok(store::recent_caught_matching(
+                        conn,
+                        guild,
+                        RECENT * 10,
+                        |_| true,
+                    )?)
                 })
                 .await?;
+            let mut allowed_cache = std::collections::HashMap::<u64, bool>::new();
+            let mut catches = Vec::with_capacity(RECENT);
+            for catch in candidates {
+                for ch in [catch.channel, catch.original.map(|(ch, _)| ch)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let std::collections::hash_map::Entry::Vacant(e) = allowed_cache.entry(ch) {
+                        let ok = ctx
+                            .allows_async("snails", Some(guild_id), ChannelId::new(ch))
+                            .await;
+                        e.insert(ok);
+                    }
+                }
+                if recent_catch_allowed(&catch, |ch| {
+                    allowed_cache.get(&ch).copied().unwrap_or(false)
+                }) {
+                    catches.push(catch);
+                    if catches.len() >= RECENT {
+                        break;
+                    }
+                }
+            }
             tab_body_recent(guild, &catches)
         }
     };

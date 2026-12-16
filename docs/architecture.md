@@ -6,6 +6,7 @@ This is a guide to the code: how the parts fit, what happens when the bot starts
 
 ```
 src/
+  lib.rs         crate root exposing core, ai, util, and features for integration tests
   main.rs        start-up: config, database, AI, Discord
   core/          what every feature shares: the Feature trait, the dispatcher, config, db, logging
   ai/            talking to AI models (Claude, OpenAI, Gemini), behind one trait
@@ -192,7 +193,7 @@ Messages are built with `Draft` (`util/discord.rs`): `Draft::new().content(..).e
 | `features` | Every feature, in the order of `features::all()` |
 | `bot_id`, `bot_name`, `app_owners`, `started_at` | The bot's own user ID and name, who owns its Discord application, and when it started |
 
-Useful methods: `ctx.allows(feature, guild, channel)` and `ctx.allows_with_parent(feature, guild, channel, parent)` (the gate checks, the second also taking a thread's parent channel from an interaction payload), `ctx.channel_name(guild, channel)` (a channel's or thread's name from the cache), `ctx.guild_ids()`, `ctx.guild_channels(guild)` and `ctx.guild_roles(guild)` (from the cache), `ctx.permissions_in(guild, user, roles, channel)` (what someone may do in a channel, worked out from the cache), `ctx.is_admin(user)` (listed in `admins`), `ctx.is_owner(user)` (owns the bot's Discord application), `ctx.set_status(text)` (the line under the bot's name), `ctx.publish(event)`.
+Useful methods: `ctx.allows(feature, guild, channel)`, `ctx.allows_with_parent(feature, guild, channel, parent)`, and `ctx.allows_async(feature, guild, channel)` (the gate checks — `allows_with_parent` takes a thread's parent from an interaction payload, and `allows_async` resolves uncached/archived thread parents via Discord REST with memoization), `ctx.channel_name(guild, channel)` (a channel's or thread's name from the cache), `ctx.guild_ids()`, `ctx.guild_channels(guild)` and `ctx.guild_roles(guild)` (from the cache), `ctx.permissions_in(guild, user, roles, channel)` (what someone may do in a channel, worked out from the cache), `ctx.is_admin(user)` (listed in `admins`), `ctx.is_owner(user)` (owns the bot's Discord application), `ctx.can_admin(user)` (unified `Owner > Admin > User` check used by all admin actions), `ctx.set_status(text)` (the line under the bot's name), `ctx.publish(event)`.
 
 ## Config and gating
 
@@ -322,7 +323,7 @@ Nothing else changes: the dispatcher, chat and the control panel find it through
 
 ## Testing
 
-`cargo test` runs every test; none needs Discord or an API key. Pure functions have unit tests next to them (`#[cfg(test)] mod tests` at the bottom of a file). Store functions are tested on `db::test_connection`. Whole-repo smoke tests in `src/main.rs` check `config.example.toml` against every feature's `Settings` struct (zero unknown keys or warnings) and apply all owners' migrations (`core`, `claude`, `claude_keep_warm`, and every feature) onto one in-memory SQLite database. One test is `#[ignore]`d because it's a simulation rather than a check: `wheel::sim::compare_rules`, run it with `cargo test compare_rules -- --ignored --nocapture`. `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` keep the style; `.github/workflows/ci.yml` runs formatting, clippy, and tests on pushes and pull requests to `main`.
+`cargo test` runs every test; none needs Discord or an API key. Pure functions have unit tests next to them (`#[cfg(test)] mod tests` at the bottom of a file). Store functions are tested on `db::test_connection`. Whole-repo smoke tests in `src/main.rs` check `config.example.toml` against every feature's `Settings` struct (zero unknown keys or warnings) and apply all owners' migrations (`core`, `claude`, `claude_keep_warm`, and every feature) onto one in-memory SQLite database. Integration test suites under `tests/` exercise three additional layers against `src/lib.rs`: seeded property-based invariant tests (`tests/property_invariants.rs`, configurable via `PROPTEST_CASES` and `PROPTEST_SEED`), multi-task SQLite/in-memory concurrency stress tests (`tests/concurrency_stress.rs`), and end-to-end mock-HTTP AI provider and Discord dispatcher/feature tests (`tests/integration_ai.rs`, `tests/integration_discord.rs`). One test is `#[ignore]`d because it's a simulation rather than a check: `wheel::sim::compare_rules`, run it with `cargo test compare_rules -- --ignored --nocapture`. `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` keep the style; `.github/workflows/ci.yml` runs formatting, clippy, and tests on pushes and pull requests to `main`.
 
 ## Where to start reading
 

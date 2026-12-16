@@ -36,6 +36,9 @@ const BOUNDARY_TAGS: &[&str] = &[
     "embed",
 ];
 
+/// Extra inner element tags used inside `<attachment>` and `<embed>` blocks.
+const STRUCTURAL_INNER_TAGS: &[&str] = &["name", "text", "title", "description", "field", "value"];
+
 /// Escapes an untrusted value for use inside an XML attribute (`name="…"`).
 pub fn escape_attr(value: &str) -> String {
     value
@@ -47,6 +50,14 @@ pub fn escape_attr(value: &str) -> String {
 
 /// Breaks XML trust-boundary tags (open and close, any case) in untrusted text.
 pub fn break_boundary_tags(text: &str) -> String {
+    break_tags(text, &[])
+}
+
+fn break_inner_tags(text: &str) -> String {
+    break_tags(text, STRUCTURAL_INNER_TAGS)
+}
+
+fn break_tags(text: &str, extra: &[&str]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('<') {
@@ -55,7 +66,7 @@ pub fn break_boundary_tags(text: &str) -> String {
             .trim_start()
             .trim_start_matches('/')
             .trim_start();
-        let is_boundary = BOUNDARY_TAGS.iter().any(|tag| {
+        let is_boundary = BOUNDARY_TAGS.iter().chain(extra.iter()).any(|tag| {
             after
                 .get(..tag.len())
                 .is_some_and(|word| word.eq_ignore_ascii_case(tag))
@@ -92,8 +103,8 @@ pub async fn attachment_text(msg: &Message) -> String {
         match download(&attachment.url, MAX_TEXT_BYTES).await {
             Ok(data) => blocks.push(format!(
                 "<attachment>\n<name>{}</name>\n<text>\n{}\n</text>\n</attachment>",
-                attachment.filename,
-                String::from_utf8_lossy(&data)
+                break_inner_tags(&attachment.filename),
+                break_inner_tags(&String::from_utf8_lossy(&data))
             )),
             Err(err) => warn!("couldn't download {}: {err:#}", attachment.filename),
         }
@@ -111,15 +122,19 @@ pub fn embed_text(msg: &Message) -> String {
     for embed in &msg.embeds {
         let mut lines = Vec::new();
         if let Some(title) = &embed.title {
-            lines.push(format!("<title>{title}</title>"));
+            lines.push(format!("<title>{}</title>", break_inner_tags(title)));
         }
         if let Some(description) = &embed.description {
-            lines.push(format!("<description>{description}</description>"));
+            lines.push(format!(
+                "<description>{}</description>",
+                break_inner_tags(description)
+            ));
         }
         for field in &embed.fields {
             lines.push(format!(
                 "<field>\n<name>{}</name>\n<value>{}</value>\n</field>",
-                field.name, field.value
+                break_inner_tags(&field.name),
+                break_inner_tags(&field.value)
             ));
         }
         // Image-only embeds have no text; the image itself goes through `media`.

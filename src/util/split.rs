@@ -39,7 +39,7 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
         let mut chunk = chunk.trim_end();
         let mut part = String::new();
         if let Some(language) = &open {
-            let rest = chunk.trim_start_matches('\n');
+            let rest = chunk.trim_start_matches(['\r', '\n']);
             if is_closing_fence(first_line(rest)) {
                 // The chunk starts by closing the block, which the previous part already did.
                 chunk = rest.split_once('\n').map_or("", |(_, after)| after);

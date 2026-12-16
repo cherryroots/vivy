@@ -292,6 +292,12 @@ impl BotCtx {
         self.config.admins.contains(&user.get())
     }
 
+    /// Whether the user has admin authority: either listed in `admins` in config.toml or an
+    /// owner of the bot's Discord application (`Owner > Admin > User` hierarchy).
+    pub fn can_admin(&self, user: UserId) -> bool {
+        self.is_admin(user) || self.is_owner(user)
+    }
+
     /// Whether the user is Vivy's owner: they own the bot's Discord application, or are on
     /// the team that does. `admins` don't count. While owner mode is on, she follows her
     /// owner's messages where other people can't direct her (see chat's prompt).

@@ -121,7 +121,7 @@ impl PageStore {
         Self {
             root: root.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            ttl_days: ttl_days.max(1),
+            ttl_days: ttl_days.clamp(1, 3650),
             max_page_bytes: max_page_bytes.clamp(64 * 1024, 25 * 1024 * 1024),
             max_total_pages: MAX_TOTAL_PAGES,
             max_pages_per_guild: MAX_PAGES_PER_GUILD,
@@ -239,7 +239,8 @@ impl PageStore {
             allocated_id.ok_or_else(|| anyhow::anyhow!("failed to allocate unique page ID"))?;
 
         let now = Utc::now().timestamp();
-        let expires_at = (!pinned).then_some(now + (self.ttl_days as i64) * 86_400);
+        let expires_at =
+            (!pinned).then_some(now.saturating_add((self.ttl_days as i64).saturating_mul(86_400)));
         let mut meta = PageMeta {
             id: id.clone(),
             title: title.chars().take(120).collect(),
@@ -341,8 +342,11 @@ impl PageStore {
         if let Some(p) = pinned_override {
             meta.pinned = p;
         }
-        meta.expires_at =
-            (!meta.pinned).then_some(Utc::now().timestamp() + (self.ttl_days as i64) * 86_400);
+        meta.expires_at = (!meta.pinned).then_some(
+            Utc::now()
+                .timestamp()
+                .saturating_add((self.ttl_days as i64).saturating_mul(86_400)),
+        );
         meta.bytes = apply_index_enhancements(&mut clean_files, &meta, self.max_page_bytes)?;
 
         let pages_root = self.pages_root();
@@ -396,8 +400,11 @@ impl PageStore {
         let mut meta = self.read_meta(&id)?;
         authorize_mutation(&meta, caller)?;
         meta.pinned = pinned;
-        meta.expires_at =
-            (!pinned).then_some(Utc::now().timestamp() + (self.ttl_days as i64) * 86_400);
+        meta.expires_at = (!pinned).then_some(
+            Utc::now()
+                .timestamp()
+                .saturating_add((self.ttl_days as i64).saturating_mul(86_400)),
+        );
         self.write_meta(&meta)?;
         Ok(meta)
     }
@@ -439,9 +446,13 @@ impl PageStore {
     ) -> Result<(Vec<ValidatedFile>, usize)> {
         let mut total_bytes: usize = 0;
         let mut has_index = false;
+        let mut seen = std::collections::HashSet::with_capacity(files.len());
         let mut clean_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
         for f in files {
             let rel = sanitize_rel_path(&f.path)?;
+            if !seen.insert(rel.clone()) {
+                bail!("duplicate file path `{}` in {verb} page", rel.display());
+            }
             validate_page_extension(&rel)?;
             if rel == Path::new("index.html") {
                 has_index = true;

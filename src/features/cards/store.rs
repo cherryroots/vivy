@@ -259,7 +259,6 @@ pub fn delete_card(conn: &Connection, card_id: i64) -> rusqlite::Result<()> {
 }
 
 /// Loads a card and all of its current responses.
-#[cfg(test)]
 pub fn get_card_view(conn: &Connection, card_id: i64) -> rusqlite::Result<Option<CardView>> {
     let Some(card) = get_card(conn, card_id)? else {
         return Ok(None);

@@ -1335,7 +1335,7 @@ pub async fn on_component(
         return tell(bot, interaction, "These Games are over.").await;
     };
     let user = interaction.user.id;
-    let in_charge = user == running.host || bot.is_admin(user);
+    let in_charge = user == running.host || bot.can_admin(user);
 
     // Host/admin active-round controls (`Next Round` and `End Game`).
     if matches!(action, ui::Action::NextRound | ui::Action::EndGame) {

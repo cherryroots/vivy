@@ -8,7 +8,7 @@
 //! - `publish_page`: publish self-contained interactive HTML/CSS/JS pages (with locally
 //!   vendored libraries under `/vendor/`) to Caddy on `pages.kirei.moe`.
 
-mod workspace_ui;
+pub mod workspace_ui;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -22,7 +22,7 @@ use twilight_model::channel::message::component::ButtonStyle;
 use twilight_util::builder::message::ButtonBuilder;
 
 use crate::ai::{ReplyFile, ToolDef, ToolReply};
-use crate::core::interaction::{ComponentInteraction, Respond as _, Response};
+use crate::core::interaction::{ComponentInteraction, Respond as _};
 use crate::core::{
     Asker, BotCtx, DashboardCtx, DashboardSummary, DashboardTab, Feature, Result, Stat, user_error,
 };
@@ -894,7 +894,7 @@ fn page_caller_for_ids(ctx: &BotCtx, guild: Option<GuildId>, user: UserId) -> Pa
     PageCaller::new(
         guild.map(|g| g.get()),
         user.get(),
-        ctx.is_admin(user),
+        ctx.can_admin(user),
         ctx.is_owner(user),
         ctx.app_owners.iter().map(|id| id.get()).collect(),
     )
@@ -1197,6 +1197,7 @@ async fn handle_pages_component(
     let Some(parsed) = parse_pages_action(action) else {
         return Err(user_error("That Pages button is no longer valid."));
     };
+    i.defer(ctx).await?;
     let store = PageStore::from_config(&ctx.config);
     let caller = page_caller_for_ids(ctx, i.guild_id, i.user.id);
 
@@ -1312,8 +1313,7 @@ async fn handle_pages_component(
         }
     };
 
-    i.create_response(ctx, Response::UpdateMessage(draft))
-        .await?;
+    i.edit_response(ctx, draft).await?;
     Ok(())
 }
 

@@ -13,12 +13,12 @@
 //! Each game's buttons start with `games:<game>:`, and `on_component` hands a press to its
 //! game.
 
-mod connect4;
+pub mod connect4;
 mod hunger_games;
-mod jenga;
-mod quotes;
+pub mod jenga;
+pub mod quotes;
 mod sources;
-mod who_said_it;
+pub mod who_said_it;
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension as _, params};

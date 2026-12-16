@@ -12,9 +12,9 @@
 
 mod commands;
 mod scheduler;
-mod store;
+pub mod store;
 mod tools;
-mod ui;
+pub mod ui;
 
 use std::sync::Arc;
 
@@ -664,9 +664,12 @@ impl Reminders {
         next_fire_at: i64,
     ) -> Result<()> {
         let owner = ctx.db.call(move |conn| Ok(store::owner(conn, id)?)).await?;
-        if let Some(owner) = owner
-            && owner != i.user.id.get()
-        {
+        let Some(owner) = owner else {
+            return Err(user_error(
+                "This reminder is too old to stop from this button. Manage repeating reminders in `/dashboard`.",
+            ));
+        };
+        if owner != i.user.id.get() {
             return Err(user_error(format!(
                 "Only <@{owner}> can stop this repeating reminder."
             )));
@@ -788,39 +791,35 @@ fn edit_pending_owned(
 }
 
 /// Cancels the queued next occurrence of a delivered recurring reminder `fired_id`.
+/// Requires `fired_id` to belong to `user_id` and matches the exact `(channel_id, repeat,
+/// message, fire_at)` series so an unrelated recurring reminder at the same timestamp is
+/// never deleted.
 fn cancel_next_occurrence(
     conn: &Connection,
     fired_id: i64,
     user_id: u64,
     next_fire_at: i64,
 ) -> Result<bool> {
-    let meta: Option<(u64, Option<String>)> = conn
+    let meta: Option<(u64, Option<String>, String)> = conn
         .query_row(
-            "SELECT channel_id, repeat FROM reminders WHERE id = ?1 AND user_id = ?2",
+            "SELECT channel_id, repeat, message FROM reminders WHERE id = ?1 AND user_id = ?2",
             params![fired_id, user_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let next_id: Option<i64> = if let Some((channel_id, Some(repeat))) = meta {
-        conn.query_row(
-            "SELECT id FROM reminders
-             WHERE user_id = ?1 AND channel_id = ?2 AND repeat = ?3
-               AND sent_at IS NULL AND fire_at = ?4
-             ORDER BY id ASC LIMIT 1",
-            params![user_id, channel_id, repeat, next_fire_at],
-            |row| row.get(0),
-        )
-        .optional()?
-    } else {
-        conn.query_row(
-            "SELECT id FROM reminders
-             WHERE user_id = ?1 AND repeat IS NOT NULL AND sent_at IS NULL AND fire_at = ?2
-             ORDER BY id ASC LIMIT 1",
-            params![user_id, next_fire_at],
-            |row| row.get(0),
-        )
-        .optional()?
+    let Some((channel_id, Some(repeat), message)) = meta else {
+        return Ok(false);
     };
+    let next_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM reminders
+             WHERE user_id = ?1 AND channel_id = ?2 AND repeat = ?3 AND message = ?4
+               AND sent_at IS NULL AND fire_at = ?5
+             ORDER BY id ASC LIMIT 1",
+            params![user_id, channel_id, repeat, message, next_fire_at],
+            |row| row.get(0),
+        )
+        .optional()?;
     let Some(next_id) = next_id else {
         return Ok(false);
     };

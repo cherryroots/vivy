@@ -84,15 +84,44 @@ impl ShareCache {
         token
     }
 
+    #[cfg(test)]
     fn get(&self, token: &str) -> Option<&ShareEntry> {
         self.entries.get(token)
     }
 
+    #[cfg(test)]
     fn mark_shared(&mut self, token: &str) {
         if let Some(entry) = self.entries.get_mut(token) {
             entry.shared = true;
         }
     }
+
+    fn claim_share(&mut self, token: &str, user_id: UserId, channel_id: ChannelId) -> ShareClaim {
+        let Some(entry) = self.entries.get_mut(token) else {
+            return ShareClaim::Missing;
+        };
+        if entry.author_id != user_id || entry.channel_id != channel_id {
+            return ShareClaim::Forbidden;
+        }
+        if entry.shared {
+            return ShareClaim::AlreadyShared;
+        }
+        entry.shared = true;
+        ShareClaim::Claimed(entry.text.clone())
+    }
+
+    fn unclaim_share(&mut self, token: &str) {
+        if let Some(entry) = self.entries.get_mut(token) {
+            entry.shared = false;
+        }
+    }
+}
+
+enum ShareClaim {
+    Missing,
+    Forbidden,
+    AlreadyShared,
+    Claimed(String),
 }
 
 static SHARE_CACHE: LazyLock<Mutex<ShareCache>> = LazyLock::new(Default::default);
@@ -243,36 +272,52 @@ pub async fn on_component(
 }
 
 async fn handle_share(ctx: &BotCtx, interaction: &ComponentInteraction, token: &str) -> Result<()> {
-    let entry = {
-        let cache = SHARE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.get(token).cloned()
+    let claim = {
+        let mut cache = SHARE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.claim_share(token, interaction.user.id, interaction.channel_id)
     };
-    let Some(entry) = entry else {
-        return Err(user_error(
-            "This result has expired — run the command again to share it.",
-        ));
+    let text = match claim {
+        ShareClaim::Missing => {
+            return Err(user_error(
+                "This result has expired — run the command again to share it.",
+            ));
+        }
+        ShareClaim::Forbidden => {
+            return Err(user_error("Only the person who ran this can share it."));
+        }
+        ShareClaim::AlreadyShared => {
+            interaction
+                .create_response(ctx, Response::Acknowledge)
+                .await?;
+            return Ok(());
+        }
+        ShareClaim::Claimed(text) => text,
     };
-    if entry.author_id != interaction.user.id || entry.channel_id != interaction.channel_id {
-        return Err(user_error("Only the person who ran this can share it."));
-    }
-    if entry.shared {
-        interaction
-            .create_response(ctx, Response::Acknowledge)
-            .await?;
-        return Ok(());
-    }
 
-    interaction.defer(ctx).await?;
-    for part in shared_parts(&entry.text, interaction.user.id) {
-        Draft::new()
+    if let Err(err) = interaction.defer(ctx).await {
+        SHARE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unclaim_share(token);
+        return Err(err);
+    }
+    let mut posted_any = false;
+    for part in shared_parts(&text, interaction.user.id) {
+        if let Err(err) = Draft::new()
             .content(part)
             .allowed_mentions(no_pings())
             .send(&ctx.http, interaction.channel_id)
-            .await?;
-    }
-    {
-        let mut cache = SHARE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.mark_shared(token);
+            .await
+        {
+            if !posted_any {
+                SHARE_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unclaim_share(token);
+            }
+            return Err(err);
+        }
+        posted_any = true;
     }
     let updated = disable_button(&interaction.message.components, &interaction.custom_id);
     interaction

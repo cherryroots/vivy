@@ -360,17 +360,30 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
             })
             .unwrap_or_default();
         if !workspace_files.is_empty() {
-            let sandbox = SandboxClient::from_config(None);
+            let sandbox = SandboxClient::from_bot_config(&ctx.config);
             if !sandbox.is_configured_and_present() {
                 return Err(user_error(
                     "couldn't stage `workspace_files` because `vivy-sandboxd` is not running on this host.",
                 ));
             }
             let ws_id = workspace_id_for(asker.guild.map(|g| g.get()), asker.user.get());
+            let mut used_names: std::collections::HashSet<String> = staged_inputs
+                .iter()
+                .map(|i| i.name.to_ascii_lowercase())
+                .collect();
+            let mut total_bytes: usize = staged_inputs.iter().map(|i| i.data.len()).sum();
             for raw in workspace_files {
                 if staged_inputs.len() >= MAX_STAGED_ATTACHMENTS {
                     stage_warnings.push(format!(
                         "skipped workspace file `{raw}` (max {MAX_STAGED_ATTACHMENTS} staged inputs)"
+                    ));
+                    break;
+                }
+                let remaining = MAX_TOTAL_DOWNLOAD_BYTES.saturating_sub(total_bytes);
+                if remaining == 0 {
+                    stage_warnings.push(format!(
+                        "skipped workspace file `{raw}` (total staged input limit {} MiB reached)",
+                        MAX_TOTAL_DOWNLOAD_BYTES / (1024 * 1024)
                     ));
                     break;
                 }
@@ -381,16 +394,23 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
                 let clean = sanitize_rel_path(trimmed)
                     .map_err(|err| user_error(format!("invalid workspace file `{raw}`: {err}")))?;
                 let rel = clean.to_string_lossy().into_owned();
+                let max_read = remaining.min(MAX_ATTACHMENT_BYTES) as u64;
                 let data = sandbox
-                    .read_workspace_bytes(&ws_id, &rel, MAX_ATTACHMENT_BYTES as u64)
+                    .read_workspace_bytes(&ws_id, &rel, max_read)
                     .await
                     .map_err(|err| {
                         user_error(format!("couldn't read `/workspace/{rel}`: {err:#}"))
                     })?;
-                let name = clean
+                total_bytes = total_bytes.saturating_add(data.len());
+                let base_name = clean
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or(rel);
+                let name = crate::util::media::unique_staged_name(
+                    &base_name,
+                    staged_inputs.len() + 1,
+                    &mut used_names,
+                );
                 staged_inputs.push(StagedInput { name, data });
             }
         }
@@ -463,7 +483,7 @@ Files written to `out/` attach to Discord automatically; `out/page/index.html` a
             let caller = PageCaller::new(
                 asker.guild.map(|g| g.get()),
                 asker.user.get(),
-                ctx.is_admin(asker.user),
+                ctx.can_admin(asker.user),
                 ctx.is_owner(asker.user),
                 ctx.app_owners.iter().map(|id| id.get()).collect(),
             );

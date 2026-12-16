@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
@@ -27,10 +28,12 @@ use crate::util::discord::{ChannelId, Draft, MessageId};
 use crate::util::mujoco::{Runner, run_script};
 
 const JENGA_SCRIPT: &str = "scripts/mujoco_jenga.py";
+const FINISHED_GAME_TTL: Duration = Duration::from_secs(60 * 60);
 
 struct ActiveGame {
     state: Mutex<GameState>,
     preview_png: Mutex<Vec<u8>>,
+    updated_at: Mutex<Instant>,
     busy: AtomicBool,
 }
 
@@ -73,14 +76,36 @@ impl Drop for ChannelSlotGuard {
     }
 }
 
+fn prune_stale_finished(games: &mut HashMap<ChannelId, Arc<ActiveGame>>, now: Instant) {
+    games.retain(|_, active| {
+        if !active
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_finished()
+            || active.busy.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        let updated = *active.updated_at.lock().unwrap_or_else(|e| e.into_inner());
+        now.saturating_duration_since(updated) < FINISHED_GAME_TTL
+    });
+}
+
 fn reserve_channel_slot(
     channel: ChannelId,
     active: Arc<ActiveGame>,
     game_id: u32,
 ) -> std::result::Result<ChannelSlotGuard, &'static str> {
     let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
+    prune_stale_finished(&mut games, Instant::now());
     if let Some(existing) = games.get(&channel)
-        && !existing.state.lock().unwrap().is_finished()
+        && (!existing
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_finished()
+            || existing.busy.load(Ordering::Acquire))
     {
         return Err(
             "A Jenga tower is already standing in this channel. Finish or resign it first!",
@@ -149,6 +174,7 @@ pub async fn jenga(ctx: &CommandCtx, args: Jenga) -> Result<()> {
     let active = Arc::new(ActiveGame {
         state: Mutex::new(initial_state),
         preview_png: Mutex::new(Vec::new()),
+        updated_at: Mutex::new(Instant::now()),
         busy: AtomicBool::new(true),
     });
 
@@ -202,7 +228,7 @@ pub async fn on_component(
     };
 
     let user_id = interaction.user.id;
-    let is_admin = bot.is_admin(user_id);
+    let is_admin = bot.can_admin(user_id);
 
     // 2-step resign cancel doesn't touch the active game state or lock.
     if action == Action::CancelResign {
@@ -572,11 +598,15 @@ async fn handle_pull(
         }
     };
 
-    *active.preview_png.lock().unwrap() = pull.preview_png;
-
-    let (card, finished) = {
-        let mut state = active.state.lock().unwrap();
-        state.apply_pull_result(
+    // Apply the pull on a cloned state first and deliver the Discord update BEFORE mutating
+    // live state or writing stats, so a transient upload failure never orphans the tower.
+    let (next_state, card, finished) = {
+        let mut cloned = active
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        cloned.apply_pull_result(
             user_id,
             row,
             slot,
@@ -584,7 +614,7 @@ async fn handle_pull(
             pull.collapsed,
             pull.fell_count,
         );
-        match state.status {
+        let (card, finished) = match cloned.status {
             GameStatus::Collapsed {
                 loser,
                 winner,
@@ -592,21 +622,47 @@ async fn handle_pull(
                 row,
                 slot,
             } => (
-                collapse_card(&state, loser, winner, fell_count, row, slot, pull.video_mp4),
-                Some(state.clone()),
+                collapse_card(
+                    &cloned,
+                    loser,
+                    winner,
+                    fell_count,
+                    row,
+                    slot,
+                    pull.video_mp4,
+                ),
+                Some(cloned.clone()),
             ),
             _ => (
-                pull_survived_card(&state, user_id, row, slot, pull.video_mp4),
+                pull_survived_card(&cloned, user_id, row, slot, pull.video_mp4),
                 None,
             ),
-        }
+        };
+        (cloned, card, finished)
     };
+
+    if let Err(err) = interaction.edit_response(bot, card).await {
+        warn!("Jenga pull Discord edit_response failed: {err:#}");
+        let restored = {
+            let state = active.state.lock().unwrap_or_else(|e| e.into_inner());
+            let png = active
+                .preview_png
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            tower_card(&state, png)
+        };
+        let _ = interaction.edit_response(bot, restored).await;
+        return Err(err);
+    }
+
+    *active.preview_png.lock().unwrap_or_else(|e| e.into_inner()) = pull.preview_png;
+    *active.state.lock().unwrap_or_else(|e| e.into_inner()) = next_state;
+    *active.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 
     if let Some(finished_state) = finished {
         record_finished(bot, interaction, finished_state).await;
     }
-
-    interaction.edit_response(bot, card).await?;
     Ok(())
 }
 
@@ -710,7 +766,7 @@ async fn handle_confirm_resign(
 async fn handle_new_tower(
     bot: &BotCtx,
     interaction: &ComponentInteraction,
-    active: &ActiveGame,
+    active: &Arc<ActiveGame>,
     user_id: u64,
 ) -> Result<()> {
     let check = {
@@ -758,14 +814,31 @@ async fn handle_new_tower(
             }
         };
 
-    *active.preview_png.lock().unwrap() = preview_png.clone();
-    let card = {
-        let mut state = active.state.lock().unwrap();
-        state.reset_for_rematch(new_game_id, blocks);
-        tower_card(&state, preview_png)
+    // Ensure no concurrent `/games jenga` superseded `active` while rendering.
+    let still_current = GAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&interaction.channel_id)
+        .is_some_and(|cur| Arc::ptr_eq(cur, active));
+    if !still_current {
+        return Ok(());
+    }
+
+    let (next_state, card) = {
+        let mut cloned = active
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        cloned.reset_for_rematch(new_game_id, blocks);
+        let card = tower_card(&cloned, preview_png.clone());
+        (cloned, card)
     };
 
     interaction.edit_response(bot, card).await?;
+    *active.preview_png.lock().unwrap_or_else(|e| e.into_inner()) = preview_png;
+    *active.state.lock().unwrap_or_else(|e| e.into_inner()) = next_state;
+    *active.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     Ok(())
 }
 
@@ -926,6 +999,7 @@ mod tests {
         let active1 = Arc::new(ActiveGame {
             state: Mutex::new(GameState::new(101, 1, None)),
             preview_png: Mutex::new(Vec::new()),
+            updated_at: Mutex::new(Instant::now()),
             busy: AtomicBool::new(true),
         });
         let guard1 = reserve_channel_slot(channel, Arc::clone(&active1), 101).unwrap();
@@ -934,6 +1008,7 @@ mod tests {
         let active2 = Arc::new(ActiveGame {
             state: Mutex::new(GameState::new(102, 2, None)),
             preview_png: Mutex::new(Vec::new()),
+            updated_at: Mutex::new(Instant::now()),
             busy: AtomicBool::new(true),
         });
         assert!(reserve_channel_slot(channel, active2, 102).is_err());
@@ -943,6 +1018,7 @@ mod tests {
         let active3 = Arc::new(ActiveGame {
             state: Mutex::new(GameState::new(103, 3, None)),
             preview_png: Mutex::new(Vec::new()),
+            updated_at: Mutex::new(Instant::now()),
             busy: AtomicBool::new(false),
         });
         let mut guard3 = reserve_channel_slot(channel, active3, 103).unwrap();

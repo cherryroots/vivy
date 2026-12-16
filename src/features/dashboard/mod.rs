@@ -111,7 +111,7 @@ impl Feature for Dashboard {
             interaction.edit_response(ctx, draft).await?;
             return Ok(());
         }
-        Ok(())
+        Err(user_error("That dashboard button is out of date."))
     }
 }
 
@@ -134,8 +134,11 @@ async fn run(ctx: CommandCtx) -> Result<()> {
 }
 
 async fn open_tab(ctx: &BotCtx, req: &DashboardCtx, tab: &str) -> Result<Draft> {
+    let resolved_parent = ctx
+        .resolve_thread_parent_async(req.guild, req.channel, req.thread_parent)
+        .await;
     for feature in ctx.features.iter() {
-        if !ctx.allows_with_parent(feature.name(), req.guild, req.channel, req.thread_parent) {
+        if !ctx.allows_with_parent(feature.name(), req.guild, req.channel, resolved_parent) {
             continue;
         }
         if let Some(draft) = feature.render_dashboard_tab(ctx, req, tab).await? {
@@ -148,17 +151,27 @@ async fn open_tab(ctx: &BotCtx, req: &DashboardCtx, tab: &str) -> Result<Draft> 
 }
 
 async fn render_overview(ctx: &BotCtx, req: &DashboardCtx) -> Result<Draft> {
+    let resolved_parent = ctx
+        .resolve_thread_parent_async(req.guild, req.channel, req.thread_parent)
+        .await;
+    let allowed: Vec<_> = ctx
+        .features
+        .iter()
+        .filter(|feature| {
+            ctx.allows_with_parent(feature.name(), req.guild, req.channel, resolved_parent)
+        })
+        .cloned()
+        .collect();
+    let results = futures::future::join_all(allowed.iter().map(|feature| {
+        let name = feature.name();
+        async move { (name, feature.dashboard_summaries(ctx, req).await) }
+    }))
+    .await;
     let mut summaries = Vec::new();
-    for feature in ctx.features.iter() {
-        if !ctx.allows_with_parent(feature.name(), req.guild, req.channel, req.thread_parent) {
-            continue;
-        }
-        match feature.dashboard_summaries(ctx, req).await {
+    for (name, res) in results {
+        match res {
             Ok(items) => summaries.extend(items),
-            Err(err) => warn!(
-                feature = feature.name(),
-                "dashboard summary failed: {err:#}"
-            ),
+            Err(err) => warn!(feature = name, "dashboard summary failed: {err:#}"),
         }
     }
     summaries.sort_by_key(|s| (s.tab.order, s.tab.key));

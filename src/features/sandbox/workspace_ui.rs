@@ -124,8 +124,13 @@ pub async fn dashboard_summary(ctx: &BotCtx, req: &DashboardCtx) -> String {
         workspace_id: ws_id,
         action: WorkspaceAction::List { path: None },
     };
-    match client.workspace(list_req).await {
-        Ok(resp) => {
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        client.workspace(list_req),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
             let file_count = resp.entries.iter().filter(|e| !e.is_dir).count();
             let used = format_bytes(resp.used_bytes);
             let quota = format_bytes(resp.quota_bytes);
@@ -137,7 +142,9 @@ pub async fn dashboard_summary(ctx: &BotCtx, req: &DashboardCtx) -> String {
                 format!("{used} / {quota} · {}", count(file_count, "file"))
             }
         }
-        Err(_) => "Sandbox offline".to_string(),
+        Ok(Err(err)) if format!("{err:#}").contains("busy") => "Busy (sandbox running)".to_string(),
+        Err(_) => "Busy (sandbox running)".to_string(),
+        Ok(Err(_)) => "Sandbox offline".to_string(),
     }
 }
 
@@ -342,7 +349,7 @@ pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &s
                 }
                 Err(err) => {
                     warn!(workspace = %ws_id, path = %path, "workspace delete failed: {err:#}");
-                    let notice = format!("⚠️ Could not delete: {err:#}");
+                    let notice = shorten(&format!("⚠️ Could not delete: {err:#}"), 240);
                     if is_dir {
                         load_and_render_dir(&client, &ws_id, is_guild, &path, 0, Some(&notice))
                             .await
@@ -389,9 +396,12 @@ async fn handle_download(
         Ok(data) => data,
         Err(err) => {
             let draft = Draft::new()
-                .content(format!(
-                    "⚠️ Could not download `{}`: {err:#}",
-                    display_path(path, false)
+                .content(shorten(
+                    &format!(
+                        "⚠️ Could not download `{}`: {err:#}",
+                        display_path(path, false)
+                    ),
+                    1950,
                 ))
                 .allowed_mentions(no_pings())
                 .ephemeral();
@@ -845,7 +855,7 @@ fn render_dir_view(
     ];
     if let Some(n) = notice {
         header.push(String::new());
-        header.push(n.to_string());
+        header.push(shorten(n, 240));
     }
 
     let dir_ref = encode_ref(dir);
@@ -869,6 +879,7 @@ fn render_dir_view(
 
         header.push(String::new());
         for item in slice {
+            let safe_name = shorten(&item.name.replace(['`', '\n', '\r'], " "), 80);
             if item.is_dir {
                 let stats = if item.file_count == 0 {
                     "empty".to_string()
@@ -879,7 +890,7 @@ fn render_dir_view(
                         format_bytes(item.size)
                     )
                 };
-                header.push(format!("- 📁 **`{}/`** — {stats}", item.name));
+                header.push(format!("- 📁 **`{safe_name}/`** — {stats}"));
             } else {
                 let ic = FileKind::from_path(&item.rel_path).emoji();
                 let ts = if item.modified_at > 0 {
@@ -888,8 +899,7 @@ fn render_dir_view(
                     String::new()
                 };
                 header.push(format!(
-                    "- {ic} **`{}`** — {}{ts}",
-                    item.name,
+                    "- {ic} **`{safe_name}`** — {}{ts}",
                     format_bytes(item.size)
                 ));
             }
@@ -898,7 +908,7 @@ fn render_dir_view(
             header.push(format!("-# Page {} of {total_pages}", page + 1));
         }
 
-        children.push(v2_text(header.join("\n")));
+        children.push(v2_text(shorten(&header.join("\n"), 3900)));
         children.push(v2_separator());
 
         let options: Vec<_> = slice
@@ -1062,10 +1072,12 @@ fn render_file_view(
     ];
     if let Some(n) = notice {
         header.push(String::new());
-        header.push(n.to_string());
+        header.push(shorten(n, 240));
     }
 
-    let mut children: Vec<Component> = vec![v2_text(header.join("\n"))];
+    let header_text = shorten(&header.join("\n"), 1200);
+    let header_chars = header_text.chars().count();
+    let mut children: Vec<Component> = vec![v2_text(header_text)];
     let mut total_pages = 1usize;
     let mut current_page = 0usize;
 
@@ -1080,8 +1092,6 @@ fn render_file_view(
             FileKind::Text { lang } => lang,
             _ => "",
         };
-        let safe_chunk = escape_code_fence(chunk);
-        let mut body = format!("```{lang}\n{safe_chunk}\n```");
         let mut footer_parts = Vec::new();
         if total_pages > 1 {
             footer_parts.push(format!("Page {} of {total_pages}", current_page + 1));
@@ -1101,9 +1111,19 @@ fn render_file_view(
                 ));
             }
         }
-        if !footer_parts.is_empty() {
-            body.push_str(&format!("\n-# {}", footer_parts.join(" · ")));
-        }
+        let footer = if footer_parts.is_empty() {
+            String::new()
+        } else {
+            format!("\n-# {}", footer_parts.join(" · "))
+        };
+        // Enforce Discord's 4,000-char total V2 TextDisplay budget even when `escape_code_fence`
+        // expands triple backticks by +33%.
+        let fence_overhead = 3 + lang.chars().count() + 1 + 4 + footer.chars().count();
+        let max_safe_chunk = 3900usize
+            .saturating_sub(header_chars)
+            .saturating_sub(fence_overhead);
+        let safe_chunk = shorten(&escape_code_fence(chunk), max_safe_chunk);
+        let body = format!("```{lang}\n{safe_chunk}\n```{footer}");
         children.push(v2_text(body));
     } else {
         let hint = if entry.size > upload_limit {

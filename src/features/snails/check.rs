@@ -356,8 +356,17 @@ async fn earlier_posts(
         .db
         .call(move |conn| Ok(store::same_links(conn, g, &keys, before)?))
         .await?;
+    let mut allowed_cache = HashMap::<u64, bool>::new();
+    for posted in &same_links {
+        if let std::collections::hash_map::Entry::Vacant(e) = allowed_cache.entry(posted.channel) {
+            let ok = ctx
+                .allows_async("snails", Some(guild), ChannelId::new(posted.channel))
+                .await;
+            e.insert(ok);
+        }
+    }
     let same_links = filter_allowed_posts(same_links, |channel| {
-        ctx.allows("snails", Some(guild), channel)
+        allowed_cache.get(&channel.get()).copied().unwrap_or(false)
     });
     let mut unchecked = 0;
     for posted in same_links {
@@ -467,7 +476,22 @@ async fn close_pictures(
             None => break,
         }
     }
-    found.retain(|c| ctx.allows("snails", Some(guild), ChannelId::new(c.posted.channel)));
+    let mut allowed_cache = HashMap::<u64, bool>::new();
+    for c in &found {
+        if let std::collections::hash_map::Entry::Vacant(e) = allowed_cache.entry(c.posted.channel)
+        {
+            let ok = ctx
+                .allows_async("snails", Some(guild), ChannelId::new(c.posted.channel))
+                .await;
+            e.insert(ok);
+        }
+    }
+    found.retain(|c| {
+        allowed_cache
+            .get(&c.posted.channel)
+            .copied()
+            .unwrap_or(false)
+    });
     found.sort_by_key(|c| c.distance);
     let mut unique: Vec<Candidate> = Vec::new();
     for c in found {
@@ -540,9 +564,13 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 
 /// The reply listing `snails`, plus a line for the `unchecked` ones not listed.
 /// Flags self-reposts with `(self-snail!)` and includes relative `<t:{when}:R>` timestamps.
+/// Enforces a strict character budget so the reply (plus any callout/failed footer) never
+/// exceeds Discord's 2,000-character message limit.
 fn describe(guild: GuildId, target_author: u64, snails: &[Snail], unchecked: usize) -> String {
+    const DESCRIBE_BUDGET: usize = 1820;
     let mut text = String::from("🐌 **Snail!** This was posted before:");
-    for snail in snails {
+    let mut extra_omitted = 0usize;
+    for (idx, snail) in snails.iter().enumerate() {
         let p = &snail.posted;
         let when = created_at(MessageId::new(p.message)).timestamp();
         let what = if snail.same_link {
@@ -556,15 +584,21 @@ fn describe(guild: GuildId, target_author: u64, snails: &[Snail], unchecked: usi
             ""
         };
         // A masked link and a channel chip keep each line short on a phone.
-        text.push_str(&format!(
+        let line = format!(
             "\n- <t:{when}:R> (<t:{when}:d>) <@{}> in <#{}>, {what}{self_tag}: [jump](https://discord.com/channels/{guild}/{}/{})",
             p.author, p.channel, p.channel, p.message
-        ));
+        );
+        if idx > 0 && text.chars().count() + line.chars().count() > DESCRIBE_BUDGET {
+            extra_omitted = snails.len() - idx;
+            break;
+        }
+        text.push_str(&line);
     }
-    if unchecked > 0 {
+    let total_more = unchecked.saturating_add(extra_omitted);
+    if total_more > 0 {
         text.push_str(&format!(
-            "\n…and {} of the same link, not checked one by one.",
-            count(unchecked, "more post")
+            "\n…and {} not shown here.",
+            count(total_more, "more earlier post")
         ));
     }
     text

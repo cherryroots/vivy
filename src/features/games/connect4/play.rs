@@ -87,7 +87,12 @@ fn reserve_channel_slot(
     let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
     prune_stale_finished(&mut games, Instant::now());
     if let Some(existing) = games.get(&channel)
-        && !existing.state.lock().unwrap().is_finished()
+        && (!existing
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_finished()
+            || existing.busy.load(Ordering::Acquire))
     {
         return Err(
             "A Connect 4 game is already running in this channel. Finish or resign it first!",
@@ -233,7 +238,7 @@ pub async fn on_component(
     };
 
     let user_id = interaction.user.id;
-    let is_admin = bot.is_admin(user_id);
+    let is_admin = bot.can_admin(user_id);
 
     if action == Action::CancelResign {
         interaction
@@ -357,7 +362,7 @@ async fn handle_next_difficulty(
         let state = active.state.lock().unwrap();
         if !state.is_finished() || !state.is_vs_ai() {
             Err("Difficulty can only be changed between vs-Vivy games.".to_string())
-        } else if state.piece_of_user(user_id).is_none() && !bot.is_admin(interaction.user.id) {
+        } else if state.piece_of_user(user_id).is_none() && !bot.can_admin(interaction.user.id) {
             Err("Only players from this match can change the rematch difficulty.".to_string())
         } else {
             let mut copy = state.clone();
@@ -518,14 +523,14 @@ async fn handle_confirm_resign(
 async fn handle_rematch(
     bot: &BotCtx,
     interaction: &ComponentInteraction,
-    active: &ActiveGame,
+    active: &Arc<ActiveGame>,
     user_id: u64,
 ) -> Result<()> {
     let fresh = {
         let state = active.state.lock().unwrap();
         if !state.is_finished() {
             Err("Finish or resign the current game first!".to_string())
-        } else if state.piece_of_user(user_id).is_none() && !bot.is_admin(interaction.user.id) {
+        } else if state.piece_of_user(user_id).is_none() && !bot.can_admin(interaction.user.id) {
             Err(
                 "Only players from this match can start a rematch (or run `/games connect4`)."
                     .to_string(),
@@ -562,8 +567,15 @@ async fn handle_rematch(
         updated_at: Mutex::new(Instant::now()),
         busy: AtomicBool::new(false),
     });
-    let mut games = GAMES.lock().unwrap();
+    let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
     prune_stale_finished(&mut games, Instant::now());
+    // Only replace the channel's slot if another `/games connect4` hasn't superseded `active`.
+    if games
+        .get(&interaction.channel_id)
+        .is_some_and(|cur| !Arc::ptr_eq(cur, active))
+    {
+        return Ok(());
+    }
     games.insert(interaction.channel_id, new_active);
 
     Ok(())

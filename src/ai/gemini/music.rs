@@ -83,6 +83,7 @@ pub struct MusicTrack {
 pub struct Music {
     http: reqwest::Client,
     key: String,
+    base_url: String,
     files: Files,
     /// Gemini's spend tracker, where each successful track's cost is added; `None` in tests.
     spend: Option<Spend>,
@@ -94,8 +95,15 @@ impl Music {
             files: Files::new(http.clone(), key.clone()),
             http,
             key,
+            base_url: BASE_URL.to_string(),
             spend,
         }
+    }
+
+    /// Overrides the Gemini API base URL (for mock-HTTP integration tests).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
     }
 
     /// Generates or edits one song. Full-length Lyria 4 generations can take up to a few minutes.
@@ -149,7 +157,7 @@ impl Music {
     async fn post(&self, body: &Value, has_previous: bool) -> anyhow::Result<Value> {
         let request = || {
             self.http
-                .post(format!("{BASE_URL}/v1beta/interactions"))
+                .post(format!("{}/v1beta/interactions", self.base_url))
                 .header("x-goog-api-key", &self.key)
                 .header("Api-Revision", API_REVISION)
                 .json(body)

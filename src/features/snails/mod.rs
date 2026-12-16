@@ -27,10 +27,10 @@ mod board;
 mod check;
 mod collect;
 mod fingerprint;
-mod index;
-mod links;
+pub mod index;
+pub mod links;
 mod retry;
-mod store;
+pub mod store;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -204,7 +204,10 @@ impl Feature for Snails {
         };
         let recheck = msg.embeds.len() < media::preview_links(msg).len();
         if recheck {
-            self.waiting.lock().unwrap().insert(id);
+            self.waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id);
         }
         if let Err(err) = check::on_new_message(ctx, guild, msg, Some(&guard)).await {
             warn!("couldn't save the message's links and pictures: {err:#}");
@@ -218,7 +221,11 @@ impl Feature for Snails {
             _ = tokio::time::sleep(PREVIEW_RECHECK) => {}
         }
         // Still waiting unless an edit or delete event arrived in the meantime.
-        let still_waiting = self.waiting.lock().unwrap().remove(&id);
+        let still_waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         if !still_waiting || ctx.shutdown.is_cancelled() {
             return Ok(());
         }
@@ -253,7 +260,10 @@ impl Feature for Snails {
             || !msg.attachments.is_empty();
         let id = msg.id.get();
         // This read is newer than the recheck would be, so a waiting recheck is skipped.
-        self.waiting.lock().unwrap().remove(&id);
+        self.waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         if !may_have_content
             && !self.tracker.is_in_flight(id)
             && !ctx
@@ -310,7 +320,7 @@ impl Feature for Snails {
         if let Some(bf) = action.strip_prefix("bf:") {
             return backfill::handle_component(ctx, interaction, bf).await;
         }
-        Ok(())
+        Err(crate::core::user_error("That button is out of date."))
     }
 
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<Stat>> {
@@ -340,7 +350,7 @@ impl Snails {
     /// messages.
     fn mark_deleted(&self, ids: &[u64]) {
         {
-            let mut waiting = self.waiting.lock().unwrap();
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
             for &id in ids {
                 waiting.remove(&id);
             }
@@ -353,13 +363,13 @@ impl Snails {
     /// The totals, counted again at most every [`TOTALS_FOR`]. The status picture asks
     /// every minute.
     async fn totals(&self, ctx: &BotCtx) -> Result<Totals> {
-        if let Some((at, totals)) = *self.totals.lock().unwrap()
+        if let Some((at, totals)) = *self.totals.lock().unwrap_or_else(|e| e.into_inner())
             && at.elapsed() < TOTALS_FOR
         {
             return Ok(totals);
         }
         let totals = ctx.db.call(|conn| Ok(store::stats(conn)?)).await?;
-        *self.totals.lock().unwrap() = Some((Instant::now(), totals));
+        *self.totals.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), totals));
         Ok(totals)
     }
 }

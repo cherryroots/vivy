@@ -13,7 +13,7 @@
 //! Needs `GEMINI_API_KEY` in `.env` (paid tier for `lyria-4`), whichever provider chats.
 //! Without it the tools aren't offered.
 
-mod store;
+pub mod store;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -308,6 +308,7 @@ struct AudioAttachment {
     url: String,
     mime: &'static str,
     from_bot: bool,
+    channel_id: u64,
 }
 
 fn first_supported_audio(
@@ -315,6 +316,7 @@ fn first_supported_audio(
     bot_id: twilight_model::id::Id<twilight_model::id::marker::UserMarker>,
 ) -> Option<AudioAttachment> {
     let from_bot = msg.author.id == bot_id;
+    let channel_id = msg.channel_id.get();
     msg.attachments.iter().find_map(|att| {
         let mime = audio_mime(att.content_type.as_deref(), &att.filename)?;
         Some(AudioAttachment {
@@ -322,6 +324,7 @@ fn first_supported_audio(
             url: att.url.clone(),
             mime,
             from_bot,
+            channel_id,
         })
     })
 }
@@ -467,7 +470,7 @@ async fn load_reference_audio(
     // pass `previous_track_id`, chain via `previous_interaction_id` instead of re-uploading
     // (re-uploading vocal songs hits Lyria's `prohibited_content` filter and loses Song Plan state).
     if allow_bot_chain_upgrade && att.from_bot {
-        let channel = asker.channel.get();
+        let channel = att.channel_id;
         let filename = att.name.clone();
         if let Some(track) = ctx
             .db
@@ -546,7 +549,12 @@ async fn resolve_track_selector(
         .db
         .call(move |conn| Ok(store::find_by_interaction_id(conn, channel, &id_owned)?))
         .await?;
-    Ok((selector.to_string(), found))
+    let Some(track) = found else {
+        return Err(user_error(
+            "no Lyria 4 track with that ID was found in this channel. Call `list_music_tracks` to see tracks you can edit here.",
+        ));
+    };
+    Ok((track.interaction_id.clone(), Some(track)))
 }
 
 /// Tracks songs currently generating so concurrent calls cannot race past monthly caps.
@@ -558,6 +566,7 @@ struct InFlight {
 
 #[derive(Default)]
 struct Reservations {
+    gate: tokio::sync::Mutex<()>,
     in_flight: Arc<Mutex<InFlight>>,
 }
 
@@ -905,18 +914,22 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
         let since = month_start(now);
         let reset_at = next_month_start(now);
         let user = asker.user.get();
-        let ((generated, _), by_asker) = ctx
-            .db
-            .call(move |conn| {
-                Ok((
-                    store::generated_since(conn, since)?,
-                    store::generated_for_since(conn, user, since)?,
-                ))
-            })
-            .await?;
-        let _reservation = self
-            .reservations
-            .try_reserve(&settings, generated, by_asker, user, reset_at)?;
+        let ((generated, _), by_asker, reservation) = {
+            let _gate = self.reservations.gate.lock().await;
+            let ((generated, usd), by_asker) = ctx
+                .db
+                .call(move |conn| {
+                    Ok((
+                        store::generated_since(conn, since)?,
+                        store::generated_for_since(conn, user, since)?,
+                    ))
+                })
+                .await?;
+            let reservation = self
+                .reservations
+                .try_reserve(&settings, generated, by_asker, user, reset_at)?;
+            ((generated, usd), by_asker, reservation)
+        };
 
         let (mut previous_interaction_id, mut parent_track) = match args
             .get("previous_track_id")
@@ -1044,10 +1057,15 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             usd: track.usd,
             at: Utc::now().timestamp(),
         };
-        let row_id = ctx
-            .db
-            .call(move |conn| Ok(store::record(conn, &record)?))
-            .await?;
+        let row_id = {
+            let _gate = self.reservations.gate.lock().await;
+            let row_id = ctx
+                .db
+                .call(move |conn| Ok(store::record(conn, &record)?))
+                .await?;
+            drop(reservation);
+            row_id
+        };
 
         let allowance = remaining_allowance_note(
             &settings,

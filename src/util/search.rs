@@ -366,8 +366,9 @@ fn read(body: &Value, guild: GuildId) -> Found {
 pub fn snowflake_at(at: DateTime<Utc>) -> u64 {
     // Discord IDs count milliseconds since 2015 in their top bits.
     const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
-    let ms = (at.timestamp_millis() - DISCORD_EPOCH_MS).max(0);
-    (ms as u64) << 22
+    const MAX_SNOWFLAKE_MS: u64 = (1u64 << 42) - 1;
+    let ms = ((at.timestamp_millis() - DISCORD_EPOCH_MS).max(0) as u64).min(MAX_SNOWFLAKE_MS);
+    ms << 22
 }
 
 #[cfg(test)]

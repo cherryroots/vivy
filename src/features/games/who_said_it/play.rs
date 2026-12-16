@@ -121,16 +121,6 @@ pub async fn who_said_it(ctx: &CommandCtx, args: WhoSaidIt) -> Result<()> {
         (None, true) => From::Server,
         (None, false) => From::Here,
     };
-    LAST_CONFIGS.lock().unwrap().insert(
-        here,
-        ReplayConfig {
-            guild,
-            questions,
-            source_channel,
-            whole_server: whole,
-            years,
-        },
-    );
     let what = match &from {
         From::Here => "this channel's history".to_string(),
         From::Channel(c) if c.id == here => "this channel's history".to_string(),
@@ -145,12 +135,25 @@ pub async fn who_said_it(ctx: &CommandCtx, args: WhoSaidIt) -> Result<()> {
     let sources = sources::pick(&bot, guild, here, from)?;
     let channel = here;
     {
-        let mut games = GAMES.lock().unwrap();
+        let mut games = GAMES.lock().unwrap_or_else(|e| e.into_inner());
         if games.contains_key(&channel) {
             return Err(user_error("A game is already running in this channel."));
         }
         games.insert(channel, None);
     }
+    LAST_CONFIGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            here,
+            ReplayConfig {
+                guild,
+                questions,
+                source_channel,
+                whole_server: whole,
+                years,
+            },
+        );
     let leave = Leave(channel);
 
     let reply = ctx
@@ -491,7 +494,7 @@ pub async fn on_component(
                     .create_response(bot, Response::Message(response))
                     .await;
             };
-            if interaction.user.id != running.host && !bot.is_admin(interaction.user.id) {
+            if interaction.user.id != running.host && !bot.can_admin(interaction.user.id) {
                 let response = Draft::new()
                     .content("Only the host or an admin can stop this game.")
                     .ephemeral();

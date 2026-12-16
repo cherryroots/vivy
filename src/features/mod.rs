@@ -3,25 +3,25 @@
 //! To add a feature: create a folder here with a struct that implements
 //! [`crate::core::Feature`], then add one line to [`all`].
 
-mod antigravity;
-mod cards;
-mod chat;
-mod control_panel;
-mod dashboard;
-mod drawing;
-mod games;
-mod help;
-mod media_studio;
-mod memory;
-mod music;
-mod physics;
-mod reminders;
-mod routines;
-mod sandbox;
-mod snails;
-mod tinyfish;
-mod voice;
-mod wheel;
+pub mod antigravity;
+pub mod cards;
+pub mod chat;
+pub mod control_panel;
+pub mod dashboard;
+pub mod drawing;
+pub mod games;
+pub mod help;
+pub mod media_studio;
+pub mod memory;
+pub mod music;
+pub mod physics;
+pub mod reminders;
+pub mod routines;
+pub mod sandbox;
+pub mod snails;
+pub mod tinyfish;
+pub mod voice;
+pub mod wheel;
 
 use std::sync::Arc;
 
@@ -53,7 +53,6 @@ pub fn all() -> Vec<Arc<dyn Feature>> {
 
 /// Deserializes every feature's `[features.<name>]` settings so unknown keys are recorded
 /// on `config`. Used by the whole-repo config smoke test in `main.rs`.
-#[cfg(test)]
 pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Result<()> {
     #[derive(Default, serde::Deserialize)]
     struct GateOnly {}

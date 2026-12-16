@@ -121,7 +121,16 @@ pub async fn render_dashboard(ctx: &BotCtx, guild: GuildId, notice: Option<&str>
             ))
         })
         .await?;
-    let next = next_allowed_channel(&unfinished, |ch| ctx.allows("snails", Some(guild), ch));
+    let mut next = None;
+    for &(ch, before) in &unfinished {
+        if ctx
+            .allows_async("snails", Some(guild), ChannelId::new(ch))
+            .await
+        {
+            next = Some((ch, before));
+            break;
+        }
+    }
     Ok(build_backfill_v2_draft(
         &status,
         next.map(|(ch, _)| ch),
@@ -362,6 +371,7 @@ async fn list_channels(ctx: &BotCtx, guild: GuildId) -> Result<Vec<(u64, String)
 }
 
 /// First unfinished crawl channel that `[features.snails]` still allows.
+#[cfg(test)]
 fn next_allowed_channel(
     unfinished: &[(u64, Option<u64>)],
     allows: impl Fn(ChannelId) -> bool,
@@ -449,7 +459,17 @@ async fn crawl(ctx: &BotCtx, guild: GuildId, guard: &mut WorkerGuard) -> Result<
             })
             .await?;
         let next = if running {
-            next_allowed_channel(&unfinished, |ch| ctx.allows("snails", Some(guild), ch))
+            let mut found = None;
+            for &(ch, before) in &unfinished {
+                if ctx
+                    .allows_async("snails", Some(guild), ChannelId::new(ch))
+                    .await
+                {
+                    found = Some((ch, before));
+                    break;
+                }
+            }
+            found
         } else {
             None
         };
@@ -580,7 +600,7 @@ async fn catch_up(ctx: &BotCtx, guild: GuildId) -> Result<()> {
             return Ok(());
         }
         let channel = ChannelId::new(channel);
-        if !ctx.allows("snails", Some(guild), channel) {
+        if !ctx.allows_async("snails", Some(guild), channel).await {
             continue;
         }
         match catch_up_channel(ctx, guild, channel, after).await {

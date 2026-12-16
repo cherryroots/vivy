@@ -21,13 +21,13 @@
 //! and deletes it once it's done, 🔁 writes it again.
 
 mod answer;
-mod apps;
+pub mod apps;
 mod avatar;
 mod blocklist;
 mod channels;
 pub(super) mod chime;
 mod emoji;
-mod history;
+pub mod history;
 mod look_back;
 mod open_files;
 mod poll;
@@ -573,7 +573,10 @@ impl Chat {
                 text_messages.push(id);
             }
         }
-        *registered.message_ids.lock().unwrap() = text_messages.clone();
+        *registered
+            .message_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = text_messages.clone();
         if registered.cancel.is_cancelled() {
             info!("answer stopped with ❌");
             return Ok(());

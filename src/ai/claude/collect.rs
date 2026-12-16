@@ -218,6 +218,7 @@ impl Collector {
     pub fn finish(self) -> Finished {
         let complete = !matches!(self.stop_reason.as_deref(), Some("max_tokens" | "refusal"));
         let mut content = without_declined_part(self.content);
+        content.retain(|block| !block.is_null());
         if !complete {
             content.retain(|block| block["type"] != "tool_use");
         }
@@ -304,7 +305,12 @@ fn activity(block: &Value) -> Option<Activity> {
         "text" => Some(Activity::Writing),
         "server_tool_use" => match block["name"].as_str()? {
             "web_search" | "web_fetch" => Some(Activity::SearchingWeb),
-            _ => Some(Activity::RunningCode),
+            "bash_code_execution" | "code_execution" | "text_editor_code_execution" => {
+                Some(Activity::RunningCode)
+            }
+            // Deferred tool discovery (`tool_search_tool_bm25`) runs silently so it neither
+            // shows "Running code…" nor falsely demotes preceding text to a preamble.
+            _ => None,
         },
         _ => None,
     }

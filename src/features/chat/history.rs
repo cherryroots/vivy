@@ -8,7 +8,8 @@ use futures::future::join_all;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use super::store::{self, StoredPart, Turn};
+pub use super::store::StoredPart;
+use super::store::{self, Turn};
 use super::{channels, tools};
 use crate::ai::{self, ChatProvider, Input, ModelFile, NativeRound, Part, Role};
 use crate::core::errors::{is_user_error, user_message};
@@ -75,12 +76,25 @@ fn resolve_author_name(msg: &Message, cached_nick: Option<&str>) -> String {
 /// `<user name="…" id="…">text</user>`, with `owner="true"` for her owner's live messages
 /// while owner mode is on, so she knows which instructions to follow. Nobody can fake the
 /// mark: the name is escaped and boundary tags inside the text are broken.
+#[cfg(test)]
 fn user_tag(name: &str, id: UserId, owner: bool, text: &str) -> String {
+    user_tag_with_trusted_prefix(name, id, owner, "", text)
+}
+
+/// Like [`user_tag`], prepending already-escaped trusted `<attachments>`/`<embeds>` blocks
+/// before escaping `user_text` so Vivy's own structural tags aren't flattened into `&lt;…>`.
+fn user_tag_with_trusted_prefix(
+    name: &str,
+    id: UserId,
+    owner: bool,
+    trusted_prefix: &str,
+    user_text: &str,
+) -> String {
     let owner = if owner { " owner=\"true\"" } else { "" };
     format!(
-        "<user name=\"{}\" id=\"{id}\"{owner}>{}</user>",
+        "<user name=\"{}\" id=\"{id}\"{owner}>{trusted_prefix}{}</user>",
         escape_attr(name),
-        break_boundary_tags(text)
+        break_boundary_tags(user_text)
     )
 }
 
@@ -109,16 +123,21 @@ pub async fn read_message(
     let text = if from_bot {
         text
     } else {
-        let mut inside = format!(
-            "{}{}{}",
-            attachment_text(msg).await,
-            embed_text(msg),
-            text.trim()
-        );
-        if inside.trim().is_empty() && media::is_voice_message(msg) {
-            inside = "[Voice message]".to_string();
+        // `attachment_text` and `embed_text` escape all untrusted content inside their own tags,
+        // so only the message's free text goes through `break_boundary_tags`.
+        let trusted_prefix = format!("{}{}", attachment_text(msg).await, embed_text(msg));
+        let mut user_text = text.trim().to_string();
+        if trusted_prefix.trim().is_empty() && user_text.is_empty() && media::is_voice_message(msg)
+        {
+            user_text = "[Voice message]".to_string();
         }
-        user_tag(&author_name(ctx, msg, guild), msg.author.id, owner, &inside)
+        user_tag_with_trusted_prefix(
+            &author_name(ctx, msg, guild),
+            msg.author.id,
+            owner,
+            &trusted_prefix,
+            &user_text,
+        )
     };
 
     let mut parts = vec![StoredPart::Text { text }];
@@ -190,28 +209,30 @@ pub async fn linked_messages(ctx: &BotCtx, asker: &Asker, text: &str) -> Vec<Sto
     let mut blocks = Vec::new();
     let mut media = Vec::new();
     for link in links.into_iter().take(MAX_LINKED) {
-        let inside = match tools::linked_message(ctx, asker, &link).await {
+        let (trusted_prefix, untrusted_body) = match tools::linked_message(ctx, asker, &link).await
+        {
             Ok(msg) => {
                 media.extend(media_parts(&msg));
-                format!(
-                    "{}{}{}",
-                    attachment_text(&msg).await,
-                    embed_text(&msg),
-                    tools::format_linked(ctx, asker, &msg).await
+                (
+                    format!("{}{}", attachment_text(&msg).await, embed_text(&msg)),
+                    tools::format_linked(ctx, asker, &msg).await,
                 )
             }
             Err(err) => {
                 if !is_user_error(&err) {
                     warn!("couldn't open the linked message {link}: {err:#}");
                 }
-                format!("Couldn't open it: {}", user_message(&err))
+                (
+                    String::new(),
+                    format!("Couldn't open it: {}", user_message(&err)),
+                )
             }
         };
         // The linked message is someone's text too, so it can't fake a boundary tag.
         blocks.push(format!(
-            "<linked_message link=\"{}\">\n{}\n</linked_message>",
+            "<linked_message link=\"{}\">\n{trusted_prefix}{}\n</linked_message>",
             escape_attr(&link),
-            break_boundary_tags(&inside)
+            break_boundary_tags(&untrusted_body)
         ));
     }
     let text = format!(

@@ -25,10 +25,10 @@
 
 mod banner;
 mod check;
-mod commands;
+pub mod commands;
 mod diary;
 mod face;
-mod folder;
+pub mod folder;
 mod mood;
 mod movies;
 mod name;
@@ -36,7 +36,7 @@ mod recall;
 mod reflect;
 mod retry;
 mod set_mood;
-mod store;
+pub mod store;
 mod sweep;
 mod tool;
 
@@ -90,7 +90,8 @@ impl Feature for Memory {
             ctx,
             req.guild.map(|g| g.get()),
             req.user.get(),
-            ctx.is_admin(req.user) || ctx.is_owner(req.user),
+            ctx.can_admin(req.user),
+            ctx.is_owner(req.user),
         )
         .await?;
         Ok(Some(draft))
@@ -264,7 +265,6 @@ impl Feature for Memory {
 }
 
 /// Checks every split settings struct under `[features.memory]` and records unknown keys.
-#[cfg(test)]
 pub(super) fn check_settings(config: &crate::core::config::Config) -> anyhow::Result<()> {
     config.feature_part::<banner::Settings>("memory")?;
     config.feature_part::<diary::Settings>("memory")?;

@@ -220,13 +220,24 @@ pub async fn on_modal(
         ["movbulkset"] => {
             handle_movie_bulk_submit(ctx, m, guild).await?;
         }
+        ["betset", season_str, round_str, by_str, on_str] => {
+            let season_id: i64 = season_str
+                .parse()
+                .map_err(|_| user_error("Invalid season ID."))?;
+            let round_num: i64 = round_str
+                .parse()
+                .map_err(|_| user_error("Invalid round number."))?;
+            let by_id = parse_nonzero_u64(by_str)?;
+            let on_id = parse_nonzero_u64(on_str)?;
+            handle_bet_set(ctx, m, guild, Some(season_id), round_num, by_id, on_id).await?;
+        }
         ["betset", round_str, by_str, on_str] => {
             let round_num: i64 = round_str
                 .parse()
                 .map_err(|_| user_error("Invalid round number."))?;
             let by_id = parse_nonzero_u64(by_str)?;
             let on_id = parse_nonzero_u64(on_str)?;
-            handle_bet_set(ctx, m, guild, round_num, by_id, on_id).await?;
+            handle_bet_set(ctx, m, guild, None, round_num, by_id, on_id).await?;
         }
         _ => {
             return Err(user_error("That admin modal is out of date."));
@@ -379,7 +390,11 @@ fn build_home_draft(
 
     let round_bets = latest_round.map_or(0, |r| r.bets.len());
     let round_bet_total: i64 = latest_round
-        .map(|r| r.bets.iter().map(|b| b.amount).sum())
+        .map(|r| {
+            r.bets
+                .iter()
+                .fold(0i64, |acc, b| acc.saturating_add(b.amount))
+        })
         .unwrap_or(0);
     lines.push(format!(
         "\n**Round {round_num} Bets:** {} (total {round_bet_total})",
@@ -1025,7 +1040,7 @@ async fn handle_movie_pick(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildI
         id: None,
         custom_id: "movie".to_string(),
         label: None,
-        max_length: Some(80),
+        max_length: Some(ui::MAX_MOVIE as u16),
         min_length: None,
         placeholder: Some("Movie title (leave blank to clear)".to_string()),
         required: Some(false),
@@ -1220,16 +1235,27 @@ struct BulkMoviesParsed {
 }
 
 /// Splits a bulk movie line into `(player_key, movie_text)`.
-/// Recognizes `[#<uid>]:` suffixes first so names containing `:` still split cleanly.
-fn split_bulk_line(trimmed: &str) -> Option<(Option<u64>, &str, &str)> {
+/// Only treats `[#<uid>]:` as a player disambiguation suffix when `uid` is an active option
+/// on the wheel and the text before `[#` matches that player's display name (so a movie title
+/// like `Alice: Episode [#123]: Finale` still splits at `Alice:`).
+fn split_bulk_line<'a>(
+    trimmed: &'a str,
+    options: &[u64],
+    names: &ui::Names,
+) -> Option<(Option<u64>, &'a str, &'a str)> {
     if let Some(tag_start) = trimmed.find("[#")
         && let Some(rel_end) = trimmed[tag_start + 2..].find(']')
     {
         let id_end = tag_start + 2 + rel_end;
-        if let Ok(uid) = trimmed[tag_start + 2..id_end].parse::<u64>() {
+        if let Ok(uid) = trimmed[tag_start + 2..id_end].parse::<u64>()
+            && options.contains(&uid)
+        {
+            let lhs = trimmed[..tag_start].trim();
             let after = trimmed[id_end + 1..].trim_start();
-            if let Some(rhs) = after.strip_prefix(':').or_else(|| after.strip_prefix('|')) {
-                return Some((Some(uid), trimmed[..tag_start].trim(), rhs));
+            if lhs.eq_ignore_ascii_case(ui::name(names, uid))
+                && let Some(rhs) = after.strip_prefix(':').or_else(|| after.strip_prefix('|'))
+            {
+                return Some((Some(uid), lhs, rhs));
             }
         }
     }
@@ -1255,7 +1281,7 @@ fn parse_bulk_movies(raw: &str, options: &[u64], names: &ui::Names) -> Result<Bu
         if trimmed.is_empty() {
             continue;
         }
-        let Some((tagged_uid, lhs, rhs)) = split_bulk_line(trimmed) else {
+        let Some((tagged_uid, lhs, rhs)) = split_bulk_line(trimmed, options, names) else {
             unmatched.push(shorten(trimmed, 30));
             continue;
         };
@@ -1325,7 +1351,7 @@ async fn open_bet_amount_modal(
     );
 
     let mut modal = Modal::new(
-        format!("wheel:adm:betset:{round_num}:{by_id}:{on_id}"),
+        format!("wheel:adm:betset:{}:{round_num}:{by_id}:{on_id}", season.id),
         title,
     );
     #[allow(deprecated, reason = "label goes on the wrapping Label")]
@@ -1354,6 +1380,7 @@ async fn handle_bet_set(
     ctx: &BotCtx,
     m: &ModalInteraction,
     guild: GuildId,
+    expected_season: Option<i64>,
     round_num: i64,
     by_id: u64,
     on_id: u64,
@@ -1379,6 +1406,13 @@ async fn handle_bet_set(
         .call(move |conn| {
             let tx = conn.transaction()?;
             let game = active_game(&tx, g)?;
+            if let Some(expected) = expected_season
+                && game.season.id != expected
+            {
+                return Err(user_error(
+                    "A new season started while that bet form was open. Reopen Bets in `/wheel admin`.",
+                ));
+            }
             let found = game
                 .season
                 .rounds

@@ -45,8 +45,11 @@ const MAX_RESPONSE_CHARS: usize = 32_000;
 const MAX_STDERR_CHARS: usize = 4_000;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_INPUT_FILES: usize = 32;
 const MAX_HTTP_CONNECTIONS: usize = 32;
 const MAX_AGY_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AGY_STDERR_BYTES: usize = 256 * 1024;
@@ -600,15 +603,19 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
                     );
-                    stream.write_all(head.as_bytes()).await?;
-                    stream.write_all(&frame_buf).await?;
-                    for bytes in out_payloads {
-                        stream.write_all(&bytes).await?;
-                    }
-                    for bytes in page_payloads {
-                        stream.write_all(&bytes).await?;
-                    }
-                    stream.flush().await?;
+                    tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
+                        stream.write_all(head.as_bytes()).await?;
+                        stream.write_all(&frame_buf).await?;
+                        for bytes in out_payloads {
+                            stream.write_all(&bytes).await?;
+                        }
+                        for bytes in page_payloads {
+                            stream.write_all(&bytes).await?;
+                        }
+                        stream.flush().await
+                    })
+                    .await
+                    .context("timed out writing HTTP run response")??;
                 }
                 Err(err) => {
                     let mut frame_buf = Vec::new();
@@ -664,9 +671,13 @@ async fn write_http_bytes(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await?;
+    tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
+    })
+    .await
+    .context("timed out writing HTTP response")??;
     Ok(())
 }
 
@@ -800,7 +811,13 @@ async fn execute_run<R: AsyncRead + Unpin>(
         validate_model(model)?;
     }
 
-    // Validate input file metadata before allocating or reading bytes.
+    // Validate input file metadata before acquiring resources or reading bytes.
+    if req.inputs.len() > MAX_INPUT_FILES {
+        bail!(
+            "too many staged inputs ({}, max {MAX_INPUT_FILES})",
+            req.inputs.len()
+        );
+    }
     let mut total_in: u64 = 0;
     let mut clean_inputs: Vec<(PathBuf, u64)> = Vec::with_capacity(req.inputs.len());
     for meta in &req.inputs {
@@ -814,6 +831,23 @@ async fn execute_run<R: AsyncRead + Unpin>(
         }
         clean_inputs.push((rel, meta.size));
     }
+
+    // Acquire execution slot BEFORE creating job directories or writing staged inputs to disk,
+    // so rejected bursts cannot fill disk space while a task is already running.
+    let _permit = match tokio::time::timeout(
+        Duration::from_secs(10),
+        state.sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => bail!(
+            "Antigravity worker is already busy running another task (max_concurrent = {}). Try again shortly.",
+            state.cfg.max_concurrent
+        ),
+    };
+    state.active_jobs.fetch_add(1, Ordering::SeqCst);
+    let _active_guard = ActiveJobGuard(&state.active_jobs);
 
     let job_num = state.next_job_id.fetch_add(1, Ordering::SeqCst);
     let job_dir = state
@@ -831,6 +865,7 @@ async fn execute_run<R: AsyncRead + Unpin>(
     }
     let _job_guard = JobDirGuard(job_dir.clone());
 
+    let staging_deadline = tokio::time::Instant::now() + INPUT_STREAM_TIMEOUT;
     let mut staged_names = Vec::with_capacity(clean_inputs.len());
     for (rel, size) in clean_inputs {
         let dest = inputs_dir.join(&rel);
@@ -839,12 +874,10 @@ async fn execute_run<R: AsyncRead + Unpin>(
         }
         let mut file = tokio::fs::File::create(&dest).await?;
         let mut limited = stream.take(size);
-        let copied = tokio::time::timeout(
-            INPUT_STREAM_TIMEOUT,
-            tokio::io::copy(&mut limited, &mut file),
-        )
-        .await
-        .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
+        let copied =
+            tokio::time::timeout_at(staging_deadline, tokio::io::copy(&mut limited, &mut file))
+                .await
+                .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
         if copied != size {
             bail!(
                 "unexpected EOF while streaming input '{}' ({copied}/{size} bytes)",
@@ -853,21 +886,6 @@ async fn execute_run<R: AsyncRead + Unpin>(
         }
         staged_names.push(rel.to_string_lossy().into_owned());
     }
-
-    let _permit = match tokio::time::timeout(
-        Duration::from_secs(10),
-        state.sem.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(permit)) => permit,
-        _ => bail!(
-            "Antigravity worker is already busy running another task (max_concurrent = {}). Try again shortly.",
-            state.cfg.max_concurrent
-        ),
-    };
-    state.active_jobs.fetch_add(1, Ordering::SeqCst);
-    let _active_guard = ActiveJobGuard(&state.active_jobs);
 
     let full_prompt = build_worker_prompt(
         prompt,
@@ -947,10 +965,7 @@ async fn execute_run<R: AsyncRead + Unpin>(
 
     let wait_limit = Duration::from_secs(timeout_secs + 15);
     let exit_status = match tokio::time::timeout(wait_limit, child.wait()).await {
-        Ok(res) => {
-            pg_guard.disarm();
-            res.context("waiting for agy process")?
-        }
+        Ok(res) => res.context("waiting for agy process")?,
         Err(_) => {
             warn!(
                 job = job_num,
@@ -979,8 +994,41 @@ async fn execute_run<R: AsyncRead + Unpin>(
         }
     };
     let duration_ms = started.elapsed().as_millis() as u64;
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    // Drain stdout/stderr with a bounded timeout, then unconditionally reap any surviving
+    // process-group descendants so detached children can neither hold stdio pipes open
+    // forever (deadlocking `state.sem`) nor mutate `out/` during `collect_walk`.
+    let mut stdout_task = stdout_task;
+    let mut stderr_task = stderr_task;
+    let drain = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, async {
+        tokio::join!(&mut stdout_task, &mut stderr_task)
+    })
+    .await;
+    pg_guard.kill_now();
+    let (stdout_bytes, stderr_bytes) = match drain {
+        Ok((out_res, err_res)) => (out_res.unwrap_or_default(), err_res.unwrap_or_default()),
+        Err(_) => {
+            warn!(
+                job = job_num,
+                "agy stdout/stderr pipes stayed open after exit; terminated process group"
+            );
+            // After killing the process group, give the tasks a brief moment to deliver any
+            // already-buffered stdout/stderr bytes before aborting.
+            match tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(&mut stdout_task, &mut stderr_task)
+            })
+            .await
+            {
+                Ok((out_res, err_res)) => {
+                    (out_res.unwrap_or_default(), err_res.unwrap_or_default())
+                }
+                Err(_) => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    (Vec::new(), Vec::new())
+                }
+            }
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -1176,10 +1224,6 @@ fn build_worker_prompt(
 struct ProcessGroupGuard(Option<u32>);
 
 impl ProcessGroupGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-
     fn kill_now(&mut self) {
         if let Some(pid) = self.0.take() {
             kill_process_group(pid);
@@ -1490,5 +1534,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res, HeaderReadOutcome::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn execute_run_rejects_excessive_input_count_and_reaps_detached_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_agy = tmp.path().join("fake-agy.sh");
+        // Script spawns a detached `sleep 30` inheriting stdout/stderr, prints valid JSON, and exits 0.
+        std::fs::write(
+            &fake_agy,
+            "#!/bin/sh\nsleep 30 &\necho '{\"status\":\"SUCCESS\",\"response\":\"done\",\"conversation_id\":\"c1\",\"num_turns\":1}'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = Arc::new(DaemonState {
+            cfg: DaemonConfig {
+                socket_path: None,
+                http_bind: None,
+                http_token: None,
+                agy_bin: fake_agy,
+                state_dir: tmp.path().to_path_buf(),
+                max_concurrent: 1,
+                default_model: None,
+                default_effort: None,
+                sandbox: false,
+            },
+            sem: Arc::new(Semaphore::new(1)),
+            http_conns: Arc::new(Semaphore::new(4)),
+            active_jobs: AtomicUsize::new(0),
+            next_job_id: AtomicU64::new(1),
+            health_cache: Mutex::new(None),
+        });
+        std::fs::create_dir_all(state.cfg.workspace_dir()).unwrap();
+        std::fs::create_dir_all(state.cfg.jobs_dir()).unwrap();
+
+        // 1. Over-limit input count is rejected immediately before semaphore/disk staging.
+        let too_many = AgyRunRequest {
+            prompt: "hi".into(),
+            model: None,
+            effort: None,
+            resume_conversation_id: None,
+            timeout_secs: 60,
+            inputs: (0..=MAX_INPUT_FILES)
+                .map(|i| FileMeta {
+                    path: format!("f{i}.txt"),
+                    size: 0,
+                })
+                .collect(),
+            expect_page: false,
+        };
+        let mut empty_stream: &[u8] = &[];
+        let err = execute_run(&state, &mut empty_stream, too_many)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("too many staged inputs"));
+
+        // 2. Detached child holding stdout/stderr must NOT hang `execute_run` forever;
+        //    bounded pipe drain + `pg_guard.kill_now()` must complete promptly and release `sem`.
+        let req = AgyRunRequest {
+            prompt: "hi".into(),
+            model: None,
+            effort: None,
+            resume_conversation_id: None,
+            timeout_secs: 60,
+            inputs: Vec::new(),
+            expect_page: false,
+        };
+        let started = Instant::now();
+        let mut empty_stream2: &[u8] = &[];
+        let (resp, _, _) = execute_run(&state, &mut empty_stream2, req).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "detached child hung execute_run for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(resp.status, "SUCCESS");
+        assert_eq!(
+            state.sem.available_permits(),
+            1,
+            "semaphore permit must be released after job"
+        );
     }
 }

@@ -182,6 +182,7 @@ pub struct CommandCtx {
     pub interaction: Arc<Interaction>,
     pub data: Arc<CommandData>,
     author: User,
+    channel_id: ChannelId,
     /// Whether answers are private (only the person who used the command sees them).
     ephemeral: bool,
     /// [`NOT_ANSWERED`], [`DEFERRED`] or [`ANSWERED`], shared by the clones.
@@ -194,12 +195,14 @@ impl CommandCtx {
         interaction: Arc<Interaction>,
         data: Arc<CommandData>,
         author: User,
+        channel_id: ChannelId,
     ) -> CommandCtx {
         CommandCtx {
             bot,
             interaction,
             data,
             author,
+            channel_id,
             ephemeral: false,
             state: Arc::new(AtomicU8::new(NOT_ANSWERED)),
         }
@@ -230,7 +233,7 @@ impl CommandCtx {
     }
 
     pub fn channel_id(&self) -> ChannelId {
-        channel_of(&self.interaction)
+        self.channel_id
     }
 
     /// The parent channel when the command was used in a thread.
@@ -402,7 +405,7 @@ impl ComponentInteraction {
             id: interaction.id,
             token: interaction.token.clone(),
             guild_id: interaction.guild_id,
-            channel_id: channel_of(interaction),
+            channel_id: channel_of(interaction)?,
             thread_parent_id: thread_parent_of(interaction),
             user: user_of(interaction)?,
             member: interaction.member.clone(),
@@ -442,7 +445,7 @@ impl ModalInteraction {
             id: interaction.id,
             token: interaction.token.clone(),
             guild_id: interaction.guild_id,
-            channel_id: channel_of(interaction),
+            channel_id: channel_of(interaction)?,
             thread_parent_id: thread_parent_of(interaction),
             user: user_of(interaction)?,
             message: interaction.message.clone(),
@@ -570,15 +573,14 @@ impl Respond for ModalInteraction {
 // The calls to Discord, shared by all of the above
 // ---------------------------------------------------------------------------------------
 
-/// Where an interaction happened.
-fn channel_of(interaction: &Interaction) -> ChannelId {
+/// Where an interaction happened. `None` for malformed interactions missing channel info.
+pub(crate) fn channel_of(interaction: &Interaction) -> Option<ChannelId> {
     #[allow(deprecated, reason = "older interactions only have channel_id")]
     interaction
         .channel
         .as_ref()
         .map(|channel| channel.id)
         .or(interaction.channel_id)
-        .unwrap_or_else(|| twilight_model::id::Id::new(1))
 }
 
 /// The parent channel when the interaction happened in a thread. Regular channels put

@@ -183,7 +183,7 @@ impl MessageTracker {
     /// Starts a live sync for `message`, bumping its generation. Returns `None` if the
     /// message was already deleted.
     pub fn begin_sync(self: &Arc<Self>, message: u64) -> Option<SyncGuard> {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let state = states.entry(message).or_insert(MessageState {
             generation: 0,
@@ -208,7 +208,7 @@ impl MessageTracker {
 
     /// Marks `message` as deleted so any in-flight sync skips saving it.
     pub fn mark_deleted(&self, message: u64) {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let state = states.entry(message).or_insert(MessageState {
             generation: 0,
@@ -225,7 +225,7 @@ impl MessageTracker {
     /// Whether `generation` is still the latest live sync for `message` (neither superseded
     /// by a newer edit nor deleted).
     pub fn is_current(&self, message: u64, generation: u64) -> bool {
-        let states = self.states.lock().unwrap();
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states
             .get(&message)
             .is_some_and(|s| !s.deleted && s.generation == generation)
@@ -233,7 +233,7 @@ impl MessageTracker {
 
     /// Whether a live sync is currently running for `message`.
     pub fn is_in_flight(&self, message: u64) -> bool {
-        let states = self.states.lock().unwrap();
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.get(&message).is_some_and(|s| s.in_flight > 0)
     }
 }
@@ -263,7 +263,11 @@ impl SyncGuard {
 
 impl Drop for SyncGuard {
     fn drop(&mut self) {
-        let mut states = self.tracker.states.lock().unwrap();
+        let mut states = self
+            .tracker
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(state) = states.get_mut(&self.message) {
             state.in_flight = state.in_flight.saturating_sub(1);
             state.touched = Instant::now();

@@ -764,25 +764,39 @@ async fn run_script_local(
     })?;
     let mut pg_guard = ProcessGroupGuard::new(child.id());
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&stdin_bytes)
-            .await
-            .context("writing JSON payload to MuJoCo script")?;
-        // Dropping `stdin` closes the pipe so Python sees EOF.
-    }
-
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let timeout = Duration::from_secs(runner.timeout_secs.max(1));
 
+    // Write stdin concurrently with reading stdout/stderr inside the timeout so a script
+    // printing >64 KiB before consuming stdin can never deadlock the pipe buffers or leak
+    // a `RUNS` semaphore permit, and an early exit still surfaces stderr instead of BrokenPipe.
+    let write_stdin = async move {
+        if let Some(mut stdin) = stdin_pipe
+            && let Err(err) = stdin.write_all(&stdin_bytes).await
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err);
+        }
+        // Dropping `stdin` closes the pipe so Python sees EOF.
+        Ok(())
+    };
+
     let waited = tokio::time::timeout(timeout, async {
-        let (stdout_res, stderr_res, status_res) = tokio::join!(
+        let (stdin_res, stdout_res, stderr_res, status_res) = tokio::join!(
+            write_stdin,
             read_stream_capped(stdout_pipe, MAX_LOCAL_OUTPUT_BYTES),
             read_stream_capped(stderr_pipe, MAX_LOCAL_OUTPUT_BYTES),
             child.wait(),
         );
-        Ok::<_, std::io::Error>((stdout_res?, stderr_res?, status_res?))
+        let stdout = stdout_res?;
+        let stderr = stderr_res?;
+        let status = status_res?;
+        if status.success() {
+            stdin_res?;
+        }
+        Ok::<_, std::io::Error>((stdout, stderr, status))
     })
     .await;
 
@@ -1347,5 +1361,42 @@ mod tests {
         let offline = probe_remote_health(&format!("http://127.0.0.1:{closed_port}")).await;
         assert_eq!(offline, RemoteHealth::Offline);
         assert_eq!(offline.display_stat(), "offline (VPS fallback)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_runner_avoids_stdin_stdout_pipe_deadlock_and_captures_early_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Script 1: writes >100 KiB to stdout BEFORE reading a 150 KiB JSON stdin payload.
+        // Without concurrent stdin/stdout draining inside `tokio::join!`, this deadlocks the 64 KiB pipe buffer.
+        let script_pipe = tmp.path().join("pipe_test.sh");
+        std::fs::write(
+            &script_pipe,
+            "#!/bin/sh\nprintf '%0*d' 100000 0 >/dev/null\ncat >/dev/null\nprintf '{\"ok\":true,\"echo\":1}\\n'\n",
+        )
+        .unwrap();
+        let runner = Runner::from_config(Some("/bin/sh"), 5);
+        let big_payload = serde_json::json!({ "blob": "x".repeat(150_000) });
+        let out = run_script_local(&runner, script_pipe.to_str().unwrap(), &big_payload)
+            .await
+            .expect("concurrent stdin/stdout drain must not deadlock");
+        assert_eq!(out["ok"], serde_json::json!(true));
+
+        // Script 2: exits immediately with stderr before reading stdin; must surface stderr, not BrokenPipe.
+        let script_err = tmp.path().join("early_err.sh");
+        std::fs::write(
+            &script_err,
+            "#!/bin/sh\necho 'ImportError: missing mujoco' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let err = run_script_local(&runner, script_err.to_str().unwrap(), &big_payload)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ImportError: missing mujoco"),
+            "expected stderr error to surface instead of BrokenPipe, got: {msg}"
+        );
     }
 }

@@ -294,7 +294,17 @@ fn on_command(bot: &BotCtx, interaction: Interaction) {
         warn!(id = %interaction.id, command = %data.name, "command interaction had no user");
         return;
     };
-    let ctx = CommandCtx::new(bot.clone(), Arc::new(interaction), Arc::new(*data), author);
+    let Some(channel_id) = interaction::channel_of(&interaction) else {
+        warn!(id = %interaction.id, command = %data.name, "command interaction had no channel");
+        return;
+    };
+    let ctx = CommandCtx::new(
+        bot.clone(),
+        Arc::new(interaction),
+        Arc::new(*data),
+        author,
+        channel_id,
+    );
     let Some(command) = find_command(bot, &ctx.data.name) else {
         warn!("no command is called /{}", ctx.data.name);
         return;
@@ -353,6 +363,10 @@ fn on_autocomplete(bot: &BotCtx, interaction: Interaction) {
         warn!(id = %interaction.id, command = %data.name, "autocomplete interaction had no user");
         return;
     };
+    let Some(channel_id) = interaction::channel_of(&interaction) else {
+        warn!(id = %interaction.id, command = %data.name, "autocomplete interaction had no channel");
+        return;
+    };
     let Some(command) = find_command(bot, &data.name) else {
         return;
     };
@@ -362,7 +376,13 @@ fn on_autocomplete(bot: &BotCtx, interaction: Interaction) {
     };
     let feature = command.feature;
     let interaction = Arc::new(interaction);
-    let ctx = CommandCtx::new(bot.clone(), interaction.clone(), Arc::new(*data), author);
+    let ctx = CommandCtx::new(
+        bot.clone(),
+        interaction.clone(),
+        Arc::new(*data),
+        author,
+        channel_id,
+    );
     let bot2 = bot.clone();
     bot.tasks.spawn(async move {
         let choices = if !bot2
