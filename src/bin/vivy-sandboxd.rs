@@ -1021,7 +1021,7 @@ async fn handle_run(
         .args(["-e", "PYTHONUTF8=1"])
         .args(["-e", "PYTHONIOENCODING=utf-8"])
         .args(["-e", "PYTHONDONTWRITEBYTECODE=1"])
-        .args(["-e", "MPLCONFIGDIR=/opt/matplotlib"])
+        .args(["-e", "MPLCONFIGDIR=/tmp/matplotlib"])
         .args(["-e", "XDG_CACHE_HOME=/tmp/.cache"])
         .args(["-e", "XDG_CONFIG_HOME=/tmp/.config"])
         .args(["-e", "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright"])
