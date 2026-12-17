@@ -36,7 +36,7 @@ fn probe_gpu_name_uncached() -> Option<String> {
             return None;
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        return pick_preferred_gpu_name(&text);
+        pick_preferred_gpu_name(&text)
     }
 
     #[cfg(not(target_os = "windows"))]

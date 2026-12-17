@@ -224,16 +224,14 @@ pub fn run_tray(
                         exit_flag.store(true, Ordering::SeqCst);
                     });
                 }
-            } else if ev.id == quit_id {
-                if !shutting_down_tray.swap(true, Ordering::SeqCst) {
-                    log::info("Quit requested from system tray; draining active renders…");
-                    let st = Arc::clone(&state);
-                    let exit_flag = Arc::clone(&exit_requested);
-                    thread::spawn(move || {
-                        crate::drain_and_stop(&st);
-                        exit_flag.store(true, Ordering::SeqCst);
-                    });
-                }
+            } else if ev.id == quit_id && !shutting_down_tray.swap(true, Ordering::SeqCst) {
+                log::info("Quit requested from system tray; draining active renders…");
+                let st = Arc::clone(&state);
+                let exit_flag = Arc::clone(&exit_requested);
+                thread::spawn(move || {
+                    crate::drain_and_stop(&st);
+                    exit_flag.store(true, Ordering::SeqCst);
+                });
             }
         }
 
