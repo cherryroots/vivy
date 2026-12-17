@@ -213,7 +213,7 @@ impl Feature for Sandbox {
             ToolDef {
                 name: TOOL_RUN,
                 description: "Run Python, Bash, or Node.js in a hardened gVisor sandbox for charts, PDFs, ffmpeg video/audio editing, Playwright screenshots/browsing, offline Kokoro TTS, data analysis, and persistent `/workspace` files (ephemeral `/work`, outputs in `/work/out/`, staged attachments in `/work/inputs/`, persistent server dir `/workspace` 4 GiB). \
-Preinstalled: numpy, pandas, duckdb, scipy, matplotlib, seaborn, pillow, openpyxl, pypdf, pymupdf, pdfplumber, python-docx, python-pptx, qrcode, beautifulsoup4, lxml, httpx, requests, sympy, cairosvg, typst (Python), yt-dlp, ffmpeg, ImageMagick (convert), sox, graphviz, pandoc, sqlite3, jq, rg, node, Playwright Chromium (`import vivy_browse; vivy_browse.fetch_text(url, screenshot='/work/out/shot.png')` / `open_page(url)`), offline Kokoro-82M TTS (`import vivy_tts; vivy_tts.speak(text, '/work/out/a.mp3', voice='af_heart')` / `speak_dialogue(...)` / `voices()`), audio DSP & MIDI (`pedalboard`, `librosa`, `pydub`, `soundfile`, `pyloudnorm`, `noisereduce`, `mutagen`, `pretty_midi`, `mido`, `fluidsynth` with `$SOUNDFONT_PATH`), creative video/art (`cv2`/opencv-headless, `imageio`, `moviepy`, `skimage`, `opensimplex`). \
+Preinstalled: numpy, pandas, duckdb, scipy, matplotlib, seaborn, pillow, openpyxl, pypdf, pymupdf (`fitz`), pdfplumber, python-docx, python-pptx, qrcode, beautifulsoup4, lxml, httpx, requests, sympy, cairosvg, typst (Python + `typst` CLI), yt-dlp, ffmpeg, ImageMagick (convert), sox, graphviz, pandoc, sqlite3, jq, rg, node, Playwright Chromium (`import vivy_browse; vivy_browse.fetch_text(url, screenshot='/work/out/shot.png') -> dict(url, title, text, truncated)` / `open_page(url)`), offline Kokoro-82M TTS (`import vivy_tts; vivy_tts.speak(text, '/work/out/a.mp3', voice='af_heart')` / `speak_dialogue(...)` / `voices()`), audio DSP & MIDI (`pedalboard`, `librosa`, `pydub`, `soundfile`, `pyloudnorm`, `noisereduce`, `mutagen`, `pretty_midi`, `mido`, `fluidsynth` with `$SOUNDFONT_PATH`), creative video/art (`cv2`/opencv-headless, `imageio`, `moviepy`, `skimage`, `opensimplex`). \
 Offline by default (`network: true` enables SSRF-filtered HTTP/HTTPS). Write `/work/out/page/index.html` (+ optional assets) with `publish_page_title` or `update_page_id` to publish/update on `pages.kirei.moe` in one call.",
                 parameters: json!({
                     "type": "object",
@@ -612,6 +612,7 @@ async fn run_sandbox(
         inputs: Vec::new(),
         fetch_outputs,
         expect_page,
+        request_id: None,
     };
 
     let res = client.run(req, staged_inputs).await.map_err(|err| {
@@ -927,6 +928,7 @@ async fn run_workspace(settings: &Settings, asker: &Asker, args: &Value) -> Resu
     let req = WorkspaceRequest {
         workspace_id: workspace_id_for(asker),
         action,
+        request_id: None,
     };
     let resp = settings
         .client()

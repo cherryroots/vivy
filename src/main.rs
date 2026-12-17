@@ -72,6 +72,7 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    let _sentry_guard = vivy::util::telemetry::init_sentry("vivy");
     let log_queue = logging::init(&config.logging)?;
 
     if let Err(err) = run(config, log_queue).await {

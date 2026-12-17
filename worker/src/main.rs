@@ -22,11 +22,191 @@ mod tray;
 mod updater;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::Duration;
 
+use bootstrap::RuntimeEnv;
 use hot_pool::HotPool;
 use server::{ReadyRuntime, WorkerPhase, WorkerState};
 use updater::UpdateState;
+
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+const SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const WARMUP_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
+
+pub(crate) fn spawn_server_thread(state: Arc<WorkerState>) {
+    thread::spawn(move || {
+        if let Err(e) = server::run_server(Arc::clone(&state)) {
+            log::error(&format!("HTTP server error: {e}"));
+            state.set_phase(WorkerPhase::Error(e));
+        }
+    });
+}
+
+pub(crate) fn warm_hot_pool(state: Arc<WorkerState>, env: RuntimeEnv) {
+    match HotPool::new_warmed(env.clone(), state.config.max_concurrent) {
+        Ok(pool) => {
+            let caps = pool.capabilities();
+            log::info(&format!(
+                "Worker ready (hot pool active: renderer={}, encoder={})",
+                caps.renderer, caps.encoder
+            ));
+            state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+                env,
+                pool: Some(Arc::new(pool)),
+                renderer: caps.renderer,
+                encoder: caps.encoder,
+            }));
+        }
+        Err(e) => {
+            log::warn(&format!(
+                "Hot Python pool warmup failed ({e}); falling back to per-request processes"
+            ));
+            state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+                env: env.clone(),
+                pool: None,
+                renderer: "opengl".into(),
+                encoder: "auto".into(),
+            }));
+
+            let retry_state = Arc::clone(&state);
+            let stop_state = Arc::clone(&state);
+            let max_slots = state.config.max_concurrent;
+            HotPool::spawn_warmup_retry(
+                env.clone(),
+                max_slots,
+                move || stop_state.shutdown.load(Ordering::Relaxed),
+                &WARMUP_RETRY_DELAYS,
+                move |pool| {
+                    let caps = pool.capabilities();
+                    log::info(&format!(
+                        "Hot Python pool warmup retry succeeded (renderer={}, encoder={})",
+                        caps.renderer, caps.encoder
+                    ));
+                    retry_state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+                        env,
+                        pool: Some(Arc::new(pool)),
+                        renderer: caps.renderer,
+                        encoder: caps.encoder,
+                    }));
+                },
+            );
+        }
+    }
+}
+
+/// Gracefully drain active renders (up to 20s), then shut down the HTTP server and hot pool.
+pub(crate) fn drain_and_stop(state: &WorkerState) {
+    if !state.begin_drain(DRAIN_TIMEOUT) {
+        log::warn("Active renders did not finish within 20s drain window");
+    }
+    state.shutdown.store(true, Ordering::SeqCst);
+    state.shutdown_pool();
+    if !state.wait_server_stopped(SERVER_STOP_TIMEOUT) {
+        log::warn("HTTP server did not exit within 10s");
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_update_with_recovery(
+    state: &Arc<WorkerState>,
+    updates: &Arc<UpdateState>,
+    staged: updater::StagedUpdate,
+) -> bool {
+    drain_and_stop(state);
+    match updater::apply_and_relaunch(staged) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn(&format!(
+                "Update apply/relaunch failed: {e}; restoring live worker"
+            ));
+            updates.set(updater::UpdateStatus::Failed);
+            recover_after_failed_update(state);
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn recover_after_failed_update(state: &Arc<WorkerState>) {
+    state.shutdown.store(false, Ordering::SeqCst);
+    state.clear_drain();
+    state.reset_server_stopped();
+    spawn_server_thread(Arc::clone(state));
+
+    let maybe_env = {
+        state.phase.read().ok().and_then(|guard| match &*guard {
+            WorkerPhase::Ready(rt) => {
+                Some((rt.env.clone(), rt.renderer.clone(), rt.encoder.clone()))
+            }
+            _ => None,
+        })
+    };
+    if let Some((env, renderer, encoder)) = maybe_env {
+        // Replace any shut-down HotPool immediately with cold fallback, then re-warm in background.
+        state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+            env: env.clone(),
+            pool: None,
+            renderer,
+            encoder,
+        }));
+        let st = Arc::clone(state);
+        thread::spawn(move || warm_hot_pool(st, env));
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), unix))]
+mod headless_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_signal(_sig: i32) {
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    pub fn install() {
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+        unsafe {
+            let _ = signal(SIGINT, on_signal);
+            let _ = signal(SIGTERM, on_signal);
+        }
+    }
+
+    pub fn is_stop_requested() -> bool {
+        STOP_REQUESTED.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_python_exe() -> std::path::PathBuf {
+    static PYTHON_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    PYTHON_EXE
+        .get_or_init(|| {
+            for cand in ["python3", "python"] {
+                if let Ok(out) = std::process::Command::new(cand)
+                    .args(["-c", "import sys"])
+                    .output()
+                    && out.status.success()
+                {
+                    return std::path::PathBuf::from(cand);
+                }
+            }
+            std::path::PathBuf::from("python3")
+        })
+        .clone()
+}
 
 fn main() {
     updater::cleanup_old_binary();
@@ -80,7 +260,7 @@ fn main() {
     let upd_worker = Arc::clone(&state);
     let auto_update = cfg.auto_update;
     thread::spawn(move || {
-        thread::sleep(std::time::Duration::from_secs(10));
+        thread::sleep(Duration::from_secs(10));
         loop {
             match updater::check_for_update() {
                 Ok(Some(manifest)) => {
@@ -94,27 +274,11 @@ fn main() {
                             upd_state.set(updater::UpdateStatus::Installing(
                                 manifest.short_sha.clone(),
                             ));
-                            // Download and SHA-256 verify BEFORE shutting down the HTTP server
-                            // or hot pool so transient download/hash errors never brick the worker.
+                            // Download and SHA-256 verify BEFORE draining or shutting down the HTTP server.
                             match updater::download_and_verify(&manifest) {
                                 Ok(staged) => {
-                                    upd_worker
-                                        .shutdown
-                                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                                    upd_worker.shutdown_pool();
-                                    if !upd_worker
-                                        .wait_server_stopped(std::time::Duration::from_secs(10))
-                                    {
-                                        log::warn(
-                                            "HTTP server did not exit within 10s before relaunch",
-                                        );
-                                    }
-                                    match updater::apply_and_relaunch(staged) {
-                                        Ok(()) => std::process::exit(0),
-                                        Err(e) => {
-                                            log::warn(&format!("Auto-update apply failed: {e}"));
-                                            upd_state.set(updater::UpdateStatus::Failed);
-                                        }
+                                    if apply_update_with_recovery(&upd_worker, &upd_state, staged) {
+                                        std::process::exit(0);
                                     }
                                 }
                                 Err(e) => {
@@ -135,19 +299,13 @@ fn main() {
                 }
             }
             let _ = &upd_worker;
-            thread::sleep(std::time::Duration::from_secs(6 * 3600));
+            thread::sleep(Duration::from_secs(6 * 3600));
         }
     });
 
     // Start the HTTP server immediately so `/health` reports live setup progress
     // (HTTP 503 while bootstrapping, HTTP 200 once ready).
-    let server_state = Arc::clone(&state);
-    thread::spawn(move || {
-        if let Err(e) = server::run_server(server_state.clone()) {
-            log::error(&format!("HTTP server error: {e}"));
-            server_state.set_phase(WorkerPhase::Error(e));
-        }
-    });
+    spawn_server_thread(Arc::clone(&state));
 
     // Bootstrap isolated Python + MuJoCo + FFmpeg and warm up the persistent
     // hot Python worker pool in the background so the tray icon appears at once.
@@ -163,32 +321,7 @@ fn main() {
                 boot_state.set_phase(WorkerPhase::Bootstrapping(
                     "Warming up GPU PBR & encoder…".into(),
                 ));
-                match HotPool::new_warmed(env.clone(), cfg.max_concurrent) {
-                    Ok(pool) => {
-                        let caps = pool.capabilities();
-                        log::info(&format!(
-                            "Worker ready (hot pool active: renderer={}, encoder={})",
-                            caps.renderer, caps.encoder
-                        ));
-                        boot_state.set_phase(WorkerPhase::Ready(ReadyRuntime {
-                            env,
-                            pool: Some(Arc::new(pool)),
-                            renderer: caps.renderer,
-                            encoder: caps.encoder,
-                        }));
-                    }
-                    Err(e) => {
-                        log::warn(&format!(
-                            "Hot Python pool warmup failed ({e}); falling back to per-request processes"
-                        ));
-                        boot_state.set_phase(WorkerPhase::Ready(ReadyRuntime {
-                            env,
-                            pool: None,
-                            renderer: "opengl".into(),
-                            encoder: "auto".into(),
-                        }));
-                    }
-                }
+                warm_hot_pool(boot_state, env);
             }
             Err(e) => {
                 log::error(&format!("Bootstrap failed: {e}"));
@@ -202,15 +335,24 @@ fn main() {
         if let Err(e) = tray::run_tray(Arc::clone(&state), updates, data_dir, config_path) {
             log::error(&format!("Tray UI error: {e}"));
         }
-        state.shutdown_pool();
+        drain_and_stop(&state);
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let _ = config_path;
+        #[cfg(unix)]
+        headless_signal::install();
         log::info("Running in headless CLI mode (non-Windows). Press Ctrl+C to stop.");
         loop {
-            thread::sleep(std::time::Duration::from_secs(60));
+            #[cfg(unix)]
+            if headless_signal::is_stop_requested() {
+                log::info("Shutdown signal received; draining active renders…");
+                drain_and_stop(&state);
+                log::info("Vivy Worker exited cleanly");
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     }
 }

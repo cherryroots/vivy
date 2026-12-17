@@ -326,6 +326,24 @@ impl GameState {
         }
     }
 
+    /// Records a jammed pull where the target block remained load-bearing in the tower:
+    /// updates block poses (preserving the jammed block), advances the turn, and keeps
+    /// `pulls_completed` / `pulls_by_player` unchanged.
+    pub fn apply_jammed_pull(&mut self, next_blocks: Vec<BlockState>) {
+        let actor = self.current_player();
+        self.blocks = next_blocks;
+        self.turn_number += 1;
+        if !self.players.is_empty() {
+            self.turn_index = (self.turn_index + 1) % self.players.len();
+        }
+        self.ensure_selected_row_has_blocks();
+        self.status = GameStatus::ShowingPull {
+            actor,
+            row: self.selected_row,
+            slot: Slot::Center,
+        };
+    }
+
     /// Switches from `ShowingPull` back to `Playing` for the next player's move.
     pub fn begin_next_turn(&mut self) {
         if matches!(self.status, GameStatus::ShowingPull { .. }) {
@@ -724,6 +742,66 @@ pub fn pull_survived_card(
                 "jenga_move.mp4",
                 Some(format!(
                     "3D physics pull of Row {row} {} — tower holds",
+                    slot.label()
+                )),
+            ),
+            v2_separator(),
+            controls,
+        ],
+    );
+
+    Draft::new()
+        .v2()
+        .components(vec![card])
+        .allowed_mentions(no_pings())
+        .remove_all_files()
+        .file("jenga_move.mp4", video_mp4)
+}
+
+/// Renders the Components V2 card when a pulled block stays jammed/load-bearing in the tower,
+/// preserving the block and passing the turn without awarding a pull point.
+pub fn pull_jammed_card(
+    game: &GameState,
+    actor: u64,
+    row: u8,
+    slot: Slot,
+    video_mp4: Vec<u8>,
+) -> Draft {
+    let next_player = game.current_player();
+    let header = format!(
+        "## 🧱 3D Physics Jenga — Block Jammed!\n\
+         <@{actor}> tried **Row {row} {}**, but it stayed pinched under load and remained in the tower! \
+         ({} blocks standing · {} pulls survived)\n\
+         Up next: **Turn {} · <@{next_player}>**",
+        slot.label(),
+        game.blocks.len(),
+        game.pulls_completed,
+        game.turn_number,
+    );
+
+    let controls = buttons([
+        button(
+            action_id(game.game_id, Action::NextTurn),
+            "Next Turn",
+            ButtonStyle::Primary,
+        )
+        .emoji(emoji("➡️")),
+        button(
+            action_id(game.game_id, Action::Resign),
+            "Resign",
+            ButtonStyle::Danger,
+        )
+        .emoji(emoji("🏳️")),
+    ]);
+
+    let card = v2_container(
+        Some(ACCENT_PLAYING),
+        vec![
+            v2_text(header),
+            v2_media(
+                "jenga_move.mp4",
+                Some(format!(
+                    "3D physics attempt on Row {row} {} — block stayed jammed",
                     slot.label()
                 )),
             ),
@@ -1222,5 +1300,37 @@ mod tests {
                 .flags
                 .is_some_and(|f| f.contains(MessageFlags::EPHEMERAL))
         );
+    }
+
+    #[test]
+    fn jammed_pull_preserves_blocks_and_advances_turn_without_scoring() {
+        let mut game = GameState::new(77, 111, Some(222));
+        let blocks = sample_blocks();
+        game.blocks = blocks.clone();
+
+        game.apply_jammed_pull(blocks.clone());
+        assert_eq!(game.blocks.len(), blocks.len());
+        assert_eq!(game.turn_number, 2);
+        assert_eq!(game.current_player(), 222);
+        assert_eq!(game.pulls_completed, 0);
+        assert_eq!(game.pulls_by_player, [0, 0]);
+        assert!(matches!(
+            game.status,
+            GameStatus::ShowingPull { actor: 111, .. }
+        ));
+
+        let jammed_draft = pull_jammed_card(&game, 111, 5, Slot::Center, vec![1, 2, 3]);
+        assert!(jammed_draft.content.is_none());
+        assert!(jammed_draft.embeds.is_none());
+        assert!(
+            jammed_draft
+                .flags
+                .is_some_and(|f| f.contains(MessageFlags::IS_COMPONENTS_V2))
+        );
+        assert_eq!(jammed_draft.files.len(), 1);
+        assert_eq!(jammed_draft.files[0].filename, "jenga_move.mp4");
+
+        game.begin_next_turn();
+        assert_eq!(game.status, GameStatus::Playing);
     }
 }

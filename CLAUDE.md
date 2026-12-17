@@ -33,6 +33,7 @@ cargo clippy && cargo fmt
 
 - One PR per change, against `main`, never stacked on another PR.
 - Every PR updates its feature's page in `docs/` and adds a row to the PR table in `docs/feature-map.md`. Parallel PRs conflict in that table: merge `main` into the branch and keep both rows.
+- Version bumps: bump semver in `Cargo.toml` (+ `Cargo.lock`) or `worker/Cargo.toml` when shipping a milestone or release (`MINOR` for new features/capabilities, `PATCH` for bug fixes).
 - Never rebase or force-push. Merge `main` in instead.
 - Cherry merges fast. Check whether the PR is already merged before pushing more to it; follow-ups after a merge go in a new PR from fresh `main`.
 - Shipped migrations are never edited; add a new one.

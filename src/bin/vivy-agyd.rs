@@ -13,6 +13,8 @@
 
 #[path = "../util/agy_proto.rs"]
 mod proto;
+#[path = "../util/telemetry.rs"]
+mod telemetry;
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -30,7 +32,7 @@ use tokio::io::{
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tracing::{Instrument as _, info, info_span, warn};
 
 use proto::{
     AgyRunRequest, AgyRunResponse, AgyUsage, DEFAULT_SOCKET_PATH, DaemonRequest, DaemonResponse,
@@ -210,13 +212,8 @@ struct AgyCliJson {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .compact()
-        .init();
+    let _sentry_guard = telemetry::init_sentry("vivy-agyd");
+    telemetry::init_daemon_tracing();
 
     let cfg = DaemonConfig::from_env()?;
     std::fs::create_dir_all(cfg.workspace_dir())
@@ -496,12 +493,22 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
 
     let mut auth_header: Option<String> = None;
     let mut content_length: Option<u64> = None;
+    let mut http_request_id: Option<String> = None;
     for line in header_lines.iter().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let k_low = k.trim().to_ascii_lowercase();
             let v_trim = v.trim();
             if k_low == "authorization" {
                 auth_header = Some(v_trim.to_string());
+            } else if k_low == "x-request-id" {
+                let sanitized: String = v_trim
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .take(64)
+                    .collect();
+                if !sanitized.is_empty() {
+                    http_request_id = Some(sanitized);
+                }
             } else if k_low == "content-length" {
                 let parsed = match v_trim.parse::<u64>() {
                     Ok(n) => n,
@@ -554,7 +561,7 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
                 return Ok(());
             }
             let mut limited = reader.take(content_length);
-            let req = match tokio::time::timeout(
+            let mut req = match tokio::time::timeout(
                 FRAME_READ_TIMEOUT,
                 read_frame::<_, DaemonRequest>(&mut limited),
             )
@@ -590,6 +597,14 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
                     return Ok(());
                 }
             };
+            if req
+                .request_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                req.request_id = http_request_id.clone();
+            }
+            let echo_req_id = req.request_id.clone().or(http_request_id);
 
             let run_result = execute_run(&state, &mut limited, req).await;
             let mut stream = limited.into_inner().into_inner();
@@ -600,8 +615,13 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
                     let total_len: usize = frame_buf.len()
                         + out_payloads.iter().map(Vec::len).sum::<usize>()
                         + page_payloads.iter().map(Vec::len).sum::<usize>();
+                    let req_id_hdr = echo_req_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|id| format!("X-Request-Id: {id}\r\n"))
+                        .unwrap_or_default();
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\n{req_id_hdr}Connection: close\r\n\r\n"
                     );
                     tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
                         stream.write_all(head.as_bytes()).await?;
@@ -850,331 +870,343 @@ async fn execute_run<R: AsyncRead + Unpin>(
     let _active_guard = ActiveJobGuard(&state.active_jobs);
 
     let job_num = state.next_job_id.fetch_add(1, Ordering::SeqCst);
-    let job_dir = state
-        .cfg
-        .jobs_dir()
-        .join(format!("job-{}-{job_num}", std::process::id()));
-    let inputs_dir = job_dir.join("inputs");
-    let out_dir = job_dir.join("out");
-    let page_dir = out_dir.join("page");
-    std::fs::create_dir_all(&inputs_dir)?;
-    if req.expect_page {
-        std::fs::create_dir_all(&page_dir)?;
-    } else {
-        std::fs::create_dir_all(&out_dir)?;
-    }
-    let _job_guard = JobDirGuard(job_dir.clone());
-
-    let staging_deadline = tokio::time::Instant::now() + INPUT_STREAM_TIMEOUT;
-    let mut staged_names = Vec::with_capacity(clean_inputs.len());
-    for (rel, size) in clean_inputs {
-        let dest = inputs_dir.join(&rel);
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+    let req_id = req
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("job-{job_num}"));
+    let span = info_span!("agy_run", %req_id, job = job_num);
+    async move {
+        let job_dir = state
+            .cfg
+            .jobs_dir()
+            .join(format!("job-{}-{job_num}", std::process::id()));
+        let inputs_dir = job_dir.join("inputs");
+        let out_dir = job_dir.join("out");
+        let page_dir = out_dir.join("page");
+        std::fs::create_dir_all(&inputs_dir)?;
+        if req.expect_page {
+            std::fs::create_dir_all(&page_dir)?;
+        } else {
+            std::fs::create_dir_all(&out_dir)?;
         }
-        let mut file = tokio::fs::File::create(&dest).await?;
-        let mut limited = stream.take(size);
-        let copied =
-            tokio::time::timeout_at(staging_deadline, tokio::io::copy(&mut limited, &mut file))
+        let _job_guard = JobDirGuard(job_dir.clone());
+
+        let staging_deadline = tokio::time::Instant::now() + INPUT_STREAM_TIMEOUT;
+        let mut staged_names = Vec::with_capacity(clean_inputs.len());
+        for (rel, size) in clean_inputs {
+            let dest = inputs_dir.join(&rel);
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut file = tokio::fs::File::create(&dest).await?;
+            let mut limited = stream.take(size);
+            let copied =
+                tokio::time::timeout_at(staging_deadline, tokio::io::copy(&mut limited, &mut file))
+                    .await
+                    .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
+            if copied != size {
+                bail!(
+                    "unexpected EOF while streaming input '{}' ({copied}/{size} bytes)",
+                    rel.display()
+                );
+            }
+            staged_names.push(rel.to_string_lossy().into_owned());
+        }
+
+        let full_prompt = build_worker_prompt(
+            prompt,
+            &state.cfg.workspace_dir(),
+            &inputs_dir,
+            &out_dir,
+            &page_dir,
+            &staged_names,
+            req.expect_page,
+        );
+
+        let mut cmd = Command::new(&state.cfg.agy_bin);
+        cmd.arg("-p")
+            .arg(&full_prompt)
+            .arg("--output-format")
+            .arg("json")
+            .arg("--print-timeout")
+            .arg(format!("{timeout_secs}s"))
+            .arg("--mode")
+            .arg("auto")
+            .arg("--add-dir")
+            .arg(&job_dir)
+            .current_dir(state.cfg.workspace_dir())
+            .env_remove("VIVY_AGY_TOKEN")
+            .env_remove("CREDENTIALS_DIRECTORY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        if state.cfg.sandbox {
+            cmd.arg("--sandbox");
+        }
+        let model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(state.cfg.default_model.as_deref());
+        if let Some(m) = model {
+            let validated = validate_model(m)?;
+            cmd.arg("--model").arg(validated);
+        }
+        let effort = req
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(state.cfg.default_effort.as_deref());
+        if let Some(e) = effort {
+            cmd.arg("--effort").arg(e);
+        }
+        if let Some(conv) = req.resume_conversation_id.as_deref() {
+            cmd.arg("--conversation").arg(conv.trim());
+        }
+
+        info!(
+            job = job_num,
+            timeout_secs,
+            inputs = staged_names.len(),
+            expect_page = req.expect_page,
+            resumed = req.resume_conversation_id.is_some(),
+            "starting agy headless task"
+        );
+
+        let started = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawning {}", state.cfg.agy_bin.display()))?;
+        let mut pg_guard = ProcessGroupGuard(child.id());
+        let stdout_pipe = child.stdout.take().context("missing agy stdout")?;
+        let stderr_pipe = child.stderr.take().context("missing agy stderr")?;
+        let stdout_task = tokio::spawn(read_capped(stdout_pipe, MAX_AGY_STDOUT_BYTES));
+        let stderr_task = tokio::spawn(read_capped(stderr_pipe, MAX_AGY_STDERR_BYTES));
+
+        let wait_limit = Duration::from_secs(timeout_secs + 15);
+        let exit_status = match tokio::time::timeout(wait_limit, child.wait()).await {
+            Ok(res) => res.context("waiting for agy process")?,
+            Err(_) => {
+                warn!(
+                    job = job_num,
+                    timeout_secs, "agy task hit hard timeout; killing process group"
+                );
+                pg_guard.kill_now();
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Ok((
+                    AgyRunResponse {
+                        status: "TIMEOUT".to_string(),
+                        response: String::new(),
+                        error: Some(format!("Antigravity task timed out after {timeout_secs}s.")),
+                        conversation_id: String::new(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        num_turns: 0,
+                        usage: None,
+                        output_files: Vec::new(),
+                        page_files: Vec::new(),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ));
+            }
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        // Drain stdout/stderr with a bounded timeout, then unconditionally reap any surviving
+        // process-group descendants so detached children can neither hold stdio pipes open
+        // forever (deadlocking `state.sem`) nor mutate `out/` during `collect_walk`.
+        let mut stdout_task = stdout_task;
+        let mut stderr_task = stderr_task;
+        let drain = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, async {
+            tokio::join!(&mut stdout_task, &mut stderr_task)
+        })
+        .await;
+        pg_guard.kill_now();
+        let (stdout_bytes, stderr_bytes) = match drain {
+            Ok((out_res, err_res)) => (out_res.unwrap_or_default(), err_res.unwrap_or_default()),
+            Err(_) => {
+                warn!(
+                    job = job_num,
+                    "agy stdout/stderr pipes stayed open after exit; terminated process group"
+                );
+                // After killing the process group, give the tasks a brief moment to deliver any
+                // already-buffered stdout/stderr bytes before aborting.
+                match tokio::time::timeout(Duration::from_secs(1), async {
+                    tokio::join!(&mut stdout_task, &mut stderr_task)
+                })
                 .await
-                .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
-        if copied != size {
-            bail!(
-                "unexpected EOF while streaming input '{}' ({copied}/{size} bytes)",
-                rel.display()
-            );
-        }
-        staged_names.push(rel.to_string_lossy().into_owned());
-    }
-
-    let full_prompt = build_worker_prompt(
-        prompt,
-        &state.cfg.workspace_dir(),
-        &inputs_dir,
-        &out_dir,
-        &page_dir,
-        &staged_names,
-        req.expect_page,
-    );
-
-    let mut cmd = Command::new(&state.cfg.agy_bin);
-    cmd.arg("-p")
-        .arg(&full_prompt)
-        .arg("--output-format")
-        .arg("json")
-        .arg("--print-timeout")
-        .arg(format!("{timeout_secs}s"))
-        .arg("--mode")
-        .arg("auto")
-        .arg("--add-dir")
-        .arg(&job_dir)
-        .current_dir(state.cfg.workspace_dir())
-        .env_remove("VIVY_AGY_TOKEN")
-        .env_remove("CREDENTIALS_DIRECTORY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    if state.cfg.sandbox {
-        cmd.arg("--sandbox");
-    }
-    let model = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(state.cfg.default_model.as_deref());
-    if let Some(m) = model {
-        let validated = validate_model(m)?;
-        cmd.arg("--model").arg(validated);
-    }
-    let effort = req
-        .effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(state.cfg.default_effort.as_deref());
-    if let Some(e) = effort {
-        cmd.arg("--effort").arg(e);
-    }
-    if let Some(conv) = req.resume_conversation_id.as_deref() {
-        cmd.arg("--conversation").arg(conv.trim());
-    }
-
-    info!(
-        job = job_num,
-        timeout_secs,
-        inputs = staged_names.len(),
-        expect_page = req.expect_page,
-        resumed = req.resume_conversation_id.is_some(),
-        "starting agy headless task"
-    );
-
-    let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning {}", state.cfg.agy_bin.display()))?;
-    let mut pg_guard = ProcessGroupGuard(child.id());
-    let stdout_pipe = child.stdout.take().context("missing agy stdout")?;
-    let stderr_pipe = child.stderr.take().context("missing agy stderr")?;
-    let stdout_task = tokio::spawn(read_capped(stdout_pipe, MAX_AGY_STDOUT_BYTES));
-    let stderr_task = tokio::spawn(read_capped(stderr_pipe, MAX_AGY_STDERR_BYTES));
-
-    let wait_limit = Duration::from_secs(timeout_secs + 15);
-    let exit_status = match tokio::time::timeout(wait_limit, child.wait()).await {
-        Ok(res) => res.context("waiting for agy process")?,
-        Err(_) => {
-            warn!(
-                job = job_num,
-                timeout_secs, "agy task hit hard timeout; killing process group"
-            );
-            pg_guard.kill_now();
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-            stdout_task.abort();
-            stderr_task.abort();
-            return Ok((
-                AgyRunResponse {
-                    status: "TIMEOUT".to_string(),
-                    response: String::new(),
-                    error: Some(format!("Antigravity task timed out after {timeout_secs}s.")),
-                    conversation_id: String::new(),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    num_turns: 0,
-                    usage: None,
-                    output_files: Vec::new(),
-                    page_files: Vec::new(),
-                },
-                Vec::new(),
-                Vec::new(),
-            ));
-        }
-    };
-    let duration_ms = started.elapsed().as_millis() as u64;
-    // Drain stdout/stderr with a bounded timeout, then unconditionally reap any surviving
-    // process-group descendants so detached children can neither hold stdio pipes open
-    // forever (deadlocking `state.sem`) nor mutate `out/` during `collect_walk`.
-    let mut stdout_task = stdout_task;
-    let mut stderr_task = stderr_task;
-    let drain = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, async {
-        tokio::join!(&mut stdout_task, &mut stderr_task)
-    })
-    .await;
-    pg_guard.kill_now();
-    let (stdout_bytes, stderr_bytes) = match drain {
-        Ok((out_res, err_res)) => (out_res.unwrap_or_default(), err_res.unwrap_or_default()),
-        Err(_) => {
-            warn!(
-                job = job_num,
-                "agy stdout/stderr pipes stayed open after exit; terminated process group"
-            );
-            // After killing the process group, give the tasks a brief moment to deliver any
-            // already-buffered stdout/stderr bytes before aborting.
-            match tokio::time::timeout(Duration::from_secs(1), async {
-                tokio::join!(&mut stdout_task, &mut stderr_task)
-            })
-            .await
-            {
-                Ok((out_res, err_res)) => {
-                    (out_res.unwrap_or_default(), err_res.unwrap_or_default())
-                }
-                Err(_) => {
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    (Vec::new(), Vec::new())
+                {
+                    Ok((out_res, err_res)) => {
+                        (out_res.unwrap_or_default(), err_res.unwrap_or_default())
+                    }
+                    Err(_) => {
+                        stdout_task.abort();
+                        stderr_task.abort();
+                        (Vec::new(), Vec::new())
+                    }
                 }
             }
-        }
-    };
+        };
 
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
-    let parsed = parse_agy_json(&stdout);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let parsed = parse_agy_json(&stdout);
 
-    let (status, response, error, conversation_id, num_turns, usage) = match parsed {
-        Some(env) => {
-            let status = if env.status.is_empty() {
-                if exit_status.success() {
+        let (status, response, error, conversation_id, num_turns, usage) = match parsed {
+            Some(env) => {
+                let status = if env.status.is_empty() {
+                    if exit_status.success() {
+                        "SUCCESS".to_string()
+                    } else {
+                        "ERROR".to_string()
+                    }
+                } else {
+                    env.status
+                };
+                let error = env.error.filter(|s| !s.trim().is_empty()).or_else(|| {
+                    if status != "SUCCESS" && !stderr.trim().is_empty() {
+                        Some(truncate_chars(stderr.trim(), MAX_STDERR_CHARS))
+                    } else {
+                        None
+                    }
+                });
+                (
+                    status,
+                    truncate_chars(env.response.trim(), MAX_RESPONSE_CHARS),
+                    error,
+                    env.conversation_id,
+                    env.num_turns,
+                    env.usage,
+                )
+            }
+            None => {
+                let status = if exit_status.success() {
                     "SUCCESS".to_string()
                 } else {
                     "ERROR".to_string()
-                }
-            } else {
-                env.status
-            };
-            let error = env.error.filter(|s| !s.trim().is_empty()).or_else(|| {
-                if status != "SUCCESS" && !stderr.trim().is_empty() {
-                    Some(truncate_chars(stderr.trim(), MAX_STDERR_CHARS))
+                };
+                let err_msg = if !exit_status.success() {
+                    let msg = if !stderr.trim().is_empty() {
+                        stderr.trim()
+                    } else {
+                        stdout.trim()
+                    };
+                    Some(truncate_chars(
+                        if msg.is_empty() {
+                            "agy exited with non-zero status"
+                        } else {
+                            msg
+                        },
+                        MAX_STDERR_CHARS,
+                    ))
                 } else {
                     None
-                }
-            });
-            (
-                status,
-                truncate_chars(env.response.trim(), MAX_RESPONSE_CHARS),
-                error,
-                env.conversation_id,
-                env.num_turns,
-                env.usage,
-            )
-        }
-        None => {
-            let status = if exit_status.success() {
-                "SUCCESS".to_string()
-            } else {
-                "ERROR".to_string()
-            };
-            let err_msg = if !exit_status.success() {
-                let msg = if !stderr.trim().is_empty() {
-                    stderr.trim()
-                } else {
-                    stdout.trim()
                 };
-                Some(truncate_chars(
-                    if msg.is_empty() {
-                        "agy exited with non-zero status"
-                    } else {
-                        msg
-                    },
-                    MAX_STDERR_CHARS,
-                ))
-            } else {
-                None
-            };
-            (
-                status,
-                truncate_chars(stdout.trim(), MAX_RESPONSE_CHARS),
-                err_msg,
-                String::new(),
-                0,
-                None,
-            )
-        }
-    };
-
-    // Refresh cached login flag if auth failed so `/status` reflects it immediately.
-    if error
-        .as_deref()
-        .is_some_and(|e| e.to_ascii_lowercase().contains("authentication"))
-    {
-        *state.health_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    let out_dir_clone = out_dir.clone();
-    let page_dir_clone = page_dir.clone();
-    let expect_page = req.expect_page;
-    let (out_collected, page_collected) = tokio::task::spawn_blocking(move || {
-        let out_files = collect_files_no_symlinks(
-            &out_dir_clone,
-            Some(Path::new("page")),
-            MAX_OUTPUT_FILES,
-            MAX_OUTPUT_FILE_BYTES,
-            MAX_TOTAL_OUTPUT_BYTES,
-        );
-        let page_files = if expect_page {
-            collect_files_no_symlinks(
-                &page_dir_clone,
-                None,
-                MAX_PAGE_FILES,
-                MAX_PAGE_BYTES,
-                MAX_PAGE_BYTES,
-            )
-        } else {
-            Vec::new()
+                (
+                    status,
+                    truncate_chars(stdout.trim(), MAX_RESPONSE_CHARS),
+                    err_msg,
+                    String::new(),
+                    0,
+                    None,
+                )
+            }
         };
-        (out_files, page_files)
-    })
+
+        // Refresh cached login flag if auth failed so `/status` reflects it immediately.
+        if error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("authentication"))
+        {
+            *state.health_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
+        let out_dir_clone = out_dir.clone();
+        let page_dir_clone = page_dir.clone();
+        let expect_page = req.expect_page;
+        let (out_collected, page_collected) = tokio::task::spawn_blocking(move || {
+            let out_files = collect_files_no_symlinks(
+                &out_dir_clone,
+                Some(Path::new("page")),
+                MAX_OUTPUT_FILES,
+                MAX_OUTPUT_FILE_BYTES,
+                MAX_TOTAL_OUTPUT_BYTES,
+            );
+            let page_files = if expect_page {
+                collect_files_no_symlinks(
+                    &page_dir_clone,
+                    None,
+                    MAX_PAGE_FILES,
+                    MAX_PAGE_BYTES,
+                    MAX_PAGE_BYTES,
+                )
+            } else {
+                Vec::new()
+            };
+            (out_files, page_files)
+        })
+        .await
+        .context("collecting agy output files")?;
+
+        let mut output_metas = Vec::with_capacity(out_collected.len());
+        let mut output_payloads = Vec::with_capacity(out_collected.len());
+        for (path, bytes) in out_collected {
+            output_metas.push(FileMeta {
+                path,
+                size: bytes.len() as u64,
+            });
+            output_payloads.push(bytes);
+        }
+
+        let mut page_metas = Vec::with_capacity(page_collected.len());
+        let mut page_payloads = Vec::with_capacity(page_collected.len());
+        for (path, bytes) in page_collected {
+            page_metas.push(FileMeta {
+                path,
+                size: bytes.len() as u64,
+            });
+            page_payloads.push(bytes);
+        }
+
+        info!(
+            job = job_num,
+            status = %status,
+            ms = duration_ms,
+            turns = num_turns,
+            out_files = output_metas.len(),
+            page_files = page_metas.len(),
+            "agy headless task finished"
+        );
+
+        Ok((
+            AgyRunResponse {
+                status,
+                response,
+                error,
+                conversation_id,
+                duration_ms,
+                num_turns,
+                usage,
+                output_files: output_metas,
+                page_files: page_metas,
+            },
+            output_payloads,
+            page_payloads,
+        ))
+    }
+    .instrument(span)
     .await
-    .context("collecting agy output files")?;
-
-    let mut output_metas = Vec::with_capacity(out_collected.len());
-    let mut output_payloads = Vec::with_capacity(out_collected.len());
-    for (path, bytes) in out_collected {
-        output_metas.push(FileMeta {
-            path,
-            size: bytes.len() as u64,
-        });
-        output_payloads.push(bytes);
-    }
-
-    let mut page_metas = Vec::with_capacity(page_collected.len());
-    let mut page_payloads = Vec::with_capacity(page_collected.len());
-    for (path, bytes) in page_collected {
-        page_metas.push(FileMeta {
-            path,
-            size: bytes.len() as u64,
-        });
-        page_payloads.push(bytes);
-    }
-
-    info!(
-        job = job_num,
-        status = %status,
-        ms = duration_ms,
-        turns = num_turns,
-        out_files = output_metas.len(),
-        page_files = page_metas.len(),
-        "agy headless task finished"
-    );
-
-    Ok((
-        AgyRunResponse {
-            status,
-            response,
-            error,
-            conversation_id,
-            duration_ms,
-            num_turns,
-            usage,
-            output_files: output_metas,
-            page_files: page_metas,
-        },
-        output_payloads,
-        page_payloads,
-    ))
 }
 
 fn build_worker_prompt(
@@ -1583,6 +1615,7 @@ mod tests {
                 })
                 .collect(),
             expect_page: false,
+            request_id: None,
         };
         let mut empty_stream: &[u8] = &[];
         let err = execute_run(&state, &mut empty_stream, too_many)
@@ -1600,6 +1633,7 @@ mod tests {
             timeout_secs: 60,
             inputs: Vec::new(),
             expect_page: false,
+            request_id: None,
         };
         let started = Instant::now();
         let mut empty_stream2: &[u8] = &[];

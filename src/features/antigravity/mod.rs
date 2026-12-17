@@ -432,6 +432,7 @@ Files written to `out/` attach to Discord automatically (or persist into sandbox
             timeout_secs,
             inputs: Vec::new(),
             expect_page,
+            request_id: None,
         };
 
         let client = settings.client();

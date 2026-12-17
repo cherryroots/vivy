@@ -117,6 +117,9 @@ pub struct RunRequest {
     /// Whether to collect `/work/out/page/` as a static page bundle and stream its files back.
     #[serde(default)]
     pub expect_page: bool,
+    /// Optional correlation ID propagated from `vivy` to `vivy-sandboxd` logs.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -128,6 +131,9 @@ fn default_timeout_secs() -> u64 {
 pub struct WorkspaceRequest {
     pub workspace_id: String,
     pub action: WorkspaceAction,
+    /// Optional correlation ID propagated from `vivy` to `vivy-sandboxd` logs.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -647,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn run_request_and_response_default_page_fields() {
+    fn run_request_and_response_default_page_and_request_id_fields() {
         let req_json = r#"{
             "user_id": "1",
             "workspace_id": "guild_2",
@@ -656,6 +662,20 @@ mod tests {
         }"#;
         let req: RunRequest = serde_json::from_str(req_json).unwrap();
         assert!(!req.expect_page);
+        assert_eq!(req.request_id, None);
+
+        let ws_json = r#"{
+            "workspace_id": "guild_2",
+            "action": { "kind": "usage" }
+        }"#;
+        let ws_req: WorkspaceRequest = serde_json::from_str(ws_json).unwrap();
+        assert_eq!(ws_req.request_id, None);
+
+        let req_with_id = serde_json::from_str::<RunRequest>(
+            r#"{"user_id":"1","workspace_id":null,"language":"python","code":"1","request_id":"abc123"}"#,
+        )
+        .unwrap();
+        assert_eq!(req_with_id.request_id.as_deref(), Some("abc123"));
 
         let resp_json = r#"{
             "exit_code": 0,

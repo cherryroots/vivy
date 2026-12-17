@@ -137,6 +137,7 @@ pub async fn dashboard_summary(ctx: &BotCtx, req: &DashboardCtx) -> String {
     let list_req = WorkspaceRequest {
         workspace_id: ws_id,
         action: WorkspaceAction::List { path: None },
+        request_id: None,
     };
     match tokio::time::timeout(
         std::time::Duration::from_millis(1500),
@@ -357,6 +358,7 @@ pub async fn handle_component(ctx: &BotCtx, i: &ComponentInteraction, action: &s
             let del_req = WorkspaceRequest {
                 workspace_id: ws_id.clone(),
                 action: WorkspaceAction::Delete { path: path.clone() },
+                request_id: None,
             };
             let parent = parent_dir(&path);
             match client.workspace(del_req).await {
@@ -752,6 +754,7 @@ async fn load_and_render_dir(
         action: WorkspaceAction::List {
             path: (!dir.is_empty()).then(|| dir.to_string()),
         },
+        request_id: None,
     };
     match client.workspace(list_req).await {
         Ok(resp) => render_dir_view(is_guild, dir, &resp, page, notice),
@@ -761,6 +764,7 @@ async fn load_and_render_dir(
                 let root_req = WorkspaceRequest {
                     workspace_id: ws_id.to_string(),
                     action: WorkspaceAction::List { path: None },
+                    request_id: None,
                 };
                 if let Ok(root_resp) = client.workspace(root_req).await {
                     let msg = format!(
@@ -790,6 +794,7 @@ async fn load_and_render_file(
         action: WorkspaceAction::Stat {
             path: path.to_string(),
         },
+        request_id: None,
     };
     let stat_resp = match client.workspace(stat_req).await {
         Ok(r) => r,
@@ -814,6 +819,7 @@ async fn load_and_render_file(
                 path: path.to_string(),
                 max_bytes: Some(PREVIEW_READ_BYTES),
             },
+            request_id: None,
         };
         match client.workspace(read_req).await {
             Ok(resp) => resp.content.map(|text| TextPreview {
@@ -851,6 +857,7 @@ async fn load_and_render_delete_confirm(
             action: WorkspaceAction::List {
                 path: Some(path.to_string()),
             },
+            request_id: None,
         };
         match client.workspace(list_req).await {
             Ok(resp) => {
@@ -876,6 +883,7 @@ async fn load_and_render_delete_confirm(
             action: WorkspaceAction::Stat {
                 path: path.to_string(),
             },
+            request_id: None,
         };
         match client.workspace(stat_req).await {
             Ok(resp) => {

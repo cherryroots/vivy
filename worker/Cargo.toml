@@ -1,6 +1,6 @@
 [package]
 name = "vivy-worker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Windows system-tray GPU render worker for Vivy's MuJoCo physics features"
 
@@ -13,7 +13,6 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
-tiny_http = "0.12"
 toml = "0.8"
 ureq = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -137,7 +137,7 @@ impl Feature for ControlPanel {
                 return Err(user_error("Only the bot owner can view Bot Status."));
             }
             i.defer(ctx).await?;
-            let draft = status::render_owner_status_v2(ctx).await;
+            let draft = status::render_owner_status_v2_fresh(ctx).await;
             i.edit_response(ctx, draft).await?;
             return Ok(());
         }

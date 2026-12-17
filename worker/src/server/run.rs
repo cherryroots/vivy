@@ -1,0 +1,825 @@
+//! `POST /run` handler, path sandboxing, and deadlock-free cold subprocess execution.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::Local;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::bootstrap::{RuntimeEnv, hidden_cmd};
+use crate::hot_pool::kill_pid_tree;
+use crate::log;
+use crate::scripts;
+
+use super::http::{
+    MAX_BODY_BYTES, ParsedHeaders, check_auth, read_body_with_timeout, respond_json,
+    validate_body_headers,
+};
+use super::state::{ActiveRenderGuard, JobRecord, ReadyRuntime, WorkerPhase, WorkerState};
+
+const MIN_RENDER_TIMEOUT_SECS: u64 = 5;
+const MAX_RENDER_TIMEOUT_SECS: u64 = 300;
+const MAX_COLD_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Fixed allowlist of top-level payload keys that may hold worker output file paths.
+const ALLOWED_OUTPUT_KEYS: [&str; 8] = [
+    "output_mp4",
+    "output_png",
+    "output_file",
+    "output_gif",
+    "output_audio",
+    "preview_png",
+    "keyframe_png",
+    "final_keyframe_png",
+];
+
+#[derive(Debug, Deserialize)]
+struct RunRequest {
+    script: String,
+    payload: Value,
+    #[serde(default)]
+    input_files: HashMap<String, String>,
+    #[serde(default)]
+    output_keys: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+pub(crate) fn handle_run(
+    state: &WorkerState,
+    parsed: &ParsedHeaders,
+    reader: &mut BufReader<TcpStream>,
+    body_read_timeout: Duration,
+    request_id: &str,
+) {
+    if !check_auth(parsed.header("Authorization"), &state.config.token) {
+        respond_json(
+            reader.get_mut(),
+            401,
+            &json!({ "ok": false, "error": "unauthorized" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    if state.paused.load(Ordering::Relaxed) {
+        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        respond_json(
+            reader.get_mut(),
+            503,
+            &json!({ "ok": false, "error": "worker is paused" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    if state.is_draining() {
+        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        respond_json(
+            reader.get_mut(),
+            503,
+            &json!({ "ok": false, "error": "worker is draining" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let rt = match state.phase.read().ok().as_deref() {
+        Some(WorkerPhase::Ready(rt)) => rt.clone(),
+        Some(WorkerPhase::Bootstrapping(msg)) => {
+            state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            respond_json(
+                reader.get_mut(),
+                503,
+                &json!({ "ok": false, "error": format!("worker still setting up: {msg}") }),
+                Some(request_id),
+            );
+            return;
+        }
+        Some(WorkerPhase::Error(err)) => {
+            state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            respond_json(
+                reader.get_mut(),
+                503,
+                &json!({ "ok": false, "error": format!("worker setup error: {err}") }),
+                Some(request_id),
+            );
+            return;
+        }
+        None => {
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": "internal error" }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    // Validate Content-Length / Transfer-Encoding BEFORE consuming a bounded queue slot.
+    if let Err((status, msg)) = validate_body_headers(parsed) {
+        respond_json(
+            reader.get_mut(),
+            status,
+            &json!({ "ok": false, "error": msg }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    // Acquire bounded render queue slot (max_queue = 2, 8s timeout) before buffering body.
+    let _slot_guard = match state.acquire_render_slot() {
+        Ok(g) => g,
+        Err(reason) => {
+            state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            log::warn(&format!(
+                "[req={request_id}] Rejected render ({})",
+                reason.message()
+            ));
+            respond_json(
+                reader.get_mut(),
+                503,
+                &json!({ "ok": false, "error": reason.message() }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    let body_bytes = match read_body_with_timeout(reader, parsed, body_read_timeout) {
+        Ok(bytes) => bytes,
+        Err((status, msg)) => {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    if state.is_draining() || state.shutdown.load(Ordering::SeqCst) {
+        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        respond_json(
+            reader.get_mut(),
+            503,
+            &json!({ "ok": false, "error": "worker is draining" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let mut run_req: RunRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            respond_json(
+                reader.get_mut(),
+                400,
+                &json!({ "ok": false, "error": format!("invalid json: {e}") }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+    drop(body_bytes);
+
+    let script_name = Path::new(&run_req.script)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if !scripts::is_allowed(&script_name) {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": format!("script '{script_name}' not allowed") }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let script_path = rt.env.scripts_dir.join(&script_name);
+    if !script_path.exists() {
+        respond_json(
+            reader.get_mut(),
+            500,
+            &json!({ "ok": false, "error": format!("missing script {script_name}") }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    if !run_req.payload.is_object() {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": "payload must be a JSON object" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let effective_timeout =
+        resolve_request_timeout(run_req.timeout_secs, state.config.timeout_secs);
+
+    let active_guard = ActiveRenderGuard::enter(state);
+    if state.is_draining() || state.shutdown.load(Ordering::SeqCst) {
+        drop(active_guard);
+        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        respond_json(
+            reader.get_mut(),
+            503,
+            &json!({ "ok": false, "error": "worker is draining" }),
+            Some(request_id),
+        );
+        return;
+    }
+    let started = Instant::now();
+    log::info(&format!(
+        "[req={request_id}] Starting render: {script_name} (timeout={effective_timeout}s)"
+    ));
+
+    let outcome = execute_script(
+        state,
+        &rt,
+        &script_name,
+        &script_path,
+        &mut run_req,
+        effective_timeout,
+    );
+
+    drop(active_guard);
+    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let finished_at = Local::now().format("%H:%M:%S").to_string();
+
+    state.metrics.record_latency(elapsed_ms);
+
+    match outcome {
+        Ok((result, files)) => {
+            state.metrics.completed.fetch_add(1, Ordering::Relaxed);
+            state.record_job(JobRecord {
+                script: script_name.clone(),
+                ok: true,
+                elapsed_ms,
+                finished_at,
+            });
+            log::info(&format!(
+                "[req={request_id}] Finished {script_name} in {elapsed_ms}ms ({} output file(s))",
+                files.len()
+            ));
+            respond_json(
+                reader.get_mut(),
+                200,
+                &json!({ "ok": true, "result": result, "files": files }),
+                Some(request_id),
+            );
+        }
+        Err((status, err)) => {
+            if status == 504 {
+                state.metrics.timed_out.fetch_add(1, Ordering::Relaxed);
+            }
+            state.metrics.failed.fetch_add(1, Ordering::Relaxed);
+            state.metrics.set_last_error(&err, &state.config.token);
+            state.record_job(JobRecord {
+                script: script_name.clone(),
+                ok: false,
+                elapsed_ms,
+                finished_at,
+            });
+            log::warn(&format!(
+                "[req={request_id}] Failed {script_name} in {elapsed_ms}ms: {err}"
+            ));
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": err }),
+                Some(request_id),
+            );
+        }
+    }
+}
+
+pub(crate) fn resolve_request_timeout(req_timeout: Option<u64>, config_default: u64) -> u64 {
+    let max_t = config_default.max(MAX_RENDER_TIMEOUT_SECS);
+    req_timeout
+        .unwrap_or(config_default)
+        .clamp(MIN_RENDER_TIMEOUT_SECS, max_t)
+}
+
+fn execute_script(
+    state: &WorkerState,
+    rt: &ReadyRuntime,
+    script_name: &str,
+    script_path: &Path,
+    run_req: &mut RunRequest,
+    timeout_secs: u64,
+) -> Result<(Value, HashMap<String, String>), (u16, String)> {
+    let tmp = tempfile::Builder::new()
+        .prefix("vivy-mujoco-")
+        .tempdir()
+        .map_err(|e| (500, format!("create temp dir: {e}")))?;
+
+    // Stage base64 input files.
+    let mut staged_inputs: HashMap<String, String> = HashMap::new();
+    for (name, b64) in &run_req.input_files {
+        let Some(safe_name) = Path::new(name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        else {
+            return Err((400, format!("invalid input file name '{name}'")));
+        };
+        let bytes = BASE64
+            .decode(b64)
+            .map_err(|e| (400, format!("invalid base64 for input '{safe_name}': {e}")))?;
+        let dest = tmp.path().join(format!("in_{safe_name}"));
+        fs::write(&dest, bytes).map_err(|e| (500, format!("write input '{safe_name}': {e}")))?;
+        staged_inputs.insert(safe_name.to_string(), dest.to_string_lossy().into_owned());
+    }
+
+    let out_paths = prepare_payload_paths(
+        &mut run_req.payload,
+        &staged_inputs,
+        &run_req.output_keys,
+        tmp.path(),
+    )?;
+
+    // Fast path: execute on a warm persistent Python worker in `HotPool`.
+    let result: Value = if let Some(pool) = &rt.pool {
+        pool.run(script_name, &run_req.payload, timeout_secs)
+            .map_err(|e| {
+                let status = if e.contains("timed out") { 504 } else { 502 };
+                (status, e)
+            })?
+    } else {
+        execute_cold_subprocess(state, &rt.env, script_path, &run_req.payload, timeout_secs)?
+    };
+
+    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let msg = result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("render failed")
+            .to_string();
+        return Err((200, msg));
+    }
+
+    let mut files = HashMap::new();
+    let mut total_out_bytes: usize = 0;
+    for (key, path) in out_paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err((500, format!("refusing non-regular output file for '{key}'")));
+        }
+        let len = meta.len() as usize;
+        if len == 0 {
+            continue;
+        }
+        if total_out_bytes.saturating_add(len) > MAX_BODY_BYTES {
+            return Err((
+                500,
+                format!("output file '{key}' exceeds maximum response size"),
+            ));
+        }
+        if let Ok(bytes) = fs::read(&path)
+            && !bytes.is_empty()
+        {
+            total_out_bytes = total_out_bytes.saturating_add(bytes.len());
+            files.insert(key, BASE64.encode(bytes));
+        }
+    }
+
+    Ok((result, files))
+}
+
+fn resolve_staged_input(
+    val: &Value,
+    staged_inputs: &HashMap<String, String>,
+    field: &str,
+) -> Result<String, (u16, String)> {
+    let Some(raw) = val.as_str() else {
+        return Err((400, format!("{field} must be a staged @input:<key> string")));
+    };
+    let Some(key) = raw.strip_prefix("@input:") else {
+        return Err((
+            400,
+            format!("{field} must reference a staged @input:<key>; raw host paths are not allowed"),
+        ));
+    };
+    let Some(local_path) = staged_inputs.get(key) else {
+        return Err((
+            400,
+            format!("{field} references unknown staged input '{key}'"),
+        ));
+    };
+    Ok(local_path.clone())
+}
+
+/// Validates and rewrites `@input:<name>` placeholders in `payload` (`input_files[*]` and
+/// `input_file`) to staged local paths, enforces the `ALLOWED_OUTPUT_KEYS` allowlist, rejects
+/// unlisted output keys in `payload`, and allocates temporary output paths (preserving safe
+/// file extensions).
+pub(crate) fn prepare_payload_paths(
+    payload: &mut Value,
+    staged_inputs: &HashMap<String, String>,
+    output_keys: &[String],
+    tmp_dir: &Path,
+) -> Result<HashMap<String, PathBuf>, (u16, String)> {
+    for key in output_keys {
+        if !ALLOWED_OUTPUT_KEYS.contains(&key.as_str()) {
+            return Err((400, format!("output key '{key}' is not allowed")));
+        }
+    }
+
+    if let Some(raw_inputs) = payload.get_mut("input_files")
+        && !raw_inputs.is_null()
+    {
+        let Some(inputs) = raw_inputs.as_array_mut() else {
+            return Err((400, "payload.input_files must be an array".into()));
+        };
+        for item in inputs {
+            let local_path = resolve_staged_input(item, staged_inputs, "input_files[]")?;
+            *item = Value::String(local_path);
+        }
+    }
+
+    if let Some(obj) = payload.as_object_mut()
+        && let Some(raw_in) = obj.get("input_file")
+        && !raw_in.is_null()
+    {
+        let local_path = resolve_staged_input(raw_in, staged_inputs, "input_file")?;
+        obj.insert("input_file".into(), Value::String(local_path));
+    }
+
+    let mut out_paths: HashMap<String, PathBuf> = HashMap::new();
+    if let Some(obj) = payload.as_object_mut() {
+        for &allowed_key in &ALLOWED_OUTPUT_KEYS {
+            if !output_keys.iter().any(|k| k == allowed_key)
+                && let Some(val) = obj.get(allowed_key)
+            {
+                if val.is_null() {
+                    obj.remove(allowed_key);
+                } else {
+                    return Err((
+                        400,
+                        format!("payload output key '{allowed_key}' must be listed in output_keys"),
+                    ));
+                }
+            }
+        }
+        for key in output_keys {
+            let ext = infer_output_ext(key, obj.get(key).and_then(Value::as_str));
+            let dest = tmp_dir.join(format!("out_{key}{ext}"));
+            obj.insert(
+                key.clone(),
+                Value::String(dest.to_string_lossy().into_owned()),
+            );
+            out_paths.insert(key.clone(), dest);
+        }
+    }
+    Ok(out_paths)
+}
+
+fn infer_output_ext(key: &str, requested_path: Option<&str>) -> String {
+    if let Some(path) = requested_path
+        && let Some(ext) = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    {
+        return format!(".{}", ext.to_ascii_lowercase());
+    }
+    if key.contains("mp4") {
+        ".mp4".to_string()
+    } else if key.contains("gif") {
+        ".gif".to_string()
+    } else if key.contains("audio") {
+        ".mp3".to_string()
+    } else {
+        ".png".to_string()
+    }
+}
+
+fn read_pipe_capped<R: Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+    }
+    out
+}
+
+pub(crate) fn execute_cold_subprocess(
+    state: &WorkerState,
+    env: &RuntimeEnv,
+    script_path: &Path,
+    payload: &Value,
+    timeout_secs: u64,
+) -> Result<Value, (u16, String)> {
+    let payload_bytes =
+        serde_json::to_vec(payload).map_err(|e| (500, format!("serialize payload: {e}")))?;
+
+    let mut cmd = hidden_cmd(&env.python_exe);
+    cmd.arg(script_path)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    if let Some(extra_dir) = &env.extra_path_dir {
+        let mut paths = vec![extra_dir.clone()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (500, format!("spawn python failed: {e}")))?;
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(MIN_RENDER_TIMEOUT_SECS));
+
+    // Write stdin and drain stdout/stderr concurrently inside `thread::scope` so
+    // large payloads + noisy stdout/stderr never deadlock on pipe buffer limits.
+    let (exit_status, stdout_bytes, stderr_bytes) = thread::scope(|scope| {
+        let _stdin_handle = scope.spawn(move || {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(&payload_bytes);
+                drop(stdin);
+            }
+        });
+        let stdout_handle = scope.spawn(move || {
+            stdout_pipe
+                .map(|p| read_pipe_capped(p, MAX_COLD_OUTPUT_BYTES))
+                .unwrap_or_default()
+        });
+        let stderr_handle = scope.spawn(move || {
+            stderr_pipe
+                .map(|p| read_pipe_capped(p, MAX_COLD_OUTPUT_BYTES))
+                .unwrap_or_default()
+        });
+
+        let wait_res = loop {
+            if state.shutdown.load(Ordering::Relaxed) {
+                kill_pid_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err((503, "worker is shutting down".to_string()));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        kill_pid_tree(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err((
+                            504,
+                            format!("{} timed out after {timeout_secs}s", script_path.display()),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    kill_pid_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err((500, format!("wait for python failed: {e}")));
+                }
+            }
+        };
+
+        let out = stdout_handle.join().unwrap_or_default();
+        let err = stderr_handle.join().unwrap_or_default();
+        (wait_res, out, err)
+    });
+
+    let exit_status = exit_status?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+
+    serde_json::from_str(&stdout).map_err(|_| {
+        let detail = if !stderr.is_empty() { &stderr } else { &stdout };
+        (
+            502,
+            format!(
+                "{} exited {}: {detail}",
+                script_path.display(),
+                exit_status.code().unwrap_or(-1)
+            ),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use std::sync::Arc;
+
+    fn test_state() -> Arc<WorkerState> {
+        WorkerState::new(Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: "0123456789abcdef0123456789abcdef".into(),
+            max_concurrent: 2,
+            timeout_secs: 15,
+            python_override: String::new(),
+            ffmpeg_override: String::new(),
+            auto_update: false,
+        })
+    }
+
+    #[test]
+    fn resolves_request_timeout_with_safe_clamping() {
+        assert_eq!(resolve_request_timeout(None, 60), 60);
+        assert_eq!(resolve_request_timeout(Some(25), 60), 25);
+        assert_eq!(
+            resolve_request_timeout(Some(1), 60),
+            MIN_RENDER_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_request_timeout(Some(9999), 60),
+            MAX_RENDER_TIMEOUT_SECS
+        );
+    }
+
+    #[test]
+    fn prepares_input_files_and_preserves_output_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = HashMap::from([
+            ("in_0.mp4".to_string(), "/staged/in_0.mp4".to_string()),
+            ("in_1.png".to_string(), "/staged/in_1.png".to_string()),
+        ]);
+        let mut payload = json!({
+            "op": "video_to_gif",
+            "input_files": ["@input:in_0.mp4", "@input:in_1.png"],
+            "output_file": "/vps/tmp/output.gif",
+            "preview_png": "/vps/tmp/preview.png",
+        });
+        let output_keys = vec!["output_file".to_string(), "preview_png".to_string()];
+        let out_paths =
+            prepare_payload_paths(&mut payload, &staged, &output_keys, tmp.path()).unwrap();
+
+        assert_eq!(
+            payload["input_files"],
+            json!(["/staged/in_0.mp4", "/staged/in_1.png"])
+        );
+        assert!(
+            out_paths["output_file"]
+                .to_string_lossy()
+                .ends_with("out_output_file.gif")
+        );
+        assert!(
+            out_paths["preview_png"]
+                .to_string_lossy()
+                .ends_with("out_preview_png.png")
+        );
+    }
+
+    #[test]
+    fn rejects_raw_input_paths_and_unlisted_or_disallowed_output_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = HashMap::from([("in_0.png".to_string(), "/staged/in_0.png".to_string())]);
+
+        let mut p1 = json!({
+            "op": "edit_image",
+            "input_files": ["/etc/passwd"],
+            "output_file": "out.png",
+        });
+        let err = prepare_payload_paths(&mut p1, &staged, &["output_file".into()], tmp.path())
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+
+        let mut p2 = json!({
+            "op": "edit_image",
+            "input_file": "@input:missing.png",
+            "output_file": "out.png",
+        });
+        let err = prepare_payload_paths(&mut p2, &staged, &["output_file".into()], tmp.path())
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+
+        let mut p4 = json!({
+            "op": "render_chart",
+            "evil_path": "/tmp/pwn",
+        });
+        let err =
+            prepare_payload_paths(&mut p4, &staged, &["evil_path".into()], tmp.path()).unwrap_err();
+        assert_eq!(err.0, 400);
+
+        let mut p5 = json!({
+            "op": "render_chart",
+            "output_file": r"C:\Users\victim\Desktop\pwn.png",
+        });
+        let err = prepare_payload_paths(&mut p5, &staged, &[], tmp.path()).unwrap_err();
+        assert_eq!(err.0, 400);
+
+        let mut p6 = json!({
+            "op": "render_chart",
+            "output_file": "chart.png",
+            "preview_png": null,
+        });
+        let out =
+            prepare_payload_paths(&mut p6, &staged, &["output_file".into()], tmp.path()).unwrap();
+        assert!(out.contains_key("output_file"));
+        assert!(p6.get("preview_png").is_none());
+    }
+
+    #[test]
+    fn execute_cold_subprocess_handles_large_payload_and_noisy_stderr_without_deadlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("noisy.py");
+        fs::write(
+            &script,
+            r#"
+import json, sys
+# Write >128 KiB to stderr BEFORE reading stdin (would deadlock if stdin wasn't concurrent)
+sys.stderr.write("X" * (128 * 1024) + "\n")
+sys.stderr.flush()
+req = json.load(sys.stdin)
+sys.stdout.write(json.dumps({"ok": True, "echo_len": len(req.get("blob", ""))}) + "\n")
+sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let state = test_state();
+        let env = RuntimeEnv {
+            python_exe: crate::test_python_exe(),
+            scripts_dir: tmp.path().to_path_buf(),
+            extra_path_dir: None,
+            mujoco_version: "test".into(),
+        };
+        let big_blob = "a".repeat(256 * 1024);
+        let res = execute_cold_subprocess(&state, &env, &script, &json!({ "blob": big_blob }), 10)
+            .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["echo_len"], json!(256 * 1024));
+    }
+
+    #[test]
+    fn execute_cold_subprocess_aborts_promptly_on_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("slow.py");
+        fs::write(
+            &script,
+            "import sys, time\nsys.stdin.read()\ntime.sleep(30)\n",
+        )
+        .unwrap();
+
+        let state = test_state();
+        let env = RuntimeEnv {
+            python_exe: crate::test_python_exe(),
+            scripts_dir: tmp.path().to_path_buf(),
+            extra_path_dir: None,
+            mujoco_version: "test".into(),
+        };
+
+        let st = Arc::clone(&state);
+        let started = Instant::now();
+        let t = thread::spawn(move || execute_cold_subprocess(&st, &env, &script, &json!({}), 30));
+        thread::sleep(Duration::from_millis(150));
+        state.shutdown.store(true, Ordering::Relaxed);
+
+        let err = t.join().unwrap().unwrap_err();
+        assert_eq!(err.0, 503);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}

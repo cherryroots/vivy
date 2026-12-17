@@ -4,7 +4,7 @@ The control panel lets admins watch the bot from two Discord channels. The **log
 
 ## Using it
 
-There are no slash commands of its own, though the bot owner can inspect live stats, Timers, Vivy's mind, and **Database Health** right inside **`/dashboard` → `👑 Bot Status`** (using `gather_owner` via `tokio::join!` with parallel feature stat gathering, plus a **`🧹 Checkpoint & Optimize`** button backed by `Db::checkpoint_and_vacuum_online`). Both channels are set in `config.toml`:
+There are no slash commands of its own, though the bot owner can inspect live stats, Timers, Vivy's mind, **Database Health**, and **GPU Worker** telemetry right inside **`/dashboard` → `👑 Bot Status`** (using `gather_owner_with_freshness` via `tokio::join!` with parallel feature stat gathering, **`🔄 Refresh`** to bypass the GPU `/health` TTL cache, and **`🧹 Checkpoint & Optimize`** backed by `Db::checkpoint_and_vacuum_online`). Both channels are set in `config.toml`:
 
 - the log channel under `[logging]` (`log_channel`, `log_level`; the old names `discord_channel` and `discord_level` still work);
 - the status channel under `[features.control_panel]` (`status_channel`, `status_interval_seconds`; the old `status_interval_secs` still works).
@@ -52,7 +52,7 @@ Drops and reconnects are not lifecycle lines. Discord drops every bot's connecti
 - ⚠️ "🔌 Reconnected to Discord after 7 minutes away" when it was gone longer than 2 minutes ("with a new session" when it couldn't resume, so the events in between were missed);
 - ❌ "Discord closed the connection for good" with a readable reason and a hint (4004: the token; 4014: the intents in the Developer Portal).
 
-Panics are logged as errors too (target `"panic"`), with the file and line.
+Panics are logged as errors too (target `"panic"`), with the file and line, and `logging::init` chains `std::panic::take_hook()` so Sentry panic capture works alongside the Discord log channel when `SENTRY_DSN` is set (via `src/util/telemetry.rs`, with secret scrubbing and zero overhead when `SENTRY_DSN` is unset or empty).
 
 The layer also counts errors for the status picture: `record_error` keeps the time of every error from the last day and the text of the newest one, and `error_stats` returns errors in the last hour, in the last day, per hour for the last 24 hours, and the last error. These counts live in memory, so they start at zero after a restart.
 
@@ -67,7 +67,7 @@ Each tick:
 3. `online` draws the picture with `render::online_svg` and `svg::to_png` inside `spawn_blocking` (it takes CPU and reads font files, so it runs on a separate thread pool, not on the async threads that answer Discord). If drawing fails or panics, the fallback embed (`online_embed`) is built lazily on the error path to show the same information as an embed.
 4. `show` edits the message: it replaces the text, removes the old picture or embed, and clears any old components. If the message was deleted (Discord error 10008, Unknown Message), it posts a new one.
 
-Owner **`/dashboard` → `👑 Bot Status`** also renders a **Database Health** section from `Db::health_snapshot`: main DB and `-wal` sizes, freelist size/percentage and `auto_vacuum` mode, read/write query counts with `p50`/`p95`/`max` millisecond latencies and slow-query count (`> 100 ms`), and the top-5 largest tables from `dbstat` (cached for 15 minutes). Clicking **`🧹 Checkpoint & Optimize`** (`control_panel:db_maintain`) runs `Db::checkpoint_and_vacuum_online` (`TRUNCATE` WAL checkpoint, full `incremental_vacuum`, and `PRAGMA optimize`) and refreshes the tab.
+Owner **`/dashboard` → `👑 Bot Status`** also renders a **Database Health** section from `Db::health_snapshot` (main DB and `-wal` sizes, freelist size/percentage and `auto_vacuum` mode, read/write query counts with `p50`/`p95`/`max` millisecond latencies and slow-query count `> 100 ms`, and the top-5 largest tables from `dbstat` cached for 15 minutes) and, when `VIVY_MUJOCO_REMOTE_URL` is configured, a **`**GPU Worker**`** section directly below it (Status, GPU name, worker `version`/`commit`, uptime, hot-pool slot/respawn state, `Active`/`Queued`/`Done`/`Failed`/`Rejected` counts, `p50`/`p95`/`max` render latencies, and last worker error, kept within the 3,900-char V2 text budget). Opening the tab reads the singleflight `HEALTH_CACHE` (`15s` TTL online / `30s` backoff offline, `1.2s` probe timeout) so `/dashboard` stays instant even when the Windows PC is asleep; clicking **`🔄 Refresh`** (`control_panel:dash_refresh`) bypasses the TTL cache via `remote_stats_fresh()`. Clicking **`🧹 Checkpoint & Optimize`** (`control_panel:db_maintain`) runs `Db::checkpoint_and_vacuum_online` (`TRUNCATE` WAL checkpoint, full `incremental_vacuum`, and `PRAGMA optimize`) and refreshes the tab.
 
 The text above the picture is `-# Updated <t:…:R>`. Discord renders that timestamp as "12 seconds ago" and keeps counting on its own, so if the bot dies without a goodbye, the message visibly goes stale.
 
@@ -120,8 +120,8 @@ Only loops that actually started are listed, so a turned-off feature's loop does
 |---|---|
 | `name` | `"control_panel"` |
 | `migrations` | `status::MIGRATIONS` |
-| `dashboard_tabs` / `render_dashboard_tab` | Registers the owner-only `👑 Bot Status` tab in `/dashboard` and renders live stats, Timers, Vivy's mind, and Database Health. |
-| `on_component` | Handles `control_panel:db_maintain` (`🧹 Checkpoint & Optimize`, owner-only) and refreshes the Bot Status tab. |
+| `dashboard_tabs` / `render_dashboard_tab` | Registers the owner-only `👑 Bot Status` tab in `/dashboard` and renders live stats, Timers, Vivy's mind, Database Health, and GPU Worker telemetry. |
+| `on_component` | Handles `control_panel:dash_refresh` (`🔄 Refresh`, fresh `/health` probe), `control_panel:db_maintain` (`🧹 Checkpoint & Optimize`, owner-only), and status-message admin buttons (`refresh`, `last_error`). |
 | `start` | Reads `Settings` and spawns the status loop when there is a `status_channel`. |
 
 It doesn't implement `stats` or `panels` itself. Instead it calls them on every other feature. The log channel uses no hooks at all: it is core code, set up in `src/main.rs`.

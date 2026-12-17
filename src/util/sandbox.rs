@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tracing::{Instrument as _, info_span};
 
 pub use super::sandbox_proto::{
     DEFAULT_SOCKET_PATH, DEFAULT_TIMEOUT_SECS, DaemonRequest, DaemonResponse, HealthInfo, Language,
@@ -48,6 +49,10 @@ pub fn workspace_id_for(guild: Option<u64>, user: u64) -> String {
         Some(g) => format!("guild_{g}"),
         None => format!("dm_{user}"),
     }
+}
+
+fn new_request_id() -> String {
+    format!("{:016x}", fastrand::u64(..))
 }
 
 /// Thin async client for `vivy-sandboxd`.
@@ -126,31 +131,37 @@ impl SandboxClient {
     }
 
     #[cfg(unix)]
-    pub async fn workspace(&self, req: WorkspaceRequest) -> Result<WorkspaceResponse> {
+    pub async fn workspace(&self, mut req: WorkspaceRequest) -> Result<WorkspaceResponse> {
         validate_workspace_id(&req.workspace_id)?;
-        let mut stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::net::UnixStream::connect(&self.socket_path),
-        )
-        .await
-        .context("timed out connecting to vivy-sandboxd")?
-        .with_context(|| {
-            format!(
-                "connecting to vivy-sandboxd at {}",
-                self.socket_path.display()
+        let req_id = req.request_id.get_or_insert_with(new_request_id).clone();
+        let span = info_span!("sandbox.workspace", %req_id, workspace_id = %req.workspace_id);
+        async move {
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::UnixStream::connect(&self.socket_path),
             )
-        })?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            write_frame(&mut stream, &DaemonRequest::Workspace(req)).await?;
-            stream.flush().await?;
-            match read_frame::<_, DaemonResponse>(&mut stream).await? {
-                DaemonResponse::Workspace(resp) => Ok(resp),
-                DaemonResponse::Error { message } => bail!("{message}"),
-                other => bail!("unexpected sandbox daemon response: {other:?}"),
-            }
-        })
+            .await
+            .context("timed out connecting to vivy-sandboxd")?
+            .with_context(|| {
+                format!(
+                    "connecting to vivy-sandboxd at {}",
+                    self.socket_path.display()
+                )
+            })?;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                write_frame(&mut stream, &DaemonRequest::Workspace(req)).await?;
+                stream.flush().await?;
+                match read_frame::<_, DaemonResponse>(&mut stream).await? {
+                    DaemonResponse::Workspace(resp) => Ok(resp),
+                    DaemonResponse::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected sandbox daemon response: {other:?}"),
+                }
+            })
+            .await
+            .context("timed out waiting for vivy-sandboxd workspace response")?
+        }
+        .instrument(span)
         .await
-        .context("timed out waiting for vivy-sandboxd workspace response")?
     }
 
     #[cfg(not(unix))]
@@ -193,6 +204,7 @@ impl SandboxClient {
                 path: clean.to_string_lossy().into_owned(),
                 size,
             },
+            request_id: Some(new_request_id()),
         };
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -271,6 +283,7 @@ impl SandboxClient {
                 path: clean.to_string_lossy().into_owned(),
                 max_bytes: Some(cap),
             },
+            request_id: Some(new_request_id()),
         };
         write_frame(&mut stream, &DaemonRequest::Workspace(req)).await?;
         stream.flush().await?;
@@ -316,90 +329,100 @@ impl SandboxClient {
         if let Some(ws) = &req.workspace_id {
             validate_workspace_id(ws)?;
         }
+        let req_id = req.request_id.get_or_insert_with(new_request_id).clone();
         req.timeout_secs = req.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
-
-        // Validate and stat all staged inputs before opening the connection.
-        let mut staged_meta = Vec::with_capacity(inputs.len());
-        let mut total_in: u64 = 0;
-        for src in &inputs {
-            let (name, size) = match src {
-                InputSource::Bytes { name, data } => (name.as_str(), data.len() as u64),
-                InputSource::File { name, path } => {
-                    let meta = tokio::fs::metadata(path)
-                        .await
-                        .with_context(|| format!("reading metadata for {}", path.display()))?;
-                    (name.as_str(), meta.len())
+        let span = info_span!(
+            "sandbox.run",
+            %req_id,
+            user_id = %req.user_id,
+            lang = req.language.as_str()
+        );
+        async move {
+            // Validate and stat all staged inputs before opening the connection.
+            let mut staged_meta = Vec::with_capacity(inputs.len());
+            let mut total_in: u64 = 0;
+            for src in &inputs {
+                let (name, size) = match src {
+                    InputSource::Bytes { name, data } => (name.as_str(), data.len() as u64),
+                    InputSource::File { name, path } => {
+                        let meta = tokio::fs::metadata(path)
+                            .await
+                            .with_context(|| format!("reading metadata for {}", path.display()))?;
+                        (name.as_str(), meta.len())
+                    }
+                };
+                let clean = sanitize_rel_path(name)?;
+                if size > MAX_INPUT_FILE_BYTES {
+                    bail!(
+                        "input file '{}' is too large ({} bytes, max {})",
+                        clean.display(),
+                        size,
+                        MAX_INPUT_FILE_BYTES
+                    );
                 }
-            };
-            let clean = sanitize_rel_path(name)?;
-            if size > MAX_INPUT_FILE_BYTES {
-                bail!(
-                    "input file '{}' is too large ({} bytes, max {})",
-                    clean.display(),
+                total_in = total_in.saturating_add(size);
+                if total_in > MAX_TOTAL_INPUT_BYTES {
+                    bail!("total input files exceed {} bytes", MAX_TOTAL_INPUT_BYTES);
+                }
+                staged_meta.push(StagedInput {
+                    name: clean.to_string_lossy().into_owned(),
                     size,
-                    MAX_INPUT_FILE_BYTES
-                );
+                });
             }
-            total_in = total_in.saturating_add(size);
-            if total_in > MAX_TOTAL_INPUT_BYTES {
-                bail!("total input files exceed {} bytes", MAX_TOTAL_INPUT_BYTES);
+            req.inputs = staged_meta;
+
+            // Validate fetch_outputs paths too.
+            for out in &mut req.fetch_outputs {
+                let clean = sanitize_rel_path(out)?;
+                *out = clean.to_string_lossy().into_owned();
             }
-            staged_meta.push(StagedInput {
-                name: clean.to_string_lossy().into_owned(),
-                size,
-            });
-        }
-        req.inputs = staged_meta;
 
-        // Validate fetch_outputs paths too.
-        for out in &mut req.fetch_outputs {
-            let clean = sanitize_rel_path(out)?;
-            *out = clean.to_string_lossy().into_owned();
-        }
-
-        let mut stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::net::UnixStream::connect(&self.socket_path),
-        )
-        .await
-        .context("timed out connecting to vivy-sandboxd")?
-        .with_context(|| {
-            format!(
-                "connecting to vivy-sandboxd at {}",
-                self.socket_path.display()
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::UnixStream::connect(&self.socket_path),
             )
-        })?;
+            .await
+            .context("timed out connecting to vivy-sandboxd")?
+            .with_context(|| {
+                format!(
+                    "connecting to vivy-sandboxd at {}",
+                    self.socket_path.display()
+                )
+            })?;
 
-        write_frame(&mut stream, &DaemonRequest::Run(req.clone())).await?;
-        for src in inputs {
-            match src {
-                InputSource::Bytes { data, .. } => {
-                    stream
-                        .write_all(&data)
-                        .await
-                        .context("streaming input bytes to vivy-sandboxd")?;
-                }
-                InputSource::File { path, .. } => {
-                    let mut file = tokio::fs::File::open(&path)
-                        .await
-                        .with_context(|| format!("opening input {}", path.display()))?;
-                    tokio::io::copy(&mut file, &mut stream)
-                        .await
-                        .with_context(|| {
-                            format!("streaming {} to vivy-sandboxd", path.display())
-                        })?;
+            write_frame(&mut stream, &DaemonRequest::Run(req.clone())).await?;
+            for src in inputs {
+                match src {
+                    InputSource::Bytes { data, .. } => {
+                        stream
+                            .write_all(&data)
+                            .await
+                            .context("streaming input bytes to vivy-sandboxd")?;
+                    }
+                    InputSource::File { path, .. } => {
+                        let mut file = tokio::fs::File::open(&path)
+                            .await
+                            .with_context(|| format!("opening input {}", path.display()))?;
+                        tokio::io::copy(&mut file, &mut stream)
+                            .await
+                            .with_context(|| {
+                                format!("streaming {} to vivy-sandboxd", path.display())
+                            })?;
+                    }
                 }
             }
+            stream.flush().await?;
+
+            // Give the daemon timeout + 30s grace for container teardown & output streaming.
+            let read_timeout = Duration::from_secs(req.timeout_secs.saturating_add(30));
+            let response = tokio::time::timeout(read_timeout, decode_run_response(&mut stream))
+                .await
+                .context("timed out waiting for vivy-sandboxd response")??;
+
+            Ok(response)
         }
-        stream.flush().await?;
-
-        // Give the daemon timeout + 30s grace for container teardown & output streaming.
-        let read_timeout = Duration::from_secs(req.timeout_secs.saturating_add(30));
-        let response = tokio::time::timeout(read_timeout, decode_run_response(&mut stream))
-            .await
-            .context("timed out waiting for vivy-sandboxd response")??;
-
-        Ok(response)
+        .instrument(span)
+        .await
     }
 
     #[cfg(not(unix))]

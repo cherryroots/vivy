@@ -93,7 +93,8 @@ pub fn init(config: &LoggingConfig) -> anyhow::Result<mpsc::Receiver<LogLine>> {
 
     let subscriber = tracing_subscriber::registry()
         .with(output.with_filter(env_filter))
-        .with(discord);
+        .with(discord)
+        .with(crate::util::telemetry::sentry_layer());
     tracing::subscriber::set_global_default(subscriber)?;
     bridge_log_crate()?;
     if bad_level {
@@ -104,14 +105,17 @@ pub fn init(config: &LoggingConfig) -> anyhow::Result<mpsc::Receiver<LogLine>> {
         );
     }
 
-    // Log panics like errors, with the span they happened in.
-    std::panic::set_hook(Box::new(|info| {
+    // Log panics like errors, with the span they happened in, while chaining any existing
+    // panic hook (such as Sentry's panic integration when `SENTRY_DSN` is set).
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
         let location = info
             .location()
             .map(|l| format!(" at {}:{}", l.file(), l.line()))
             .unwrap_or_default();
         let payload = info.payload_as_str().unwrap_or("(no message)");
         tracing::error!(target: "panic", "panicked{location}: {payload}");
+        prev_hook(info);
     }));
 
     Ok(receiver)

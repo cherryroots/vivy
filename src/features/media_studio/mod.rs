@@ -76,6 +76,8 @@ enum MediaOp {
     EditVideo,
     EditAudio,
     EditImage,
+    AudioVisualizer,
+    BurnSubtitles,
 }
 
 impl MediaOp {
@@ -85,20 +87,27 @@ impl MediaOp {
             Self::EditVideo => "edit_video",
             Self::EditAudio => "edit_audio",
             Self::EditImage => "edit_image",
+            Self::AudioVisualizer => "audio_visualizer",
+            Self::BurnSubtitles => "burn_subtitles",
         }
     }
 
     fn max_inputs(self) -> usize {
         match self {
             Self::EditImage => MAX_COLLAGE_INPUTS,
-            Self::VideoToGif | Self::EditVideo | Self::EditAudio => 1,
+            Self::VideoToGif
+            | Self::EditVideo
+            | Self::EditAudio
+            | Self::AudioVisualizer
+            | Self::BurnSubtitles => 1,
         }
     }
 
     fn kind_label(self) -> &'static str {
         match self {
             Self::VideoToGif | Self::EditVideo => "video or GIF",
-            Self::EditAudio => "audio or video",
+            Self::EditAudio | Self::AudioVisualizer => "audio or video",
+            Self::BurnSubtitles => "video",
             Self::EditImage => "image",
         }
     }
@@ -221,8 +230,8 @@ fn extract_ext(name_or_url: &str) -> Option<String> {
 
 fn default_input_ext(op: MediaOp) -> &'static str {
     match op {
-        MediaOp::VideoToGif | MediaOp::EditVideo => "mp4",
-        MediaOp::EditAudio => "mp3",
+        MediaOp::VideoToGif | MediaOp::EditVideo | MediaOp::BurnSubtitles => "mp4",
+        MediaOp::EditAudio | MediaOp::AudioVisualizer => "mp3",
         MediaOp::EditImage => "png",
     }
 }
@@ -245,7 +254,18 @@ fn attachment_matches_op(op: MediaOp, content_type: Option<&str>, name_or_url: &
                 Some("mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" | "gif")
             )
         }
-        MediaOp::EditAudio => {
+        MediaOp::BurnSubtitles => {
+            if let Some(m) = mime.as_deref()
+                && m.starts_with("video/")
+            {
+                return true;
+            }
+            matches!(
+                ext.as_deref(),
+                Some("mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v")
+            )
+        }
+        MediaOp::EditAudio | MediaOp::AudioVisualizer => {
             if let Some(m) = mime.as_deref()
                 && (m.starts_with("audio/") || m.starts_with("video/"))
             {
@@ -303,7 +323,11 @@ fn message_media_urls(msg: &Message, op: MediaOp) -> Vec<(String, String)> {
     for embed in &msg.embeds {
         if matches!(
             op,
-            MediaOp::VideoToGif | MediaOp::EditVideo | MediaOp::EditAudio
+            MediaOp::VideoToGif
+                | MediaOp::EditVideo
+                | MediaOp::EditAudio
+                | MediaOp::AudioVisualizer
+                | MediaOp::BurnSubtitles
         ) && let Some(video) = &embed.video
         {
             let candidate = video.proxy_url.as_deref().or(video.url.as_deref());
@@ -346,18 +370,30 @@ fn validate_edit_media_params(
         map.insert("start".into(), json!(v));
     }
 
-    if let Some(v) = args.get("duration").and_then(Value::as_f64) {
-        if !v.is_finite() || v <= 0.0 {
-            return Err("`duration` must be a positive finite number".to_string());
-        }
-        let max_dur = match op {
-            MediaOp::VideoToGif => 15.0,
-            MediaOp::EditVideo => 60.0,
-            MediaOp::EditAudio => 180.0,
-            MediaOp::EditImage => 0.0,
-        };
-        if max_dur > 0.0 {
-            map.insert("duration".into(), json!(v.clamp(0.2, max_dur)));
+    if let Some(raw_dur) = args.get("duration")
+        && !raw_dur.is_null()
+    {
+        let v = raw_dur
+            .as_f64()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .ok_or_else(|| "`duration` must be a positive finite number".to_string())?;
+        if op == MediaOp::AudioVisualizer {
+            if !(0.5..=60.0).contains(&v) {
+                return Err(
+                    "`duration` for audio_visualizer must be between 0.5 and 60.0".to_string(),
+                );
+            }
+            map.insert("duration".into(), json!(v));
+        } else {
+            let max_dur = match op {
+                MediaOp::VideoToGif => 15.0,
+                MediaOp::EditVideo => 60.0,
+                MediaOp::EditAudio => 180.0,
+                MediaOp::EditImage | MediaOp::BurnSubtitles | MediaOp::AudioVisualizer => 0.0,
+            };
+            if max_dur > 0.0 {
+                map.insert("duration".into(), json!(v.clamp(0.2, max_dur)));
+            }
         }
     }
 
@@ -414,6 +450,30 @@ fn validate_edit_media_params(
                     return Err("`fade_out` must be non-negative".to_string());
                 }
                 map.insert("fade_out".into(), json!(fo.min(30.0)));
+            }
+            if let Some(raw_preset) = args.get("preset")
+                && !raw_preset.is_null()
+            {
+                let p = raw_preset
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .ok_or_else(|| "`preset` must be a string".to_string())?;
+                if !p.is_empty() {
+                    if !matches!(
+                        p.as_str(),
+                        "normalize"
+                            | "voice_clean"
+                            | "bass_boost"
+                            | "reverb"
+                            | "nightcore"
+                            | "slowed_reverb"
+                    ) {
+                        return Err(format!(
+                            "unsupported audio `preset` '{p}' (expected normalize, voice_clean, bass_boost, reverb, nightcore, or slowed_reverb)"
+                        ));
+                    }
+                    map.insert("preset".into(), json!(p));
+                }
             }
             let fmt = match args
                 .get("format")
@@ -508,6 +568,148 @@ fn validate_edit_media_params(
             };
             map.insert("format".into(), json!(fmt));
             fmt
+        }
+        MediaOp::AudioVisualizer => {
+            let style = match args.get("style") {
+                None | Some(Value::Null) => "waveform".to_string(),
+                Some(raw) => {
+                    let s = raw
+                        .as_str()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .ok_or_else(|| "`style` must be a string".to_string())?;
+                    if s.is_empty() {
+                        "waveform".to_string()
+                    } else if matches!(s.as_str(), "waveform" | "spectrum" | "bars" | "scope") {
+                        s
+                    } else {
+                        return Err(format!(
+                            "unsupported visualizer `style` '{s}' (use waveform, spectrum, bars, or scope)"
+                        ));
+                    }
+                }
+            };
+            map.insert("style".into(), json!(style));
+
+            let theme = match args.get("theme") {
+                None | Some(Value::Null) => "teal".to_string(),
+                Some(raw) => {
+                    let t = raw
+                        .as_str()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .ok_or_else(|| "`theme` must be a string".to_string())?;
+                    if t.is_empty() {
+                        "teal".to_string()
+                    } else if matches!(t.as_str(), "teal" | "blurple" | "sunset" | "mono") {
+                        t
+                    } else {
+                        return Err(format!(
+                            "unsupported visualizer `theme` '{t}' (use teal, blurple, sunset, or mono)"
+                        ));
+                    }
+                }
+            };
+            map.insert("theme".into(), json!(theme));
+
+            if let Some(title) = args.get("title").and_then(Value::as_str).map(str::trim)
+                && !title.is_empty()
+            {
+                map.insert("title".into(), json!(crate::util::shorten(title, 100)));
+            }
+            if let Some(sub) = args.get("subtitle").and_then(Value::as_str).map(str::trim)
+                && !sub.is_empty()
+            {
+                map.insert("subtitle".into(), json!(crate::util::shorten(sub, 140)));
+            }
+            if let Some(res) = args.get("resolution")
+                && !res.is_null()
+            {
+                let r = res
+                    .as_str()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .ok_or_else(|| "`resolution` must be a string".to_string())?;
+                if !r.is_empty() {
+                    let norm = match r.as_str() {
+                        "480p" | "854x480" => "854x480",
+                        "720p" | "1280x720" => "1280x720",
+                        _ => {
+                            return Err(
+                                "`resolution` must be '854x480' (480p) or '1280x720' (720p)"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    map.insert("resolution".into(), json!(norm));
+                }
+            } else if let Some(w) = args.get("width")
+                && !w.is_null()
+            {
+                let width = w
+                    .as_u64()
+                    .ok_or_else(|| "`width` must be 854 or 1280".to_string())?;
+                if !matches!(width, 854 | 1280) {
+                    return Err("visualizer `width` must be 854 or 1280".to_string());
+                }
+                map.insert("width".into(), json!(width));
+            }
+            "mp4"
+        }
+        MediaOp::BurnSubtitles => {
+            let style = match args.get("style") {
+                None | Some(Value::Null) => "clean".to_string(),
+                Some(raw) => {
+                    let s = raw
+                        .as_str()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .ok_or_else(|| "`style` must be a string".to_string())?;
+                    if s.is_empty() {
+                        "clean".to_string()
+                    } else if matches!(s.as_str(), "clean" | "box" | "bold_yellow") {
+                        s
+                    } else {
+                        return Err(format!(
+                            "unsupported subtitle `style` '{s}' (use clean, box, or bold_yellow)"
+                        ));
+                    }
+                }
+            };
+            map.insert("style".into(), json!(style));
+
+            let cues = args
+                .get("cues")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "`cues` must be an array of 1..=200 cue objects".to_string())?;
+            if cues.is_empty() || cues.len() > 200 {
+                return Err("`cues` must contain between 1 and 200 cues".to_string());
+            }
+            let mut validated_cues = Vec::with_capacity(cues.len());
+            for (idx, cue) in cues.iter().enumerate() {
+                let obj = cue
+                    .as_object()
+                    .ok_or_else(|| format!("cues[{idx}] must be an object"))?;
+                let start = obj
+                    .get("start")
+                    .and_then(Value::as_f64)
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .ok_or_else(|| format!("cues[{idx}].start must be finite >= 0"))?;
+                let end = obj
+                    .get("end")
+                    .and_then(Value::as_f64)
+                    .filter(|f| f.is_finite() && *f > start)
+                    .ok_or_else(|| format!("cues[{idx}].end must be finite > start"))?;
+                let text = obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("cues[{idx}].text must be non-empty"))?;
+                validated_cues.push(json!({
+                    "start": start,
+                    "end": end,
+                    "text": text,
+                }));
+            }
+            map.insert("cues".into(), Value::Array(validated_cues));
+            "mp4"
         }
     };
 
@@ -617,6 +819,8 @@ async fn execute_edit_media_for_sources(
     let out_name = match op {
         MediaOp::VideoToGif => "clip.gif".to_string(),
         MediaOp::EditVideo => "edited.mp4".to_string(),
+        MediaOp::AudioVisualizer => "visualizer.mp4".to_string(),
+        MediaOp::BurnSubtitles => "subtitled.mp4".to_string(),
         MediaOp::EditAudio => format!("edited.{out_ext}"),
         MediaOp::EditImage => {
             if staged_paths.len() >= 2 {
@@ -741,6 +945,7 @@ async fn run_media_studio_in_sandbox(
         inputs: Vec::new(),
         fetch_outputs,
         expect_page: false,
+        request_id: None,
     };
 
     let result = sandbox.run(req, inputs).await?;
@@ -878,6 +1083,77 @@ mod tests {
         assert_eq!(jpg_ext, "jpg");
         assert_eq!(img["format"], json!("jpg"));
         assert_eq!(img["rotate_deg"], json!(90));
+
+        // Audio DSP preset validation
+        for preset in [
+            "normalize",
+            "voice_clean",
+            "bass_boost",
+            "reverb",
+            "nightcore",
+            "slowed_reverb",
+        ] {
+            let (aud, ext) =
+                validate_edit_media_params(MediaOp::EditAudio, &json!({"preset": preset})).unwrap();
+            assert_eq!(ext, "mp3");
+            assert_eq!(aud["preset"], json!(preset));
+        }
+        assert!(
+            validate_edit_media_params(MediaOp::EditAudio, &json!({"preset": "dubstep"})).is_err()
+        );
+
+        // AudioVisualizer validation
+        let (vis, vis_ext) = validate_edit_media_params(
+            MediaOp::AudioVisualizer,
+            &json!({"style": "bars", "theme": "blurple", "title": "Track", "duration": 12.5, "resolution": "720p"}),
+        )
+        .unwrap();
+        assert_eq!(vis_ext, "mp4");
+        assert_eq!(vis["style"], json!("bars"));
+        assert_eq!(vis["theme"], json!("blurple"));
+        assert_eq!(vis["resolution"], json!("1280x720"));
+        assert!(
+            validate_edit_media_params(MediaOp::AudioVisualizer, &json!({"style": "3d"})).is_err()
+        );
+        assert!(
+            validate_edit_media_params(MediaOp::AudioVisualizer, &json!({"theme": "neon"}))
+                .is_err()
+        );
+        assert!(
+            validate_edit_media_params(MediaOp::AudioVisualizer, &json!({"duration": 0.2}))
+                .is_err()
+        );
+        assert!(
+            validate_edit_media_params(MediaOp::AudioVisualizer, &json!({"duration": 90.0}))
+                .is_err()
+        );
+
+        // BurnSubtitles validation
+        let (subs, sub_ext) = validate_edit_media_params(
+            MediaOp::BurnSubtitles,
+            &json!({
+                "style": "bold_yellow",
+                "cues": [{"start": 0.0, "end": 2.5, "text": "Hello!"}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(sub_ext, "mp4");
+        assert_eq!(subs["style"], json!("bold_yellow"));
+        assert!(validate_edit_media_params(MediaOp::BurnSubtitles, &json!({"cues": []})).is_err());
+        assert!(
+            validate_edit_media_params(
+                MediaOp::BurnSubtitles,
+                &json!({"cues": [{"start": 3.0, "end": 2.0, "text": "bad"}]})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_edit_media_params(
+                MediaOp::BurnSubtitles,
+                &json!({"cues": [{"start": 0.0, "end": 1.0, "text": "   "}], "style": "clean"})
+            )
+            .is_err()
+        );
     }
 
     #[test]

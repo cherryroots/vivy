@@ -9,9 +9,7 @@ automatically enables:
     context reused across renders in the hot worker pool (falls back cleanly to
     classic `mujoco.Renderer`)
   - Background zero-copy `AsyncVideoWriter` thread so GPU rendering, physics
-    stepping, HUD compositing, and hardware H.264 encoding all run in parallel
-  - `CachedHudOverlay` for in-place NumPy alpha-blending of only the active HUD
-    rows (re-drawing Pillow text only when scores/banners actually change)
+    stepping, and hardware H.264 encoding all run in parallel
   - Hardware H.264 encoding (`h264_amf` / `h264_nvenc` / `h264_qsv` /
     `h264_videotoolbox`, falling back to `libx264`), always `yuv420p` +
     `+faststart` for universal Discord inline playback
@@ -20,20 +18,26 @@ automatically enables:
 from __future__ import annotations
 
 import importlib
+import math
 import os
 import queue
 import subprocess
 import sys
 import threading
 import wave
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 if sys.platform.startswith("linux") and "MUJOCO_GL" not in os.environ:
     os.environ["MUJOCO_GL"] = "osmesa"
 
-import mujoco  # noqa: E402
-import numpy as np  # noqa: E402
-from PIL import Image, ImageFont  # noqa: E402
+import numpy as np
+from PIL import ImageFont
+
+if TYPE_CHECKING:
+    from typing import Self
+
+    import mujoco  # type: ignore[import-not-found]
 
 IS_OSMESA: bool = (
     sys.platform.startswith("linux")
@@ -43,11 +47,28 @@ IS_OSMESA: bool = (
 USE_GPU_HD: bool = (not IS_OSMESA) and os.environ.get("VIVY_MUJOCO_HD", "1") != "0"
 USE_PBR: bool = (not IS_OSMESA) and os.environ.get("VIVY_MUJOCO_PBR", "1") != "0"
 
+VALID_H264_ENCODERS: frozenset[str] = frozenset({
+    "h264_amf",
+    "h264_nvenc",
+    "h264_qsv",
+    "h264_videotoolbox",
+    "libx264",
+})
+
+_MAX_STDERR_BYTES: int = 64 * 1024
+
 _FILAMENT_TRIED: bool = False
 _FILAMENT_CTX: Any = None
 _FILAMENT_MOD: Any = None
 _FILAMENT_RENDERER_MOD: Any = None
 _CACHED_ENCODER: str | None = None
+
+
+def _require_mujoco() -> Any:
+    """Lazily import `mujoco` so pure audio/video/font helpers work without MuJoCo installed."""
+    import mujoco  # type: ignore[import-not-found]
+
+    return mujoco
 
 
 def load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -203,6 +224,11 @@ def detect_h264_encoder() -> str:
 
     override = os.environ.get("VIVY_MUJOCO_HWENC", "auto").strip().lower()
     if override and override != "auto":
+        if override not in VALID_H264_ENCODERS:
+            valid = ", ".join(sorted(VALID_H264_ENCODERS))
+            raise ValueError(
+                f"Unsupported VIVY_MUJOCO_HWENC={override!r}; expected 'auto' or one of: {valid}"
+            )
         _CACHED_ENCODER = override
         return _CACHED_ENCODER
 
@@ -226,13 +252,17 @@ def detect_h264_encoder() -> str:
     return _CACHED_ENCODER
 
 
-def ffmpeg_h264_args(crf: int = 18, preset: str = "fast") -> list[str]:
+def ffmpeg_h264_args(
+    crf: int = 18,
+    preset: str = "fast",
+    *,
+    faststart: bool = True,
+) -> list[str]:
     """Return `ffmpeg` H.264 output arguments for the active GPU/CPU encoder.
 
     Tuned for crisp, artifact-free quality while staying well under Discord's
-    10 MB upload cap, and always outputting `yuv420p` + `+faststart` for
-    universal Discord inline playback across Windows, macOS, Linux, Android,
-    and iOS.
+    10 MB upload cap, and always outputting `yuv420p` (plus `+faststart` when
+    `faststart=True` for universal Discord inline playback).
     """
     codec = detect_h264_encoder()
     if codec == "h264_amf":
@@ -240,7 +270,7 @@ def ffmpeg_h264_args(crf: int = 18, preset: str = "fast") -> list[str]:
         # smooth PBR gradients and wood textures.
         qp_i = max(12, crf - 6)
         qp_p = max(14, crf - 5)
-        return [
+        args = [
             "-c:v",
             "h264_amf",
             "-quality",
@@ -255,12 +285,10 @@ def ffmpeg_h264_args(crf: int = 18, preset: str = "fast") -> list[str]:
             str(qp_p),
             "-pix_fmt",
             "yuv420p",
-            "-movflags",
-            "+faststart",
         ]
-    if codec == "h264_nvenc":
+    elif codec == "h264_nvenc":
         cq = max(14, crf - 3)
-        return [
+        args = [
             "-c:v",
             "h264_nvenc",
             "-preset",
@@ -275,52 +303,50 @@ def ffmpeg_h264_args(crf: int = 18, preset: str = "fast") -> list[str]:
             "0",
             "-pix_fmt",
             "yuv420p",
-            "-movflags",
-            "+faststart",
         ]
-    if codec == "h264_qsv":
-        return [
+    elif codec == "h264_qsv":
+        args = [
             "-c:v",
             "h264_qsv",
             "-global_quality",
             str(max(15, crf - 3)),
             "-pix_fmt",
             "yuv420p",
-            "-movflags",
-            "+faststart",
         ]
-    if codec == "h264_videotoolbox":
+    elif codec == "h264_videotoolbox":
         q = max(65, min(90, 100 - crf + 2))
-        return [
+        args = [
             "-c:v",
             "h264_videotoolbox",
             "-q:v",
             str(q),
             "-pix_fmt",
             "yuv420p",
-            "-movflags",
-            "+faststart",
         ]
-    return [
-        "-c:v",
-        "libx264",
-        "-preset",
-        preset,
-        "-crf",
-        str(max(16, crf - 2)),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-    ]
+    else:
+        args = [
+            "-c:v",
+            "libx264",
+            "-preset",
+            preset,
+            "-crf",
+            str(max(16, crf - 2)),
+            "-pix_fmt",
+            "yuv420p",
+        ]
+
+    if faststart:
+        args.extend(["-movflags", "+faststart"])
+    return args
 
 
 class AsyncVideoWriter:
     """Background `ffmpeg` pipe writer so GPU rendering and encoding overlap.
 
     Accepts raw contiguous uint8 RGB NumPy arrays (plus an optional per-frame
-    in-place callback such as `CachedHudOverlay.apply`) and writes their
-    `memoryview` directly to `ffmpeg`'s stdin without `.tobytes()` copies.
+    in-place callback) and writes their `memoryview` directly to `ffmpeg`'s
+    stdin without `.tobytes()` copies. Drains `stderr` asynchronously up to 64 KiB
+    and polls failure state so early `ffmpeg` crashes never deadlock `write()`.
     """
 
     def __init__(self, ffmpeg_cmd: list[str], max_queue: int = 6) -> None:
@@ -334,9 +360,45 @@ class AsyncVideoWriter:
             tuple[np.ndarray | bytes | memoryview, Callable[[np.ndarray], None] | None] | None
         ] = queue.Queue(maxsize=max_queue)
         self._error: BaseException | None = None
+        self._failed = threading.Event()
         self._closed = False
+        self._stderr_buf = bytearray()
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
+
+    def _drain_stderr(self) -> None:
+        stderr = self._proc.stderr
+        if stderr is None:
+            return
+        try:
+            while True:
+                chunk = stderr.read(4096)
+                if not chunk:
+                    break
+                remaining = _MAX_STDERR_BYTES - len(self._stderr_buf)
+                if remaining > 0:
+                    self._stderr_buf.extend(chunk[:remaining])
+        except OSError:
+            pass
+
+    def _clear_queue(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _raise_failure(self) -> None:
+        if self._error is not None:
+            raise self._error
+        self._stderr_thread.join(timeout=0.5)
+        err_msg = bytes(self._stderr_buf).decode("utf-8", errors="replace").strip()
+        ret = self._proc.poll()
+        if ret is not None:
+            raise RuntimeError(f"ffmpeg exited with status {ret}: {err_msg}")
+        raise RuntimeError(f"ffmpeg writer failed: {err_msg}" if err_msg else "ffmpeg writer failed")
 
     def _worker(self) -> None:
         stdin = self._proc.stdin
@@ -357,6 +419,7 @@ class AsyncVideoWriter:
                     stdin.write(frame)
         except BaseException as exc:  # noqa: BLE001
             self._error = exc
+            self._failed.set()
         finally:
             try:
                 stdin.close()
@@ -368,85 +431,77 @@ class AsyncVideoWriter:
         frame: np.ndarray | bytes | memoryview,
         transform: Callable[[np.ndarray], None] | None = None,
     ) -> None:
-        if self._error is not None:
-            raise self._error
-        self._queue.put((frame, transform))
+        if self._closed:
+            raise RuntimeError("AsyncVideoWriter is closed")
+        while True:
+            if self._failed.is_set() or self._error is not None or self._proc.poll() is not None:
+                self._failed.set()
+                self._raise_failure()
+            try:
+                self._queue.put((frame, transform), timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def _close_stderr(self) -> None:
+        if self._proc.stderr is not None:
+            try:
+                self._proc.stderr.close()
+            except OSError:
+                pass
 
     def abort(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._failed.set()
+        self._clear_queue()
         try:
             self._queue.put_nowait(None)
         except queue.Full:
             pass
-        self._proc.kill()
-        self._proc.wait()
+        try:
+            self._proc.kill()
+        except OSError:
+            pass
+        try:
+            self._proc.wait(timeout=2.0)
+        except Exception:
+            pass
         self._thread.join(timeout=2.0)
+        self._stderr_thread.join(timeout=1.0)
+        self._close_stderr()
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        self._queue.put(None)
-        self._thread.join()
-        stderr_bytes = self._proc.stderr.read() if self._proc.stderr is not None else b""
+        sent_sentinel = False
+        while not sent_sentinel:
+            if self._failed.is_set() or self._error is not None or self._proc.poll() is not None:
+                self._failed.set()
+                self._clear_queue()
+                try:
+                    self._queue.put_nowait(None)
+                except queue.Full:
+                    pass
+                sent_sentinel = True
+            else:
+                try:
+                    self._queue.put(None, timeout=0.1)
+                    sent_sentinel = True
+                except queue.Full:
+                    continue
+
+        self._thread.join(timeout=5.0)
         ret = self._proc.wait()
+        self._stderr_thread.join(timeout=2.0)
+        self._close_stderr()
+        err_msg = bytes(self._stderr_buf).decode("utf-8", errors="replace").strip()
+        if ret != 0:
+            raise RuntimeError(f"ffmpeg exited with status {ret}: {err_msg}")
         if self._error is not None:
             raise self._error
-        if ret != 0:
-            err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg exited with status {ret}: {err_msg}")
-
-
-class CachedHudOverlay:
-    """Caches an RGBA Pillow HUD overlay and alpha-blends only active rows in-place.
-
-    Instead of converting full HD frames to/from PIL on every frame, this only
-    invokes `draw_fn` when `key` changes (e.g. a score/elimination event) and
-    composites only the contiguous non-transparent row bands directly onto the
-    RGB NumPy array using integer uint16 math (~0.1ms/frame).
-    """
-
-    def __init__(self) -> None:
-        self._key: Any = None
-        # List of (y0, y1, fg_premul_u16, inv_alpha_u16)
-        self._bands: list[tuple[int, int, np.ndarray, np.ndarray]] = []
-
-    def apply(
-        self,
-        rgb: np.ndarray,
-        key: Any,
-        draw_fn: Callable[[int, int], Image.Image],
-    ) -> None:
-        if key != self._key:
-            h, w = rgb.shape[0], rgb.shape[1]
-            overlay = draw_fn(w, h)
-            if overlay.mode != "RGBA":
-                overlay = overlay.convert("RGBA")
-            arr = np.asarray(overlay, dtype=np.uint8)
-            alpha = arr[:, :, 3]
-            row_has_alpha = np.any(alpha > 0, axis=1)
-            self._bands = []
-            # Split into contiguous row bands so transparent middle regions are skipped.
-            y = 0
-            while y < h:
-                if not row_has_alpha[y]:
-                    y += 1
-                    continue
-                y0 = y
-                while y < h and row_has_alpha[y]:
-                    y += 1
-                y1 = y
-                a_band = alpha[y0:y1, :, None].astype(np.uint16)
-                fg_premul = arr[y0:y1, :, :3].astype(np.uint16) * a_band
-                inv_a = 255 - a_band
-                self._bands.append((y0, y1, fg_premul, inv_a))
-            self._key = key
-
-        for y0, y1, fg_premul, inv_a in self._bands:
-            dst = rgb[y0:y1].astype(np.uint16)
-            rgb[y0:y1] = ((dst * inv_a + fg_premul + 127) // 255).astype(np.uint8)
 
 
 class SceneRenderer:
@@ -467,12 +522,14 @@ class SceneRenderer:
         headlight_intensity: float = 1200.0,
         clear_color: tuple[float, float, float] = (0.06, 0.07, 0.10),
     ) -> None:
+        mj = _require_mujoco()
+        self._mujoco = mj
         self._model = model
         self._width = int(width)
         self._height = int(height)
         self._headlight_intensity = float(headlight_intensity)
         self._use_filament = False
-        self._gl_renderer: mujoco.Renderer | None = None
+        self._gl_renderer: Any = None
         self._ctx: Any = None
         self._mjrf: Any = None
         self._scene: Any = None
@@ -482,8 +539,8 @@ class SceneRenderer:
         self._slots: list[tuple[Any, Any, np.ndarray]] = []
         self._slot_idx = 0
         self._pending: tuple[Any, np.ndarray, Any] | None = None
-        self._default_opt = mujoco.MjvOption()
-        mujoco.mjv_defaultOption(self._default_opt)
+        self._default_opt = mj.MjvOption()
+        mj.mjv_defaultOption(self._default_opt)
 
         filament = get_filament_context()
         if filament is not None:
@@ -521,7 +578,7 @@ class SceneRenderer:
             except Exception:
                 self._cleanup_filament()
 
-        self._gl_renderer = mujoco.Renderer(model, height=self._height, width=self._width)
+        self._gl_renderer = mj.Renderer(model, height=self._height, width=self._width)
 
     @property
     def is_filament(self) -> bool:
@@ -534,7 +591,7 @@ class SceneRenderer:
         target: Any,
     ) -> Any:
         vcam = self._to_mjv_camera(camera)
-        gl_cam = mujoco.mjv_camera2GLCamera(self._model, data, vcam)
+        gl_cam = self._mujoco.mjv_camera2GLCamera(self._model, data, vcam)
         mjrf = self._mjrf
         req = mjrf.RenderRequest()
         req.scene = self._scene
@@ -652,16 +709,17 @@ class SceneRenderer:
     def _to_mjv_camera(
         self,
         camera: mujoco.MjvCamera | str | int | None,
-    ) -> mujoco.MjvCamera:
-        if isinstance(camera, mujoco.MjvCamera):
+    ) -> Any:
+        mj = self._mujoco
+        if isinstance(camera, mj.MjvCamera):
             return camera
-        vcam = mujoco.MjvCamera()
-        mujoco.mjv_defaultCamera(vcam)
+        vcam = mj.MjvCamera()
+        mj.mjv_defaultCamera(vcam)
         if isinstance(camera, str):
-            vcam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+            vcam.type = mj.mjtCamera.mjCAMERA_FIXED
             vcam.fixedcamid = int(self._model.camera(camera).id)
         elif isinstance(camera, int) and camera >= 0:
-            vcam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+            vcam.type = mj.mjtCamera.mjCAMERA_FIXED
             vcam.fixedcamid = camera
         return vcam
 
@@ -690,7 +748,7 @@ class SceneRenderer:
             self._gl_renderer = None
         self._cleanup_filament()
 
-    def __enter__(self) -> SceneRenderer:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -712,13 +770,21 @@ def synthesize_contact_wav(
       - Dice: `felt_thud`, `wood_rim`, `dice_clack`, `coin_clink`
       - Jenga: `wood_slide`, `wood_clack`, `table_thud`, `tug_whoosh`
     """
-    n_samples = max(sample_rate // 2, int(round((duration_s + 0.25) * sample_rate)))
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, np.integer)) or int(sample_rate) <= 0:
+        raise ValueError(f"sample_rate must be a positive integer, got {sample_rate!r}")
+    sr = int(sample_rate)
+    if not math.isfinite(duration_s) or duration_s < 0.0:
+        raise ValueError(f"duration_s must be finite and non-negative, got {duration_s!r}")
+
+    n_samples = max(1, sr // 2, round((duration_s + 0.25) * sr))
     left = np.zeros(n_samples, dtype=np.float32)
     right = np.zeros(n_samples, dtype=np.float32)
     rng = np.random.default_rng(seed)
 
     for ev_t, kind, intensity, pan in events:
-        start = int(ev_t * sample_rate)
+        if not (math.isfinite(ev_t) and math.isfinite(intensity) and math.isfinite(pan)):
+            continue
+        start = int(ev_t * sr)
         if start < 0 or start >= n_samples:
             continue
         amp = float(np.clip(intensity, 0.05, 1.0))
@@ -728,8 +794,10 @@ def synthesize_contact_wav(
 
         if kind == "felt_thud":
             dur = 0.045
-            n = int(dur * sample_rate)
-            t = np.arange(n, dtype=np.float32) / sample_rate
+            n = int(dur * sr)
+            if n <= 0:
+                continue
+            t = np.arange(n, dtype=np.float32) / sr
             f0 = float(rng.uniform(135.0, 195.0))
             env = np.exp(-t * 85.0)
             noise = rng.normal(0.0, 0.25, n).astype(np.float32)
@@ -738,8 +806,10 @@ def synthesize_contact_wav(
             sig = (0.75 * np.sin(2.0 * np.pi * f0 * t) + noise) * env * 0.55
         elif kind == "wood_rim":
             dur = 0.055
-            n = int(dur * sample_rate)
-            t = np.arange(n, dtype=np.float32) / sample_rate
+            n = int(dur * sr)
+            if n <= 0:
+                continue
+            t = np.arange(n, dtype=np.float32) / sr
             f1 = float(rng.uniform(480.0, 620.0))
             f2 = f1 * float(rng.uniform(2.1, 2.4))
             env = np.exp(-t * 70.0)
@@ -751,8 +821,10 @@ def synthesize_contact_wav(
             ) * env * 0.62
         elif kind == "dice_clack":
             dur = 0.030
-            n = int(dur * sample_rate)
-            t = np.arange(n, dtype=np.float32) / sample_rate
+            n = int(dur * sr)
+            if n <= 0:
+                continue
+            t = np.arange(n, dtype=np.float32) / sr
             f1 = float(rng.uniform(1750.0, 2550.0))
             f2 = f1 * float(rng.uniform(1.8, 2.25))
             env = np.exp(-t * 145.0)
@@ -764,8 +836,10 @@ def synthesize_contact_wav(
             ) * env * 0.58
         elif kind == "coin_clink":
             dur = 0.22
-            n = int(dur * sample_rate)
-            t = np.arange(n, dtype=np.float32) / sample_rate
+            n = int(dur * sr)
+            if n <= 0:
+                continue
+            t = np.arange(n, dtype=np.float32) / sr
             f1 = float(rng.uniform(3300.0, 3850.0))
             f2 = f1 * 1.54
             f3 = f1 * 2.31
@@ -776,8 +850,10 @@ def synthesize_contact_wav(
             ) * 0.50
         elif kind == "wood_slide":
             dur = 0.065
-            n = int(dur * sample_rate)
-            t = np.arange(n, dtype=np.float32) / sample_rate
+            n = int(dur * sr)
+            if n <= 0:
+                continue
+            t = np.arange(n, dtype=np.float32) / sr
             env = np.sin(np.pi * t / dur) ** 1.5
             raw = rng.normal(0.0, 1.0, n).astype(np.float32)
             # Warm wooden scrape band (~700-1100 Hz)
@@ -786,8 +862,10 @@ def synthesize_contact_wav(
             sig = (0.45 * smooth * carrier + 0.25 * smooth) * env * 0.22
         elif kind == "wood_clack":
             dur = 0.050
-            n = int(dur * sample_rate)
-            t = np.arange(n, dtype=np.float32) / sample_rate
+            n = int(dur * sr)
+            if n <= 0:
+                continue
+            t = np.arange(n, dtype=np.float32) / sr
             f1 = float(rng.uniform(720.0, 960.0))
             f2 = f1 * float(rng.uniform(2.05, 2.35))
             f3 = f1 * 3.45
@@ -801,8 +879,10 @@ def synthesize_contact_wav(
             ) * env * 0.62
         elif kind == "table_thud":
             dur = 0.075
-            n = int(dur * sample_rate)
-            t = np.arange(n, dtype=np.float32) / sample_rate
+            n = int(dur * sr)
+            if n <= 0:
+                continue
+            t = np.arange(n, dtype=np.float32) / sr
             f1 = float(rng.uniform(210.0, 290.0))
             f2 = f1 * 2.6
             env = np.exp(-t * 52.0)
@@ -814,8 +894,10 @@ def synthesize_contact_wav(
             ) * env * 0.68
         elif kind == "tug_whoosh":
             dur = 0.090
-            n = int(dur * sample_rate)
-            t = np.arange(n, dtype=np.float32) / sample_rate
+            n = int(dur * sr)
+            if n <= 0:
+                continue
+            t = np.arange(n, dtype=np.float32) / sr
             env = np.sin(np.pi * t / dur) * np.exp(-t * 14.0)
             raw = rng.normal(0.0, 1.0, n).astype(np.float32)
             sweep = np.sin(2.0 * np.pi * (420.0 + 900.0 * (t / dur)) * t)
@@ -823,6 +905,8 @@ def synthesize_contact_wav(
         else:
             continue
 
+        if not np.all(np.isfinite(sig)):
+            continue
         end = min(n_samples, start + len(sig))
         seg = sig[: end - start]
         left[start:end] += seg * gain_l
@@ -839,7 +923,7 @@ def synthesize_contact_wav(
     with wave.open(wav_path, "wb") as wf:
         wf.setnchannels(2)
         wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
+        wf.setframerate(sr)
         wf.writeframes(stereo.tobytes())
 
 

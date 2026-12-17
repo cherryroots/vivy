@@ -14,6 +14,8 @@
 
 #[path = "../util/sandbox_proto.rs"]
 mod proto;
+#[path = "../util/telemetry.rs"]
+mod telemetry;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
@@ -35,7 +37,7 @@ use tokio::io::{
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tracing::{Instrument as _, info, info_span, warn};
 
 use proto::{
     DEFAULT_SOCKET_PATH, DEFAULT_WORKSPACE_QUOTA_BYTES, DaemonRequest, DaemonResponse, HealthInfo,
@@ -351,12 +353,8 @@ impl Drop for ActiveJobGuard {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let _sentry_guard = telemetry::init_sentry("vivy-sandboxd");
+    telemetry::init_daemon_tracing();
 
     let config = DaemonConfig::from_env()?;
     tokio::fs::create_dir_all(config.runs_dir())
@@ -636,6 +634,24 @@ async fn handle_workspace(
     stream: &mut UnixStream,
 ) -> Result<()> {
     validate_workspace_id(&req.workspace_id)?;
+    let req_id = req
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-")
+        .to_string();
+    let span = info_span!("sandbox_workspace", %req_id, workspace_id = %req.workspace_id);
+    handle_workspace_inner(state, req, stream)
+        .instrument(span)
+        .await
+}
+
+async fn handle_workspace_inner(
+    state: &DaemonState,
+    req: WorkspaceRequest,
+    stream: &mut UnixStream,
+) -> Result<()> {
     let _ws_guard = tokio::time::timeout(
         Duration::from_secs(15),
         state.workspace_lock(&req.workspace_id).lock_owned(),
@@ -962,77 +978,93 @@ async fn handle_run(
 
     // Create ephemeral run dir and stream inputs immediately so client doesn't stall.
     let job_id = random_hex::<8>()?;
-    let run_dir = state.config.runs_dir().join(&job_id);
-    let _run_cleanup = TempDirGuard(run_dir.clone());
-    let inputs_dir = run_dir.join("inputs");
-    let out_dir = run_dir.join("out");
-    let page_dir = out_dir.join("page");
-    ensure_dir_accessible(&run_dir).await?;
-    ensure_dir_accessible(&inputs_dir).await?;
-    ensure_dir_accessible(&out_dir).await?;
-    if req.expect_page {
-        ensure_dir_accessible(&page_dir).await?;
-    }
-
-    for (rel, size) in clean_inputs {
-        let dest = inputs_dir.join(&rel);
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+    let req_id = req
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&job_id)
+        .to_string();
+    let span = info_span!(
+        "sandbox_run",
+        %req_id,
+        %job_id,
+        user = %req.user_id,
+        lang = req.language.as_str()
+    );
+    async move {
+        let run_dir = state.config.runs_dir().join(&job_id);
+        let _run_cleanup = TempDirGuard(run_dir.clone());
+        let inputs_dir = run_dir.join("inputs");
+        let out_dir = run_dir.join("out");
+        let page_dir = out_dir.join("page");
+        ensure_dir_accessible(&run_dir).await?;
+        ensure_dir_accessible(&inputs_dir).await?;
+        ensure_dir_accessible(&out_dir).await?;
+        if req.expect_page {
+            ensure_dir_accessible(&page_dir).await?;
         }
-        let mut file = tokio::fs::File::create(&dest).await?;
-        let mut limited = stream.take(size);
-        let copied = tokio::time::timeout(
-            INPUT_STREAM_TIMEOUT,
-            tokio::io::copy(&mut limited, &mut file),
-        )
-        .await
-        .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
-        if copied != size {
-            bail!(
-                "unexpected EOF while streaming input '{}' ({copied}/{size} bytes)",
-                rel.display()
-            );
-        }
-        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
-    }
 
-    // Enforce per-user and global concurrency caps.
-    let _user_guard = state.acquire_user_slot(&req.user_id)?;
-    let _global_permit = tokio::time::timeout(
-        Duration::from_secs(15),
-        Arc::clone(&state.global_slots).acquire_owned(),
-    )
-    .await
-    .context("sandbox is busy (all execution slots are in use); try again in a few seconds")?
-    .context("sandbox semaphore closed")?;
-    state.active_jobs.fetch_add(1, Ordering::Relaxed);
-    let _active_guard = ActiveJobGuard {
-        state: Arc::clone(&state),
-    };
-
-    // Serialize persistent workspace access against host-side `sandbox_workspace` ops.
-    let _ws_guard = if let Some(ws_id) = &req.workspace_id {
-        Some(
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                state.workspace_lock(ws_id).lock_owned(),
+        for (rel, size) in clean_inputs {
+            let dest = inputs_dir.join(&rel);
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut file = tokio::fs::File::create(&dest).await?;
+            let mut limited = stream.take(size);
+            let copied = tokio::time::timeout(
+                INPUT_STREAM_TIMEOUT,
+                tokio::io::copy(&mut limited, &mut file),
             )
             .await
-            .context("workspace is busy with another operation; try again shortly")?,
-        )
-    } else {
-        None
-    };
+            .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
+            if copied != size {
+                bail!(
+                    "unexpected EOF while streaming input '{}' ({copied}/{size} bytes)",
+                    rel.display()
+                );
+            }
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
+        }
 
-    // Prepare persistent workspace (if requested), enforcing quota.
-    let workspace_mount = if let Some(ws_id) = &req.workspace_id {
-        let ws_dir = state.config.workspaces_dir().join(ws_id);
-        ensure_dir_accessible(&ws_dir).await?;
-        let ws_for_size = ws_dir.clone();
-        let read_only =
-            match tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
+        // Enforce per-user and global concurrency caps.
+        let _user_guard = state.acquire_user_slot(&req.user_id)?;
+        let _global_permit = tokio::time::timeout(
+            Duration::from_secs(15),
+            Arc::clone(&state.global_slots).acquire_owned(),
+        )
+        .await
+        .context("sandbox is busy (all execution slots are in use); try again in a few seconds")?
+        .context("sandbox semaphore closed")?;
+        state.active_jobs.fetch_add(1, Ordering::Relaxed);
+        let _active_guard = ActiveJobGuard {
+            state: Arc::clone(&state),
+        };
+
+        // Serialize persistent workspace access against host-side `sandbox_workspace` ops.
+        let _ws_guard = if let Some(ws_id) = &req.workspace_id {
+            Some(
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    state.workspace_lock(ws_id).lock_owned(),
+                )
                 .await
-                .context("workspace quota task failed")?
+                .context("workspace is busy with another operation; try again shortly")?,
+            )
+        } else {
+            None
+        };
+
+        // Prepare persistent workspace (if requested), enforcing quota.
+        let workspace_mount = if let Some(ws_id) = &req.workspace_id {
+            let ws_dir = state.config.workspaces_dir().join(ws_id);
+            ensure_dir_accessible(&ws_dir).await?;
+            let ws_for_size = ws_dir.clone();
+            let read_only = match tokio::task::spawn_blocking(move || {
+                dir_size_no_symlinks(&ws_for_size)
+            })
+            .await
+            .context("workspace quota task failed")?
             {
                 Ok(used) => {
                     let ro = used >= state.config.workspace_quota_bytes;
@@ -1055,263 +1087,267 @@ async fn handle_run(
                     true
                 }
             };
-        Some((ws_dir, read_only))
-    } else {
-        None
-    };
-
-    // Write the script file into `/work/.vivy_run_script` (mode 0644).
-    let script_ext = match req.language {
-        Language::Bash => "sh",
-        Language::Python => "py",
-        Language::Node => "mjs",
-    };
-    let script_name = format!(".vivy_run_script.{script_ext}");
-    let script_host_path = run_dir.join(&script_name);
-    tokio::fs::write(&script_host_path, req.code.as_bytes()).await?;
-    std::fs::set_permissions(&script_host_path, std::fs::Permissions::from_mode(0o644))?;
-
-    // Register per-job proxy credentials if network access was requested.
-    let proxy_session = if req.network {
-        Some(state.register_proxy_token()?)
-    } else {
-        None
-    };
-
-    let container_name = format!("vivy-sbx-{job_id}");
-    let timeout_secs = req.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
-
-    let container_user = container_uid_gid();
-    let mut cmd = Command::new("docker");
-    cmd.env("DOCKER_CONFIG", "/tmp")
-        .arg("run")
-        .arg("--rm")
-        .arg("--init")
-        .arg("-i")
-        .args(["--name", &container_name])
-        .args(["--runtime", &state.config.runtime])
-        .args(["--user", &container_user])
-        .arg("--read-only")
-        .args(["--cap-drop", "ALL"])
-        .args(["--security-opt", "no-new-privileges:true"])
-        .args(["--cpus", &state.config.cpus])
-        .args(["--memory", &state.config.memory])
-        .args(["--memory-swap", &state.config.memory])
-        .args(["--pids-limit", &state.config.pids_limit.to_string()])
-        .args(["--tmpfs", "/tmp:rw,nosuid,nodev,size=256m"])
-        .args(["--tmpfs", "/dev/shm:rw,nosuid,nodev,size=256m"])
-        .args([
-            "--mount",
-            &format!("type=bind,src={},dst=/work", run_dir.display()),
-        ])
-        .args(["--workdir", "/work"]);
-
-    if let Some((ws_dir, read_only)) = &workspace_mount {
-        let ro = if *read_only { ",readonly" } else { "" };
-        cmd.args([
-            "--mount",
-            &format!("type=bind,src={},dst=/workspace{ro}", ws_dir.display()),
-        ]);
-    }
-
-    if let Some((token, _, _)) = &proxy_session {
-        let proxy_host = state
-            .config
-            .proxy_url_host
-            .as_deref()
-            .unwrap_or("172.30.0.1:3128");
-        let proxy_url = format!("http://job:{token}@{proxy_host}");
-        cmd.args(["--network", &state.config.internal_network])
-            .args(["-e", &format!("HTTP_PROXY={proxy_url}")])
-            .args(["-e", &format!("HTTPS_PROXY={proxy_url}")])
-            .args(["-e", &format!("http_proxy={proxy_url}")])
-            .args(["-e", &format!("https_proxy={proxy_url}")])
-            .args(["-e", "NO_PROXY="]);
-    } else {
-        cmd.args(["--network", "none"]);
-    }
-
-    cmd.args(["-e", "HOME=/tmp"])
-        .args(["-e", "TMPDIR=/tmp"])
-        .args(["-e", "PYTHONUTF8=1"])
-        .args(["-e", "PYTHONIOENCODING=utf-8"])
-        .args(["-e", "PYTHONDONTWRITEBYTECODE=1"])
-        .args(["-e", "MPLCONFIGDIR=/tmp/matplotlib"])
-        .args(["-e", "XDG_CACHE_HOME=/tmp/.cache"])
-        .args(["-e", "XDG_CONFIG_HOME=/tmp/.config"])
-        .args(["-e", "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright"])
-        .arg(&state.config.image);
-
-    let container_script = format!("/work/{script_name}");
-    match req.language {
-        Language::Bash => {
-            cmd.args(["/bin/bash", &container_script]);
-        }
-        Language::Python => {
-            cmd.args(["/opt/venv/bin/python3", &container_script]);
-        }
-        Language::Node => {
-            cmd.args(["/usr/bin/node", &container_script]);
-        }
-    }
-
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .context("spawning docker run for sandbox container")?;
-
-    // Feed optional stdin_text, then close stdin so scripts reading EOF finish cleanly.
-    if let Some(mut stdin) = child.stdin.take() {
-        let text = req.stdin_text.clone();
-        tokio::spawn(async move {
-            if let Some(s) = text {
-                let _ = stdin.write_all(s.as_bytes()).await;
-            }
-            let _ = stdin.shutdown().await;
-        });
-    }
-
-    let stdout_pipe = child.stdout.take().context("missing stdout")?;
-    let stderr_pipe = child.stderr.take().context("missing stderr")?;
-    let stdout_task = tokio::spawn(read_capped(stdout_pipe, MAX_STREAM_CAPTURE_BYTES));
-    let stderr_task = tokio::spawn(read_capped(stderr_pipe, MAX_STREAM_CAPTURE_BYTES));
-
-    let (exit_code, timed_out) =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
-            Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
-            Ok(Err(err)) => bail!("waiting on sandbox container: {err:#}"),
-            Err(_) => {
-                warn!(
-                    container = %container_name,
-                    user = %req.user_id,
-                    timeout_secs,
-                    "sandbox job timed out; force-removing container"
-                );
-                let mut rm_cmd = Command::new("docker");
-                rm_cmd
-                    .env("DOCKER_CONFIG", "/tmp")
-                    .args(["rm", "-f", &container_name])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                if tokio::time::timeout(DOCKER_CLEANUP_TIMEOUT, rm_cmd.status())
-                    .await
-                    .is_err()
-                {
-                    warn!(container = %container_name, "timed out running `docker rm -f`");
-                }
-                let _ = child.kill().await;
-                if tokio::time::timeout(DOCKER_CHILD_REAP_TIMEOUT, child.wait())
-                    .await
-                    .is_err()
-                {
-                    warn!(container = %container_name, "timed out reaping docker CLI child");
-                }
-                (-1, true)
-            }
+            Some((ws_dir, read_only))
+        } else {
+            None
         };
 
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let (stdout_bytes, stdout_truncated) = stdout_task.await.unwrap_or_default();
-    let (stderr_bytes, stderr_truncated) = stderr_task.await.unwrap_or_default();
-    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        // Write the script file into `/work/.vivy_run_script` (mode 0644).
+        let script_ext = match req.language {
+            Language::Bash => "sh",
+            Language::Python => "py",
+            Language::Node => "mjs",
+        };
+        let script_name = format!(".vivy_run_script.{script_ext}");
+        let script_host_path = run_dir.join(&script_name);
+        tokio::fs::write(&script_host_path, req.code.as_bytes()).await?;
+        std::fs::set_permissions(&script_host_path, std::fs::Permissions::from_mode(0o644))?;
 
-    // Collect metadata of all regular non-symlink files in `/work/out`.
-    let output_files = list_regular_files_no_symlinks(&out_dir)?;
+        // Register per-job proxy credentials if network access was requested.
+        let proxy_session = if req.network {
+            Some(state.register_proxy_token()?)
+        } else {
+            None
+        };
 
-    // Open requested fetch_outputs safely via `openat` + `O_NOFOLLOW | O_NONBLOCK` + `fstat`
-    // (blocks symlink escapes and FIFO hangs without TOCTOU).
-    let mut fetched_files: Vec<(OutputFileMeta, std::fs::File)> = Vec::new();
-    let mut total_out: u64 = 0;
-    for rel in clean_fetch {
-        let (file, size) = open_file_no_follow_at(&out_dir, &rel)
-            .with_context(|| format!("output file '/work/out/{}' not accessible", rel.display()))?;
-        if size > MAX_OUTPUT_FILE_BYTES {
-            bail!(
-                "output '{}' is too large ({size} bytes, max {MAX_OUTPUT_FILE_BYTES})",
-                rel.display()
-            );
+        let container_name = format!("vivy-sbx-{job_id}");
+        let timeout_secs = req.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+
+        let container_user = container_uid_gid();
+        let mut cmd = Command::new("docker");
+        cmd.env("DOCKER_CONFIG", "/tmp")
+            .arg("run")
+            .arg("--rm")
+            .arg("--init")
+            .arg("-i")
+            .args(["--name", &container_name])
+            .args(["--runtime", &state.config.runtime])
+            .args(["--user", &container_user])
+            .arg("--read-only")
+            .args(["--cap-drop", "ALL"])
+            .args(["--security-opt", "no-new-privileges:true"])
+            .args(["--cpus", &state.config.cpus])
+            .args(["--memory", &state.config.memory])
+            .args(["--memory-swap", &state.config.memory])
+            .args(["--pids-limit", &state.config.pids_limit.to_string()])
+            .args(["--tmpfs", "/tmp:rw,nosuid,nodev,size=256m"])
+            .args(["--tmpfs", "/dev/shm:rw,nosuid,nodev,size=256m"])
+            .args([
+                "--mount",
+                &format!("type=bind,src={},dst=/work", run_dir.display()),
+            ])
+            .args(["--workdir", "/work"]);
+
+        if let Some((ws_dir, read_only)) = &workspace_mount {
+            let ro = if *read_only { ",readonly" } else { "" };
+            cmd.args([
+                "--mount",
+                &format!("type=bind,src={},dst=/workspace{ro}", ws_dir.display()),
+            ]);
         }
-        total_out = total_out.saturating_add(size);
-        if total_out > MAX_TOTAL_OUTPUT_BYTES {
-            bail!("total fetched outputs exceed {MAX_TOTAL_OUTPUT_BYTES} bytes");
+
+        if let Some((token, _, _)) = &proxy_session {
+            let proxy_host = state
+                .config
+                .proxy_url_host
+                .as_deref()
+                .unwrap_or("172.30.0.1:3128");
+            let proxy_url = format!("http://job:{token}@{proxy_host}");
+            cmd.args(["--network", &state.config.internal_network])
+                .args(["-e", &format!("HTTP_PROXY={proxy_url}")])
+                .args(["-e", &format!("HTTPS_PROXY={proxy_url}")])
+                .args(["-e", &format!("http_proxy={proxy_url}")])
+                .args(["-e", &format!("https_proxy={proxy_url}")])
+                .args(["-e", "NO_PROXY="]);
+        } else {
+            cmd.args(["--network", "none"]);
         }
-        fetched_files.push((
-            OutputFileMeta {
-                path: rel.to_string_lossy().into_owned(),
-                size,
-            },
-            file,
-        ));
+
+        cmd.args(["-e", "HOME=/tmp"])
+            .args(["-e", "TMPDIR=/tmp"])
+            .args(["-e", "PYTHONUTF8=1"])
+            .args(["-e", "PYTHONIOENCODING=utf-8"])
+            .args(["-e", "PYTHONDONTWRITEBYTECODE=1"])
+            .args(["-e", "MPLCONFIGDIR=/tmp/matplotlib"])
+            .args(["-e", "XDG_CACHE_HOME=/tmp/.cache"])
+            .args(["-e", "XDG_CONFIG_HOME=/tmp/.config"])
+            .args(["-e", "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright"])
+            .arg(&state.config.image);
+
+        let container_script = format!("/work/{script_name}");
+        match req.language {
+            Language::Bash => {
+                cmd.args(["/bin/bash", &container_script]);
+            }
+            Language::Python => {
+                cmd.args(["/opt/venv/bin/python3", &container_script]);
+            }
+            Language::Node => {
+                cmd.args(["/usr/bin/node", &container_script]);
+            }
+        }
+
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .context("spawning docker run for sandbox container")?;
+
+        // Feed optional stdin_text, then close stdin so scripts reading EOF finish cleanly.
+        if let Some(mut stdin) = child.stdin.take() {
+            let text = req.stdin_text.clone();
+            tokio::spawn(async move {
+                if let Some(s) = text {
+                    let _ = stdin.write_all(s.as_bytes()).await;
+                }
+                let _ = stdin.shutdown().await;
+            });
+        }
+
+        let stdout_pipe = child.stdout.take().context("missing stdout")?;
+        let stderr_pipe = child.stderr.take().context("missing stderr")?;
+        let stdout_task = tokio::spawn(read_capped(stdout_pipe, MAX_STREAM_CAPTURE_BYTES));
+        let stderr_task = tokio::spawn(read_capped(stderr_pipe, MAX_STREAM_CAPTURE_BYTES));
+
+        let (exit_code, timed_out) =
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+                Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
+                Ok(Err(err)) => bail!("waiting on sandbox container: {err:#}"),
+                Err(_) => {
+                    warn!(
+                        container = %container_name,
+                        user = %req.user_id,
+                        timeout_secs,
+                        "sandbox job timed out; force-removing container"
+                    );
+                    let mut rm_cmd = Command::new("docker");
+                    rm_cmd
+                        .env("DOCKER_CONFIG", "/tmp")
+                        .args(["rm", "-f", &container_name])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true);
+                    if tokio::time::timeout(DOCKER_CLEANUP_TIMEOUT, rm_cmd.status())
+                        .await
+                        .is_err()
+                    {
+                        warn!(container = %container_name, "timed out running `docker rm -f`");
+                    }
+                    let _ = child.kill().await;
+                    if tokio::time::timeout(DOCKER_CHILD_REAP_TIMEOUT, child.wait())
+                        .await
+                        .is_err()
+                    {
+                        warn!(container = %container_name, "timed out reaping docker CLI child");
+                    }
+                    (-1, true)
+                }
+            };
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (stdout_bytes, stdout_truncated) = stdout_task.await.unwrap_or_default();
+        let (stderr_bytes, stderr_truncated) = stderr_task.await.unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+        // Collect metadata of all regular non-symlink files in `/work/out`.
+        let output_files = list_regular_files_no_symlinks(&out_dir)?;
+
+        // Open requested fetch_outputs safely via `openat` + `O_NOFOLLOW | O_NONBLOCK` + `fstat`
+        // (blocks symlink escapes and FIFO hangs without TOCTOU).
+        let mut fetched_files: Vec<(OutputFileMeta, std::fs::File)> = Vec::new();
+        let mut total_out: u64 = 0;
+        for rel in clean_fetch {
+            let (file, size) = open_file_no_follow_at(&out_dir, &rel).with_context(|| {
+                format!("output file '/work/out/{}' not accessible", rel.display())
+            })?;
+            if size > MAX_OUTPUT_FILE_BYTES {
+                bail!(
+                    "output '{}' is too large ({size} bytes, max {MAX_OUTPUT_FILE_BYTES})",
+                    rel.display()
+                );
+            }
+            total_out = total_out.saturating_add(size);
+            if total_out > MAX_TOTAL_OUTPUT_BYTES {
+                bail!("total fetched outputs exceed {MAX_TOTAL_OUTPUT_BYTES} bytes");
+            }
+            fetched_files.push((
+                OutputFileMeta {
+                    path: rel.to_string_lossy().into_owned(),
+                    size,
+                },
+                file,
+            ));
+        }
+
+        // When `expect_page` was requested, safely collect all regular non-symlink files from
+        // `/work/out/page/` (opened via `openat` + `O_NOFOLLOW | O_NONBLOCK`).
+        let page_files = if req.expect_page {
+            collect_page_files_no_symlinks(&page_dir, MAX_PAGE_FILES, MAX_PAGE_BYTES)?
+        } else {
+            Vec::new()
+        };
+
+        let (network_hosts, blocked_requests, network_bytes) = proxy_session
+            .as_ref()
+            .map(|(_, job, _)| job.summary())
+            .unwrap_or_default();
+
+        info!(
+            job_id,
+            user = %req.user_id,
+            lang = req.language.as_str(),
+            network = req.network,
+            exit_code,
+            timed_out,
+            duration_ms,
+            outputs = output_files.len(),
+            fetched = fetched_files.len(),
+            page_files = page_files.len(),
+            net_hosts = network_hosts.len(),
+            net_blocked = blocked_requests,
+            net_bytes = network_bytes,
+            "sandbox job finished"
+        );
+
+        let resp = RunResponse {
+            exit_code,
+            timed_out,
+            duration_ms,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            output_files,
+            fetched_files: fetched_files.iter().map(|(m, _)| m.clone()).collect(),
+            page_files: page_files.iter().map(|(m, _)| m.clone()).collect(),
+            network_hosts,
+            blocked_requests,
+            network_bytes,
+        };
+
+        write_frame(stream, &DaemonResponse::Run(resp)).await?;
+        for (meta, std_file) in fetched_files.into_iter().chain(page_files) {
+            let file = tokio::fs::File::from_std(std_file);
+            let mut limited = file.take(meta.size);
+            let copied = tokio::io::copy(&mut limited, stream).await?;
+            if copied != meta.size {
+                bail!(
+                    "output '{}' changed size while streaming ({copied}/{})",
+                    meta.path,
+                    meta.size
+                );
+            }
+        }
+        stream.flush().await?;
+        Ok(())
     }
-
-    // When `expect_page` was requested, safely collect all regular non-symlink files from
-    // `/work/out/page/` (opened via `openat` + `O_NOFOLLOW | O_NONBLOCK`).
-    let page_files = if req.expect_page {
-        collect_page_files_no_symlinks(&page_dir, MAX_PAGE_FILES, MAX_PAGE_BYTES)?
-    } else {
-        Vec::new()
-    };
-
-    let (network_hosts, blocked_requests, network_bytes) = proxy_session
-        .as_ref()
-        .map(|(_, job, _)| job.summary())
-        .unwrap_or_default();
-
-    info!(
-        job_id,
-        user = %req.user_id,
-        lang = req.language.as_str(),
-        network = req.network,
-        exit_code,
-        timed_out,
-        duration_ms,
-        outputs = output_files.len(),
-        fetched = fetched_files.len(),
-        page_files = page_files.len(),
-        net_hosts = network_hosts.len(),
-        net_blocked = blocked_requests,
-        net_bytes = network_bytes,
-        "sandbox job finished"
-    );
-
-    let resp = RunResponse {
-        exit_code,
-        timed_out,
-        duration_ms,
-        stdout,
-        stderr,
-        stdout_truncated,
-        stderr_truncated,
-        output_files,
-        fetched_files: fetched_files.iter().map(|(m, _)| m.clone()).collect(),
-        page_files: page_files.iter().map(|(m, _)| m.clone()).collect(),
-        network_hosts,
-        blocked_requests,
-        network_bytes,
-    };
-
-    write_frame(stream, &DaemonResponse::Run(resp)).await?;
-    for (meta, std_file) in fetched_files.into_iter().chain(page_files) {
-        let file = tokio::fs::File::from_std(std_file);
-        let mut limited = file.take(meta.size);
-        let copied = tokio::io::copy(&mut limited, stream).await?;
-        if copied != meta.size {
-            bail!(
-                "output '{}' changed size while streaming ({copied}/{})",
-                meta.path,
-                meta.size
-            );
-        }
-    }
-    stream.flush().await?;
-    Ok(())
+    .instrument(span)
+    .await
 }
 
 /// Reads up to `limit` bytes from `reader`, draining any excess so the child process never

@@ -24,6 +24,7 @@ pages.kirei.moe {
 			Referrer-Policy "no-referrer"
 			X-Robots-Tag "noindex, nofollow"
 			Cache-Control "public, max-age=300"
+			Access-Control-Allow-Origin "*"
 		}
 		file_server
 	}

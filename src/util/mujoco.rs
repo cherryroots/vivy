@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
@@ -15,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tracing::{Instrument as _, info, info_span, warn};
 
 use crate::util::{env_key, http};
 
@@ -250,6 +251,7 @@ fn resolve_script_path(script_rel_path: &str) -> PathBuf {
     direct.to_path_buf()
 }
 
+#[derive(Debug)]
 enum RemoteError {
     /// Worker is offline, unreachable, paused/bootstrapping (HTTP 503), or job exceeded
     /// remote upload size limit: safe and desirable to fall back to local Python.
@@ -257,6 +259,11 @@ enum RemoteError {
     /// Deterministic script/validation/4xx/timeout error: return immediately without
     /// wasting local VPS CPU re-running the same failing job.
     Deterministic(anyhow::Error),
+}
+
+/// Generates a 16-char lowercase hex correlation ID for tracing and `X-Request-Id`.
+fn new_request_id() -> String {
+    format!("{:016x}", fastrand::u64(..))
 }
 
 /// Spawns a MuJoCo Python script (trying the optional Tailscale remote GPU worker first
@@ -269,28 +276,36 @@ pub async fn run_script(
     script_rel_path: &str,
     payload: &Value,
 ) -> anyhow::Result<Value> {
-    if let Some(remote_url) = env_key("VIVY_MUJOCO_REMOTE_URL") {
-        let token = env_key("VIVY_MUJOCO_REMOTE_TOKEN");
-        match run_script_remote(
-            &remote_url,
-            token.as_deref(),
-            runner.timeout_secs,
-            script_rel_path,
-            payload,
-        )
-        .await
-        {
-            Ok(result) => return Ok(result),
-            Err(RemoteError::Deterministic(err)) => return Err(err),
-            Err(RemoteError::FallbackEligible(err)) => {
-                info!(
-                    script = script_rel_path,
-                    "remote MuJoCo worker unavailable ({err:#}); falling back to local runner"
-                );
+    let req_id = new_request_id();
+    let span = info_span!("mujoco.run", %req_id, script = script_rel_path);
+    async move {
+        if let Some(remote_url) = env_key("VIVY_MUJOCO_REMOTE_URL") {
+            let token = env_key("VIVY_MUJOCO_REMOTE_TOKEN");
+            match run_script_remote(
+                &remote_url,
+                token.as_deref(),
+                runner.timeout_secs,
+                script_rel_path,
+                payload,
+                &req_id,
+            )
+            .await
+            {
+                Ok(result) => return Ok(result),
+                Err(RemoteError::Deterministic(err)) => return Err(err),
+                Err(RemoteError::FallbackEligible(err)) => {
+                    info!(
+                        script = script_rel_path,
+                        %req_id,
+                        "remote MuJoCo worker unavailable ({err:#}); falling back to local runner"
+                    );
+                }
             }
         }
+        run_script_local(runner, script_rel_path, payload).await
     }
-    run_script_local(runner, script_rel_path, payload).await
+    .instrument(span)
+    .await
 }
 
 #[derive(Serialize)]
@@ -326,6 +341,90 @@ struct RemoteHealthResponse {
     renders: Option<u64>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    uptime_secs: Option<u64>,
+    #[serde(default)]
+    gpu: Option<String>,
+    #[serde(default)]
+    queued: Option<u64>,
+    #[serde(default)]
+    completed: Option<u64>,
+    #[serde(default)]
+    failed: Option<u64>,
+    #[serde(default)]
+    timed_out: Option<u64>,
+    #[serde(default)]
+    rejected: Option<u64>,
+    #[serde(default)]
+    hot_pool: Option<bool>,
+    #[serde(default)]
+    draining: Option<bool>,
+    #[serde(default)]
+    latency_ms: Option<RemoteLatencyStats>,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    recent_jobs: Vec<RemoteJobRecord>,
+    #[serde(default)]
+    hot_pool_stats: Option<RemoteHotPoolStats>,
+}
+
+/// Rolling render latency percentiles (milliseconds) reported by the GPU worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RemoteLatencyStats {
+    pub p50: u64,
+    pub p95: u64,
+    pub max: u64,
+}
+
+/// Hot-pool slot and respawn snapshot reported by `vivy-worker` 0.2.0+.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RemoteHotPoolStats {
+    pub idle: usize,
+    pub busy: usize,
+    pub spawning: usize,
+    pub max_slots: usize,
+    pub respawns: u64,
+}
+
+/// Summary of one recent render job reported by `vivy-worker` 0.2.0+.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RemoteJobRecord {
+    pub script: String,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub finished_at: String,
+}
+
+/// Full parsed `/health` telemetry snapshot for the remote GPU worker (backward-compatible
+/// with `0.1.0` workers via `#[serde(default)]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWorkerStats {
+    pub health: RemoteHealth,
+    pub version: Option<String>,
+    pub commit: Option<String>,
+    pub uptime_secs: Option<u64>,
+    pub gpu: Option<String>,
+    pub active: u64,
+    pub queued: u64,
+    pub renders: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub timed_out: u64,
+    pub rejected: u64,
+    pub hot_pool: Option<bool>,
+    pub draining: bool,
+    pub latency_ms: Option<RemoteLatencyStats>,
+    pub last_error: Option<String>,
+    pub recent_jobs: Vec<RemoteJobRecord>,
+    pub hot_pool_stats: Option<RemoteHotPoolStats>,
 }
 
 #[derive(Serialize)]
@@ -422,6 +521,7 @@ async fn run_script_remote(
     timeout_secs: u64,
     script_rel_path: &str,
     payload: &Value,
+    req_id: &str,
 ) -> std::result::Result<Value, RemoteError> {
     let script_name = Path::new(script_rel_path)
         .file_name()
@@ -435,12 +535,13 @@ async fn run_script_remote(
             .await
             .map_err(RemoteError::FallbackEligible)?;
 
-    let req_timeout = Duration::from_secs(timeout_secs.max(5));
+    let req_timeout = Duration::from_secs(timeout_secs.max(5).saturating_add(15));
     let url = format!("{}/run", base_url.trim_end_matches('/'));
     let mut req = http::internal_client()
         .post(&url)
         .timeout(req_timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header("X-Request-Id", req_id)
         .body(body_bytes);
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
         req = req.bearer_auth(tok);
@@ -662,69 +763,198 @@ impl RemoteHealth {
     }
 }
 
-/// Probes the configured remote GPU worker (`VIVY_MUJOCO_REMOTE_URL/health`) with a short
-/// 2-second timeout using the pooled internal HTTP client.
-pub async fn remote_health() -> RemoteHealth {
-    let Some(base_url) = env_key("VIVY_MUJOCO_REMOTE_URL") else {
-        return RemoteHealth::Unconfigured;
-    };
-    probe_remote_health(&base_url).await
+const HEALTH_TTL_ONLINE: Duration = Duration::from_secs(15);
+const HEALTH_BACKOFF_OFFLINE: Duration = Duration::from_secs(30);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+struct CachedRemoteHealth {
+    base_url: String,
+    fetched_at: Instant,
+    stats: RemoteWorkerStats,
 }
 
+struct HealthCache {
+    inner: AsyncMutex<Option<CachedRemoteHealth>>,
+}
+
+impl HealthCache {
+    const fn new() -> Self {
+        Self {
+            inner: AsyncMutex::const_new(None),
+        }
+    }
+
+    async fn get(&self, base_url: &str, fresh: bool) -> RemoteWorkerStats {
+        let mut guard = self.inner.lock().await;
+        if !fresh
+            && let Some(cached) = guard.as_ref()
+            && cached.base_url == base_url
+        {
+            let ttl = match cached.stats.health {
+                RemoteHealth::Offline => HEALTH_BACKOFF_OFFLINE,
+                _ => HEALTH_TTL_ONLINE,
+            };
+            if cached.fetched_at.elapsed() < ttl {
+                return cached.stats.clone();
+            }
+        }
+        let stats = probe_remote_health_stats(base_url).await;
+        *guard = Some(CachedRemoteHealth {
+            base_url: base_url.to_string(),
+            fetched_at: Instant::now(),
+            stats: stats.clone(),
+        });
+        stats
+    }
+}
+
+static HEALTH_CACHE: LazyLock<HealthCache> = LazyLock::new(HealthCache::new);
+
+/// Returns cached remote GPU worker health (`15s` TTL online, `30s` backoff offline,
+/// singleflight coalesced, `1.2s` probe timeout).
+pub async fn remote_health() -> RemoteHealth {
+    remote_stats()
+        .await
+        .map_or(RemoteHealth::Unconfigured, |s| s.health)
+}
+
+/// Probes the remote GPU worker `/health` bypassing the TTL cache (e.g. dashboard `🔄 Refresh`)
+/// and refreshes `HEALTH_CACHE`.
+pub async fn remote_health_fresh() -> RemoteHealth {
+    remote_stats_fresh()
+        .await
+        .map_or(RemoteHealth::Unconfigured, |s| s.health)
+}
+
+/// Returns cached enriched [`RemoteWorkerStats`] (`None` when `VIVY_MUJOCO_REMOTE_URL` is unset).
+pub async fn remote_stats() -> Option<RemoteWorkerStats> {
+    let base_url = env_key("VIVY_MUJOCO_REMOTE_URL")?;
+    Some(HEALTH_CACHE.get(&base_url, false).await)
+}
+
+/// Probes enriched [`RemoteWorkerStats`] fresh (bypassing `HEALTH_CACHE`, updating cache),
+/// returning `None` when `VIVY_MUJOCO_REMOTE_URL` is unset.
+pub async fn remote_stats_fresh() -> Option<RemoteWorkerStats> {
+    let base_url = env_key("VIVY_MUJOCO_REMOTE_URL")?;
+    Some(HEALTH_CACHE.get(&base_url, true).await)
+}
+
+#[cfg(test)]
 async fn probe_remote_health(base_url: &str) -> RemoteHealth {
+    probe_remote_health_stats(base_url).await.health
+}
+
+fn offline_worker_stats() -> RemoteWorkerStats {
+    RemoteWorkerStats {
+        health: RemoteHealth::Offline,
+        version: None,
+        commit: None,
+        uptime_secs: None,
+        gpu: None,
+        active: 0,
+        queued: 0,
+        renders: 0,
+        completed: 0,
+        failed: 0,
+        timed_out: 0,
+        rejected: 0,
+        hot_pool: None,
+        draining: false,
+        latency_ms: None,
+        last_error: None,
+        recent_jobs: Vec::new(),
+        hot_pool_stats: None,
+    }
+}
+
+async fn probe_remote_health_stats(base_url: &str) -> RemoteWorkerStats {
     let url = format!("{}/health", base_url.trim_end_matches('/'));
     let resp = match http::internal_client()
         .get(&url)
-        .timeout(Duration::from_secs(2))
+        .timeout(HEALTH_PROBE_TIMEOUT)
         .send()
         .await
     {
         Ok(r) => r,
-        Err(_) => return RemoteHealth::Offline,
+        Err(_) => return offline_worker_stats(),
     };
 
     let status = resp.status();
-    let bytes = http::read_bounded(resp, 16 * 1024)
+    let bytes = http::read_bounded(resp, 32 * 1024)
         .await
         .unwrap_or_default();
     let parsed: Option<RemoteHealthResponse> = serde_json::from_slice(&bytes).ok();
 
-    if status.is_success() {
-        let (renderer, encoder, active, renders) = match parsed {
+    let health = if status.is_success() {
+        let (renderer, encoder, active, renders) = match &parsed {
             Some(p) => (
-                p.renderer.filter(|s| !s.is_empty()),
-                p.encoder.filter(|s| !s.is_empty()),
+                p.renderer.clone().filter(|s| !s.is_empty()),
+                p.encoder.clone().filter(|s| !s.is_empty()),
                 p.active.unwrap_or(0),
-                p.renders.unwrap_or(0),
+                p.renders.or(p.completed).unwrap_or(0),
             ),
             None => (None, None, 0, 0),
         };
-        return RemoteHealth::Ready {
+        RemoteHealth::Ready {
             renderer,
             encoder,
             active,
             renders,
-        };
-    }
-
-    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        }
+    } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
         let state = parsed
             .as_ref()
             .and_then(|p| p.status.as_deref())
             .unwrap_or("");
         if state == "paused" {
-            return RemoteHealth::Paused;
+            RemoteHealth::Paused
+        } else if state == "draining" || parsed.as_ref().is_some_and(|p| p.draining == Some(true)) {
+            RemoteHealth::Unavailable("draining".to_string())
+        } else if state == "bootstrapping" {
+            RemoteHealth::Unavailable("bootstrapping".to_string())
+        } else if !state.is_empty() {
+            RemoteHealth::Unavailable(state.to_string())
+        } else {
+            RemoteHealth::Unavailable("unavailable".to_string())
         }
-        if state == "bootstrapping" {
-            return RemoteHealth::Unavailable("bootstrapping".to_string());
-        }
-        if !state.is_empty() {
-            return RemoteHealth::Unavailable(state.to_string());
-        }
-        return RemoteHealth::Unavailable("unavailable".to_string());
-    }
+    } else {
+        return offline_worker_stats();
+    };
 
-    RemoteHealth::Offline
+    match parsed {
+        Some(p) => {
+            let renders = p.renders.or(p.completed).unwrap_or(0);
+            let completed = p.completed.unwrap_or(renders);
+            let draining = p
+                .draining
+                .unwrap_or_else(|| p.status.as_deref() == Some("draining"));
+            RemoteWorkerStats {
+                health,
+                version: p.version.filter(|s| !s.is_empty()),
+                commit: p.commit.filter(|s| !s.is_empty()),
+                uptime_secs: p.uptime_secs,
+                gpu: p.gpu.filter(|s| !s.is_empty()),
+                active: p.active.unwrap_or(0),
+                queued: p.queued.unwrap_or(0),
+                renders,
+                completed,
+                failed: p.failed.unwrap_or(0),
+                timed_out: p.timed_out.unwrap_or(0),
+                rejected: p.rejected.unwrap_or(0),
+                hot_pool: p.hot_pool,
+                draining,
+                latency_ms: p.latency_ms,
+                last_error: p.last_error.filter(|s| !s.is_empty()),
+                recent_jobs: p.recent_jobs,
+                hot_pool_stats: p.hot_pool_stats,
+            }
+        }
+        None => {
+            let mut base = offline_worker_stats();
+            base.health = health;
+            base
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1292,23 +1522,55 @@ mod tests {
             r#"{"ok":false,"error":"paused"}"#,
         )
         .await;
-        let res = run_script_remote(&url_503, None, 10, "mujoco_render.py", &json!({})).await;
+        let res = run_script_remote(
+            &url_503,
+            None,
+            10,
+            "mujoco_render.py",
+            &json!({}),
+            "req0001",
+        )
+        .await;
         assert!(matches!(res, Err(RemoteError::FallbackEligible(_))));
 
         // HTTP 400 (validation error) -> Deterministic (no local retry)
         let url_400 = serve_status("400 Bad Request", r#"{"ok":false,"error":"bad script"}"#).await;
-        let res = run_script_remote(&url_400, None, 10, "mujoco_render.py", &json!({})).await;
+        let res = run_script_remote(
+            &url_400,
+            None,
+            10,
+            "mujoco_render.py",
+            &json!({}),
+            "req0002",
+        )
+        .await;
         assert!(matches!(res, Err(RemoteError::Deterministic(_))));
 
         // HTTP 504 (script timeout on remote worker) -> Deterministic (no local retry)
         let url_504 =
             serve_status("504 Gateway Timeout", r#"{"ok":false,"error":"timed out"}"#).await;
-        let res = run_script_remote(&url_504, None, 10, "mujoco_render.py", &json!({})).await;
+        let res = run_script_remote(
+            &url_504,
+            None,
+            10,
+            "mujoco_render.py",
+            &json!({}),
+            "req0003",
+        )
+        .await;
         assert!(matches!(res, Err(RemoteError::Deterministic(_))));
 
         // HTTP 200 with ok=false (script error) -> Deterministic (no local retry)
         let url_err = serve_status("200 OK", r#"{"ok":false,"error":"bad mjcf"}"#).await;
-        let res = run_script_remote(&url_err, None, 10, "mujoco_render.py", &json!({})).await;
+        let res = run_script_remote(
+            &url_err,
+            None,
+            10,
+            "mujoco_render.py",
+            &json!({}),
+            "req0004",
+        )
+        .await;
         assert!(matches!(res, Err(RemoteError::Deterministic(_))));
 
         // Unreachable TCP port -> FallbackEligible
@@ -1316,7 +1578,15 @@ mod tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
         let url_down = format!("http://127.0.0.1:{closed_port}");
-        let res = run_script_remote(&url_down, None, 10, "mujoco_render.py", &json!({})).await;
+        let res = run_script_remote(
+            &url_down,
+            None,
+            10,
+            "mujoco_render.py",
+            &json!({}),
+            "req0005",
+        )
+        .await;
         assert!(matches!(res, Err(RemoteError::FallbackEligible(_))));
     }
 
@@ -1499,5 +1769,213 @@ mod tests {
             br#"{"ok":true,"files":{"output_mp4":"!!!not-base64!!!"},"result":{"ok":true}}"#;
         let err = decode_remote_response(bad_b64, &output_paths).unwrap_err();
         assert!(err.to_string().contains("decoding remote output"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn probe_remote_health_stats_supports_0_1_0_0_2_0_and_draining() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        async fn serve(status_line: &str, body: &str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status = status_line.to_string();
+            let payload = body.to_string();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        // 0.1.0 minimal /health JSON
+        let url_v1 = serve(
+            "200 OK",
+            r#"{"ok":true,"status":"ready","renderer":"filament","encoder":"libx264","active":0,"renders":12}"#,
+        )
+        .await;
+        let s1 = probe_remote_health_stats(&url_v1).await;
+        assert_eq!(
+            s1.health,
+            RemoteHealth::Ready {
+                renderer: Some("filament".into()),
+                encoder: Some("libx264".into()),
+                active: 0,
+                renders: 12,
+            }
+        );
+        assert_eq!(s1.version, None);
+        assert_eq!(s1.completed, 12);
+        assert_eq!(s1.latency_ms, None);
+
+        // 0.2.0 enriched /health JSON (including duplicate "queue"/"queued" & "renders"/"completed")
+        let url_v2 = serve(
+            "200 OK",
+            r#"{
+                "ok":true,"status":"ready","version":"0.2.0","commit":"abc1234","uptime_secs":3605,
+                "gpu":"NVIDIA GeForce RTX 4080","renderer":"filament","encoder":"h264_nvenc",
+                "active":1,"queue":1,"queued":1,"renders":42,"completed":42,"failed":2,"timed_out":1,"rejected":3,
+                "hot_pool":true,"latency_ms":{"p50":850,"p95":1420,"max":2100},
+                "last_error":null,
+                "recent_jobs":[{"script":"mujoco_render.py","ok":true,"elapsed_ms":850,"finished_at":"12:00:00"}],
+                "hot_pool_stats":{"idle":1,"busy":1,"spawning":0,"max_slots":2,"respawns":1}
+            }"#,
+        )
+        .await;
+        let s2 = probe_remote_health_stats(&url_v2).await;
+        assert_eq!(s2.version.as_deref(), Some("0.2.0"));
+        assert_eq!(s2.commit.as_deref(), Some("abc1234"));
+        assert_eq!(s2.gpu.as_deref(), Some("NVIDIA GeForce RTX 4080"));
+        assert_eq!(s2.uptime_secs, Some(3605));
+        assert_eq!(s2.queued, 1);
+        assert_eq!(s2.completed, 42);
+        assert_eq!(s2.failed, 2);
+        assert_eq!(s2.timed_out, 1);
+        assert_eq!(s2.rejected, 3);
+        assert_eq!(s2.hot_pool, Some(true));
+        assert_eq!(
+            s2.latency_ms,
+            Some(RemoteLatencyStats {
+                p50: 850,
+                p95: 1420,
+                max: 2100
+            })
+        );
+        assert_eq!(
+            s2.hot_pool_stats,
+            Some(RemoteHotPoolStats {
+                idle: 1,
+                busy: 1,
+                spawning: 0,
+                max_slots: 2,
+                respawns: 1
+            })
+        );
+        assert_eq!(s2.recent_jobs.len(), 1);
+
+        // 0.2.0 draining -> Unavailable("draining")
+        let url_drain = serve(
+            "503 Service Unavailable",
+            r#"{"ok":false,"status":"draining","draining":true,"active":1}"#,
+        )
+        .await;
+        let sd = probe_remote_health_stats(&url_drain).await;
+        assert_eq!(sd.health, RemoteHealth::Unavailable("draining".into()));
+        assert!(sd.draining);
+        assert_eq!(sd.health.display_stat(), "draining (VPS fallback)");
+    }
+
+    #[tokio::test]
+    async fn health_cache_singleflight_ttl_backoff_and_fresh_refresh() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = format!(
+                        r#"{{"ok":true,"status":"ready","renderer":"filament","encoder":"h264_nvenc","active":0,"renders":{n}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cache = HealthCache::new();
+        let url = format!("http://{addr}");
+
+        // 4 concurrent callers share one probe (singleflight) and subsequent cached call hits 0 extra times.
+        let (a, b, c, d) = tokio::join!(
+            cache.get(&url, false),
+            cache.get(&url, false),
+            cache.get(&url, false),
+            cache.get(&url, false),
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(a.renders, 1);
+        assert_eq!(b.renders, 1);
+        assert_eq!(c.renders, 1);
+        assert_eq!(d.renders, 1);
+
+        let cached = cache.get(&url, false).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cached.renders, 1);
+
+        // Fresh bypasses TTL and updates cache.
+        let fresh = cache.get(&url, true).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(fresh.renders, 2);
+
+        // Offline backoff caches Offline without re-dialing immediately.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_url = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+        let offline1 = cache.get(&closed_url, false).await;
+        assert_eq!(offline1.health, RemoteHealth::Offline);
+        let offline2 = cache.get(&closed_url, false).await;
+        assert_eq!(offline2.health, RemoteHealth::Offline);
+    }
+
+    #[tokio::test]
+    async fn run_script_remote_sends_x_request_id_header() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"ok":true,"files":{},"result":{"ok":true}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            req_text
+        });
+
+        let url = format!("http://{addr}");
+        let res = run_script_remote(
+            &url,
+            None,
+            10,
+            "mujoco_render.py",
+            &json!({}),
+            "0123456789abcdef",
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        let raw_req = srv.await.unwrap().to_ascii_lowercase();
+        assert!(
+            raw_req.contains("x-request-id: 0123456789abcdef"),
+            "missing X-Request-Id header in:\n{raw_req}"
+        );
     }
 }
