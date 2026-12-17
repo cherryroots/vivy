@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "windows")]
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use tao::dpi::LogicalSize;
@@ -9,6 +10,7 @@ use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Icon as WindowIcon, Theme, Window, WindowBuilder, WindowId};
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
+use wry::http::{Response, StatusCode, header};
 use wry::{
     ScrollBarStyle, Theme as WebViewTheme, WebContext, WebView, WebViewBuilder,
     WebViewBuilderExtWindows,
@@ -90,12 +92,29 @@ impl DashboardWindow {
             .with_visible(true)
             .with_focused(visible)
             .with_clipboard(true)
-            .with_navigation_handler(|url| url == "about:blank")
+            .with_custom_protocol(
+                crate::ui::DASHBOARD_PROTOCOL.into(),
+                move |_webview_id, request| build_dashboard_response(request.uri().path()),
+            )
+            .with_url(crate::ui::DASHBOARD_URL)
+            .with_navigation_handler(|url| {
+                let allowed = crate::ui::is_allowed_dashboard_url(&url);
+                if !allowed {
+                    log::warn(&format!("Blocked unexpected dashboard navigation: {url}"));
+                }
+                allowed
+            })
             .with_drag_drop_handler(|_| true)
             .with_new_window_req_handler(|_| false)
-            .with_html(crate::ui::bundled_html())
             .with_ipc_handler(move |req| {
-                if req.uri() == "about:blank" && req.body().len() <= MAX_IPC_MESSAGE_BYTES {
+                let uri = req.uri().to_string();
+                if !crate::ui::is_allowed_dashboard_url(&uri) {
+                    log::warn(&format!(
+                        "Ignored dashboard IPC from unexpected origin: {uri}"
+                    ));
+                    return;
+                }
+                if req.body().len() <= MAX_IPC_MESSAGE_BYTES {
                     let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.body().clone()));
                 }
             })
@@ -159,6 +178,27 @@ impl DashboardWindow {
         if let Err(e) = self.webview.evaluate_script(&script) {
             log::warn(&format!("Failed to evaluate UI push script: {e}"));
         }
+    }
+}
+
+/// Serve the embedded offline dashboard over the custom `vivy://localhost/` protocol.
+fn build_dashboard_response(path: &str) -> Response<Cow<'static, [u8]>> {
+    match path {
+        "" | "/" | "/index.html" => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Cow::Borrowed(crate::ui::bundled_html().as_bytes()))
+            .expect("static dashboard HTML response"),
+        "/favicon.ico" => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Cow::Borrowed(b"".as_slice()))
+            .expect("static empty favicon response"),
+        _ => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Cow::Borrowed(b"Not Found".as_slice()))
+            .expect("static 404 response"),
     }
 }
 
