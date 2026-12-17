@@ -1930,3 +1930,281 @@ enabled = false
         "user's own voice message must include voice reply note: {own_inputs}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wave 5 (v0.3.0 / worker v0.2.0) — Media Studio, Jenga Jammed & GPU Status V2
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn media_studio_worst_case_menu_passes_v2_validation_with_new_actions() {
+    use common::v2_validator::assert_valid_discord_draft;
+    use twilight_model::application::interaction::Interaction;
+    use twilight_model::channel::message::MessageFlags;
+    use twilight_model::channel::message::component::Component;
+    use twilight_model::gateway::payload::incoming::InteractionCreate;
+    use vivy::util::discord::Draft;
+
+    let server = MockHttpServer::start().await;
+    server.set_fallback(|_| Some(MockResponse::empty(204)));
+    let bot = build_test_bot("", Some(server.proxy_addr()), None, vec![]).await;
+
+    let target_msg = test_message(json!({
+        "id": "5550001",
+        "channel_id": "2020",
+        "guild_id": "1010",
+        "content": "clip + audio + two images",
+        "author": {"id": "42", "username": "cherry", "discriminator": "0"},
+        "attachments": [
+            {
+                "id": "1",
+                "filename": "clip.mp4",
+                "size": 1_234_567,
+                "url": "https://cdn.discordapp.com/attachments/1/1/clip.mp4",
+                "proxy_url": "https://media.discordapp.net/attachments/1/1/clip.mp4",
+                "content_type": "video/mp4",
+                "width": 1280,
+                "height": 720,
+                "duration_secs": 12.5
+            },
+            {
+                "id": "2",
+                "filename": "voice.mp3",
+                "size": 245_000,
+                "url": "https://cdn.discordapp.com/attachments/1/2/voice.mp3",
+                "proxy_url": "https://media.discordapp.net/attachments/1/2/voice.mp3",
+                "content_type": "audio/mpeg",
+                "duration_secs": 8.0
+            },
+            {
+                "id": "3",
+                "filename": "a.png",
+                "size": 90_000,
+                "url": "https://cdn.discordapp.com/attachments/1/3/a.png",
+                "proxy_url": "https://media.discordapp.net/attachments/1/3/a.png",
+                "content_type": "image/png",
+                "width": 512,
+                "height": 512
+            },
+            {
+                "id": "4",
+                "filename": "b.png",
+                "size": 95_000,
+                "url": "https://cdn.discordapp.com/attachments/1/4/b.png",
+                "proxy_url": "https://media.discordapp.net/attachments/1/4/b.png",
+                "content_type": "image/png",
+                "width": 512,
+                "height": 512
+            }
+        ]
+    }));
+
+    let interaction: Interaction = serde_json::from_value(json!({
+        "id": "880001",
+        "application_id": "999000001",
+        "type": 2,
+        "token": "ms-tok",
+        "version": 1,
+        "guild_id": "1010",
+        "channel": {"id": "2020", "type": 0},
+        "user": {"id": "42", "username": "cherry", "discriminator": "0"},
+        "authorizing_integration_owners": {},
+        "data": {
+            "id": "77001",
+            "name": "Media Studio",
+            "type": 3,
+            "target_id": "5550001",
+            "resolved": {
+                "messages": {
+                    "5550001": target_msg
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    dispatcher::handle_event(
+        &bot,
+        Event::InteractionCreate(Box::new(InteractionCreate(interaction))),
+    );
+    bot.tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), bot.tasks.wait())
+        .await
+        .unwrap();
+
+    let calls = server.recorded();
+    let callback = calls
+        .iter()
+        .find(|r| r.path.contains("/interactions/880001/ms-tok/callback"))
+        .expect("expected Media Studio callback response");
+    let body: serde_json::Value = serde_json::from_str(&callback.body_str()).unwrap();
+    let data = &body["data"];
+    let components: Option<Vec<Component>> = data
+        .get("components")
+        .map(|c| serde_json::from_value(c.clone()).unwrap());
+    let flags = data
+        .get("flags")
+        .and_then(|f| f.as_u64())
+        .map(MessageFlags::from_bits_truncate);
+
+    let draft = Draft {
+        components,
+        flags,
+        ..Default::default()
+    };
+    assert_valid_discord_draft(&draft, "media_studio_worst_case_menu");
+
+    let serialized = serde_json::to_string(&draft).unwrap();
+    for expected_id in [
+        "media_studio:sub:5550001",
+        "media_studio:aud_vis:5550001",
+        "media_studio:aud_dsp:5550001",
+        "media_studio:collage:5550001",
+        "media_studio:ext_aud:5550001",
+    ] {
+        assert!(
+            serialized.contains(expected_id),
+            "missing {expected_id} in Media Studio worst-case menu: {serialized}"
+        );
+    }
+}
+
+#[test]
+fn jenga_pull_jammed_card_passes_v2_validation_and_preserves_block() {
+    use common::v2_validator::assert_valid_discord_draft;
+    use vivy::features::games::jenga::ui::{BlockState, GameState, Slot, pull_jammed_card};
+
+    let mut state = GameState::new(777, 1001, Some(1002));
+    state.blocks = vec![
+        BlockState {
+            id: "r5_l".into(),
+            row: 5,
+            slot: 0,
+            pos: [-0.025, 0.0, 0.06],
+            quat: [1.0, 0.0, 0.0, 0.0],
+        },
+        BlockState {
+            id: "r5_c".into(),
+            row: 5,
+            slot: 1,
+            pos: [0.0, 0.0, 0.06],
+            quat: [1.0, 0.0, 0.0, 0.0],
+        },
+        BlockState {
+            id: "r5_r".into(),
+            row: 5,
+            slot: 2,
+            pos: [0.025, 0.0, 0.06],
+            quat: [1.0, 0.0, 0.0, 0.0],
+        },
+    ];
+    let next_blocks = state.blocks.clone();
+    state.apply_jammed_pull(next_blocks);
+
+    assert_eq!(state.pulls_completed, 0);
+    assert_eq!(state.pulls_by_player, [0, 0]);
+    assert_eq!(state.turn_number, 2);
+    assert_eq!(state.turn_index, 1);
+    assert!(state.blocks.iter().any(|b| b.id == "r5_c"));
+
+    let draft = pull_jammed_card(&state, 1001, 5, Slot::Center, b"fake-mp4".to_vec());
+    assert_valid_discord_draft(&draft, "jenga_pull_jammed_card");
+
+    let serialized = serde_json::to_string(&draft).unwrap();
+    assert!(serialized.contains("Block Jammed"), "{serialized}");
+    assert!(serialized.contains("games:jenga:777:next"), "{serialized}");
+    assert!(
+        serialized.contains("games:jenga:777:resign"),
+        "{serialized}"
+    );
+    assert_eq!(draft.files.len(), 1);
+}
+
+#[tokio::test]
+async fn owner_bot_status_v2_card_renders_gpu_worker_within_v2_limits() {
+    use common::v2_validator::assert_valid_discord_draft;
+    use vivy::core::DashboardCtx;
+    use vivy::features::dashboard;
+
+    let worker_mock = MockHttpServer::start().await;
+    worker_mock.set_fallback(|req| {
+        if req.method == "GET" && req.path == "/health" {
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "status": "ready",
+                    "renderer": "filament",
+                    "encoder": "h264_nvenc",
+                    "active": 1,
+                    "renders": 42,
+                    "completed": 42,
+                    "failed": 2,
+                    "timed_out": 1,
+                    "rejected": 3,
+                    "queued": 1,
+                    "version": "0.2.0",
+                    "commit": "abc1234",
+                    "uptime_secs": 3665,
+                    "gpu": "NVIDIA GeForce RTX 4080",
+                    "hot_pool": true,
+                    "hot_pool_stats": {
+                        "idle": 1,
+                        "busy": 1,
+                        "spawning": 0,
+                        "max_slots": 2,
+                        "respawns": 1
+                    },
+                    "latency_ms": {
+                        "p50": 850,
+                        "p95": 1420,
+                        "max": 2100
+                    }
+                }),
+            ))
+        } else {
+            Some(MockResponse::json(404, json!({"ok": false})))
+        }
+    });
+
+    let prev_url = std::env::var_os("VIVY_MUJOCO_REMOTE_URL");
+    // SAFETY: integration test runs in its own test binary and restores `VIVY_MUJOCO_REMOTE_URL`.
+    unsafe {
+        std::env::set_var("VIVY_MUJOCO_REMOTE_URL", worker_mock.url());
+    }
+
+    let owner = UserId::new(100);
+    let bot = build_test_bot("", None, None, vec![owner]).await;
+    let req = DashboardCtx {
+        guild: Some(GuildId::new(10)),
+        channel: ChannelId::new(20),
+        thread_parent: None,
+        user: owner,
+    };
+    let draft = dashboard::open_tab(&bot, &req, "status").await.unwrap();
+
+    // SAFETY: restore original env var before assertions so any panic still leaves env clean.
+    unsafe {
+        match prev_url {
+            Some(v) => std::env::set_var("VIVY_MUJOCO_REMOTE_URL", v),
+            None => std::env::remove_var("VIVY_MUJOCO_REMOTE_URL"),
+        }
+    }
+
+    assert_valid_discord_draft(&draft, "owner_bot_status_gpu_worker_v2");
+    let serialized = serde_json::to_string(&draft).unwrap();
+    assert!(serialized.contains("**Database Health**"), "{serialized}");
+    assert!(serialized.contains("**GPU Worker**"), "{serialized}");
+    assert!(
+        serialized.contains("NVIDIA GeForce RTX 4080"),
+        "{serialized}"
+    );
+    assert!(serialized.contains("v0.2.0 (`abc1234`)"), "{serialized}");
+    assert!(
+        serialized.contains("p50/p95/max: 850/1420/2100 ms"),
+        "{serialized}"
+    );
+    assert!(
+        serialized.contains("control_panel:dash_refresh"),
+        "{serialized}"
+    );
+}

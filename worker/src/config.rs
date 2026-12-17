@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 
 /// Minimum length (in non-whitespace bytes) required for a worker Bearer token.
 pub const MIN_TOKEN_LEN: usize = 16;
+pub const MIN_MAX_CONCURRENT: usize = 1;
+pub const MAX_MAX_CONCURRENT: usize = 16;
+pub const MIN_TIMEOUT_SECS: u64 = 5;
+pub const MAX_TIMEOUT_SECS: u64 = 300;
 
 /// Returns `true` only if `token` has at least [`MIN_TOKEN_LEN`] non-whitespace bytes.
 pub fn is_valid_token(token: &str) -> bool {
@@ -56,6 +60,14 @@ fn default_timeout_secs() -> u64 {
 }
 
 impl Config {
+    /// Clamp concurrency and timeout fields to safe operational bounds.
+    pub fn normalize(&mut self) {
+        self.max_concurrent = self
+            .max_concurrent
+            .clamp(MIN_MAX_CONCURRENT, MAX_MAX_CONCURRENT);
+        self.timeout_secs = self.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+    }
+
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
@@ -104,7 +116,7 @@ pub fn load_or_create(data_dir: &Path) -> Result<(Config, PathBuf, bool), String
     if path.exists() {
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
         if !is_valid_token(&cfg.token) {
             return Err(format!(
@@ -112,6 +124,7 @@ pub fn load_or_create(data_dir: &Path) -> Result<(Config, PathBuf, bool), String
                 path.display()
             ));
         }
+        cfg.normalize();
         return Ok((cfg, path, false));
     }
 
@@ -250,5 +263,28 @@ mod tests {
         assert_eq!(cfg1.host, cfg2.host);
         assert!(cfg2.vps_env_snippet().contains(&cfg2.base_url()));
         assert!(cfg2.vps_env_snippet().contains(&cfg2.token));
+    }
+
+    #[test]
+    fn clamps_concurrency_and_timeout_bounds_on_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(
+            &path,
+            "host = \"127.0.0.1\"\nport = 8765\ntoken = \"0123456789abcdef\"\nmax_concurrent = 0\ntimeout_secs = 1\n",
+        )
+        .unwrap();
+        let (cfg_low, _, _) = load_or_create(tmp.path()).unwrap();
+        assert_eq!(cfg_low.max_concurrent, MIN_MAX_CONCURRENT);
+        assert_eq!(cfg_low.timeout_secs, MIN_TIMEOUT_SECS);
+
+        fs::write(
+            &path,
+            "host = \"127.0.0.1\"\nport = 8765\ntoken = \"0123456789abcdef\"\nmax_concurrent = 999\ntimeout_secs = 9999\n",
+        )
+        .unwrap();
+        let (cfg_high, _, _) = load_or_create(tmp.path()).unwrap();
+        assert_eq!(cfg_high.max_concurrent, MAX_MAX_CONCURRENT);
+        assert_eq!(cfg_high.timeout_secs, MAX_TIMEOUT_SECS);
     }
 }

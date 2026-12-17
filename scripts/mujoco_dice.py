@@ -23,27 +23,50 @@ from __future__ import annotations
 import json
 import math
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import mujoco  # type: ignore[import-not-found]
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import mujoco_gpu
-import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+mujoco_gpu: Any = None
+mujoco: Any = None
 
 VALID_SIDES = (2, 4, 6, 8, 10, 12, 20)
 MAX_DICE = 8
 
-WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
-IS_OSMESA = mujoco_gpu.IS_OSMESA
-FPS = mujoco_gpu.gpu_fps(24, 24)
+IS_OSMESA: bool = (
+    sys.platform.startswith("linux")
+    and os.environ.get("MUJOCO_GL", "osmesa").lower() == "osmesa"
+)
+WIDTH, HEIGHT = (640, 480) if IS_OSMESA else (960, 720)
+FPS = 24
+
+
+def _ensure_mujoco() -> tuple[Any, Any]:
+    """Lazily import `mujoco_gpu` before `mujoco` (so OSMesa/fd redirects run first)."""
+    global mujoco_gpu, mujoco, WIDTH, HEIGHT, IS_OSMESA, FPS
+    if mujoco_gpu is None:
+        import mujoco_gpu as _mgpu
+
+        mujoco_gpu = _mgpu
+        WIDTH, HEIGHT = mujoco_gpu.gpu_size(640, 480, 960, 720)
+        IS_OSMESA = mujoco_gpu.IS_OSMESA
+        FPS = mujoco_gpu.gpu_fps(24, 24)
+    if mujoco is None:
+        import mujoco as _mj  # type: ignore[import-not-found]
+
+        mujoco = _mj
+    return mujoco_gpu, mujoco
 TIMESTEP = 0.002  # 500 Hz physics
 SETTLE_LIN_VEL = 0.025  # m/s
 SETTLE_ANG_VEL = 0.18  # rad/s
@@ -311,14 +334,15 @@ def build_d20_geometry(
 
     polys: list[list[np.ndarray]] = []
     n_pts = len(pts)
+    tol = max(edge_len * 1e-4, 1e-12)
     for i in range(n_pts):
         for j in range(i + 1, n_pts):
-            if abs(np.linalg.norm(pts[i] - pts[j]) - edge_len) > 1e-4:
+            if abs(np.linalg.norm(pts[i] - pts[j]) - edge_len) > tol:
                 continue
             for k in range(j + 1, n_pts):
                 if (
-                    abs(np.linalg.norm(pts[i] - pts[k]) - edge_len) <= 1e-4
-                    and abs(np.linalg.norm(pts[j] - pts[k]) - edge_len) <= 1e-4
+                    abs(np.linalg.norm(pts[i] - pts[k]) - edge_len) <= tol
+                    and abs(np.linalg.norm(pts[j] - pts[k]) - edge_len) <= tol
                 ):
                     polys.append([pts[i], pts[j], pts[k]])
 
@@ -327,21 +351,119 @@ def build_d20_geometry(
     return verts, tris, uvs, list(zip(values, normals))
 
 
-def _make_poly_die_atlas(
+_FELT_TEX_CACHE: np.ndarray | None = None
+_WOOD_TEX_CACHE: dict[bool, np.ndarray] = {}
+_COIN_TEX_CACHE: dict[bool, np.ndarray] = {}
+_POLY_ATLAS_CACHE: dict[int, np.ndarray] = {}
+
+
+def d4_face_corners(
+    verts: np.ndarray,
+    uvs: np.ndarray,
+    face_table: list[tuple[int, np.ndarray]],
+) -> list[list[tuple[float, float, int]]]:
+    """Return per-face `[(u, v, apex_value), ...]` for the 3 vertices of each d4 face."""
+    faces: list[list[tuple[float, float, int]]] = []
+    for f_idx in range(4):
+        corners: list[tuple[float, float, int]] = []
+        for m in range(3):
+            v_idx = f_idx * 3 + m
+            p = verts[v_idx]
+            u, v = float(uvs[v_idx][0]), float(uvs[v_idx][1])
+            apex_val = max(face_table, key=lambda item: float(np.dot(p, -item[1])))[0]
+            corners.append((u, v, int(apex_val)))
+        faces.append(corners)
+    return faces
+
+
+def _make_d4_die_atlas_array(
+    base_rgba: list[float],
+    verts: np.ndarray | None = None,
+    uvs: np.ndarray | None = None,
+    face_table: list[tuple[int, np.ndarray]] | None = None,
+) -> np.ndarray:
+    """Generate an apex-numbered UV texture atlas for a d4 tetrahedron.
+
+    Each face shows the 3 apex numbers near its 3 triangle corners, oriented
+    upright toward each apex vertex so whichever apex lands on top, all 3
+    visible side faces display that rolled number upright at the top corner.
+    """
+    if verts is None or uvs is None or face_table is None:
+        verts, _, uvs, face_table = build_d4_geometry()
+
+    cell = 128
+    cols = 4
+    w, h = cols * cell, cell
+
+    br = round(base_rgba[0] * 255)
+    bg = round(base_rgba[1] * 255)
+    bb = round(base_rgba[2] * 255)
+
+    img = Image.new("RGBA", (w, h), (br, bg, bb, 255))
+    draw = ImageDraw.Draw(img)
+
+    edge_col = (max(0, br - 36), max(0, bg - 36), max(0, bb - 36), 255)
+    ink_col = (252, 246, 222, 255)
+    shadow_col = (max(0, br - 75), max(0, bg - 75), max(0, bb - 75), 255)
+    font = _load_font(28)
+
+    corners_by_face = d4_face_corners(verts, uvs, face_table)
+    patch_sz = 48
+
+    for f_idx, corners in enumerate(corners_by_face):
+        x0 = f_idx * cell
+        draw.rectangle([x0 + 2, 2, x0 + cell - 3, cell - 3], outline=edge_col, width=4)
+
+        pts_px = [(u * w, v * h, apex_val) for (u, v, apex_val) in corners]
+        tri_cx = sum(p[0] for p in pts_px) / 3.0
+        tri_cy = sum(p[1] for p in pts_px) / 3.0
+
+        for vx_px, vy_px, apex_val in pts_px:
+            dx = vx_px - tri_cx
+            dy = vy_px - tri_cy
+            px = tri_cx + 0.50 * dx
+            py = tri_cy + 0.50 * dy
+
+            patch = Image.new("RGBA", (patch_sz, patch_sz), (0, 0, 0, 0))
+            pdraw = ImageDraw.Draw(patch)
+            label = str(apex_val)
+            bbox = pdraw.textbbox((0, 0), label, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            tx = (patch_sz - tw) / 2.0 - bbox[0]
+            ty = (patch_sz - th) / 2.0 - bbox[1]
+            pdraw.text((tx + 1.5, ty + 1.5), label, fill=shadow_col, font=font)
+            pdraw.text((tx, ty), label, fill=ink_col, font=font)
+
+            angle_deg = math.degrees(math.atan2(-dx, -dy))
+            rotated = patch.rotate(angle_deg, resample=Image.Resampling.BICUBIC)
+            paste_x = round(px - patch_sz / 2.0)
+            paste_y = round(py - patch_sz / 2.0)
+            img.alpha_composite(rotated, dest=(paste_x, paste_y))
+
+    return np.ascontiguousarray(np.asarray(img.convert("RGB"), dtype=np.uint8))
+
+
+def _make_poly_die_atlas_array(
     sides: int,
     values: list[int],
     base_rgba: list[float],
-    path: Path,
-) -> None:
-    """Generate a crisp numbered UV texture atlas for a polyhedral die (d4/d8/d10/d12/d20)."""
+    verts: np.ndarray | None = None,
+    uvs: np.ndarray | None = None,
+    face_table: list[tuple[int, np.ndarray]] | None = None,
+) -> np.ndarray:
+    """Generate a crisp numbered UV texture atlas array (`H, W, 3` uint8) for a polyhedral die."""
+    if sides == 4:
+        return _make_d4_die_atlas_array(base_rgba, verts=verts, uvs=uvs, face_table=face_table)
+
     cell = 128
     cols = 4
     rows = max(1, (len(values) + cols - 1) // cols)
     w, h = cols * cell, rows * cell
 
-    br = int(round(base_rgba[0] * 255))
-    bg = int(round(base_rgba[1] * 255))
-    bb = int(round(base_rgba[2] * 255))
+    br = round(base_rgba[0] * 255)
+    bg = round(base_rgba[1] * 255)
+    bb = round(base_rgba[2] * 255)
 
     img = Image.new("RGB", (w, h), (br, bg, bb))
     draw = ImageDraw.Draw(img)
@@ -378,7 +500,41 @@ def _make_poly_die_atlas(
             bar_y = cy + th // 2 + 4
             draw.line([(cx - bar_w // 2, bar_y), (cx + bar_w // 2, bar_y)], fill=ink_col, width=4)
 
-    img.save(path, format="PNG")
+    return np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+
+
+def _get_poly_die_atlas(
+    sides: int,
+    values: list[int],
+    base_rgba: list[float],
+    verts: np.ndarray | None = None,
+    uvs: np.ndarray | None = None,
+    face_table: list[tuple[int, np.ndarray]] | None = None,
+) -> np.ndarray:
+    cached = _POLY_ATLAS_CACHE.get(sides)
+    if cached is not None:
+        return cached
+    arr = _make_poly_die_atlas_array(
+        sides,
+        values,
+        base_rgba,
+        verts=verts,
+        uvs=uvs,
+        face_table=face_table,
+    )
+    _POLY_ATLAS_CACHE[sides] = arr
+    return arr
+
+
+def _make_poly_die_atlas(
+    sides: int,
+    values: list[int],
+    base_rgba: list[float],
+    path: Path,
+) -> None:
+    """Write a polyhedral die UV texture atlas PNG to `path`."""
+    arr = _make_poly_die_atlas_array(sides, values, base_rgba)
+    Image.fromarray(arr, mode="RGB").save(path, format="PNG")
 
 
 def d6_face_table() -> list[tuple[int, np.ndarray]]:
@@ -399,14 +555,18 @@ def d2_face_table() -> list[tuple[int, np.ndarray]]:
     ]
 
 
-def _make_felt_texture(path: Path, rng: np.random.Generator) -> None:
-    """Create a rich, seamlessly tiling finely woven emerald-green felt texture."""
+def _get_felt_texture() -> np.ndarray:
+    """Return cached procedural emerald-green felt texture (`512x512x3` uint8)."""
+    global _FELT_TEX_CACHE
+    if _FELT_TEX_CACHE is not None:
+        return _FELT_TEX_CACHE
+
+    rng = np.random.default_rng(701)
     size = 512
     base = np.zeros((size, size, 3), dtype=np.float32)
     base[:, :, 0] = 14.0
     base[:, :, 1] = 84.0
     base[:, :, 2] = 46.0
-    # Seamless tileable fine twill cross-hatch + soft micro-fiber noise
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
     t = 2.0 * math.pi / size
     fine_noise = rng.normal(0.0, 4.2, size=(size, size, 1)).astype(np.float32)
@@ -415,15 +575,26 @@ def _make_felt_texture(path: Path, rng: np.random.Generator) -> None:
         + 1.0 * np.sin((xx + yy) * t * 48.0)
         + 1.2 * np.sin(xx * t * 4.0 + np.cos(yy * t * 4.0))
     )[:, :, None]
-    arr = np.clip(base + fine_noise + weave, 0, 255).astype(np.uint8)
-    Image.fromarray(arr, mode="RGB").save(path)
+    arr = np.ascontiguousarray(np.clip(base + fine_noise + weave, 0, 255).astype(np.uint8))
+    _FELT_TEX_CACHE = arr
+    return arr
 
 
-def _make_wood_texture(path: Path, rng: np.random.Generator, dark: bool = False) -> None:
-    """Create a rich procedural walnut/mahogany wood grain texture."""
+def _make_felt_texture(path: Path, rng: np.random.Generator) -> None:
+    """Write seamlessly tiling emerald-green felt texture to `path`."""
+    _ = rng
+    Image.fromarray(_get_felt_texture(), mode="RGB").save(path)
+
+
+def _get_wood_texture(dark: bool = False) -> np.ndarray:
+    """Return cached procedural walnut/mahogany wood grain texture (`512x512x3` uint8)."""
+    cached = _WOOD_TEX_CACHE.get(dark)
+    if cached is not None:
+        return cached
+
+    rng = np.random.default_rng(703 if dark else 702)
     size = 512
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
-    # Multi-frequency walnut cathedral grain + longitudinal pores
     warp = 3.2 * np.sin(xx * 0.025) + 1.4 * np.cos(xx * 0.065 + yy * 0.012)
     ring_primary = np.sin(yy * 0.14 + warp) * 0.5 + 0.5
     ring_secondary = np.sin(yy * 0.34 + warp * 1.3 + 1.1) * 0.5 + 0.5
@@ -438,13 +609,23 @@ def _make_wood_texture(path: Path, rng: np.random.Generator, dark: bool = False)
         r = 104 + 48 * grain + 10 * streaks + pores
         g = 56 + 29 * grain + 6 * streaks + pores * 0.7
         b = 26 + 16 * grain + 3 * streaks + pores * 0.5
-    arr = np.stack([r, g, b], axis=-1)
-    arr = np.clip(arr, 0, 255).astype(np.uint8)
-    Image.fromarray(arr, mode="RGB").save(path)
+    arr = np.ascontiguousarray(np.clip(np.stack([r, g, b], axis=-1), 0, 255).astype(np.uint8))
+    _WOOD_TEX_CACHE[dark] = arr
+    return arr
 
 
-def _make_coin_texture(path: Path, is_heads: bool) -> None:
-    """Create a high-contrast metallic coin face texture (Heads or Tails)."""
+def _make_wood_texture(path: Path, rng: np.random.Generator, dark: bool = False) -> None:
+    """Write procedural walnut/mahogany wood grain texture to `path`."""
+    _ = rng
+    Image.fromarray(_get_wood_texture(dark=dark), mode="RGB").save(path)
+
+
+def _get_coin_texture(is_heads: bool) -> np.ndarray:
+    """Return cached metallic coin face texture (`256x256x3` uint8)."""
+    cached = _COIN_TEX_CACHE.get(is_heads)
+    if cached is not None:
+        return cached
+
     size = 256
     if is_heads:
         bg = (242, 198, 66)
@@ -474,15 +655,33 @@ def _make_coin_texture(path: Path, is_heads: bool) -> None:
         fill=fg,
         font=font,
     )
-    img.save(path)
+    arr = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+    _COIN_TEX_CACHE[is_heads] = arr
+    return arr
+
+
+def _make_coin_texture(path: Path, is_heads: bool) -> None:
+    """Write metallic coin face texture (Heads or Tails) to `path`."""
+    Image.fromarray(_get_coin_texture(is_heads), mode="RGB").save(path)
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    return mujoco_gpu.load_font(size, bold=True)
+    if mujoco_gpu is not None:
+        return mujoco_gpu.load_font(size, bold=True)
+    try:
+        import mujoco_gpu as _mgpu
+
+        return _mgpu.load_font(size, bold=True)
+    except Exception:
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
 
 
 def _add_d6_pips(body: Any, half: float) -> None:
     """Attach crisp 3D visual-only pip markers to all 6 faces of a d6."""
+    _, mj = _ensure_mujoco()
     # 2D pip coordinates in [-1, 1] x [-1, 1] for values 1..6
     s = 0.52 * half
     pip_layouts: dict[int, list[tuple[float, float]]] = {
@@ -516,7 +715,7 @@ def _add_d6_pips(body: Any, half: float) -> None:
                 n[2] * (half + pip_h * 0.5) + u[2] * pu + v[2] * pv,
             ]
             body.add_geom(
-                type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                type=mj.mjtGeom.mjGEOM_CYLINDER,
                 size=[r_use, pip_h, 0.0],
                 pos=pos,
                 quat=quat,
@@ -527,8 +726,14 @@ def _add_d6_pips(body: Any, half: float) -> None:
             )
 
 
-def _lookat_xyaxes(eye: np.ndarray, target: np.ndarray, up: np.ndarray = np.array([0.0, 0.0, 1.0])) -> list[float]:
+def _lookat_xyaxes(
+    eye: np.ndarray,
+    target: np.ndarray,
+    up: np.ndarray | None = None,
+) -> list[float]:
     """Compute MuJoCo camera xyaxes=[x_x, x_y, x_z, y_x, y_y, y_z] looking from eye to target."""
+    if up is None:
+        up = np.array([0.0, 0.0, 1.0])
     forward = _normalize(target - eye)
     right = _normalize(np.cross(forward, up))
     cam_up = _normalize(np.cross(right, forward))
@@ -556,17 +761,19 @@ def _random_unit_quat(rng: np.random.Generator) -> list[float]:
 def build_scene(
     dice_specs: list[dict[str, Any]],
     rng: np.random.Generator,
-    tex_dir: Path,
+    tex_dir: Path | None = None,
 ) -> tuple[mujoco.MjModel, list[dict[str, Any]]]:
     """Construct the procedural MjSpec dice tray and compile to MjModel."""
-    spec = mujoco.MjSpec()
+    _ = tex_dir
+    _, mj = _ensure_mujoco()
+    spec = mj.MjSpec()
     spec.modelname = "vivy_dice_tray"
 
     # Physics tuning (following MuJoCo best practices)
     spec.option.timestep = TIMESTEP
     spec.option.gravity = [0.0, 0.0, -9.81]
-    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
-    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+    spec.option.integrator = mj.mjtIntegrator.mjINT_IMPLICITFAST
+    spec.option.cone = mj.mjtCone.mjCONE_ELLIPTIC
     spec.option.impratio = 5.0
     spec.option.iterations = 60
 
@@ -583,32 +790,29 @@ def build_scene(
     # Subtle warm studio gradient skybox
     spec.add_texture(
         name="studio_sky",
-        type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
-        builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
+        type=mj.mjtTexture.mjTEXTURE_SKYBOX,
+        builtin=mj.mjtBuiltin.mjBUILTIN_GRADIENT,
         rgb1=[0.16, 0.13, 0.11],
         rgb2=[0.05, 0.04, 0.04],
         width=256,
         height=256,
     )
 
-    # Generate procedural textures
-    felt_path = tex_dir / "felt.png"
-    wood_path = tex_dir / "wood.png"
-    table_path = tex_dir / "table.png"
-    heads_path = tex_dir / "coin_heads.png"
-    tails_path = tex_dir / "coin_tails.png"
-    _make_felt_texture(felt_path, rng)
-    _make_wood_texture(wood_path, rng, dark=False)
-    _make_wood_texture(table_path, rng, dark=True)
-    _make_coin_texture(heads_path, is_heads=True)
-    _make_coin_texture(tails_path, is_heads=False)
+    needed_sides = {int(d["sides"]) for d in dice_specs}
 
-    # Register textures & materials
-    spec.add_texture(
-        name="felt_tex",
-        type=mujoco.mjtTexture.mjTEXTURE_2D,
-        file=str(felt_path),
-    )
+    def _add_ram_texture(name: str, arr: np.ndarray) -> None:
+        spec.add_texture(
+            name=name,
+            type=mj.mjtTexture.mjTEXTURE_2D,
+            builtin=mj.mjtBuiltin.mjBUILTIN_NONE,
+            width=int(arr.shape[1]),
+            height=int(arr.shape[0]),
+            nchannel=3,
+            data=arr.ravel(),
+        )
+
+    # Register RAM-cached textures & materials (coins only when rolled)
+    _add_ram_texture("felt_tex", _get_felt_texture())
     spec.add_material(
         name="felt_mat",
         textures=["", "felt_tex", "", "", "", "", "", "", "", ""],
@@ -618,11 +822,7 @@ def build_scene(
         reflectance=0.0,
     )
 
-    spec.add_texture(
-        name="wood_tex",
-        type=mujoco.mjtTexture.mjTEXTURE_2D,
-        file=str(wood_path),
-    )
+    _add_ram_texture("wood_tex", _get_wood_texture(dark=False))
     spec.add_material(
         name="wood_mat",
         textures=["", "wood_tex", "", "", "", "", "", "", "", ""],
@@ -638,11 +838,7 @@ def build_scene(
         shininess=0.72,
     )
 
-    spec.add_texture(
-        name="table_tex",
-        type=mujoco.mjtTexture.mjTEXTURE_2D,
-        file=str(table_path),
-    )
+    _add_ram_texture("table_tex", _get_wood_texture(dark=True))
     spec.add_material(
         name="table_mat",
         textures=["", "table_tex", "", "", "", "", "", "", "", ""],
@@ -652,32 +848,28 @@ def build_scene(
         reflectance=0.02,
     )
 
-    spec.add_texture(
-        name="coin_heads_tex",
-        type=mujoco.mjtTexture.mjTEXTURE_2D,
-        file=str(heads_path),
-    )
-    spec.add_material(
-        name="coin_heads_mat",
-        textures=["", "coin_heads_tex", "", "", "", "", "", "", "", ""],
-        specular=0.95,
-        shininess=0.9,
-    )
+    if 2 in needed_sides:
+        _add_ram_texture("coin_heads_tex", _get_coin_texture(is_heads=True))
+        spec.add_material(
+            name="coin_heads_mat",
+            textures=["", "coin_heads_tex", "", "", "", "", "", "", "", ""],
+            specular=0.95,
+            shininess=0.9,
+        )
 
-    spec.add_texture(
-        name="coin_tails_tex",
-        type=mujoco.mjtTexture.mjTEXTURE_2D,
-        file=str(tails_path),
-    )
-    spec.add_material(
-        name="coin_tails_mat",
-        textures=["", "coin_tails_tex", "", "", "", "", "", "", "", ""],
-        specular=0.95,
-        shininess=0.9,
-    )
+        _add_ram_texture("coin_tails_tex", _get_coin_texture(is_heads=False))
+        spec.add_material(
+            name="coin_tails_mat",
+            textures=["", "coin_tails_tex", "", "", "", "", "", "", "", ""],
+            specular=0.95,
+            shininess=0.9,
+        )
 
     # Metallic gold coin & ivory d6 materials; polyhedral dice get per-face numbered atlases below
-    for s, col in DIE_COLORS.items():
+    for s in (2, 6):
+        if s not in needed_sides:
+            continue
+        col = DIE_COLORS[s]
         if s == 2:
             spec.add_material(
                 name=f"die_mat_d{s}",
@@ -685,7 +877,7 @@ def build_scene(
                 specular=0.95,
                 shininess=0.9,
             )
-        elif s == 6:
+        else:
             spec.add_material(
                 name=f"die_mat_d{s}",
                 rgba=col,
@@ -733,7 +925,7 @@ def build_scene(
     # Dark wood tabletop underneath
     spec.worldbody.add_geom(
         name="tabletop",
-        type=mujoco.mjtGeom.mjGEOM_PLANE,
+        type=mj.mjtGeom.mjGEOM_PLANE,
         pos=[0.0, 0.0, -0.024],
         size=[1.5, 1.5, 0.1],
         material="table_mat",
@@ -745,7 +937,7 @@ def build_scene(
     felt_radius = TRAY_APOTHEM / math.cos(math.pi / 8.0) + 0.008
     spec.worldbody.add_geom(
         name="tray_felt",
-        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        type=mj.mjtGeom.mjGEOM_CYLINDER,
         pos=[0.0, 0.0, -0.012],
         size=[felt_radius, 0.012, 0.0],
         material="felt_mat",
@@ -765,7 +957,7 @@ def build_scene(
         q = [math.cos(angle / 2.0), 0.0, 0.0, math.sin(angle / 2.0)]
         spec.worldbody.add_geom(
             name=f"wall_{i}",
-            type=mujoco.mjtGeom.mjGEOM_BOX,
+            type=mj.mjtGeom.mjGEOM_BOX,
             pos=[cx, cy, WALL_HEIGHT * 0.5 - 0.012],
             quat=q,
             size=[WALL_THICKNESS * 0.5, side_half, (WALL_HEIGHT + 0.012) * 0.5],
@@ -777,7 +969,7 @@ def build_scene(
         # Subtle warm brass top bevel cap (visual only)
         spec.worldbody.add_geom(
             name=f"wall_trim_{i}",
-            type=mujoco.mjtGeom.mjGEOM_BOX,
+            type=mj.mjtGeom.mjGEOM_BOX,
             pos=[cx, cy, WALL_HEIGHT + 0.002],
             quat=q,
             size=[WALL_THICKNESS * 0.36, side_half * 0.99, 0.003],
@@ -788,7 +980,7 @@ def build_scene(
         # Invisible upper guard wall so wild ricochets never escape the tray
         spec.worldbody.add_geom(
             name=f"wall_guard_{i}",
-            type=mujoco.mjtGeom.mjGEOM_BOX,
+            type=mj.mjtGeom.mjGEOM_BOX,
             pos=[cx, cy, WALL_HEIGHT + 0.16],
             quat=q,
             size=[WALL_THICKNESS * 0.5, side_half, 0.16],
@@ -798,7 +990,7 @@ def build_scene(
             solref=[0.008, 0.55],
         )
 
-    # Register UV-mapped numbered polyhedron meshes & texture atlases once per needed die type
+    # Register UV-mapped numbered polyhedron meshes & RAM-cached texture atlases once per needed die type
     mesh_builders = {
         4: build_d4_geometry,
         8: build_d8_geometry,
@@ -807,19 +999,20 @@ def build_scene(
         20: build_d20_geometry,
     }
     poly_face_tables: dict[int, list[tuple[int, np.ndarray]]] = {}
-    needed_sides = {int(d["sides"]) for d in dice_specs}
     for s in sorted(needed_sides):
         if s in mesh_builders:
             verts, tris, uvs, face_table = mesh_builders[s]()
             values = [v for v, _ in face_table]
-            atlas_path = tex_dir / f"die_atlas_d{s}.png"
-            _make_poly_die_atlas(s, values, DIE_COLORS[s], atlas_path)
-            tex_name = f"die_tex_d{s}"
-            spec.add_texture(
-                name=tex_name,
-                type=mujoco.mjtTexture.mjTEXTURE_2D,
-                file=str(atlas_path),
+            atlas_arr = _get_poly_die_atlas(
+                s,
+                values,
+                DIE_COLORS[s],
+                verts=verts,
+                uvs=uvs,
+                face_table=face_table,
             )
+            tex_name = f"die_tex_d{s}"
+            _add_ram_texture(tex_name, atlas_arr)
             spec.add_material(
                 name=f"die_mat_d{s}",
                 textures=["", tex_name, "", "", "", "", "", "", "", ""],
@@ -884,7 +1077,7 @@ def build_scene(
             coin_h = 0.0032
             body.add_geom(
                 name=f"{body_name}_geom",
-                type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                type=mj.mjtGeom.mjGEOM_CYLINDER,
                 size=[coin_r, coin_h, 0.0],
                 material=die_mat_name,
                 density=3500.0,
@@ -895,7 +1088,7 @@ def build_scene(
             # Heads (+Z) & Tails (-Z) textured medallions
             body.add_geom(
                 name=f"{body_name}_heads",
-                type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                type=mj.mjtGeom.mjGEOM_CYLINDER,
                 pos=[0.0, 0.0, coin_h + 0.00025],
                 size=[coin_r * 0.90, 0.00025, 0.0],
                 material="coin_heads_mat",
@@ -905,7 +1098,7 @@ def build_scene(
             )
             body.add_geom(
                 name=f"{body_name}_tails",
-                type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                type=mj.mjtGeom.mjGEOM_CYLINDER,
                 pos=[0.0, 0.0, -(coin_h + 0.00025)],
                 size=[coin_r * 0.90, 0.00025, 0.0],
                 material="coin_tails_mat",
@@ -918,7 +1111,7 @@ def build_scene(
             half = 0.0205
             body.add_geom(
                 name=f"{body_name}_geom",
-                type=mujoco.mjtGeom.mjGEOM_BOX,
+                type=mj.mjtGeom.mjGEOM_BOX,
                 size=[half, half, half],
                 material=die_mat_name,
                 density=1350.0,
@@ -933,7 +1126,7 @@ def build_scene(
             poly_solref = [0.008, 1.15] if sides == 4 else [0.006, 0.44]
             body.add_geom(
                 name=f"{body_name}_geom",
-                type=mujoco.mjtGeom.mjGEOM_MESH,
+                type=mj.mjtGeom.mjGEOM_MESH,
                 meshname=f"mesh_d{sides}",
                 material=die_mat_name,
                 density=1350.0,
@@ -1051,16 +1244,16 @@ def _overlay_settled_hud(rgb: np.ndarray, rolls: list[dict[str, Any]]) -> np.nda
     draw = ImageDraw.Draw(overlay)
 
     scale = HEIGHT / 480.0
-    font = _load_font(int(round(23 * scale)))
-    pill_h = int(round(44 * scale))
-    dot_r = int(round(7 * scale))
-    dot_space = int(round(24 * scale))
-    pad_left = int(round(14 * scale))
-    pad_right = int(round(16 * scale))
-    gap = int(round(10 * scale))
-    row_gap = int(round(9 * scale))
-    radius = int(round(12 * scale))
-    border_w = max(2, int(round(2.5 * scale)))
+    font = _load_font(round(23 * scale))
+    pill_h = round(44 * scale)
+    dot_r = round(7 * scale)
+    dot_space = round(24 * scale)
+    pad_left = round(14 * scale)
+    pad_right = round(16 * scale)
+    gap = round(10 * scale)
+    row_gap = round(9 * scale)
+    radius = round(12 * scale)
+    border_w = max(2, round(2.5 * scale))
 
     items: list[tuple[str, tuple[int, int, int], int]] = []
     for r in rolls:
@@ -1071,7 +1264,7 @@ def _overlay_settled_hud(rgb: np.ndarray, rolls: list[dict[str, Any]]) -> np.nda
         items.append((text, DIE_BADGE_RGB[sides], pad_left + dot_space + tw + pad_right))
 
     rows: list[list[tuple[str, tuple[int, int, int], int]]] = [[]]
-    max_row_w = WIDTH - int(round(28 * scale))
+    max_row_w = WIDTH - round(28 * scale)
     cur_w = 0
     for item in items:
         w = item[2]
@@ -1085,7 +1278,7 @@ def _overlay_settled_hud(rgb: np.ndarray, rolls: list[dict[str, Any]]) -> np.nda
             cur_w += w
 
     total_h = len(rows) * pill_h + (len(rows) - 1) * row_gap
-    y_start = HEIGHT - total_h - int(round(14 * scale))
+    y_start = HEIGHT - total_h - round(14 * scale)
 
     for r_idx, row in enumerate(rows):
         row_w = sum(it[2] for it in row) + gap * (len(row) - 1)
@@ -1118,6 +1311,8 @@ def _overlay_settled_hud(rgb: np.ndarray, rolls: list[dict[str, Any]]) -> np.nda
 
 
 def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
+    mgpu, mj = _ensure_mujoco()
+
     dice_specs = payload.get("dice")
     if not isinstance(dice_specs, list) or not dice_specs:
         raise ValueError("`dice` must be a non-empty list")
@@ -1125,7 +1320,7 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"at most {MAX_DICE} dice per roll")
     for d in dice_specs:
         sides = d.get("sides") if isinstance(d, dict) else None
-        if sides not in VALID_SIDES:
+        if isinstance(sides, bool) or not isinstance(sides, int) or sides not in VALID_SIDES:
             raise ValueError(f"unsupported die sides: {sides!r} (valid: {VALID_SIDES})")
 
     output_mp4 = payload.get("output_mp4")
@@ -1133,15 +1328,23 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("`output_mp4` must be a non-empty path string")
     keyframe_png = payload.get("keyframe_png")
     seed = payload.get("seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        try:
+            seed = int(seed)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid seed: {seed!r}") from exc
     rng = np.random.default_rng(seed)
 
-    with tempfile.TemporaryDirectory(prefix="vivy_dice_tex_") as tmp_tex:
-        model, die_records = build_scene(dice_specs, rng, Path(tmp_tex))
+    model, die_records = build_scene(dice_specs, rng)
 
-    data = mujoco.MjData(model)
+    data = mj.MjData(model)
+    die_dof_slices: list[slice] = []
     for rec in die_records:
-        data.joint(rec["joint_name"]).qvel[:] = rec["init_qvel"]
-    mujoco.mj_forward(model, data)
+        dof = int(model.joint(rec["joint_name"]).dofadr[0])
+        sl = slice(dof, dof + 6)
+        die_dof_slices.append(sl)
+        data.qvel[sl] = rec["init_qvel"]
+    mj.mj_forward(model, data)
 
     out_path = Path(output_mp4)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1157,6 +1360,7 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
             die_geom_jnt[gid] = int(model.joint(rec["joint_name"]).dofadr[0])
         except KeyError:
             pass
+    geom_names = {i: (mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, i) or "") for i in range(model.ngeom)}
 
     audio_events: list[tuple[float, str, float, float]] = []
     last_pair_sfx: dict[tuple[int, int], float] = {}
@@ -1185,18 +1389,18 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
             "-i",
             "-",
             "-an",
-            *mujoco_gpu.ffmpeg_h264_args(crf=20),
+            *mgpu.ffmpeg_h264_args(crf=20, faststart=False),
             raw_video_mp4,
         ]
 
-        writer = mujoco_gpu.AsyncVideoWriter(ffmpeg_cmd)
+        writer = mgpu.AsyncVideoWriter(ffmpeg_cmd)
 
         frame_dt = 1.0 / FPS
         next_frame_t = 0.0
         settled_elapsed = 0.0
 
         try:
-            with mujoco_gpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
+            with mgpu.SceneRenderer(model, height=HEIGHT, width=WIDTH) as renderer:
                 while data.time < MAX_SIM_SECONDS:
                     if data.time >= next_frame_t - 1e-9:
                         ready = renderer.submit_frame(data, camera="tray_cam")
@@ -1205,8 +1409,10 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
                             rendered_frames += 1
                         next_frame_t += frame_dt
 
-                    mujoco.mj_step(model, data)
+                    mj.mj_step(model, data)
                     step_count += 1
+                    if not (np.all(np.isfinite(data.qpos)) and np.all(np.isfinite(data.qvel))):
+                        raise ValueError("Dice simulation diverged (non-finite state)")
 
                     # Sample real contacts at 250 Hz for felt thuds, wood knocks & die clatter
                     if step_count % 2 == 0 and data.ncon > 0:
@@ -1247,10 +1453,7 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
                             else:
                                 other_gid = g2 if s1 is not None else g1
                                 die_s = s1 if s1 is not None else s2
-                                other_name = (
-                                    mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, other_gid)
-                                    or ""
-                                )
+                                other_name = geom_names.get(other_gid, "")
                                 if die_s == 2 and rel_speed > 0.30:
                                     kind = "coin_clink"
                                 elif "wall" in other_name or "rim" in other_name:
@@ -1259,10 +1462,10 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
                                     kind = "felt_thud"
                             audio_events.append((sim_t, kind, intensity, pan))
 
-                    # Check if all dice are settled
+                    # Check if all dice are settled using hoisted dof slices
                     all_calm = True
-                    for rec in die_records:
-                        qvel = data.joint(rec["joint_name"]).qvel
+                    for sl in die_dof_slices:
+                        qvel = data.qvel[sl]
                         lin_speed = float(np.linalg.norm(qvel[:3]))
                         ang_speed = float(np.linalg.norm(qvel[3:]))
                         if lin_speed > SETTLE_LIN_VEL or ang_speed > SETTLE_ANG_VEL:
@@ -1288,7 +1491,7 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
                 final_rgb = renderer.render_frame(data, camera="tray_cam").copy()
                 hud_rgb = _overlay_settled_hud(final_rgb, rolls)
 
-                hold_frames = max(1, int(round(HOLD_SECONDS * FPS)))
+                hold_frames = max(1, round(HOLD_SECONDS * FPS))
                 hud_bytes = hud_rgb.tobytes()
                 for _ in range(hold_frames):
                     writer.write(hud_bytes)
@@ -1305,13 +1508,13 @@ def simulate_and_render(payload: dict[str, Any]) -> dict[str, Any]:
         writer.close()
 
         duration_s = rendered_frames / float(FPS)
-        mujoco_gpu.synthesize_contact_wav(
+        mgpu.synthesize_contact_wav(
             audio_events,
             duration_s,
             audio_wav,
             seed=int(rng.integers(1, 1_000_000)),
         )
-        mujoco_gpu.mux_wav_into_mp4(raw_video_mp4, audio_wav, str(out_path))
+        mgpu.mux_wav_into_mp4(raw_video_mp4, audio_wav, str(out_path))
 
     return {
         "ok": True,
@@ -1324,16 +1527,39 @@ def run_request(payload: dict[str, Any]) -> dict[str, Any]:
     return simulate_and_render(payload)
 
 
-def main() -> None:
+def main() -> int:
+    # Redirect OS fd 1 -> fd 2 BEFORE importing mujoco_gpu / mujoco so C/C++ stdout
+    # logs never corrupt the single-line JSON protocol stream.
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
     try:
+        _ensure_mujoco()
         raw = sys.stdin.buffer.read().decode("utf-8")
+        if not raw.strip():
+            raise ValueError("Empty stdin; expected JSON payload")
         payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON object on stdin")
         result = simulate_and_render(payload)
-        sys.stdout.write(json.dumps(result) + "\n")
-    except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
-        sys.exit(1)
+        proto_out.write(json.dumps(result, allow_nan=False) + "\n")
+        proto_out.flush()
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        err_msg = str(exc) or type(exc).__name__
+        proto_out.write(json.dumps({"ok": False, "error": err_msg}, allow_nan=False) + "\n")
+        proto_out.flush()
+        return 1
+    finally:
+        try:
+            os.dup2(proto_fd, 1)
+        except OSError:
+            pass
+        try:
+            proto_out.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

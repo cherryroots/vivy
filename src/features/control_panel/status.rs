@@ -9,6 +9,7 @@
 //! the graphs' samples are read back then; between those, the same samples are drawn.
 //! If the picture can't be drawn, the message shows the same information as an embed.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ use crate::util::discord::{
     ChannelId, Draft, MessageId, VIVY_TEAL, button, buttons, dashboard_back_button, emoji,
     error_code, field, is_network_error, no_pings, v2_container, v2_separator, v2_text,
 };
+use crate::util::mujoco::{self, RemoteHealth, RemoteWorkerStats};
 use crate::util::{shorten, svg};
 
 pub const MIGRATIONS: &[&str] = &[
@@ -102,20 +104,37 @@ pub(super) async fn render_owner_status_v2(ctx: &BotCtx) -> Draft {
     render_owner_status_v2_with_notice(ctx, None).await
 }
 
+/// Renders the Owner Bot Status screen bypassing the GPU worker `/health` TTL cache.
+pub(super) async fn render_owner_status_v2_fresh(ctx: &BotCtx) -> Draft {
+    let (d, db_health, gpu_worker) = gather_owner_with_freshness(ctx, true).await;
+    build_owner_status_v2(&d, db_health.as_ref(), gpu_worker.as_ref(), None)
+}
+
 /// Renders the Owner Bot Status screen with an optional status notice banner (e.g. after
 /// running online DB checkpoint & optimize).
 pub(super) async fn render_owner_status_v2_with_notice(
     ctx: &BotCtx,
     notice: Option<&str>,
 ) -> Draft {
-    let (d, db_health) = gather_owner(ctx).await;
-    build_owner_status_v2(&d, db_health.as_ref(), notice)
+    let (d, db_health, gpu_worker) = gather_owner_with_freshness(ctx, false).await;
+    build_owner_status_v2(&d, db_health.as_ref(), gpu_worker.as_ref(), notice)
 }
 
-async fn gather_owner(ctx: &BotCtx) -> (Dashboard, Option<DbHealth>) {
-    tokio::join!(gather(ctx), async {
-        ctx.db.health_snapshot(ctx.db.path()).await.ok()
-    })
+async fn gather_owner_with_freshness(
+    ctx: &BotCtx,
+    fresh: bool,
+) -> (Dashboard, Option<DbHealth>, Option<RemoteWorkerStats>) {
+    tokio::join!(
+        gather(ctx),
+        async { ctx.db.health_snapshot(ctx.db.path()).await.ok() },
+        async {
+            if fresh {
+                mujoco::remote_stats_fresh().await
+            } else {
+                mujoco::remote_stats().await
+            }
+        }
+    )
 }
 
 fn format_footprint_size(bytes: u64) -> String {
@@ -129,6 +148,7 @@ fn format_footprint_size(bytes: u64) -> String {
 fn build_owner_status_v2(
     d: &Dashboard,
     db_health: Option<&DbHealth>,
+    gpu_worker: Option<&RemoteWorkerStats>,
     notice: Option<&str>,
 ) -> Draft {
     let latency = d
@@ -207,6 +227,70 @@ fn build_owner_status_v2(
                 .map(|t| format!("`{}` ({})", t.name, format_footprint_size(t.bytes)))
                 .collect();
             lines.push(format!("• Top tables: {}", tables.join(", ")));
+        }
+    }
+
+    if let Some(gpu) = gpu_worker {
+        lines.push("\n**GPU Worker**".to_string());
+        let mut status_line = format!("• Status: {}", gpu.health.display_stat());
+        if let Some(name) = gpu.gpu.as_deref().filter(|s| !s.is_empty()) {
+            let _ = write!(status_line, " · GPU: {}", shorten(name, 64));
+        }
+        lines.push(status_line);
+
+        if gpu.version.is_some() || gpu.uptime_secs.is_some() || gpu.hot_pool.is_some() {
+            let mut meta_parts = Vec::new();
+            if let Some(ver) = gpu.version.as_deref().filter(|s| !s.is_empty()) {
+                let commit = gpu
+                    .commit
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!(" (`{c}`)"))
+                    .unwrap_or_default();
+                meta_parts.push(format!("v{ver}{commit}"));
+            }
+            if let Some(up) = gpu.uptime_secs {
+                meta_parts.push(format!(
+                    "up {}",
+                    human_duration(chrono::TimeDelta::seconds(up as i64))
+                ));
+            }
+            if let Some(hp) = &gpu.hot_pool_stats {
+                meta_parts.push(format!(
+                    "hot pool {}/{} idle (spawning {}, respawns {})",
+                    hp.idle, hp.max_slots, hp.spawning, hp.respawns
+                ));
+            } else if let Some(hot) = gpu.hot_pool {
+                meta_parts.push(format!("hot pool {}", if hot { "on" } else { "off" }));
+            }
+            if !meta_parts.is_empty() {
+                lines.push(format!("• {}", meta_parts.join(" · ")));
+            }
+        }
+
+        if !matches!(
+            gpu.health,
+            RemoteHealth::Offline | RemoteHealth::Unconfigured
+        ) {
+            let done = gpu.completed.max(gpu.renders);
+            let mut counts = format!(
+                "• Active: {} · Queued: {} · Done: {} · Failed: {} · Rejected: {}",
+                gpu.active, gpu.queued, done, gpu.failed, gpu.rejected
+            );
+            if let Some(lat) = &gpu.latency_ms {
+                let _ = write!(
+                    counts,
+                    " · p50/p95/max: {}/{}/{} ms",
+                    lat.p50, lat.p95, lat.max
+                );
+            }
+            lines.push(counts);
+            if let Some(err) = gpu.last_error.as_deref().filter(|s| !s.is_empty()) {
+                lines.push(format!(
+                    "• Last worker error: `{}`",
+                    shorten(&err.replace('\n', " "), 120)
+                ));
+            }
         }
     }
 
@@ -1182,7 +1266,7 @@ mod tests {
             ],
         };
         let notice = "Report: checkpointed 12 pages, vacuumed=true, optimized=true";
-        let draft = build_owner_status_v2(&dashboard, Some(&health), Some(notice));
+        let draft = build_owner_status_v2(&dashboard, Some(&health), None, Some(notice));
 
         let json = serde_json::to_value(&draft).unwrap();
         let children = json["components"][0]["components"].as_array().unwrap();
@@ -1204,12 +1288,126 @@ mod tests {
         assert_eq!(btns[1]["emoji"]["name"], "🧹");
         assert_eq!(btns[2]["custom_id"], "dashboard:home");
 
-        let without_health = build_owner_status_v2(&dashboard, None, None);
+        let without_health = build_owner_status_v2(&dashboard, None, None, None);
         let j2 = serde_json::to_value(&without_health).unwrap();
         let t2 = j2["components"][0]["components"][0]["content"]
             .as_str()
             .unwrap();
         assert!(!t2.contains("**Database Health**"));
+        assert!(!t2.contains("**GPU Worker**"));
+    }
+
+    #[test]
+    fn owner_status_v2_renders_gpu_worker_section_below_db_health_within_v2_limits() {
+        use crate::core::db::{DbLatencySummary, TableFootprint};
+        use crate::core::logging::ErrorStats;
+        use crate::util::mujoco::{RemoteHotPoolStats, RemoteLatencyStats};
+        use chrono::TimeDelta;
+
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let dashboard = Dashboard {
+            now,
+            bot_name: "Vivy".into(),
+            version: "0.3.0 · abc1234".into(),
+            uptime: TimeDelta::hours(4),
+            servers: 5,
+            latency_ms: Some(38.0),
+            memory_mb: Some(140.0),
+            database_mb: 14.0,
+            errors: ErrorStats {
+                last_hour: 0,
+                last_day: 0,
+                per_hour: [0; 24],
+                last: None,
+            },
+            ai: None,
+            spends: Vec::new(),
+            features: Vec::new(),
+            panels: Vec::new(),
+            timers: Vec::new(),
+            history: History::new(),
+        };
+        let db_health = DbHealth {
+            main_bytes: 12 * 1_048_576,
+            wal_bytes: 2 * 1_048_576,
+            page_size: 16_384,
+            page_count: 768,
+            freelist_count: 16,
+            freelist_bytes: 16 * 16_384,
+            auto_vacuum: 2,
+            journal_mode: "wal".to_string(),
+            latency: DbLatencySummary {
+                reads: 200,
+                writes: 50,
+                slow_queries: 0,
+                p50_us: 1_000,
+                p95_us: 4_000,
+                max_us: 12_000,
+                sample_count: 250,
+            },
+            top_tables: vec![TableFootprint {
+                name: "chat_turns".to_string(),
+                bytes: 5 * 1_048_576,
+            }],
+        };
+        let gpu = RemoteWorkerStats {
+            health: RemoteHealth::Ready {
+                renderer: Some("filament".into()),
+                encoder: Some("h264_nvenc".into()),
+                active: 1,
+                renders: 42,
+            },
+            version: Some("0.2.0".into()),
+            commit: Some("abc1234".into()),
+            uptime_secs: Some(3665),
+            gpu: Some("NVIDIA GeForce RTX 4080".into()),
+            active: 1,
+            queued: 1,
+            renders: 42,
+            completed: 42,
+            failed: 2,
+            timed_out: 1,
+            rejected: 3,
+            hot_pool: Some(true),
+            draining: false,
+            latency_ms: Some(RemoteLatencyStats {
+                p50: 850,
+                p95: 1420,
+                max: 2100,
+            }),
+            last_error: None,
+            recent_jobs: Vec::new(),
+            hot_pool_stats: Some(RemoteHotPoolStats {
+                idle: 1,
+                busy: 1,
+                spawning: 0,
+                max_slots: 2,
+                respawns: 1,
+            }),
+        };
+
+        let draft = build_owner_status_v2(&dashboard, Some(&db_health), Some(&gpu), None);
+        let json = serde_json::to_value(&draft).unwrap();
+        let children = json["components"][0]["components"].as_array().unwrap();
+        let text = children[0]["content"].as_str().unwrap();
+        assert!(text.chars().count() <= 3900);
+
+        let db_pos = text.find("**Database Health**").unwrap();
+        let gpu_pos = text.find("**GPU Worker**").unwrap();
+        assert!(
+            gpu_pos > db_pos,
+            "GPU Worker must appear below Database Health"
+        );
+        assert!(text.contains("ready (filament · h264_nvenc, 1 active)"));
+        assert!(text.contains("NVIDIA GeForce RTX 4080"));
+        assert!(text.contains("v0.2.0 (`abc1234`)"));
+        assert!(text.contains("Active: 1 · Queued: 1 · Done: 42 · Failed: 2 · Rejected: 3"));
+        assert!(text.contains("p50/p95/max: 850/1420/2100 ms"));
+
+        // Verify button emojis are valid Discord emojis (no bare text-presentation symbols).
+        let btns = children[2]["components"].as_array().unwrap();
+        assert_eq!(btns[0]["emoji"]["name"], "🔄");
+        assert_eq!(btns[1]["emoji"]["name"], "🧹");
     }
 
     #[tokio::test]

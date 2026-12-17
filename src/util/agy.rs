@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tracing::{Instrument as _, info_span};
 
 pub use super::agy_proto::{
     AgyRunRequest, AgyRunResponse, DEFAULT_SOCKET_PATH, DEFAULT_TIMEOUT_SECS, DaemonRequest,
@@ -47,6 +48,10 @@ pub struct AgyRunResult {
 enum Transport {
     Unix(PathBuf),
     Http { base_url: String, token: String },
+}
+
+fn new_request_id() -> String {
+    format!("{:016x}", fastrand::u64(..))
 }
 
 /// Thin async client for `vivy-agyd`.
@@ -146,9 +151,17 @@ impl AgyClient {
             });
         }
 
+        let req_id = req.request_id.get_or_insert_with(new_request_id).clone();
+        let span = info_span!("agy.run", %req_id);
         match &self.transport {
-            Transport::Http { base_url, token } => run_http(base_url, token, req, inputs).await,
-            Transport::Unix(socket_path) => run_unix(socket_path, req, inputs).await,
+            Transport::Http { base_url, token } => {
+                run_http(base_url, token, req, inputs, &req_id)
+                    .instrument(span)
+                    .await
+            }
+            Transport::Unix(socket_path) => {
+                run_unix(socket_path, req, inputs).instrument(span).await
+            }
         }
     }
 }
@@ -158,6 +171,7 @@ async fn run_http(
     token: &str,
     req: AgyRunRequest,
     inputs: &[StagedInput],
+    req_id: &str,
 ) -> Result<AgyRunResult> {
     if token.trim().is_empty() {
         bail!("VIVY_AGY_TOKEN is not set in .env");
@@ -174,6 +188,7 @@ async fn run_http(
         .timeout(wait_timeout)
         .bearer_auth(token)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header("X-Request-Id", req_id)
         .body(body)
         .send()
         .await

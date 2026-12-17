@@ -104,10 +104,54 @@ RUN mkdir -p /opt/kokoro \
 COPY vivy_browse.py /opt/venv/lib/python3.12/site-packages/vivy_browse.py
 COPY vivy_tts.py /opt/venv/lib/python3.12/site-packages/vivy_tts.py
 
-# Pre-warm matplotlib's font cache into a read-only dir so chart runs skip font scanning.
+# Pre-warm matplotlib's font cache into a read-only dir and copy it via sitecustomize.py
+# into $MPLCONFIGDIR (~2 ms) so chart runs skip font scanning without warnings.
 RUN mkdir -p /opt/matplotlib \
     && MPLCONFIGDIR=/opt/matplotlib /opt/venv/bin/python3 -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt; plt.figure()" \
-    && chmod -R a+rX /opt/matplotlib
+    && chmod -R a+rX /opt/matplotlib \
+    && cat <<'PY' > /opt/venv/lib/python3.12/site-packages/sitecustomize.py
+import glob
+import os
+import shutil
+
+_mpl_dir = os.environ.get("MPLCONFIGDIR")
+if _mpl_dir and os.path.isdir("/opt/matplotlib"):
+    try:
+        os.makedirs(_mpl_dir, exist_ok=True)
+        for _src in glob.glob("/opt/matplotlib/fontlist-*.json"):
+            _dst = os.path.join(_mpl_dir, os.path.basename(_src))
+            if not os.path.exists(_dst):
+                shutil.copy2(_src, _dst)
+    except OSError:
+        pass
+PY
+
+# Provide a `typst` CLI shim backed by the Python `typst` package.
+RUN cat <<'PY' > /opt/venv/bin/typst \
+    && chmod 0755 /opt/venv/bin/typst
+#!/opt/venv/bin/python3
+import argparse
+import pathlib
+import sys
+import typst
+
+args = sys.argv[1:]
+if args and args[0] == "compile":
+    args = args[1:]
+parser = argparse.ArgumentParser(prog="typst")
+parser.add_argument("input")
+parser.add_argument("output", nargs="?")
+parser.add_argument("-f", "--format", dest="fmt", default=None)
+parser.add_argument("--root", default=None)
+ns = parser.parse_args(args)
+out = ns.output or str(pathlib.Path(ns.input).with_suffix("." + (ns.fmt or "pdf")))
+kwargs = {"output": out}
+if ns.fmt:
+    kwargs["format"] = ns.fmt
+if ns.root:
+    kwargs["root"] = ns.root
+typst.compile(ns.input, **kwargs)
+PY
 
 # Dedicated unprivileged user and mount points.
 RUN /usr/sbin/groupadd --gid 65532 sandbox \
@@ -118,5 +162,5 @@ RUN /usr/sbin/groupadd --gid 65532 sandbox \
 USER 65532:65532
 WORKDIR /work
 
-# Verify offline Kokoro TTS, audio DSP/MIDI, and creative video/image stack as unprivileged UID 65532.
-RUN /opt/venv/bin/python3 -c "import os, cv2, imageio, librosa, mido, moviepy, mutagen, noisereduce, opensimplex, pedalboard, pretty_midi, pydub, pyloudnorm, skimage, soundfile, vivy_tts; assert os.path.isfile(os.environ['SOUNDFONT_PATH']); info = vivy_tts.speak('Ready.', '/tmp/smoke.mp3'); assert info['duration_secs'] > 0; os.remove('/tmp/smoke.mp3')"
+# Verify offline Kokoro TTS, PDF/diagram/font tools, audio DSP/MIDI, and creative video/image stack as UID 65532.
+RUN /opt/venv/bin/python3 -c "import os, subprocess, cairosvg, cv2, fitz, imageio, librosa, matplotlib, mido, moviepy, mutagen, noisereduce, opensimplex, pedalboard, pretty_midi, pydub, pyloudnorm, skimage, soundfile, typst, vivy_browse, vivy_tts; assert os.path.isfile(os.environ['SOUNDFONT_PATH']); subprocess.run(['convert', '--version'], check=True, stdout=subprocess.DEVNULL); subprocess.run(['typst', '--help'], check=True, stdout=subprocess.DEVNULL); info = vivy_tts.speak('Ready.', '/tmp/smoke.mp3'); assert info['duration_secs'] > 0; os.remove('/tmp/smoke.mp3')"

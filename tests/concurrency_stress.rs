@@ -495,6 +495,7 @@ async fn sandbox_client_surfaces_early_daemon_error_and_respects_timeouts() {
             .workspace(WorkspaceRequest {
                 workspace_id: "guild_1".into(),
                 action: WorkspaceAction::Usage,
+                request_id: None,
             })
             .await
             .is_err()

@@ -37,7 +37,8 @@ use crate::core::{
 use crate::util::count;
 use crate::util::discord::{
     ChannelId, Draft, GuildId, Message, MessageId, Modal, TextBox, UserId, button, buttons, emoji,
-    get_message, message_link, no_pings, v2_container, v2_media, v2_separator, v2_text,
+    get_message, menu, menu_option, menu_row, message_link, no_pings, v2_container, v2_media,
+    v2_separator, v2_text,
 };
 use crate::util::mujoco::Runner;
 use crate::util::shorten;
@@ -56,6 +57,15 @@ You transcribe spoken audio from a Discord voice message, audio clip, or video c
 - If there are multiple distinct speakers, separate them cleanly with line breaks.
 - If the audio is music, sound effects, or has no clear speech, briefly say what is heard.
 - Do not add preambles like \"Here is the transcript:\" — output only the transcript itself.";
+
+const TRANSCRIBE_CUES_SYSTEM: &str = "\
+You transcribe spoken audio into timestamped subtitle cues for a video.
+Return ONLY a valid JSON array (no markdown fences, no commentary) of objects:
+[{\"start\": 0.0, \"end\": 2.4, \"text\": \"Short readable caption line\"}]
+Rules:
+- Keep each cue 1 to 2 short lines (roughly 2-5 seconds each, <= 80 characters).
+- Timestamps are seconds from 0.0 and must satisfy 0.0 <= start < end.
+- Maximum 200 cues. If there is no speech, return [].";
 
 struct CachedTranscript {
     user_id: UserId,
@@ -261,6 +271,9 @@ pub enum AppAction {
     AudioSpeed15(u64),
     AudioSpeed20(u64),
     AudioEditModal(u64),
+    AudioVisualizer(u64),
+    AudioDspMenu(u64),
+    AutoSubtitles(u64),
     ImageCaptionModal(u64),
     Rotate90(u64),
     FlipH(u64),
@@ -286,6 +299,9 @@ impl AppAction {
             Self::AudioSpeed15(m) => format!("media_studio:aud15:{m}"),
             Self::AudioSpeed20(m) => format!("media_studio:aud20:{m}"),
             Self::AudioEditModal(m) => format!("media_studio:aud_edit:{m}"),
+            Self::AudioVisualizer(m) => format!("media_studio:aud_vis:{m}"),
+            Self::AudioDspMenu(m) => format!("media_studio:aud_dsp:{m}"),
+            Self::AutoSubtitles(m) => format!("media_studio:sub:{m}"),
             Self::ImageCaptionModal(m) => format!("media_studio:img_cap:{m}"),
             Self::Rotate90(m) => format!("media_studio:rot90:{m}"),
             Self::FlipH(m) => format!("media_studio:flip_h:{m}"),
@@ -325,6 +341,9 @@ impl AppAction {
             "aud15" => Some(Self::AudioSpeed15(msg_id)),
             "aud20" => Some(Self::AudioSpeed20(msg_id)),
             "aud_edit" => Some(Self::AudioEditModal(msg_id)),
+            "aud_vis" => Some(Self::AudioVisualizer(msg_id)),
+            "aud_dsp" => Some(Self::AudioDspMenu(msg_id)),
+            "sub" => Some(Self::AutoSubtitles(msg_id)),
             "img_cap" => Some(Self::ImageCaptionModal(msg_id)),
             "rot90" => Some(Self::Rotate90(msg_id)),
             "flip_h" => Some(Self::FlipH(msg_id)),
@@ -604,13 +623,27 @@ fn build_menu_card(
             }
         }
         children.push(buttons(video_row));
-        if detected.has_real_video && detected.can_transcribe && detected.audio == 0 {
-            children.push(buttons([button(
-                AppAction::ExtractAudio(msg_id).custom_id(),
-                "Extract MP3",
-                ButtonStyle::Secondary,
-            )
-            .emoji(emoji("🎵"))]));
+        if detected.has_real_video && detected.can_transcribe {
+            let mut video_row2 = Vec::new();
+            if detected.audio == 0 {
+                video_row2.push(
+                    button(
+                        AppAction::ExtractAudio(msg_id).custom_id(),
+                        "Extract MP3",
+                        ButtonStyle::Secondary,
+                    )
+                    .emoji(emoji("🎵")),
+                );
+            }
+            video_row2.push(
+                button(
+                    AppAction::AutoSubtitles(msg_id).custom_id(),
+                    "Auto-Subtitles",
+                    ButtonStyle::Secondary,
+                )
+                .emoji(emoji("💬")),
+            );
+            children.push(buttons(video_row2));
         }
     }
 
@@ -645,8 +678,39 @@ fn build_menu_card(
                 ButtonStyle::Secondary,
             )
             .emoji(emoji("🎚️")),
+            button(
+                AppAction::AudioVisualizer(msg_id).custom_id(),
+                "Visualizer",
+                ButtonStyle::Secondary,
+            )
+            .emoji(emoji("🌊")),
         ]);
         children.push(buttons(audio_row));
+
+        let dsp_options = [
+            menu_option("Normalize (-14 LUFS)", "normalize")
+                .description("Balanced loudness normalization")
+                .emoji(emoji("📏")),
+            menu_option("Voice Clean", "voice_clean")
+                .description("High-pass, denoise & vocal compression")
+                .emoji(emoji("🎙️")),
+            menu_option("Bass Boost", "bass_boost")
+                .description("Punchy low-end EQ + limiter")
+                .emoji(emoji("🔊")),
+            menu_option("Reverb", "reverb")
+                .description("Spacious hall echo")
+                .emoji(emoji("🏛️")),
+            menu_option("Nightcore (1.25×)", "nightcore")
+                .description("Higher pitch & faster tempo")
+                .emoji(emoji("⚡")),
+            menu_option("Slowed + Reverb (0.82×)", "slowed_reverb")
+                .description("Dreamy slowed down mood")
+                .emoji(emoji("🌙")),
+        ];
+        children.push(menu_row(
+            menu(AppAction::AudioDspMenu(msg_id).custom_id(), dsp_options)
+                .placeholder("🎛️ Audio DSP Presets…"),
+        ));
     }
 
     if detected.images > 0 {
@@ -1061,6 +1125,44 @@ fn build_modal_for_op(
             .input("Top text", top)
             .input("Bottom text", bot)
         }
+        MediaOp::AudioVisualizer => {
+            let style = TextBox::short("style")
+                .placeholder("waveform, spectrum, bars, or scope")
+                .value(pre("style").unwrap_or("waveform"))
+                .max_length(24)
+                .required(false);
+            let theme = TextBox::short("theme")
+                .placeholder("teal, blurple, sunset, or mono")
+                .value(pre("theme").unwrap_or("teal"))
+                .max_length(24)
+                .required(false);
+            let mut title = TextBox::short("title")
+                .placeholder("Optional title overlay")
+                .max_length(100)
+                .required(false);
+            if let Some(v) = pre("title") {
+                title = title.value(v);
+            }
+            Modal::new(
+                AppAction::AudioVisualizer(msg_id).custom_id(),
+                "Audio Visualizer",
+            )
+            .input("Style (waveform, spectrum, bars, scope)", style)
+            .input("Theme (teal, blurple, sunset, mono)", theme)
+            .input("Title overlay (optional)", title)
+        }
+        MediaOp::BurnSubtitles => {
+            let style = TextBox::short("style")
+                .placeholder("clean, box, or bold_yellow")
+                .value(pre("style").unwrap_or("clean"))
+                .max_length(24)
+                .required(false);
+            Modal::new(
+                AppAction::AutoSubtitles(msg_id).custom_id(),
+                "Auto-Subtitles",
+            )
+            .input("Subtitle style (clean, box, bold_yellow)", style)
+        }
     }
 }
 
@@ -1189,6 +1291,25 @@ pub async fn on_component(ctx: &BotCtx, i: &ComponentInteraction, action_str: &s
                 "⚡ Speeding up audio (2×)…",
                 false,
                 true,
+            )
+            .await
+        }
+        AppAction::AudioVisualizer(msg_id) => handle_audio_visualizer(ctx, i, msg_id).await,
+        AppAction::AutoSubtitles(msg_id) => handle_auto_subtitles(ctx, i, msg_id).await,
+        AppAction::AudioDspMenu(msg_id) => {
+            let Some(preset) = i.values.first().map(String::as_str) else {
+                return Ok(());
+            };
+            run_quick_edit_component(
+                ctx,
+                i,
+                msg_id,
+                MediaOp::EditAudio,
+                json!({ "op": "edit_audio", "preset": preset }),
+                HashMap::new(),
+                &format!("🎛️ Applying audio preset ({preset})…"),
+                false,
+                false,
             )
             .await
         }
@@ -1334,6 +1455,19 @@ pub async fn on_modal(ctx: &BotCtx, i: &ModalInteraction, action_str: &str) -> R
                 }
             }
             (msg_id, MediaOp::EditAudio, Value::Object(obj), "audio")
+        }
+        AppAction::AudioVisualizer(msg_id) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("op".into(), json!("audio_visualizer"));
+            insert_opt_str(&inputs, "style", &mut obj);
+            insert_opt_str(&inputs, "theme", &mut obj);
+            insert_opt_str(&inputs, "title", &mut obj);
+            (
+                msg_id,
+                MediaOp::AudioVisualizer,
+                Value::Object(obj),
+                "visualizer",
+            )
         }
         AppAction::ImageCaptionModal(msg_id) => {
             let mut obj = serde_json::Map::new();
@@ -1768,31 +1902,29 @@ async fn handle_read_aloud(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) 
             return Ok(());
         }
     };
-    let text = msg.content.trim();
-    if text.is_empty() {
+    let cleaned = clean_text_for_tts(&msg.content);
+    if cleaned.is_empty() {
         i.edit_response(
             ctx,
             error_card(
                 "⚠️ Nothing to Read",
-                "That message has no text content.",
+                "That message has no speakable text (only mentions, custom emojis, or links).",
                 msg_id,
             ),
         )
         .await?;
         return Ok(());
     }
-    let clipped = shorten(text, 1500);
+    let clipped = shorten(&cleaned, 1500);
     let script = format!(
-        "import json, vivy_tts\n\
+        "import vivy_tts\n\
          text = {}\n\
          vivy_tts.speak(text, '/work/out/read_aloud.mp3', voice='af_heart')\n",
         serde_json::to_string(&clipped).unwrap_or_else(|_| "\"\"".into())
     );
-    let ws_id =
-        crate::util::sandbox::workspace_id_for(i.guild_id.map(|g| g.get()), i.user.id.get());
     let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
     let req = crate::util::sandbox::RunRequest {
-        workspace_id: Some(ws_id),
+        workspace_id: None,
         user_id: i.user.id.get().to_string(),
         language: crate::util::sandbox::Language::Python,
         code: script,
@@ -1802,6 +1934,7 @@ async fn handle_read_aloud(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) 
         inputs: Vec::new(),
         fetch_outputs: vec!["read_aloud.mp3".to_string()],
         expect_page: false,
+        request_id: None,
     };
     match client.run(req, Vec::new()).await {
         Ok(res) if res.meta.exit_code == 0 => {
@@ -1863,6 +1996,408 @@ async fn handle_read_aloud(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) 
         }
     }
     Ok(())
+}
+
+async fn handle_audio_visualizer(
+    ctx: &BotCtx,
+    i: &ComponentInteraction,
+    msg_id: u64,
+) -> Result<()> {
+    let settings: Settings = ctx.config.feature("media_studio")?;
+    let runner_msg = if settings.use_sandbox {
+        "Processing in gVisor sandbox…"
+    } else {
+        "Processing locally…"
+    };
+    i.create_response(
+        ctx,
+        Response::UpdateMessage(status_card("🌊 Rendering Visualizer…", runner_msg)),
+    )
+    .await?;
+
+    let can_save_ws =
+        ctx.can_admin(i.user.id) && ctx.allows_async("sandbox", i.guild_id, i.channel_id).await;
+    let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
+    let target_msg_id = MessageId::new(msg_id);
+    let msg = match get_message(&ctx.http, i.channel_id, target_msg_id).await {
+        Ok(m) => m,
+        Err(err) => {
+            i.edit_response(
+                ctx,
+                error_card("⚠️ Message Unavailable", &format!("{err:#}"), msg_id),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let mut sources = message_media_urls(&msg, MediaOp::AudioVisualizer);
+    sources.truncate(1);
+    if sources.is_empty() {
+        i.edit_response(
+            ctx,
+            error_card(
+                "⚠️ No Audio Found",
+                "That message no longer has an audio or video attachment.",
+                msg_id,
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let default_title = msg
+        .attachments
+        .first()
+        .and_then(|att| {
+            att.filename
+                .rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .or(Some(att.filename.as_str()))
+        })
+        .map(|s| s.replace(['_', '-'], " "))
+        .map(|s| shorten(s.trim(), 80))
+        .filter(|s| !s.is_empty());
+
+    let mut args = serde_json::Map::new();
+    args.insert("op".into(), json!("audio_visualizer"));
+    args.insert("style".into(), json!("waveform"));
+    args.insert("theme".into(), json!("teal"));
+    let mut last_inputs = HashMap::from([
+        ("style".to_string(), "waveform".to_string()),
+        ("theme".to_string(), "teal".to_string()),
+    ]);
+    if let Some(title) = default_title {
+        args.insert("title".into(), json!(title));
+        last_inputs.insert("title".to_string(), title);
+    }
+
+    let (payload_map, out_ext) =
+        validate_edit_media_params(MediaOp::AudioVisualizer, &Value::Object(args))
+            .map_err(user_error)?;
+    let guild = i
+        .guild_id
+        .or_else(|| ctx.cache.channel(i.channel_id).and_then(|c| c.guild_id));
+    let max_output_bytes = ctx.upload_limit(guild);
+
+    match execute_edit_media_for_sources(
+        &settings,
+        &runner,
+        i.channel_id,
+        MediaOp::AudioVisualizer,
+        payload_map,
+        out_ext,
+        &sources,
+        max_output_bytes,
+    )
+    .await
+    {
+        Ok(processed) => {
+            let data = Arc::new(processed.data);
+            let token = store_edit(
+                i.user.id,
+                i.channel_id,
+                target_msg_id,
+                MediaOp::AudioVisualizer,
+                processed.out_name.clone(),
+                Arc::clone(&data),
+                last_inputs,
+                true,
+            );
+            i.edit_response(
+                ctx,
+                preview_card(
+                    msg_id,
+                    token,
+                    &processed.out_name,
+                    data.len(),
+                    Some(data.as_slice()),
+                    false,
+                    true,
+                    can_save_ws,
+                    None,
+                ),
+            )
+            .await?;
+        }
+        Err(err) => {
+            i.edit_response(
+                ctx,
+                error_card("⚠️ Visualizer Failed", &format!("{err:#}"), msg_id),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_auto_subtitles(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) -> Result<()> {
+    i.create_response(
+        ctx,
+        Response::UpdateMessage(status_card(
+            "💬 Generating Subtitles…",
+            "Transcribing speech timestamps and burning subtitles into the video…",
+        )),
+    )
+    .await?;
+
+    let can_save_ws =
+        ctx.can_admin(i.user.id) && ctx.allows_async("sandbox", i.guild_id, i.channel_id).await;
+    match run_auto_subtitles(ctx, i.guild_id, i.channel_id, MessageId::new(msg_id)).await {
+        Ok(processed) => {
+            let data = Arc::new(processed.data);
+            let token = store_edit(
+                i.user.id,
+                i.channel_id,
+                MessageId::new(msg_id),
+                MediaOp::BurnSubtitles,
+                processed.out_name.clone(),
+                Arc::clone(&data),
+                HashMap::new(),
+                false,
+            );
+            i.edit_response(
+                ctx,
+                preview_card(
+                    msg_id,
+                    token,
+                    &processed.out_name,
+                    data.len(),
+                    Some(data.as_slice()),
+                    false,
+                    false,
+                    can_save_ws,
+                    None,
+                ),
+            )
+            .await?;
+        }
+        Err(err) => {
+            i.edit_response(
+                ctx,
+                error_card("⚠️ Auto-Subtitles Failed", &format!("{err:#}"), msg_id),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_auto_subtitles(
+    ctx: &BotCtx,
+    guild_id: Option<GuildId>,
+    channel: ChannelId,
+    target_msg_id: MessageId,
+) -> Result<ProcessedMedia> {
+    let provider = ctx
+        .ai
+        .chat()
+        .ok_or_else(|| user_error("No AI model is configured right now."))?;
+    if !provider.hears_audio() {
+        return Err(user_error(
+            "The active AI provider does not support audio transcription (Gemini is required).",
+        ));
+    }
+
+    let msg = get_message(&ctx.http, channel, target_msg_id)
+        .await
+        .map_err(|err| user_error(format!("Could not read that message: {err:#}")))?;
+    let mut video_sources = message_media_urls(&msg, MediaOp::BurnSubtitles);
+    video_sources.truncate(1);
+    let Some((url, ext)) = video_sources.first().cloned() else {
+        return Err(user_error("That message no longer has a video attachment."));
+    };
+
+    let settings: Settings = ctx.config.feature("media_studio")?;
+    let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
+
+    let (audio_payload, audio_ext) = validate_edit_media_params(
+        MediaOp::EditAudio,
+        &json!({ "op": "edit_audio", "format": "mp3", "duration": 60.0 }),
+    )
+    .map_err(user_error)?;
+    let extracted = execute_edit_media_for_sources(
+        &settings,
+        &runner,
+        channel,
+        MediaOp::EditAudio,
+        audio_payload,
+        audio_ext,
+        &[(url.clone(), ext.clone())],
+        MAX_AUDIO_TRANSCRIBE_BYTES,
+    )
+    .await?;
+
+    let request = ChatRequest {
+        system: TRANSCRIBE_CUES_SYSTEM.to_string(),
+        input: Input::Full(vec![Turn {
+            role: Role::User,
+            parts: vec![
+                Part::Audio(ModelFile {
+                    name: "audio.mp3".to_string(),
+                    mime: "audio/mpeg".to_string(),
+                    data: Arc::new(extracted.data),
+                }),
+                Part::Text(
+                    "Generate timestamped subtitle cues as a JSON array for this clip.".to_string(),
+                ),
+            ],
+        }]),
+        tools: Vec::new(),
+        cache_key: "media_studio:subtitles".to_string(),
+        job: "transcribe",
+        answer_now: false,
+    };
+
+    let completed = complete(provider.as_ref(), request, &NoTools, 0).await?;
+    let fallback_dur = cached_clip_duration(target_msg_id.get()).unwrap_or(15.0);
+    let cues = parse_subtitle_cues(&completed.text, fallback_dur);
+    if cues.is_empty() {
+        return Err(user_error("No speech was detected in that video."));
+    }
+
+    let args = json!({
+        "op": "burn_subtitles",
+        "style": "clean",
+        "cues": cues,
+    });
+    let (burn_payload, burn_ext) =
+        validate_edit_media_params(MediaOp::BurnSubtitles, &args).map_err(user_error)?;
+    let guild = guild_id.or_else(|| ctx.cache.channel(channel).and_then(|c| c.guild_id));
+    let max_output_bytes = ctx.upload_limit(guild);
+    execute_edit_media_for_sources(
+        &settings,
+        &runner,
+        channel,
+        MediaOp::BurnSubtitles,
+        burn_payload,
+        burn_ext,
+        &[(url, ext)],
+        max_output_bytes,
+    )
+    .await
+}
+
+/// Strips Discord mentions (`<@...>`, `<@&...>`, `<#...>`), custom emojis (`<:name:id>`,
+/// `<a:name:id>`), and `http(s)://` URLs before offline Kokoro TTS.
+fn clean_text_for_tts(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'<'
+            && let Some(rel_end) = raw[idx..].find('>')
+        {
+            let token = &raw[idx + 1..idx + rel_end];
+            let is_mention = (token.starts_with('@') || token.starts_with('#'))
+                && token[1..]
+                    .trim_start_matches(['!', '&'])
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                && !token[1..].trim_start_matches(['!', '&']).is_empty();
+            let is_emoji = (token.starts_with(':') || token.starts_with("a:"))
+                && token.rsplit_once(':').is_some_and(|(_, id)| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                });
+            let is_angle_url = (token.starts_with("https://") || token.starts_with("http://"))
+                && !token.chars().any(char::is_whitespace);
+            if is_mention || is_emoji || is_angle_url {
+                idx += rel_end + 1;
+                out.push(' ');
+                continue;
+            }
+        }
+        let rest = &raw[idx..];
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end_rel = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+                .unwrap_or(rest.len());
+            idx += end_rel;
+            out.push(' ');
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_subtitle_cues(raw: &str, fallback_duration_secs: f64) -> Vec<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(str::trim)
+        .and_then(|s| s.strip_suffix("```").map(str::trim))
+        .unwrap_or(trimmed);
+
+    let json_candidate = if let (Some(a), Some(b)) = (stripped.find('['), stripped.rfind(']'))
+        && a < b
+    {
+        &stripped[a..=b]
+    } else {
+        stripped
+    };
+
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(json_candidate) {
+        let mut parsed = Vec::new();
+        for item in arr.into_iter().take(200) {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(start) = obj.get("start").and_then(Value::as_f64) else {
+                continue;
+            };
+            let Some(end) = obj.get("end").and_then(Value::as_f64) else {
+                continue;
+            };
+            let Some(text) = obj.get("text").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if start.is_finite()
+                && end.is_finite()
+                && start >= 0.0
+                && end > start
+                && !text.is_empty()
+            {
+                parsed.push(json!({
+                    "start": start,
+                    "end": end,
+                    "text": shorten(text, 160),
+                }));
+            }
+        }
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    // Fallback: split plain transcript into timed ~8-word chunks across clip duration.
+    let words: Vec<&str> = stripped.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let chunks: Vec<String> = words.chunks(8).take(200).map(|w| w.join(" ")).collect();
+    let total_dur = fallback_duration_secs.clamp(2.0, 60.0);
+    let step = (total_dur / chunks.len() as f64).max(0.6);
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            let start = (idx as f64) * step;
+            let end = start + step;
+            json!({
+                "start": (start * 100.0).round() / 100.0,
+                "end": (end * 100.0).round() / 100.0,
+                "text": text,
+            })
+        })
+        .collect()
 }
 
 fn rollback_edit_shared(token: u32) {
@@ -2198,6 +2733,9 @@ mod tests {
             AppAction::AudioSpeed15(12345),
             AppAction::AudioSpeed20(12345),
             AppAction::AudioEditModal(12345),
+            AppAction::AudioVisualizer(12345),
+            AppAction::AudioDspMenu(12345),
+            AppAction::AutoSubtitles(12345),
             AppAction::ImageCaptionModal(12345),
             AppAction::Rotate90(12345),
             AppAction::FlipH(12345),
@@ -2298,7 +2836,7 @@ mod tests {
             }
         }
 
-        // Mixed video + audio + image: 3 action rows with no duplicate custom_ids.
+        // Mixed video + audio + image: 5 action rows within Discord's 5-row / 25-component budget.
         let mixed_card = build_menu_card(
             555,
             &DetectedMedia {
@@ -2317,21 +2855,39 @@ mod tests {
         let Component::Container(mc) = &mixed_card.components.as_ref().unwrap()[0] else {
             panic!("expected V2 Container");
         };
-        // Header + separator + video row + audio row + image row = 5 children (3 action rows).
-        assert_eq!(mc.components.len(), 5);
+        // Header + separator + video row1 + video row2 + audio row + DSP select row + image row = 7 children (5 action rows).
+        assert_eq!(mc.components.len(), 7);
         let mut seen_ids = HashSet::new();
+        let mut action_rows = 0usize;
         for comp in &mc.components {
             if let Component::ActionRow(ar) = comp {
+                action_rows += 1;
+                assert!(ar.components.len() <= 5);
                 for b in &ar.components {
-                    if let Component::Button(btn) = b {
-                        let cid = btn.custom_id.as_deref().unwrap();
-                        assert!(seen_ids.insert(cid), "duplicate custom_id {cid}");
+                    match b {
+                        Component::Button(btn) => {
+                            let cid = btn.custom_id.as_deref().unwrap();
+                            assert!(seen_ids.insert(cid), "duplicate custom_id {cid}");
+                        }
+                        Component::SelectMenu(sm) => {
+                            assert!(
+                                seen_ids.insert(sm.custom_id.as_str()),
+                                "duplicate custom_id {}",
+                                sm.custom_id
+                            );
+                            assert_eq!(sm.options.as_ref().map(Vec::len), Some(6));
+                        }
+                        _ => {}
                     }
                 }
             }
         }
+        assert_eq!(action_rows, 5);
         assert!(seen_ids.contains("media_studio:tx:555"));
         assert!(seen_ids.contains("media_studio:aud15:555"));
+        assert!(seen_ids.contains("media_studio:aud_vis:555"));
+        assert!(seen_ids.contains("media_studio:aud_dsp:555"));
+        assert!(seen_ids.contains("media_studio:sub:555"));
         assert!(seen_ids.contains("media_studio:ext_aud:555"));
 
         // Multi-image message includes Collage button (5 buttons).
@@ -2521,5 +3077,40 @@ mod tests {
         assert!(!parse_yes_no("no").unwrap());
         assert!(!parse_yes_no("0").unwrap());
         assert!(parse_yes_no("maybe").is_err());
+    }
+
+    #[test]
+    fn clean_text_for_tts_strips_mentions_emojis_and_urls() {
+        assert_eq!(
+            clean_text_for_tts(
+                "Hey <@123456> <@!99> check <#42> <@&77> <:wave:111> <a:spin:222> https://example.com/test?a=1 right now!"
+            ),
+            "Hey check right now!"
+        );
+        assert_eq!(
+            clean_text_for_tts("<@123> <:lol:456> http://foo.bar <https://example.com/a>"),
+            ""
+        );
+        assert_eq!(
+            clean_text_for_tts("Look at <https://example.com> now!"),
+            "Look at now!"
+        );
+        assert_eq!(clean_text_for_tts("Hello world!"), "Hello world!");
+    }
+
+    #[test]
+    fn parse_subtitle_cues_parses_json_and_falls_back_to_plain_text() {
+        let json_cues = parse_subtitle_cues(
+            "```json\n[{\"start\": 0.0, \"end\": 1.5, \"text\": \"Hi there\"}]\n```",
+            10.0,
+        );
+        assert_eq!(json_cues.len(), 1);
+        assert_eq!(json_cues[0]["text"], json!("Hi there"));
+
+        let fallback =
+            parse_subtitle_cues("One two three four five six seven eight nine ten", 10.0);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0]["start"], json!(0.0));
+        assert!(fallback[1]["end"].as_f64().unwrap() > fallback[1]["start"].as_f64().unwrap());
     }
 }

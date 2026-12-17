@@ -73,6 +73,9 @@ pub struct AgyRunRequest {
     /// Whether the caller expects a static page bundle under `<job>/out/page/index.html`.
     #[serde(default)]
     pub expect_page: bool,
+    /// Optional correlation ID propagated from `vivy` to `vivy-agyd` logs and `X-Request-Id`.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,5 +262,22 @@ mod tests {
         assert!(validate_conversation_id("").is_err());
         assert_eq!(validate_effort("high").unwrap(), "high");
         assert!(validate_effort("turbo").is_err());
+    }
+
+    #[test]
+    fn agy_run_request_defaults_request_id_to_none() {
+        let legacy = r#"{
+            "prompt": "analyze data",
+            "timeout_secs": 120
+        }"#;
+        let req: AgyRunRequest = serde_json::from_str(legacy).unwrap();
+        assert_eq!(req.request_id, None);
+        assert!(!req.expect_page);
+
+        let with_id = serde_json::from_str::<AgyRunRequest>(
+            r#"{"prompt":"hi","timeout_secs":60,"request_id":"req_abc123"}"#,
+        )
+        .unwrap();
+        assert_eq!(with_id.request_id.as_deref(), Some("req_abc123"));
     }
 }

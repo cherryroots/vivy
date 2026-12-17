@@ -1,0 +1,26 @@
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/mujoco_dice.py" = ["E402"]
+"tests/python/*.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true
+# Existing optional-dependency `# type: ignore[import-not-found]` annotations in
+# `sandbox/vivy_*.py` and `scripts/media_studio.py` coexist with `ignore_missing_imports`.
+warn_unused_ignores = false
+
+[[tool.mypy.overrides]]
+module = ["mujoco_gpu", "scripts.mujoco_gpu"]
+ignore_errors = true

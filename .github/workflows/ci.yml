@@ -41,3 +41,30 @@ jobs:
 
       - name: Run tests
         run: cargo test
+
+  python-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
+            fonts-dejavu-core
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Run ruff
+        run: uv run --with ruff ruff check scripts/ sandbox/ tests/python/
+
+      - name: Run mypy
+        run: uv run --with mypy --with pillow --with numpy mypy scripts/media_studio.py sandbox/vivy_tts.py sandbox/vivy_browse.py
+
+      - name: Run pytest
+        run: uv run --with pytest --with pillow --with numpy --with soundfile pytest -v tests/python/

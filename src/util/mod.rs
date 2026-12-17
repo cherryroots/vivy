@@ -19,6 +19,7 @@ pub mod schedule;
 pub mod search;
 pub mod split;
 pub mod svg;
+pub mod telemetry;
 pub mod text;
 
 use chrono::{DateTime, Datelike as _, Utc};

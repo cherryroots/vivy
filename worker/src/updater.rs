@@ -50,6 +50,9 @@ pub struct ReleaseManifest {
     pub short_sha: String,
     pub sha256: String,
     pub url: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub version: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -324,6 +327,34 @@ mod tests {
         let h = sha256_file(tmp.path()).unwrap();
         assert_eq!(h.len(), 64);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            h,
+            "79f80805baea9df0ccc790b1e266d9864c9e0527270022e22361bc2d27855772"
+        );
+    }
+
+    #[test]
+    fn parses_release_manifest_with_and_without_version() {
+        let v1 = r#"{
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "short_sha": "0123456",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://github.com/cherryroots/vivy/releases/download/worker-latest/vivy-worker.exe"
+        }"#;
+        let m1: ReleaseManifest = serde_json::from_str(v1).unwrap();
+        assert_eq!(m1.short_sha, "0123456");
+        assert_eq!(m1.version, None);
+
+        let v2 = r#"{
+            "version": "0.2.0",
+            "commit": "fedcba9876543210fedcba9876543210fedcba98",
+            "short_sha": "fedcba9",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "url": "https://github.com/cherryroots/vivy/releases/download/worker-latest/vivy-worker.exe"
+        }"#;
+        let m2: ReleaseManifest = serde_json::from_str(v2).unwrap();
+        assert_eq!(m2.version.as_deref(), Some("0.2.0"));
+        assert_eq!(m2.short_sha, "fedcba9");
     }
 
     #[test]

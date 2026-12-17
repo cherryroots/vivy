@@ -101,6 +101,8 @@ pub fn run_tray(
     let quit_id = quit_item.id().clone();
 
     let checking_updates = Arc::new(AtomicBool::new(false));
+    let shutting_down_tray = Arc::new(AtomicBool::new(false));
+    let exit_requested = Arc::new(AtomicBool::new(false));
     let mut copy_env_until: Option<Instant> = None;
     let mut copy_endpoint_until: Option<Instant> = None;
     let mut last_recent_jobs: Vec<JobRecord> = Vec::new();
@@ -109,6 +111,10 @@ pub fn run_tray(
     let mut last_kind = StatusKind::Busy;
 
     event_loop.run(move |_event, _, control_flow| {
+        if exit_requested.load(Ordering::Relaxed) {
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250));
 
         // Handle tray menu clicks.
@@ -128,7 +134,7 @@ pub fn run_tray(
                 }
             } else if ev.id == pause_id {
                 let paused = pause_item.is_checked();
-                state.paused.store(paused, Ordering::Relaxed);
+                state.set_paused(paused);
                 log::info(if paused {
                     "Worker paused by user (Vivy will fall back to VPS)"
                 } else {
@@ -151,19 +157,8 @@ pub fn run_tray(
                             // or hot pool so any transient error leaves the worker running.
                             match updater::download_and_verify(&manifest) {
                                 Ok(staged) => {
-                                    st.shutdown.store(true, Ordering::Relaxed);
-                                    st.shutdown_pool();
-                                    if !st.wait_server_stopped(Duration::from_secs(10)) {
-                                        log::warn(
-                                            "HTTP server did not exit within 10s before relaunch",
-                                        );
-                                    }
-                                    match updater::apply_and_relaunch(staged) {
-                                        Ok(()) => std::process::exit(0),
-                                        Err(e) => {
-                                            log::warn(&format!("Manual update apply failed: {e}"));
-                                            up.set(UpdateStatus::Failed);
-                                        }
+                                    if crate::apply_update_with_recovery(&st, &up, staged) {
+                                        std::process::exit(0);
                                     }
                                 }
                                 Err(e) => {
@@ -212,28 +207,31 @@ pub fn run_tray(
             } else if ev.id == open_folder_id {
                 startup::open_folder(&data_dir);
             } else if ev.id == restart_id {
-                log::info("Restart requested from system tray");
-                state.shutdown.store(true, Ordering::Relaxed);
-                state.shutdown_pool();
-                if !state.wait_server_stopped(Duration::from_secs(5)) {
-                    log::warn("HTTP server did not stop within 5s before restart");
-                }
-                match std::env::current_exe() {
-                    Ok(exe) => {
-                        if let Err(e) = Command::new(&exe).spawn() {
-                            log::warn(&format!("Failed to relaunch worker: {e}"));
+                if !shutting_down_tray.swap(true, Ordering::SeqCst) {
+                    log::info("Restart requested from system tray; draining active renders…");
+                    let st = Arc::clone(&state);
+                    let exit_flag = Arc::clone(&exit_requested);
+                    thread::spawn(move || {
+                        crate::drain_and_stop(&st);
+                        match std::env::current_exe() {
+                            Ok(exe) => {
+                                if let Err(e) = Command::new(&exe).spawn() {
+                                    log::warn(&format!("Failed to relaunch worker: {e}"));
+                                }
+                            }
+                            Err(e) => log::warn(&format!("Failed to resolve worker exe path: {e}")),
                         }
-                    }
-                    Err(e) => log::warn(&format!("Failed to resolve worker exe path: {e}")),
+                        exit_flag.store(true, Ordering::SeqCst);
+                    });
                 }
-                *control_flow = ControlFlow::Exit;
-                return;
-            } else if ev.id == quit_id {
-                log::info("Quit requested from system tray");
-                state.shutdown.store(true, Ordering::Relaxed);
-                state.shutdown_pool();
-                *control_flow = ControlFlow::Exit;
-                return;
+            } else if ev.id == quit_id && !shutting_down_tray.swap(true, Ordering::SeqCst) {
+                log::info("Quit requested from system tray; draining active renders…");
+                let st = Arc::clone(&state);
+                let exit_flag = Arc::clone(&exit_requested);
+                thread::spawn(move || {
+                    crate::drain_and_stop(&st);
+                    exit_flag.store(true, Ordering::SeqCst);
+                });
             }
         }
 

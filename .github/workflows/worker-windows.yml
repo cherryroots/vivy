@@ -6,12 +6,14 @@ on:
     paths:
       - "worker/**"
       - "scripts/mujoco_*.py"
+      - "scripts/media_studio.py"
       - ".github/workflows/worker-windows.yml"
   pull_request:
     branches: [main]
     paths:
       - "worker/**"
       - "scripts/mujoco_*.py"
+      - "scripts/media_studio.py"
       - ".github/workflows/worker-windows.yml"
   workflow_dispatch:
 
@@ -45,6 +47,10 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Run tests
         run: cargo test
 
@@ -60,8 +66,12 @@ jobs:
           $sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           $commit = "${{ github.sha }}"
           $short = $commit.Substring(0, 7)
+          $cargoToml = Get-Content -Raw "Cargo.toml"
+          $versionMatch = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+          $version = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { "0.0.0" }
           "$sha256  vivy-worker.exe" | Set-Content -NoNewline -Path "target/release/SHA256SUMS.txt"
           @{
+            version = $version
             commit = $commit
             short_sha = $short
             sha256 = $sha256

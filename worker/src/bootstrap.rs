@@ -277,14 +277,56 @@ fn download_and_extract_binaries(url: &str, targets: &[(&str, &Path)]) -> Result
     extract_binaries_from_zip(tmp, url, targets)
 }
 
+struct StagingDirGuard {
+    path: PathBuf,
+}
+
+impl StagingDirGuard {
+    fn create(parent: &Path) -> Result<Self, String> {
+        let mut suffix = [0u8; 8];
+        let _ = getrandom::fill(&mut suffix);
+        let mut hex = String::with_capacity(16);
+        for b in suffix {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let path = parent.join(format!(".vivy-staging-{hex}"));
+        fs::create_dir_all(&path)
+            .map_err(|e| format!("create staging dir {}: {e}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 fn extract_binaries_from_zip<R: io::Read + Seek>(
     reader: R,
     source_label: &str,
     targets: &[(&str, &Path)],
 ) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let stage_parent = targets[0]
+        .1
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(stage_parent)
+        .map_err(|e| format!("create target dir {}: {e}", stage_parent.display()))?;
+    let staging = StagingDirGuard::create(stage_parent)?;
+
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| format!("open zip from {source_label}: {e}"))?;
-    let mut extracted = vec![false; targets.len()];
+    let mut staged_paths: Vec<Option<PathBuf>> = vec![None; targets.len()];
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -296,8 +338,8 @@ fn extract_binaries_from_zip<R: io::Read + Seek>(
         let name = entry.name().replace('\\', "/");
         let base = name.rsplit('/').next().unwrap_or(&name);
 
-        for (idx, (wanted_filename, dest)) in targets.iter().enumerate() {
-            if extracted[idx] {
+        for (idx, (wanted_filename, _dest)) in targets.iter().enumerate() {
+            if staged_paths[idx].is_some() {
                 continue;
             }
             if name.eq_ignore_ascii_case(wanted_filename)
@@ -309,46 +351,54 @@ fn extract_binaries_from_zip<R: io::Read + Seek>(
                         MAX_EXTRACTED_BINARY_BYTES / (1024 * 1024)
                     ));
                 }
-                let tmp_dest = dest.with_extension("tmp");
+                let tmp_dest = staging.path().join(format!("item_{idx}.tmp"));
                 let mut out = File::create(&tmp_dest)
-                    .map_err(|e| format!("create {}: {e}", dest.display()))?;
+                    .map_err(|e| format!("create staged {}: {e}", tmp_dest.display()))?;
                 let mut limited = (&mut entry).take(MAX_EXTRACTED_BINARY_BYTES + 1);
-                let copy_res = io::copy(&mut limited, &mut out);
+                let n = io::copy(&mut limited, &mut out)
+                    .map_err(|e| format!("extract {wanted_filename}: {e}"))?;
                 drop(out);
-                match copy_res {
-                    Ok(n) if n <= MAX_EXTRACTED_BINARY_BYTES => {}
-                    Ok(_) => {
-                        let _ = fs::remove_file(&tmp_dest);
-                        return Err(format!(
-                            "{wanted_filename} exceeded {} MiB extraction cap",
-                            MAX_EXTRACTED_BINARY_BYTES / (1024 * 1024)
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&tmp_dest);
-                        return Err(format!("extract {wanted_filename}: {e}"));
-                    }
+                if n > MAX_EXTRACTED_BINARY_BYTES {
+                    return Err(format!(
+                        "{wanted_filename} exceeds {} MiB extraction cap",
+                        MAX_EXTRACTED_BINARY_BYTES / (1024 * 1024)
+                    ));
                 }
-                fs::rename(&tmp_dest, dest)
-                    .map_err(|e| format!("move {} into place: {e}", dest.display()))?;
-                extracted[idx] = true;
+                staged_paths[idx] = Some(tmp_dest);
                 break;
             }
         }
-        if extracted.iter().all(|&done| done) {
-            return Ok(());
+        if staged_paths.iter().all(Option::is_some) {
+            break;
         }
     }
 
     let missing: Vec<&str> = targets
         .iter()
-        .zip(extracted.iter())
-        .filter_map(|((wanted, _), &done)| (!done).then_some(*wanted))
+        .zip(staged_paths.iter())
+        .filter_map(|((wanted, _), staged)| staged.is_none().then_some(*wanted))
         .collect();
-    Err(format!(
-        "{} not found inside {source_label}",
-        missing.join(", ")
-    ))
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} not found inside {source_label}",
+            missing.join(", ")
+        ));
+    }
+
+    for (idx, (_wanted, dest)) in targets.iter().enumerate() {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create target dir {}: {e}", parent.display()))?;
+        }
+        let staged = staged_paths[idx].as_ref().expect("verified present");
+        if fs::rename(staged, dest).is_err() {
+            fs::copy(staged, dest)
+                .map_err(|e| format!("move {} into place: {e}", dest.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn probe_mujoco_version(python_exe: &Path) -> Result<String, String> {
@@ -389,5 +439,70 @@ mod tests {
         let err = download_and_extract_binaries("http://example.com/uv.zip", &[("uv.exe", &dest)])
             .unwrap_err();
         assert!(err.contains("non-HTTPS"), "{err}");
+    }
+
+    #[test]
+    fn extract_binaries_from_zip_extracts_nested_and_cleans_up_on_error() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut buf = io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            zw.start_file("ffmpeg-7.0/bin/FFMPEG.EXE", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"fake-ffmpeg-binary").unwrap();
+            zw.start_file("ffmpeg-7.0/bin/ffprobe.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"fake-ffprobe-binary").unwrap();
+            zw.finish().unwrap();
+        }
+        buf.rewind().unwrap();
+
+        let ff_dest = tmp.path().join("ffmpeg.exe");
+        let fp_dest = tmp.path().join("ffprobe.exe");
+        extract_binaries_from_zip(
+            &mut buf,
+            "test.zip",
+            &[("ffmpeg.exe", &ff_dest), ("ffprobe.exe", &fp_dest)],
+        )
+        .unwrap();
+        assert_eq!(fs::read(&ff_dest).unwrap(), b"fake-ffmpeg-binary");
+        assert_eq!(fs::read(&fp_dest).unwrap(), b"fake-ffprobe-binary");
+        // No staging directories should remain.
+        let leftover_staging = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".vivy-staging-")
+            })
+            .count();
+        assert_eq!(leftover_staging, 0);
+
+        // Missing second binary fails cleanly, leaves no staging dirs, and does not write partial targets.
+        buf.rewind().unwrap();
+        let ff2 = tmp.path().join("sub").join("ffmpeg.exe");
+        let missing = tmp.path().join("sub").join("missing.exe");
+        let err = extract_binaries_from_zip(
+            &mut buf,
+            "test.zip",
+            &[("ffmpeg.exe", &ff2), ("missing.exe", &missing)],
+        )
+        .unwrap_err();
+        assert!(err.contains("missing.exe"), "{err}");
+        assert!(!ff2.exists());
+        let leftover_sub = fs::read_dir(tmp.path().join("sub"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".vivy-staging-")
+            })
+            .count();
+        assert_eq!(leftover_sub, 0);
     }
 }

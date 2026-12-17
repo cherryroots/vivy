@@ -137,6 +137,8 @@ struct PullOutput {
     ok: bool,
     collapsed: bool,
     fell_count: usize,
+    #[serde(default)]
+    pub jammed: bool,
     blocks: Vec<BlockState>,
     video_path: String,
     preview_png: String,
@@ -626,37 +628,45 @@ async fn handle_pull(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        cloned.apply_pull_result(
-            user_id,
-            row,
-            slot,
-            pull.blocks,
-            pull.collapsed,
-            pull.fell_count,
-        );
-        let (card, finished) = match cloned.status {
-            GameStatus::Collapsed {
-                loser,
-                winner,
-                fell_count,
+        let (card, finished) = if pull.jammed {
+            cloned.apply_jammed_pull(pull.blocks);
+            (
+                ui::pull_jammed_card(&cloned, user_id, row, slot, pull.video_mp4),
+                None,
+            )
+        } else {
+            cloned.apply_pull_result(
+                user_id,
                 row,
                 slot,
-            } => (
-                collapse_card(
-                    &cloned,
+                pull.blocks,
+                pull.collapsed,
+                pull.fell_count,
+            );
+            match cloned.status {
+                GameStatus::Collapsed {
                     loser,
                     winner,
                     fell_count,
                     row,
                     slot,
-                    pull.video_mp4,
+                } => (
+                    collapse_card(
+                        &cloned,
+                        loser,
+                        winner,
+                        fell_count,
+                        row,
+                        slot,
+                        pull.video_mp4,
+                    ),
+                    Some(cloned.clone()),
                 ),
-                Some(cloned.clone()),
-            ),
-            _ => (
-                pull_survived_card(&cloned, user_id, row, slot, pull.video_mp4),
-                None,
-            ),
+                _ => (
+                    pull_survived_card(&cloned, user_id, row, slot, pull.video_mp4),
+                    None,
+                ),
+            }
         };
         (cloned, card, finished)
     };
@@ -902,6 +912,7 @@ async fn handle_new_tower(
 struct RenderedPull {
     collapsed: bool,
     fell_count: usize,
+    pub jammed: bool,
     blocks: Vec<BlockState>,
     video_mp4: Vec<u8>,
     preview_png: Vec<u8>,
@@ -995,6 +1006,7 @@ async fn render_pull(
     Ok(RenderedPull {
         collapsed: output.collapsed,
         fell_count: output.fell_count,
+        jammed: output.jammed,
         blocks: output.blocks,
         video_mp4,
         preview_png,
@@ -1186,5 +1198,31 @@ mod tests {
         assert!(map.contains_key(&ch_recent));
         assert!(!map.contains_key(&ch_finished));
         assert!(map.contains_key(&ch_busy_old));
+    }
+
+    #[test]
+    fn pull_output_deserializes_jammed_with_backward_compatible_default() {
+        let legacy_json = json!({
+            "ok": true,
+            "collapsed": false,
+            "fell_count": 0,
+            "blocks": [],
+            "video_path": "/tmp/move.mp4",
+            "preview_png": "/tmp/after.png"
+        });
+        let legacy: PullOutput = serde_json::from_value(legacy_json).unwrap();
+        assert!(!legacy.jammed);
+
+        let jammed_json = json!({
+            "ok": true,
+            "collapsed": false,
+            "fell_count": 0,
+            "jammed": true,
+            "blocks": [],
+            "video_path": "/tmp/move.mp4",
+            "preview_png": "/tmp/after.png"
+        });
+        let jammed: PullOutput = serde_json::from_value(jammed_json).unwrap();
+        assert!(jammed.jammed);
     }
 }
