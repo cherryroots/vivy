@@ -290,7 +290,7 @@
 
   function renderHeader(snap) {
     const commitPart = snap.commit && snap.commit !== "dev" ? ` (${snap.commit.slice(0, 7)})` : "";
-    $("hdr-version").textContent = `v${snap.version || "0.3.0"}${commitPart}`;
+    $("hdr-version").textContent = `v${snap.version || "0.3.1"}${commitPart}`;
     $("hdr-uptime").textContent = `Uptime ${formatUptime(snap.uptime_secs)}`;
 
     const kind = String(snap.status_kind || "busy").toLowerCase();

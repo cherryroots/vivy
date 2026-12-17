@@ -9,6 +9,11 @@ pub mod window;
 
 use std::sync::OnceLock;
 
+/// Custom URI scheme used to serve the embedded offline dashboard in WebView2.
+pub const DASHBOARD_PROTOCOL: &str = "vivy";
+/// Initial URL loaded by the dashboard WebView (`wry` rewrites this to `http://vivy.localhost/` on Windows).
+pub const DASHBOARD_URL: &str = "vivy://localhost/";
+
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const STYLES_CSS: &str = include_str!("assets/styles.css");
 const APP_JS: &str = include_str!("assets/app.js");
@@ -19,10 +24,27 @@ pub fn bundled_html() -> &'static str {
     BUNDLE
         .get_or_init(|| {
             INDEX_HTML
+                .replacen("__VIVY_VERSION__", env!("CARGO_PKG_VERSION"), 1)
                 .replacen("/* __VIVY_CSS__ */", STYLES_CSS, 1)
                 .replacen("/* __VIVY_JS__ */", APP_JS, 1)
         })
         .as_str()
+}
+
+/// Return `true` only when `url` belongs to the embedded `vivy` dashboard origin.
+///
+/// On Windows WebView2, `wry` maps `vivy://localhost/...` to `http://vivy.localhost/...`
+/// (or `https://vivy.localhost/...` when HTTPS scheme mode is enabled).
+pub fn is_allowed_dashboard_url(url: &str) -> bool {
+    const ALLOWED_ORIGINS: [&str; 3] = [
+        "http://vivy.localhost",
+        "https://vivy.localhost",
+        "vivy://localhost",
+    ];
+    ALLOWED_ORIGINS.iter().any(|origin| {
+        url.strip_prefix(origin)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    })
 }
 
 #[cfg(test)]
@@ -41,8 +63,10 @@ mod tests {
             "bundled HTML ({} bytes) must stay under wry's 2 MiB Windows limit",
             html.len()
         );
+        assert!(!html.contains("__VIVY_VERSION__"));
         assert!(!html.contains("/* __VIVY_CSS__ */"));
         assert!(!html.contains("/* __VIVY_JS__ */"));
+        assert!(html.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
 
         // Verify injected CSS and JS are present.
         assert!(html.contains("--accent: #2bc4b4;"));
@@ -66,5 +90,39 @@ mod tests {
         // Zero external network/CDN links.
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn dashboard_origin_guard_allows_only_embedded_origin() {
+        for allowed in [
+            "http://vivy.localhost",
+            "http://vivy.localhost/",
+            "http://vivy.localhost/index.html",
+            "http://vivy.localhost/?tab=logs#top",
+            "https://vivy.localhost/",
+            "vivy://localhost/",
+        ] {
+            assert!(
+                is_allowed_dashboard_url(allowed),
+                "expected allow: {allowed}"
+            );
+        }
+
+        for blocked in [
+            "",
+            "about:blank",
+            "data:text/html,<h1>hi</h1>",
+            "http://vivy.localhost.evil.com/",
+            "http://vivy.localhost:8080/",
+            "http://vivy.localhost@evil.com/",
+            "https://example.com/",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !is_allowed_dashboard_url(blocked),
+                "expected block: {blocked}"
+            );
+        }
     }
 }
