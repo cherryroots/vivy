@@ -1,6 +1,6 @@
 [package]
 name = "vivy-worker"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Windows system-tray GPU render worker for Vivy's MuJoCo physics features"
 
@@ -21,6 +21,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 tao = "0.30"
 tray-icon = "0.19"
 winreg = "0.55"
+wry = "0.47"
 
 [profile.release]
 lto = true

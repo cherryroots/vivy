@@ -19,10 +19,11 @@ mod server;
 mod startup;
 #[cfg(target_os = "windows")]
 mod tray;
+mod ui;
 mod updater;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -49,54 +50,94 @@ pub(crate) fn spawn_server_thread(state: Arc<WorkerState>) {
     });
 }
 
+fn install_warmed_pool(
+    state: &WorkerState,
+    env: RuntimeEnv,
+    pool: HotPool,
+    pool_gen: u64,
+    log_label: &str,
+) {
+    let Ok(mut guard) = state.phase.write() else {
+        pool.shutdown();
+        return;
+    };
+    if state.shutdown.load(Ordering::SeqCst)
+        || state.is_draining()
+        || state.pool_gen.load(Ordering::SeqCst) != pool_gen
+    {
+        drop(guard);
+        pool.shutdown();
+        return;
+    }
+    let caps = pool.capabilities();
+    log::info(&format!(
+        "{log_label}renderer={}, encoder={})",
+        caps.renderer, caps.encoder
+    ));
+    *guard = WorkerPhase::Ready(ReadyRuntime {
+        env,
+        pool: Some(Arc::new(pool)),
+        renderer: caps.renderer,
+        encoder: caps.encoder,
+    });
+}
+
 pub(crate) fn warm_hot_pool(state: Arc<WorkerState>, env: RuntimeEnv) {
+    let pool_gen = state.pool_gen.fetch_add(1, Ordering::SeqCst) + 1;
     match HotPool::new_warmed(env.clone(), state.config.max_concurrent) {
         Ok(pool) => {
-            let caps = pool.capabilities();
-            log::info(&format!(
-                "Worker ready (hot pool active: renderer={}, encoder={})",
-                caps.renderer, caps.encoder
-            ));
-            state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+            install_warmed_pool(
+                &state,
                 env,
-                pool: Some(Arc::new(pool)),
-                renderer: caps.renderer,
-                encoder: caps.encoder,
-            }));
+                pool,
+                pool_gen,
+                "Worker ready (hot pool active: ",
+            );
         }
         Err(e) => {
             log::warn(&format!(
                 "Hot Python pool warmup failed ({e}); falling back to per-request processes"
             ));
-            state.set_phase(WorkerPhase::Ready(ReadyRuntime {
-                env: env.clone(),
-                pool: None,
-                renderer: "opengl".into(),
-                encoder: "auto".into(),
-            }));
+            if let Ok(mut guard) = state.phase.write()
+                && !state.shutdown.load(Ordering::SeqCst)
+                && !state.is_draining()
+                && state.pool_gen.load(Ordering::SeqCst) == pool_gen
+            {
+                *guard = WorkerPhase::Ready(ReadyRuntime {
+                    env: env.clone(),
+                    pool: None,
+                    renderer: "opengl".into(),
+                    encoder: "auto".into(),
+                });
+            }
 
-            let retry_state = Arc::clone(&state);
-            let stop_state = Arc::clone(&state);
-            let max_slots = state.config.max_concurrent;
-            HotPool::spawn_warmup_retry(
-                env.clone(),
-                max_slots,
-                move || stop_state.shutdown.load(Ordering::Relaxed),
-                &WARMUP_RETRY_DELAYS,
-                move |pool| {
-                    let caps = pool.capabilities();
-                    log::info(&format!(
-                        "Hot Python pool warmup retry succeeded (renderer={}, encoder={})",
-                        caps.renderer, caps.encoder
-                    ));
-                    retry_state.set_phase(WorkerPhase::Ready(ReadyRuntime {
-                        env,
-                        pool: Some(Arc::new(pool)),
-                        renderer: caps.renderer,
-                        encoder: caps.encoder,
-                    }));
-                },
-            );
+            if !state.shutdown.load(Ordering::SeqCst)
+                && !state.is_draining()
+                && state.pool_gen.load(Ordering::SeqCst) == pool_gen
+            {
+                let retry_state = Arc::clone(&state);
+                let stop_state = Arc::clone(&state);
+                let max_slots = state.config.max_concurrent;
+                HotPool::spawn_warmup_retry(
+                    env.clone(),
+                    max_slots,
+                    move || {
+                        stop_state.shutdown.load(Ordering::SeqCst)
+                            || stop_state.is_draining()
+                            || stop_state.pool_gen.load(Ordering::SeqCst) != pool_gen
+                    },
+                    &WARMUP_RETRY_DELAYS,
+                    move |pool| {
+                        install_warmed_pool(
+                            &retry_state,
+                            env,
+                            pool,
+                            pool_gen,
+                            "Hot Python pool warmup retry succeeded (",
+                        );
+                    },
+                );
+            }
         }
     }
 }
@@ -210,6 +251,10 @@ pub(crate) fn test_python_exe() -> std::path::PathBuf {
 
 fn main() {
     updater::cleanup_old_binary();
+    let cli_minimized = config::parse_minimized_arg(std::env::args().skip(1));
+    #[cfg(not(target_os = "windows"))]
+    let _ = cli_minimized;
+
     let data_dir = config::data_dir();
     if let Err(e) = log::init(&data_dir) {
         eprintln!("vivy-worker: failed to initialize logger: {e}");
@@ -254,51 +299,84 @@ fn main() {
 
     let state = WorkerState::new(cfg.clone());
     let updates = Arc::new(UpdateState::new());
+    let installing_update = Arc::new(AtomicBool::new(false));
 
     // Periodically check GitHub Releases for a newer verified `vivy-worker.exe`.
     let upd_state = Arc::clone(&updates);
     let upd_worker = Arc::clone(&state);
-    let auto_update = cfg.auto_update;
+    let bg_installing = Arc::clone(&installing_update);
     thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        struct FlagReset(Arc<AtomicBool>);
+        #[cfg(target_os = "windows")]
+        impl Drop for FlagReset {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
         thread::sleep(Duration::from_secs(10));
         loop {
+            if upd_worker.shutdown.load(Ordering::Relaxed) || upd_worker.is_draining() {
+                break;
+            }
             match updater::check_for_update() {
                 Ok(Some(manifest)) => {
                     log::info(&format!(
                         "Update available from GitHub Releases: {}",
                         manifest.short_sha
                     ));
-                    if auto_update {
+                    if upd_worker.is_auto_update() {
                         #[cfg(target_os = "windows")]
                         {
-                            upd_state.set(updater::UpdateStatus::Installing(
-                                manifest.short_sha.clone(),
-                            ));
-                            // Download and SHA-256 verify BEFORE draining or shutting down the HTTP server.
-                            match updater::download_and_verify(&manifest) {
-                                Ok(staged) => {
-                                    if apply_update_with_recovery(&upd_worker, &upd_state, staged) {
-                                        std::process::exit(0);
+                            if !upd_worker.shutdown.load(Ordering::SeqCst)
+                                && !upd_worker.is_draining()
+                                && bg_installing
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_ok()
+                            {
+                                let _guard = FlagReset(Arc::clone(&bg_installing));
+                                upd_state.set(updater::UpdateStatus::Installing(
+                                    manifest.short_sha.clone(),
+                                ));
+                                // Download and SHA-256 verify BEFORE draining or shutting down the HTTP server.
+                                match updater::download_and_verify(&manifest) {
+                                    Ok(staged) => {
+                                        if apply_update_with_recovery(
+                                            &upd_worker,
+                                            &upd_state,
+                                            staged,
+                                        ) {
+                                            std::process::exit(0);
+                                        }
                                     }
-                                }
-                                Err(e) => {
-                                    log::warn(&format!("Auto-update download/verify failed: {e}"));
-                                    upd_state.set(updater::UpdateStatus::Failed);
+                                    Err(e) => {
+                                        log::warn(&format!(
+                                            "Auto-update download/verify failed: {e}"
+                                        ));
+                                        upd_state.set(updater::UpdateStatus::Failed);
+                                    }
                                 }
                             }
                         }
-                    } else {
+                    } else if !bg_installing.load(Ordering::SeqCst) {
                         upd_state.set(updater::UpdateStatus::Available(manifest));
                     }
                 }
                 Ok(None) => {
-                    upd_state.set(updater::UpdateStatus::UpToDate);
+                    if !bg_installing.load(Ordering::SeqCst) {
+                        upd_state.set(updater::UpdateStatus::UpToDate);
+                    }
                 }
                 Err(e) => {
                     log::info(&format!("Update check skipped: {e}"));
                 }
             }
-            let _ = &upd_worker;
             thread::sleep(Duration::from_secs(6 * 3600));
         }
     });
@@ -318,6 +396,9 @@ fn main() {
         });
         match res {
             Ok(env) => {
+                if boot_state.shutdown.load(Ordering::SeqCst) || boot_state.is_draining() {
+                    return;
+                }
                 boot_state.set_phase(WorkerPhase::Bootstrapping(
                     "Warming up GPU PBR & encoder…".into(),
                 ));
@@ -332,7 +413,14 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        if let Err(e) = tray::run_tray(Arc::clone(&state), updates, data_dir, config_path) {
+        if let Err(e) = tray::run_tray(
+            Arc::clone(&state),
+            updates,
+            installing_update,
+            data_dir,
+            config_path,
+            cli_minimized,
+        ) {
             log::error(&format!("Tray UI error: {e}"));
         }
         drain_and_stop(&state);
@@ -340,7 +428,7 @@ fn main() {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = config_path;
+        let _ = (&config_path, &installing_update);
         #[cfg(unix)]
         headless_signal::install();
         log::info("Running in headless CLI mode (non-Windows). Press Ctrl+C to stop.");

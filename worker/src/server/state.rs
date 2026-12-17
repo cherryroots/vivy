@@ -12,19 +12,82 @@ use crate::config::Config;
 use crate::hot_pool::HotPool;
 
 const MAX_HANDLER_THREADS: usize = 32;
-const MAX_RECENT_JOBS: usize = 6;
+pub const MAX_RECENT_JOBS: usize = 100;
+pub const TRAY_RECENT_JOBS: usize = 6;
 const LATENCY_WINDOW: usize = 128;
 const MAX_QUEUE_WAITERS: usize = 2;
 const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_LAST_ERROR_CHARS: usize = 240;
+pub(crate) const MAX_JOB_ERROR_CHARS: usize = 300;
 
-/// Summary of one completed or failed render job for the tray's Recent Jobs submenu and `/health`.
+/// Terminal outcome of a render job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    #[default]
+    Ok,
+    Failed,
+    TimedOut,
+}
+
+/// Summary of one completed or failed render job for the tray's Recent Jobs submenu,
+/// `/health`, and the dashboard Jobs tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobRecord {
     pub script: String,
     pub ok: bool,
     pub elapsed_ms: u64,
     pub finished_at: String,
+    pub request_id: String,
+    pub status: JobStatus,
+    pub output_files: usize,
+    pub backend: String,
+    pub error: Option<String>,
+}
+
+/// Active in-flight render tracked by `ActiveRenderGuard`.
+#[derive(Debug, Clone)]
+pub struct ActiveJob {
+    pub job_seq: u64,
+    pub request_id: String,
+    pub script: String,
+    pub started_at: Instant,
+    pub started_at_label: String,
+    pub timeout_secs: u64,
+    pub backend: String,
+}
+
+/// Serializable snapshot of an in-flight render for the dashboard UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveJobView {
+    pub request_id: String,
+    pub script: String,
+    pub elapsed_ms: u64,
+    pub started_at_label: String,
+    pub timeout_secs: u64,
+    pub backend: String,
+}
+
+/// Redacts `secret_token` (if non-empty after trimming) with `"[REDACTED]"` and caps length
+/// at `max_chars` characters (using `'…'` on truncation).
+pub(crate) fn sanitize_error_text(err: &str, secret_token: &str, max_chars: usize) -> String {
+    let trimmed_tok = secret_token.trim();
+    let mut sanitized = if !trimmed_tok.is_empty() {
+        err.replace(trimmed_tok, "[REDACTED]")
+    } else {
+        err.to_string()
+    };
+    if max_chars == 0 {
+        return String::new();
+    }
+    if sanitized.chars().count() > max_chars {
+        sanitized = sanitized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        sanitized.push('…');
+    }
+    sanitized
 }
 
 impl JobRecord {
@@ -133,16 +196,7 @@ impl RenderMetrics {
     }
 
     pub fn set_last_error(&self, err: &str, secret_token: &str) {
-        let trimmed_tok = secret_token.trim();
-        let mut sanitized = if !trimmed_tok.is_empty() {
-            err.replace(trimmed_tok, "[REDACTED]")
-        } else {
-            err.to_string()
-        };
-        if sanitized.chars().count() > MAX_LAST_ERROR_CHARS {
-            sanitized = sanitized.chars().take(MAX_LAST_ERROR_CHARS).collect();
-            sanitized.push('…');
-        }
+        let sanitized = sanitize_error_text(err, secret_token, MAX_LAST_ERROR_CHARS);
         let mut guard = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(sanitized);
     }
@@ -229,17 +283,33 @@ impl Drop for RenderSlotGuard<'_> {
 
 pub(crate) struct ActiveRenderGuard<'a> {
     state: &'a WorkerState,
+    job_seq: u64,
 }
 
 impl<'a> ActiveRenderGuard<'a> {
-    pub(crate) fn enter(state: &'a WorkerState) -> Self {
+    pub(crate) fn enter(state: &'a WorkerState, job: ActiveJob) -> Self {
+        let job_seq = job.job_seq;
         state.metrics.active.fetch_add(1, Ordering::SeqCst);
-        Self { state }
+        {
+            let mut guard = state.active_jobs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(job);
+        }
+        Self { state, job_seq }
     }
 }
 
 impl Drop for ActiveRenderGuard<'_> {
     fn drop(&mut self) {
+        {
+            let mut guard = self
+                .state
+                .active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|j| j.job_seq == self.job_seq) {
+                guard.remove(pos);
+            }
+        }
         self.state.metrics.active.fetch_sub(1, Ordering::SeqCst);
         let _guard = self
             .state
@@ -254,10 +324,15 @@ pub struct WorkerState {
     pub config: Config,
     pub phase: RwLock<WorkerPhase>,
     pub paused: AtomicBool,
+    pub auto_update: AtomicBool,
     pub shutdown: AtomicBool,
     pub draining: AtomicBool,
     pub metrics: RenderMetrics,
+    active_jobs: Mutex<Vec<ActiveJob>>,
+    next_job_seq: AtomicU64,
     recent_jobs: Mutex<VecDeque<JobRecord>>,
+    recycling_pool: AtomicBool,
+    pub pool_gen: AtomicU64,
     queue: RenderQueue,
     pub(crate) handler_slots: Arc<Semaphore>,
     server_stopped: (Mutex<bool>, Condvar),
@@ -276,14 +351,20 @@ impl WorkerState {
         wait_timeout: Duration,
     ) -> Arc<Self> {
         let slots = config.max_concurrent.max(1);
+        let auto_update = config.auto_update;
         Arc::new(Self {
             config,
             phase: RwLock::new(WorkerPhase::Bootstrapping("Starting up…".into())),
             paused: AtomicBool::new(false),
+            auto_update: AtomicBool::new(auto_update),
             shutdown: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             metrics: RenderMetrics::new(),
+            active_jobs: Mutex::new(Vec::new()),
+            next_job_seq: AtomicU64::new(1),
             recent_jobs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_JOBS)),
+            recycling_pool: AtomicBool::new(false),
+            pool_gen: AtomicU64::new(0),
             queue: RenderQueue::new(slots, max_queue, wait_timeout),
             handler_slots: Arc::new(Semaphore::new(MAX_HANDLER_THREADS)),
             server_stopped: (Mutex::new(false), Condvar::new()),
@@ -374,6 +455,45 @@ impl WorkerState {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn is_auto_update(&self) -> bool {
+        self.auto_update.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_auto_update(&self, enabled: bool) {
+        self.auto_update.store(enabled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn next_job_seq(&self) -> u64 {
+        self.next_job_seq.fetch_add(1, Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn active_jobs(&self) -> Vec<ActiveJobView> {
+        let guard = self.active_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .map(|job| ActiveJobView {
+                request_id: job.request_id.clone(),
+                script: job.script.clone(),
+                elapsed_ms: job
+                    .started_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+                started_at_label: job.started_at_label.clone(),
+                timeout_secs: job.timeout_secs,
+                backend: job.backend.clone(),
+            })
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_recycling_pool(&self) -> bool {
+        self.recycling_pool.load(Ordering::SeqCst)
+    }
+
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
     }
@@ -417,9 +537,148 @@ impl WorkerState {
         }
     }
 
+    /// Up to [`TRAY_RECENT_JOBS`] (6) newest jobs for `/health` and the tray submenu.
+    pub fn tray_recent_jobs(&self) -> Vec<JobRecord> {
+        let guard = self.recent_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().take(TRAY_RECENT_JOBS).cloned().collect()
+    }
+
+    /// Up to [`MAX_RECENT_JOBS`] (100) newest jobs for the desktop dashboard UI.
+    #[allow(dead_code)]
     pub fn recent_jobs(&self) -> Vec<JobRecord> {
         let guard = self.recent_jobs.lock().unwrap_or_else(|e| e.into_inner());
         guard.iter().cloned().collect()
+    }
+
+    /// Gracefully retire the active [`HotPool`] (letting in-flight renders finish cleanly)
+    /// and warm a fresh replacement pool, keeping cold fallback active in the meantime.
+    #[allow(dead_code)]
+    pub fn recycle_hot_pool(state: &Arc<WorkerState>) -> Result<(), String> {
+        if state
+            .recycling_pool
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("Hot pool recycle already in progress".into());
+        }
+
+        struct RecycleGuard<'a>(&'a WorkerState);
+        impl Drop for RecycleGuard<'_> {
+            fn drop(&mut self) {
+                self.0.recycling_pool.store(false, Ordering::SeqCst);
+            }
+        }
+        let _recycle_guard = RecycleGuard(state);
+
+        let pool_gen = state.pool_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let (env, old_pool) = {
+            let mut guard = state
+                .phase
+                .write()
+                .map_err(|_| "Worker state lock poisoned".to_string())?;
+            if state.shutdown.load(Ordering::SeqCst) || state.is_draining() {
+                return Err("Worker is shutting down".into());
+            }
+            match &*guard {
+                WorkerPhase::Ready(rt) => {
+                    let env = rt.env.clone();
+                    let old_pool = rt.pool.clone();
+                    let renderer = rt.renderer.clone();
+                    let encoder = rt.encoder.clone();
+                    *guard = WorkerPhase::Ready(ReadyRuntime {
+                        env: env.clone(),
+                        pool: None,
+                        renderer,
+                        encoder,
+                    });
+                    (env, old_pool)
+                }
+                _ => return Err("Worker is not ready yet".into()),
+            }
+        };
+
+        if let Some(p) = old_pool {
+            p.retire_gracefully();
+        }
+
+        match HotPool::new_warmed(env.clone(), state.config.max_concurrent) {
+            Ok(pool) => {
+                let Ok(mut guard) = state.phase.write() else {
+                    pool.shutdown();
+                    return Err("Worker state lock poisoned".into());
+                };
+                if state.shutdown.load(Ordering::SeqCst)
+                    || state.is_draining()
+                    || state.pool_gen.load(Ordering::SeqCst) != pool_gen
+                {
+                    drop(guard);
+                    pool.shutdown();
+                    return Ok(());
+                }
+                let caps = pool.capabilities();
+                crate::log::info(&format!(
+                    "Hot Python pool recycled (renderer={}, encoder={})",
+                    caps.renderer, caps.encoder
+                ));
+                *guard = WorkerPhase::Ready(ReadyRuntime {
+                    env,
+                    pool: Some(Arc::new(pool)),
+                    renderer: caps.renderer,
+                    encoder: caps.encoder,
+                });
+                Ok(())
+            }
+            Err(e) => {
+                crate::log::warn(&format!(
+                    "Hot Python pool recycle failed ({e}); keeping cold fallback"
+                ));
+                if !state.shutdown.load(Ordering::SeqCst)
+                    && !state.is_draining()
+                    && state.pool_gen.load(Ordering::SeqCst) == pool_gen
+                {
+                    let retry_state = Arc::clone(state);
+                    let stop_state = Arc::clone(state);
+                    let max_slots = state.config.max_concurrent;
+                    HotPool::spawn_warmup_retry(
+                        env.clone(),
+                        max_slots,
+                        move || {
+                            stop_state.shutdown.load(Ordering::SeqCst)
+                                || stop_state.is_draining()
+                                || stop_state.pool_gen.load(Ordering::SeqCst) != pool_gen
+                        },
+                        &crate::hot_pool::WARMUP_RETRY_DELAYS,
+                        move |pool| {
+                            let Ok(mut guard) = retry_state.phase.write() else {
+                                pool.shutdown();
+                                return;
+                            };
+                            if retry_state.shutdown.load(Ordering::SeqCst)
+                                || retry_state.is_draining()
+                                || retry_state.pool_gen.load(Ordering::SeqCst) != pool_gen
+                            {
+                                drop(guard);
+                                pool.shutdown();
+                                return;
+                            }
+                            let caps = pool.capabilities();
+                            crate::log::info(&format!(
+                                "Hot Python pool warmup retry succeeded (renderer={}, encoder={})",
+                                caps.renderer, caps.encoder
+                            ));
+                            *guard = WorkerPhase::Ready(ReadyRuntime {
+                                env,
+                                pool: Some(Arc::new(pool)),
+                                renderer: caps.renderer,
+                                encoder: caps.encoder,
+                            });
+                        },
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn set_phase(&self, phase: WorkerPhase) {
@@ -579,6 +838,7 @@ mod tests {
             python_override: String::new(),
             ffmpeg_override: String::new(),
             auto_update: false,
+            start_minimized: false,
         }
     }
 
@@ -641,11 +901,40 @@ mod tests {
         assert!(drain_handle.join().unwrap());
     }
 
+    fn sample_active_job(seq: u64, request_id: &str, script: &str) -> ActiveJob {
+        ActiveJob {
+            job_seq: seq,
+            request_id: request_id.into(),
+            script: script.into(),
+            started_at: Instant::now(),
+            started_at_label: "12:00:00".into(),
+            timeout_secs: 60,
+            backend: "hot_pool".into(),
+        }
+    }
+
+    fn sample_job_record(i: u64) -> JobRecord {
+        let ok = i.is_multiple_of(2);
+        JobRecord {
+            script: format!("job_{i}.py"),
+            ok,
+            elapsed_ms: 500 + i * 250,
+            finished_at: format!("12:00:{i:02}"),
+            request_id: format!("req-{i}"),
+            status: if ok { JobStatus::Ok } else { JobStatus::Failed },
+            output_files: usize::from(ok),
+            backend: "hot_pool".into(),
+            error: (!ok).then(|| format!("err {i}")),
+        }
+    }
+
     #[test]
     fn begin_drain_waits_for_active_renders_to_finish() {
         let state = WorkerState::new(test_cfg(2));
-        let active_guard = ActiveRenderGuard::enter(&state);
+        let job = sample_active_job(state.next_job_seq(), "req-drain", "mujoco_render.py");
+        let active_guard = ActiveRenderGuard::enter(&state, job);
         assert_eq!(state.metrics.active.load(Ordering::Relaxed), 1);
+        assert_eq!(state.active_jobs().len(), 1);
 
         let st2 = Arc::clone(&state);
         let handle = thread::spawn(move || st2.begin_drain(Duration::from_secs(2)));
@@ -656,8 +945,222 @@ mod tests {
 
         assert!(handle.join().unwrap());
         assert_eq!(state.metrics.active.load(Ordering::Relaxed), 0);
+        assert!(state.active_jobs().is_empty());
         state.clear_drain();
         assert!(!state.is_draining());
+    }
+
+    #[test]
+    fn active_render_guard_cleans_up_on_drop_and_distinguishes_duplicate_request_ids() {
+        let state = WorkerState::new(test_cfg(2));
+        let g1 = ActiveRenderGuard::enter(
+            &state,
+            sample_active_job(state.next_job_seq(), "dup-req", "a.py"),
+        );
+        let g2 = ActiveRenderGuard::enter(
+            &state,
+            sample_active_job(state.next_job_seq(), "dup-req", "b.py"),
+        );
+        assert_eq!(state.metrics.active.load(Ordering::Relaxed), 2);
+        let active = state.active_jobs();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].script, "a.py");
+        assert_eq!(active[1].script, "b.py");
+
+        // Dropping the first guard only removes its own entry by job_seq.
+        drop(g1);
+        assert_eq!(state.metrics.active.load(Ordering::Relaxed), 1);
+        let remaining = state.active_jobs();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].request_id, "dup-req");
+        assert_eq!(remaining[0].script, "b.py");
+
+        drop(g2);
+        assert_eq!(state.metrics.active.load(Ordering::Relaxed), 0);
+        assert!(state.active_jobs().is_empty());
+
+        // Also verify drop cleanup during panic unwind.
+        let st_panic = Arc::clone(&state);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ActiveRenderGuard::enter(
+                &st_panic,
+                sample_active_job(st_panic.next_job_seq(), "panic-req", "c.py"),
+            );
+            assert_eq!(st_panic.active_jobs().len(), 1);
+            panic!("simulated render panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(state.metrics.active.load(Ordering::Relaxed), 0);
+        assert!(state.active_jobs().is_empty());
+    }
+
+    #[test]
+    fn recent_jobs_caps_at_100_while_tray_recent_jobs_caps_at_6() {
+        let state = WorkerState::new(test_cfg(2));
+        for i in 0..120u64 {
+            state.record_job(sample_job_record(i));
+        }
+
+        let all = state.recent_jobs();
+        assert_eq!(all.len(), MAX_RECENT_JOBS);
+        assert_eq!(all[0].script, "job_119.py");
+        assert_eq!(all[99].script, "job_20.py");
+
+        let tray = state.tray_recent_jobs();
+        assert_eq!(tray.len(), TRAY_RECENT_JOBS);
+        assert_eq!(tray[0].script, "job_119.py");
+        assert_eq!(tray[5].script, "job_114.py");
+    }
+
+    #[test]
+    fn sanitize_error_text_redacts_token_and_caps_at_300_chars() {
+        let secret = "tok-secret-value-abcdef";
+        let raw = format!("boom token={secret} {}", "z".repeat(400));
+        let clean = sanitize_error_text(&raw, secret, MAX_JOB_ERROR_CHARS);
+        assert!(!clean.contains(secret));
+        assert!(clean.contains("[REDACTED]"));
+        assert!(clean.ends_with('…'));
+        assert_eq!(clean.chars().count(), MAX_JOB_ERROR_CHARS);
+
+        // Blank/whitespace token must never corrupt error strings.
+        assert_eq!(
+            sanitize_error_text("plain error", "   ", 300),
+            "plain error"
+        );
+    }
+
+    #[test]
+    fn auto_update_flag_initializes_from_config_and_toggles() {
+        let mut cfg = test_cfg(1);
+        cfg.auto_update = true;
+        let state = WorkerState::new(cfg);
+        assert!(state.is_auto_update());
+        state.set_auto_update(false);
+        assert!(!state.is_auto_update());
+    }
+
+    #[test]
+    fn recycle_hot_pool_guards_concurrency_readiness_and_hot_swap() {
+        use std::fs;
+
+        // 1. Not ready -> Err and resets recycling_pool flag.
+        let bootstrapping = WorkerState::new(test_cfg(1));
+        let err = WorkerState::recycle_hot_pool(&bootstrapping).unwrap_err();
+        assert!(err.contains("not ready"), "{err}");
+        assert!(!bootstrapping.is_recycling_pool());
+
+        // 2. Concurrent recycle rejected immediately.
+        bootstrapping.recycling_pool.store(true, Ordering::SeqCst);
+        let err = WorkerState::recycle_hot_pool(&bootstrapping).unwrap_err();
+        assert!(err.contains("already in progress"), "{err}");
+        bootstrapping.recycling_pool.store(false, Ordering::SeqCst);
+
+        // 3. Ready worker with a mock hot worker: old pool retires gracefully,
+        // new pool installs with updated capabilities & incremented pool_gen.
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("gen2");
+        let script = format!(
+            r#"
+import json, os, sys, time
+gen = "2" if os.path.exists({marker:?}) else "1"
+sys.stdout.write(json.dumps({{"ready": True, "renderer": f"r{{gen}}", "encoder": f"e{{gen}}"}}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    delay = req.get("payload", {{}}).get("delay", 0.0)
+    if delay:
+        time.sleep(delay)
+    sys.stdout.write(json.dumps({{"ok": True, "gen": gen}}) + "\n")
+    sys.stdout.flush()
+"#,
+            marker = marker.to_string_lossy()
+        );
+        fs::write(tmp.path().join("mujoco_hot_worker.py"), script).unwrap();
+
+        let env = RuntimeEnv {
+            python_exe: crate::test_python_exe(),
+            scripts_dir: tmp.path().to_path_buf(),
+            extra_path_dir: None,
+            mujoco_version: "4.1.0".into(),
+        };
+        let old_pool = Arc::new(HotPool::new_warmed(env.clone(), 2).unwrap());
+        let state = WorkerState::new(test_cfg(2));
+        state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+            env,
+            pool: Some(Arc::clone(&old_pool)),
+            renderer: "r1".into(),
+            encoder: "e1".into(),
+        }));
+
+        // Start an in-flight render on old_pool before recycling.
+        let inflight_pool = Arc::clone(&old_pool);
+        let inflight = thread::spawn(move || {
+            inflight_pool.run("mock.py", &serde_json::json!({"delay": 0.25}), 5)
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while old_pool.stats().busy == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        fs::write(&marker, b"1").unwrap();
+        WorkerState::recycle_hot_pool(&state).unwrap();
+        assert!(!state.is_recycling_pool());
+        assert_eq!(state.pool_gen.load(Ordering::SeqCst), 1);
+
+        // In-flight render on the retired pool completes cleanly.
+        let old_res = inflight.join().unwrap().unwrap();
+        assert_eq!(old_res["gen"], serde_json::json!("1"));
+
+        // New pool is active with updated renderer/encoder.
+        let new_pool = match state.phase.read().unwrap().clone() {
+            WorkerPhase::Ready(rt) => {
+                assert_eq!(rt.renderer, "r2");
+                assert_eq!(rt.encoder, "e2");
+                rt.pool.expect("new pool installed")
+            }
+            _ => panic!("expected Ready phase"),
+        };
+        let new_res = new_pool.run("mock.py", &serde_json::json!({}), 5).unwrap();
+        assert_eq!(new_res["gen"], serde_json::json!("2"));
+        new_pool.shutdown();
+
+        // 4. Draining worker rejects recycle.
+        state.draining.store(true, Ordering::SeqCst);
+        let err = WorkerState::recycle_hot_pool(&state).unwrap_err();
+        assert!(err.contains("shutting down"), "{err}");
+        assert!(!state.is_recycling_pool());
+
+        // 5. Failed recycle keeps cold fallback (Ready with pool: None) and resets recycling_pool.
+        let fail_tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            fail_tmp.path().join("mujoco_hot_worker.py"),
+            "import json, sys\nsys.stdout.write(json.dumps({'ready': False}) + '\\n')\nsys.exit(1)\n",
+        )
+        .unwrap();
+        let fail_state = WorkerState::new(test_cfg(1));
+        fail_state.set_phase(WorkerPhase::Ready(ReadyRuntime {
+            env: RuntimeEnv {
+                python_exe: crate::test_python_exe(),
+                scripts_dir: fail_tmp.path().to_path_buf(),
+                extra_path_dir: None,
+                mujoco_version: "4.1.0".into(),
+            },
+            pool: None,
+            renderer: "opengl".into(),
+            encoder: "auto".into(),
+        }));
+        let err = WorkerState::recycle_hot_pool(&fail_state).unwrap_err();
+        assert!(err.contains("hot worker failed startup"), "{err}");
+        assert!(!fail_state.is_recycling_pool());
+        assert_eq!(fail_state.pool_gen.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            &*fail_state.phase.read().unwrap(),
+            WorkerPhase::Ready(rt) if rt.pool.is_none()
+        ));
+        fail_state.shutdown.store(true, Ordering::SeqCst);
     }
 
     #[test]
@@ -697,18 +1200,14 @@ mod tests {
         assert_eq!(text, "Paused (VPS fallback active)");
 
         for i in 0..8u64 {
-            state.record_job(JobRecord {
-                script: format!("job_{i}.py"),
-                ok: i % 2 == 0,
-                elapsed_ms: 500 + i * 250,
-                finished_at: format!("12:00:0{i}"),
-            });
+            state.record_job(sample_job_record(i));
         }
-        let recent = state.recent_jobs();
-        assert_eq!(recent.len(), MAX_RECENT_JOBS);
+        let recent = state.tray_recent_jobs();
+        assert_eq!(recent.len(), TRAY_RECENT_JOBS);
         assert_eq!(recent[0].script, "job_7.py");
         assert_eq!(recent[5].script, "job_2.py");
         assert!(recent[0].format_label().starts_with("✗ job_7 (2.2s)"));
         assert!(recent[5].format_label().starts_with("✓ job_2 (1.0s)"));
+        assert_eq!(state.recent_jobs().len(), 8);
     }
 }

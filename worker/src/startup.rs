@@ -26,6 +26,11 @@ pub fn is_run_on_startup() -> bool {
     key.get_value::<String, _>(VALUE_NAME).is_ok()
 }
 
+/// Format the Windows Run registry command line so auto-started workers launch minimized.
+pub fn startup_command_line(exe: &Path) -> String {
+    format!("\"{}\" --minimized", exe.display())
+}
+
 /// Enable or disable running `vivy-worker.exe` when the user signs in to Windows.
 pub fn set_run_on_startup(enabled: bool) -> Result<(), String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -35,8 +40,8 @@ pub fn set_run_on_startup(enabled: bool) -> Result<(), String> {
 
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("resolve exe path: {e}"))?;
-        let quoted = format!("\"{}\"", exe.display());
-        key.set_value(VALUE_NAME, &quoted)
+        let cmd = startup_command_line(&exe);
+        key.set_value(VALUE_NAME, &cmd)
             .map_err(|e| format!("set Run registry value: {e}"))?;
     } else if let Err(e) = key.delete_value(VALUE_NAME)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -61,11 +66,43 @@ pub fn open_folder(path: &Path) {
 }
 
 /// Copy plain text to the Windows clipboard using built-in `clip.exe`.
-pub fn copy_to_clipboard(text: &str) {
-    if let Ok(mut child) = hidden_cmd("clip").stdin(Stdio::piped()).spawn() {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let mut child = hidden_cmd("clip")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch clip.exe: {e}"))?;
+
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())
+    } else {
+        let _ = child.kill();
         let _ = child.wait();
+        return Err("failed to open clip.exe stdin".into());
+    };
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for clip.exe: {e}"))?;
+    write_res.map_err(|e| format!("failed to write to clip.exe stdin: {e}"))?;
+    if !status.success() {
+        return Err(format!("clip.exe exited with {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_command_line_quotes_exe_and_appends_minimized() {
+        assert_eq!(
+            startup_command_line(Path::new(r"C:\VivyWorker\vivy-worker.exe")),
+            r#""C:\VivyWorker\vivy-worker.exe" --minimized"#
+        );
+        assert_eq!(
+            startup_command_line(Path::new(r"C:\Program Files\Vivy Worker\vivy-worker.exe")),
+            r#""C:\Program Files\Vivy Worker\vivy-worker.exe" --minimized"#
+        );
     }
 }
