@@ -22,6 +22,14 @@ use crate::log;
 /// recycled to keep memory and Filament/CUDA/AMF driver state fresh.
 pub const MAX_RENDERS_PER_WORKER: u64 = 200;
 
+/// Retry backoff schedule when warming a [`HotPool`] fails transiently.
+pub const WARMUP_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
+
 /// Capabilities reported by a warmed `mujoco_hot_worker.py` process.
 #[derive(Debug, Clone)]
 pub struct WorkerCapabilities {
@@ -500,6 +508,20 @@ impl HotPool {
         }
     }
 
+    /// Retire the pool gracefully: stop accepting new work and drop idle processes,
+    /// while letting in-flight renders complete normally (their processes are dropped
+    /// by `SlotRelease` when finished).
+    pub fn retire_gracefully(&self) {
+        let idle_procs = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutting_down = true;
+            let idle = std::mem::take(&mut inner.idle);
+            self.cvar.notify_all();
+            idle
+        };
+        drop(idle_procs);
+    }
+
     /// Kill all idle AND active hot Python processes cleanly on shutdown.
     pub fn shutdown(&self) {
         let (idle_procs, active_pids) = {
@@ -696,5 +718,49 @@ for line in sys.stdin:
         let res = pool.run("mock.py", &json!({}), 5).unwrap();
         assert_eq!(res["ok"], json!(true));
         pool.shutdown();
+    }
+
+    #[test]
+    fn retire_gracefully_drops_idle_but_lets_inflight_render_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = r#"
+import json, os, sys, time
+sys.stdout.write(json.dumps({"ready": True, "renderer": "mock", "encoder": "mock"}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    delay = req.get("payload", {}).get("delay", 0.0)
+    if delay:
+        time.sleep(delay)
+    sys.stdout.write(json.dumps({"ok": True, "pid": os.getpid()}) + "\n")
+    sys.stdout.flush()
+"#;
+        fs::write(tmp.path().join("mujoco_hot_worker.py"), script).unwrap();
+
+        let pool = Arc::new(HotPool::new_warmed(mock_env(tmp.path()), 2).unwrap());
+        let p_in_flight = Arc::clone(&pool);
+        let handle = thread::spawn(move || p_in_flight.run("mock.py", &json!({"delay": 0.3}), 5));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pool.stats().busy == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pool.stats().busy, 1);
+
+        pool.retire_gracefully();
+        assert_eq!(pool.stats().idle, 0);
+
+        // New renders on the retired pool fail immediately.
+        let rejected = pool.run("mock.py", &json!({}), 5);
+        assert!(rejected.is_err());
+
+        // In-flight render finishes cleanly, and SlotRelease drops its worker instead of returning to idle.
+        let res = handle.join().unwrap().unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(pool.stats().busy, 0);
+        assert_eq!(pool.stats().idle, 0);
     }
 }

@@ -1,37 +1,160 @@
-//! Windows system-tray icon and menu (`tray-icon` + `tao`).
+//! Windows system-tray icon, menu, and `tao` + `wry` desktop event loop.
 
 #![cfg(target_os = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::EventLoopBuilderExtWindows;
+use tao::window::Theme;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 use crate::log;
 use crate::server::{JobRecord, StatusKind, WorkerState};
 use crate::startup;
-use crate::updater::{self, UpdateState, UpdateStatus};
+use crate::ui::commands::{self, PlatformBridge, UiActionResult, UiCommand};
+use crate::ui::protocol::{UiContext, UiPushPayload};
+use crate::ui::window::{DashboardWindow, UserEvent, make_window_icon};
+use crate::updater::{self, StagedUpdate, UpdateState, UpdateStatus};
 
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(3);
+const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+struct AtomicFlagReset(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn spawn_restart(state: Arc<WorkerState>, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        crate::drain_and_stop(&state);
+        match std::env::current_exe() {
+            Ok(exe) => {
+                if let Err(e) = Command::new(&exe).spawn() {
+                    log::warn(&format!("Failed to relaunch worker: {e}"));
+                }
+            }
+            Err(e) => log::warn(&format!("Failed to resolve worker exe path: {e}")),
+        }
+        let _ = proxy.send_event(UserEvent::ExitApp);
+    });
+}
+
+fn spawn_quit(state: Arc<WorkerState>, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        crate::drain_and_stop(&state);
+        let _ = proxy.send_event(UserEvent::ExitApp);
+    });
+}
+
+struct WindowsBridge {
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl PlatformBridge for WindowsBridge {
+    fn is_run_on_startup(&self) -> bool {
+        startup::is_run_on_startup()
+    }
+
+    fn set_run_on_startup(&self, enabled: bool) -> Result<(), String> {
+        startup::set_run_on_startup(enabled)
+    }
+
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
+        startup::copy_to_clipboard(text)
+    }
+
+    fn open_path(&self, path: &Path, is_dir: bool) {
+        if is_dir {
+            startup::open_folder(path);
+        } else {
+            startup::open_file(path);
+        }
+    }
+
+    fn apply_staged_update(
+        &self,
+        state: &Arc<WorkerState>,
+        updates: &Arc<UpdateState>,
+        staged: StagedUpdate,
+    ) -> Result<bool, String> {
+        Ok(crate::apply_update_with_recovery(state, updates, staged))
+    }
+
+    fn request_restart(&self, state: Arc<WorkerState>) {
+        spawn_restart(state, self.proxy.clone());
+    }
+
+    fn request_quit(&self, state: Arc<WorkerState>) {
+        spawn_quit(state, self.proxy.clone());
+    }
+
+    fn notify_paused_changed(&self, paused: bool) {
+        let _ = self.proxy.send_event(UserEvent::SyncTrayPaused(paused));
+    }
+
+    fn notify_startup_changed(&self, enabled: bool) {
+        let _ = self.proxy.send_event(UserEvent::SyncTrayStartup(enabled));
+    }
+
+    fn notify_push_needed(&self) {
+        let _ = self.proxy.send_event(UserEvent::PushNow);
+    }
+
+    fn send_async_reply(&self, req_id: u64, result: UiActionResult) {
+        let _ = self
+            .proxy
+            .send_event(UserEvent::IpcReply { req_id, result });
+    }
+}
 
 pub fn run_tray(
     state: Arc<WorkerState>,
     updates: Arc<UpdateState>,
+    installing_update: Arc<AtomicBool>,
     data_dir: PathBuf,
     config_path: PathBuf,
+    cli_minimized: bool,
 ) -> Result<(), String> {
-    let event_loop = EventLoop::new();
+    let mut event_loop_builder = EventLoopBuilder::<UserEvent>::with_user_event();
+    event_loop_builder.with_theme(Some(Theme::Dark));
+    let event_loop = event_loop_builder.build();
+    let proxy = event_loop.create_proxy();
+
+    let tray_proxy = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |ev| {
+        let _ = tray_proxy.send_event(UserEvent::TrayIcon(ev));
+    }));
+
+    let menu_proxy = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |ev| {
+        let _ = menu_proxy.send_event(UserEvent::Menu(ev));
+    }));
+
+    let initial_visible = !state.config.start_minimized && !cli_minimized;
+    let mut dash = DashboardWindow::try_create(
+        &event_loop,
+        proxy.clone(),
+        &data_dir,
+        initial_visible,
+        make_window_icon(),
+    );
 
     let base_url = state.config.base_url();
     let endpoint_default_text = format!("Endpoint: {base_url} (click to copy)");
     let copy_env_default_text = "Copy VPS .env lines".to_string();
 
+    let open_window_item = MenuItem::new("Open Vivy Worker", dash.is_some(), None);
     let status_item = MenuItem::new("Status: Starting up…", false, None);
     let endpoint_item = MenuItem::new(&endpoint_default_text, true, None);
     let recent_submenu = Submenu::new("Recent Jobs", true);
@@ -59,6 +182,8 @@ pub fn run_tray(
 
     let menu = Menu::new();
     menu.append_items(&[
+        &open_window_item,
+        &PredefinedMenuItem::separator(),
         &status_item,
         &endpoint_item,
         &recent_submenu,
@@ -86,9 +211,12 @@ pub fn run_tray(
         .with_menu(Box::new(menu))
         .with_tooltip("Vivy MuJoCo Worker — Starting up…")
         .with_icon(icon_busy.clone())
+        .with_menu_on_left_click(dash.is_none())
         .build()
         .map_err(|e| format!("create tray icon: {e}"))?;
+    let mut tray = Some(tray);
 
+    let open_window_id = open_window_item.id().clone();
     let endpoint_id = endpoint_item.id().clone();
     let startup_id = startup_item.id().clone();
     let pause_id = pause_item.id().clone();
@@ -101,214 +229,348 @@ pub fn run_tray(
     let quit_id = quit_item.id().clone();
 
     let checking_updates = Arc::new(AtomicBool::new(false));
-    let shutting_down_tray = Arc::new(AtomicBool::new(false));
-    let exit_requested = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let log_path = log::log_path().unwrap_or_else(|| data_dir.join("worker.log"));
+
+    let ui_ctx = Arc::new(UiContext::new(
+        Arc::clone(&state),
+        Arc::clone(&updates),
+        data_dir.clone(),
+        config_path.clone(),
+        log_path.clone(),
+        Arc::clone(&checking_updates),
+        Arc::clone(&installing_update),
+        Arc::clone(&shutting_down),
+    ));
+    let bridge: Arc<dyn PlatformBridge> = Arc::new(WindowsBridge {
+        proxy: proxy.clone(),
+    });
+
     let mut copy_env_until: Option<Instant> = None;
     let mut copy_endpoint_until: Option<Instant> = None;
     let mut last_recent_jobs: Vec<JobRecord> = Vec::new();
     let mut last_status_text = String::new();
     let mut last_update_text = String::new();
     let mut last_kind = StatusKind::Busy;
+    let mut last_refresh = Instant::now();
+    let mut force_refresh = true;
 
-    event_loop.run(move |_event, _, control_flow| {
-        if exit_requested.load(Ordering::Relaxed) {
-            *control_flow = ControlFlow::Exit;
-            return;
+    event_loop.run(move |event, _, control_flow| match event {
+        Event::NewEvents(StartCause::Init) => {
+            *control_flow = ControlFlow::WaitUntil(Instant::now() + REFRESH_INTERVAL);
         }
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250));
-
-        // Handle tray menu clicks.
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == endpoint_id {
-                startup::copy_to_clipboard(&base_url);
-                log::info("Copied worker endpoint URL to clipboard");
-                endpoint_item.set_text(format!("✓ Copied Endpoint ({base_url})"));
-                copy_endpoint_until = Some(Instant::now() + COPY_FEEDBACK_DURATION);
-            } else if ev.id == startup_id {
-                let want = startup_item.is_checked();
-                if let Err(e) = startup::set_run_on_startup(want) {
-                    log::warn(&format!("Failed to update Run on startup: {e}"));
-                    startup_item.set_checked(!want);
-                } else {
-                    log::info(&format!("Run on Windows startup set to {want}"));
-                }
-            } else if ev.id == pause_id {
-                let paused = pause_item.is_checked();
-                state.set_paused(paused);
-                log::info(if paused {
-                    "Worker paused by user (Vivy will fall back to VPS)"
-                } else {
-                    "Worker resumed by user"
-                });
-            } else if ev.id == copy_env_id {
-                startup::copy_to_clipboard(&state.config.vps_env_snippet());
-                log::info("Copied VPS .env lines to clipboard");
-                copy_env_item.set_text("✓ Copied VPS .env");
-                copy_env_until = Some(Instant::now() + COPY_FEEDBACK_DURATION);
-            } else if ev.id == update_id {
-                let current = updates.get();
-                match current {
-                    UpdateStatus::Available(manifest) => {
-                        let st = Arc::clone(&state);
-                        let up = Arc::clone(&updates);
-                        up.set(UpdateStatus::Installing(manifest.short_sha.clone()));
-                        thread::spawn(move || {
-                            // Download and SHA-256 verify BEFORE shutting down the HTTP server
-                            // or hot pool so any transient error leaves the worker running.
-                            match updater::download_and_verify(&manifest) {
-                                Ok(staged) => {
-                                    if crate::apply_update_with_recovery(&st, &up, staged) {
-                                        std::process::exit(0);
-                                    }
-                                }
-                                Err(e) => {
-                                    log::warn(&format!(
-                                        "Manual update download/verify failed: {e}"
-                                    ));
-                                    up.set(UpdateStatus::Failed);
-                                }
-                            }
-                        });
+        Event::WindowEvent {
+            window_id,
+            event: WindowEvent::CloseRequested,
+            ..
+        } => {
+            if let Some(d) = dash.as_ref()
+                && d.window_id() == window_id
+            {
+                d.hide();
+            }
+            *control_flow = ControlFlow::WaitUntil(Instant::now() + REFRESH_INTERVAL);
+        }
+        Event::UserEvent(user_event) => match user_event {
+            UserEvent::IpcMessage(raw) => match commands::parse_ipc_request(&raw) {
+                Ok(req) => {
+                    if matches!(req.command, UiCommand::Ready)
+                        && let Some(d) = dash.as_mut()
+                    {
+                        d.mark_ready();
                     }
-                    UpdateStatus::Installing(_) => {}
-                    _ => {
-                        if !checking_updates.swap(true, Ordering::Relaxed) {
-                            let up = Arc::clone(&updates);
-                            let flag = Arc::clone(&checking_updates);
-                            thread::spawn(move || {
-                                match updater::check_for_update() {
-                                    Ok(Some(manifest)) => {
-                                        log::info(&format!(
-                                            "Update available: {}",
-                                            manifest.short_sha
-                                        ));
-                                        up.set(UpdateStatus::Available(manifest));
-                                    }
-                                    Ok(None) => {
-                                        log::info("Already running latest Vivy Worker release");
-                                        up.set(UpdateStatus::UpToDate);
-                                    }
-                                    Err(e) => {
-                                        log::warn(&format!("Update check failed: {e}"));
-                                        up.set(UpdateStatus::Failed);
-                                    }
-                                }
-                                flag.store(false, Ordering::Relaxed);
-                            });
-                        }
+                    if let Some(result) =
+                        commands::execute_command(&ui_ctx, &bridge, req.id, req.command)
+                        && let Some(d) = dash.as_ref()
+                    {
+                        d.reply(req.id, &result);
                     }
                 }
-            } else if ev.id == open_logs_id {
-                if let Some(p) = log::log_path() {
-                    startup::open_file(&p);
+                Err(e) => {
+                    log::warn(&format!("Ignored invalid UI IPC message: {e}"));
                 }
-            } else if ev.id == open_config_id {
-                startup::open_file(&config_path);
-            } else if ev.id == open_folder_id {
-                startup::open_folder(&data_dir);
-            } else if ev.id == restart_id {
-                if !shutting_down_tray.swap(true, Ordering::SeqCst) {
-                    log::info("Restart requested from system tray; draining active renders…");
-                    let st = Arc::clone(&state);
-                    let exit_flag = Arc::clone(&exit_requested);
-                    thread::spawn(move || {
-                        crate::drain_and_stop(&st);
-                        match std::env::current_exe() {
-                            Ok(exe) => {
-                                if let Err(e) = Command::new(&exe).spawn() {
-                                    log::warn(&format!("Failed to relaunch worker: {e}"));
-                                }
-                            }
-                            Err(e) => log::warn(&format!("Failed to resolve worker exe path: {e}")),
+            },
+            UserEvent::IpcReply { req_id, result } => {
+                if let Some(d) = dash.as_ref() {
+                    d.reply(req_id, &result);
+                }
+            }
+            UserEvent::PushNow => {
+                force_refresh = true;
+            }
+            UserEvent::SyncTrayStartup(enabled) => {
+                startup_item.set_checked(enabled);
+            }
+            UserEvent::SyncTrayPaused(paused) => {
+                pause_item.set_checked(paused);
+            }
+            UserEvent::TrayIcon(ev) => match ev {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    if let Some(d) = dash.as_ref() {
+                        d.show_and_focus();
+                    }
+                }
+                _ => {}
+            },
+            UserEvent::Menu(ev) => {
+                if ev.id == open_window_id {
+                    if let Some(d) = dash.as_ref() {
+                        d.show_and_focus();
+                    }
+                } else if ev.id == endpoint_id {
+                    match startup::copy_to_clipboard(&base_url) {
+                        Ok(()) => {
+                            log::info("Copied worker endpoint URL to clipboard");
+                            endpoint_item.set_text(format!("✓ Copied Endpoint ({base_url})"));
+                            copy_endpoint_until = Some(Instant::now() + COPY_FEEDBACK_DURATION);
                         }
-                        exit_flag.store(true, Ordering::SeqCst);
+                        Err(e) => log::warn(&format!("Failed to copy endpoint URL: {e}")),
+                    }
+                } else if ev.id == startup_id {
+                    let want = startup_item.is_checked();
+                    if let Err(e) = startup::set_run_on_startup(want) {
+                        log::warn(&format!("Failed to update Run on startup: {e}"));
+                        startup_item.set_checked(!want);
+                    } else {
+                        log::info(&format!("Run on Windows startup set to {want}"));
+                        force_refresh = true;
+                    }
+                } else if ev.id == pause_id {
+                    let paused = pause_item.is_checked();
+                    state.set_paused(paused);
+                    log::info(if paused {
+                        "Worker paused by user (Vivy will fall back to VPS)"
+                    } else {
+                        "Worker resumed by user"
                     });
+                    force_refresh = true;
+                } else if ev.id == copy_env_id {
+                    match startup::copy_to_clipboard(&state.config.vps_env_snippet()) {
+                        Ok(()) => {
+                            log::info("Copied VPS .env lines to clipboard");
+                            copy_env_item.set_text("✓ Copied VPS .env");
+                            copy_env_until = Some(Instant::now() + COPY_FEEDBACK_DURATION);
+                        }
+                        Err(e) => log::warn(&format!("Failed to copy VPS .env: {e}")),
+                    }
+                } else if ev.id == update_id {
+                    match updates.get() {
+                        UpdateStatus::Available(manifest) => {
+                            if !shutting_down.load(Ordering::SeqCst)
+                                && !checking_updates.load(Ordering::SeqCst)
+                                && installing_update
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_ok()
+                            {
+                                let guard = AtomicFlagReset(Arc::clone(&installing_update));
+                                let st = Arc::clone(&state);
+                                let up = Arc::clone(&updates);
+                                let upd_proxy = proxy.clone();
+                                up.set(UpdateStatus::Installing(manifest.short_sha.clone()));
+                                force_refresh = true;
+                                thread::spawn(move || {
+                                    // Download and SHA-256 verify BEFORE shutting down the HTTP server
+                                    // or hot pool so any transient error leaves the worker running.
+                                    match updater::download_and_verify(&manifest) {
+                                        Ok(staged) => {
+                                            if crate::apply_update_with_recovery(&st, &up, staged) {
+                                                drop(guard);
+                                                std::process::exit(0);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            log::warn(&format!(
+                                                "Manual update download/verify failed: {e}"
+                                            ));
+                                            up.set(UpdateStatus::Failed);
+                                        }
+                                    }
+                                    drop(guard);
+                                    let _ = upd_proxy.send_event(UserEvent::PushNow);
+                                });
+                            }
+                        }
+                        UpdateStatus::Installing(_) => {}
+                        _ => {
+                            if !installing_update.load(Ordering::SeqCst)
+                                && checking_updates
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_ok()
+                            {
+                                let guard = AtomicFlagReset(Arc::clone(&checking_updates));
+                                let up = Arc::clone(&updates);
+                                let upd_proxy = proxy.clone();
+                                force_refresh = true;
+                                thread::spawn(move || {
+                                    match updater::check_for_update() {
+                                        Ok(Some(manifest)) => {
+                                            log::info(&format!(
+                                                "Update available: {}",
+                                                manifest.short_sha
+                                            ));
+                                            up.set(UpdateStatus::Available(manifest));
+                                        }
+                                        Ok(None) => {
+                                            log::info("Already running latest Vivy Worker release");
+                                            up.set(UpdateStatus::UpToDate);
+                                        }
+                                        Err(e) => {
+                                            log::warn(&format!("Update check failed: {e}"));
+                                            up.set(UpdateStatus::Failed);
+                                        }
+                                    }
+                                    drop(guard);
+                                    let _ = upd_proxy.send_event(UserEvent::PushNow);
+                                });
+                            }
+                        }
+                    }
+                } else if ev.id == open_logs_id {
+                    startup::open_file(&log_path);
+                } else if ev.id == open_config_id {
+                    startup::open_file(&config_path);
+                } else if ev.id == open_folder_id {
+                    startup::open_folder(&data_dir);
+                } else if ev.id == restart_id {
+                    if !shutting_down.swap(true, Ordering::SeqCst) {
+                        log::info("Restart requested from system tray; draining active renders…");
+                        spawn_restart(Arc::clone(&state), proxy.clone());
+                        force_refresh = true;
+                    }
+                } else if ev.id == quit_id && !shutting_down.swap(true, Ordering::SeqCst) {
+                    log::info("Quit requested from system tray; draining active renders…");
+                    spawn_quit(Arc::clone(&state), proxy.clone());
+                    force_refresh = true;
                 }
-            } else if ev.id == quit_id && !shutting_down_tray.swap(true, Ordering::SeqCst) {
-                log::info("Quit requested from system tray; draining active renders…");
-                let st = Arc::clone(&state);
-                let exit_flag = Arc::clone(&exit_requested);
-                thread::spawn(move || {
-                    crate::drain_and_stop(&st);
-                    exit_flag.store(true, Ordering::SeqCst);
-                });
             }
-        }
-
-        // Reset temporary clipboard feedback labels once expired.
-        let now = Instant::now();
-        if let Some(until) = copy_env_until
-            && now >= until
-        {
-            copy_env_item.set_text(&copy_env_default_text);
-            copy_env_until = None;
-        }
-        if let Some(until) = copy_endpoint_until
-            && now >= until
-        {
-            endpoint_item.set_text(&endpoint_default_text);
-            copy_endpoint_until = None;
-        }
-
-        // Refresh Recent Jobs submenu when the job list changes.
-        let recent = state.recent_jobs();
-        if recent != last_recent_jobs {
-            for item in recent_items.drain(..) {
-                let _ = recent_submenu.remove(&item);
+            UserEvent::ExitApp => {
+                dash = None;
+                tray = None;
+                *control_flow = ControlFlow::Exit;
             }
-            if recent.is_empty() {
-                let placeholder = MenuItem::new("No jobs yet", false, None);
-                let _ = recent_submenu.append(&placeholder);
-                recent_items.push(placeholder);
-            } else {
-                for job in &recent {
-                    let row = MenuItem::new(job.format_label(), false, None);
-                    let _ = recent_submenu.append(&row);
-                    recent_items.push(row);
+        },
+        Event::MainEventsCleared => {
+            if *control_flow == ControlFlow::Exit {
+                return;
+            }
+            if force_refresh || last_refresh.elapsed() >= REFRESH_INTERVAL {
+                force_refresh = false;
+                last_refresh = Instant::now();
+
+                // Reset temporary clipboard feedback labels once expired.
+                if let Some(until) = copy_env_until
+                    && last_refresh >= until
+                {
+                    copy_env_item.set_text(&copy_env_default_text);
+                    copy_env_until = None;
+                }
+                if let Some(until) = copy_endpoint_until
+                    && last_refresh >= until
+                {
+                    endpoint_item.set_text(&endpoint_default_text);
+                    copy_endpoint_until = None;
+                }
+
+                // Refresh Recent Jobs submenu (capped at 6 via tray_recent_jobs) when changed.
+                let recent = state.tray_recent_jobs();
+                if recent != last_recent_jobs {
+                    for item in recent_items.drain(..) {
+                        let _ = recent_submenu.remove(&item);
+                    }
+                    if recent.is_empty() {
+                        let placeholder = MenuItem::new("No jobs yet", false, None);
+                        let _ = recent_submenu.append(&placeholder);
+                        recent_items.push(placeholder);
+                    } else {
+                        for job in &recent {
+                            let row = MenuItem::new(job.format_label(), false, None);
+                            let _ = recent_submenu.append(&row);
+                            recent_items.push(row);
+                        }
+                    }
+                    last_recent_jobs = recent;
+                }
+
+                // Refresh update menu label.
+                let update_text = match updates.get() {
+                    UpdateStatus::Installing(sha) => format!("Installing update ({sha})…"),
+                    _ if checking_updates.load(Ordering::Relaxed) => "Checking for updates…".into(),
+                    _ if installing_update.load(Ordering::Relaxed) => "Installing update…".into(),
+                    UpdateStatus::Unknown => {
+                        format!("Check for updates ({})", updater::current_short_sha())
+                    }
+                    UpdateStatus::UpToDate => format!(
+                        "Up to date ({}) — Check again",
+                        updater::current_short_sha()
+                    ),
+                    UpdateStatus::Available(m) => format!("Install update ({})", m.short_sha),
+                    UpdateStatus::Failed => "Update check failed — Retry".into(),
+                };
+                if update_text != last_update_text {
+                    update_item.set_text(&update_text);
+                    last_update_text = update_text;
+                }
+
+                // Refresh live status text and colored status dot.
+                let (kind, text) = state.status_summary();
+                if text != last_status_text {
+                    status_item.set_text(format!("Status: {text}"));
+                    if let Some(t) = tray.as_ref() {
+                        let _ = t.set_tooltip(Some(format!("Vivy MuJoCo Worker — {text}")));
+                    }
+                    last_status_text = text;
+                }
+                if kind != last_kind {
+                    let icon = match kind {
+                        StatusKind::Ready => icon_ready.clone(),
+                        StatusKind::Busy => icon_busy.clone(),
+                        StatusKind::Paused => icon_paused.clone(),
+                        StatusKind::Error => icon_error.clone(),
+                    };
+                    if let Some(t) = tray.as_ref() {
+                        let _ = t.set_icon(Some(icon));
+                    }
+                    last_kind = kind;
+                }
+
+                // Push live snapshot + incremental logs ONLY while window is visible and ready.
+                if let Some(d) = dash.as_ref()
+                    && d.is_visible()
+                    && d.is_ready()
+                {
+                    let payload = UiPushPayload {
+                        snapshot: ui_ctx.build_snapshot(startup::is_run_on_startup()),
+                        logs: ui_ctx.take_log_delta(),
+                    };
+                    d.push(&payload);
                 }
             }
-            last_recent_jobs = recent;
-        }
 
-        // Refresh update menu label.
-        let update_text = if checking_updates.load(Ordering::Relaxed) {
-            "Checking for updates…".into()
-        } else {
-            match updates.get() {
-                UpdateStatus::Unknown => {
-                    format!("Check for updates ({})", updater::current_short_sha())
-                }
-                UpdateStatus::UpToDate => format!(
-                    "Up to date ({}) — Check again",
-                    updater::current_short_sha()
-                ),
-                UpdateStatus::Available(m) => format!("Install update ({})", m.short_sha),
-                UpdateStatus::Installing(sha) => format!("Installing update ({sha})…"),
-                UpdateStatus::Failed => "Update check failed — Retry".into(),
-            }
-        };
-        if update_text != last_update_text {
-            update_item.set_text(&update_text);
-            last_update_text = update_text;
+            *control_flow = ControlFlow::WaitUntil(last_refresh + REFRESH_INTERVAL);
         }
-
-        // Refresh live status text and colored status dot.
-        let (kind, text) = state.status_summary();
-        if text != last_status_text {
-            status_item.set_text(format!("Status: {text}"));
-            let _ = tray.set_tooltip(Some(format!("Vivy MuJoCo Worker — {text}")));
-            last_status_text = text;
+        Event::LoopDestroyed => {
+            dash = None;
+            tray = None;
         }
-        if kind != last_kind {
-            let icon = match kind {
-                StatusKind::Ready => icon_ready.clone(),
-                StatusKind::Busy => icon_busy.clone(),
-                StatusKind::Paused => icon_paused.clone(),
-                StatusKind::Error => icon_error.clone(),
-            };
-            let _ = tray.set_icon(Some(icon));
-            last_kind = kind;
-        }
+        _ => {}
     });
 }
 

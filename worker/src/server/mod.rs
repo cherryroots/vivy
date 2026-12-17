@@ -20,13 +20,17 @@ use serde_json::json;
 
 use crate::log;
 
+pub use health::detect_gpu_name;
 pub use state::{ReadyRuntime, WorkerPhase, WorkerState};
 
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub use state::{JobRecord, StatusKind};
 
 #[allow(unused_imports)]
-pub use state::{LatencySnapshot, RenderMetrics};
+pub use crate::hot_pool::HotPoolStats;
+
+#[allow(unused_imports)]
+pub use state::{ActiveJob, ActiveJobView, JobStatus, LatencySnapshot, RenderMetrics};
 
 /// Bind and run the HTTP server until `state.shutdown` becomes `true`.
 pub fn run_server(state: Arc<WorkerState>) -> Result<(), String> {
@@ -148,6 +152,7 @@ mod tests {
             python_override: String::new(),
             ffmpeg_override: String::new(),
             auto_update: false,
+            start_minimized: false,
         })
     }
 
@@ -360,6 +365,71 @@ sys.stdout.flush()
         let out_b64 = body["files"]["output_png"].as_str().unwrap();
         assert_eq!(BASE64.decode(out_b64).unwrap(), b"hello-frame-rendered");
         assert_eq!(state.metrics.completed.load(Ordering::Relaxed), 1);
+        assert!(state.active_jobs().is_empty());
+
+        let jobs = state.recent_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].request_id, "trace_e2e-42");
+        assert_eq!(jobs[0].status, JobStatus::Ok);
+        assert_eq!(jobs[0].output_files, 1);
+        assert_eq!(jobs[0].backend, "cold");
+        assert_eq!(jobs[0].error, None);
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn health_caps_recent_jobs_at_six_and_failed_run_redacts_token_in_job_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("mujoco_render.py"),
+            format!(
+                r#"
+import json, sys
+_ = json.load(sys.stdin)
+sys.stdout.write(json.dumps({{"ok": False, "error": "leaked {tok} while rendering"}}) + "\n")
+sys.stdout.flush()
+"#,
+                tok = TEST_TOKEN
+            ),
+        )
+        .unwrap();
+
+        let state = test_state(TEST_TOKEN);
+        state.set_phase(WorkerPhase::Ready(ready_runtime(tmp.path().to_path_buf())));
+        let (base, handle) = spawn_test_server(Arc::clone(&state), http::BODY_READ_TIMEOUT);
+
+        // Execute 8 failing renders so recent_jobs() has 8 entries while /health returns 6.
+        for i in 0..8 {
+            let resp = ureq::post(&format!("{base}/run"))
+                .header("Authorization", &format!("Bearer {TEST_TOKEN}"))
+                .header("X-Request-Id", &format!("fail-{i}"))
+                .content_type("application/json")
+                .send(json!({"script": "mujoco_render.py", "payload": {}}).to_string())
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+        }
+
+        assert_eq!(state.recent_jobs().len(), 8);
+        assert!(state.active_jobs().is_empty());
+        let latest = &state.recent_jobs()[0];
+        assert_eq!(latest.request_id, "fail-7");
+        assert_eq!(latest.status, JobStatus::Failed);
+        assert_eq!(latest.output_files, 0);
+        assert_eq!(latest.backend, "cold");
+        let err_msg = latest.error.as_deref().unwrap();
+        assert!(!err_msg.contains(TEST_TOKEN));
+        assert!(err_msg.contains("[REDACTED]"));
+
+        let health_resp = ureq::get(&format!("{base}/health")).call().unwrap();
+        assert_eq!(health_resp.status(), 200);
+        let body: serde_json::Value =
+            serde_json::from_str(&health_resp.into_body().read_to_string().unwrap()).unwrap();
+        let health_jobs = body["recent_jobs"].as_array().unwrap();
+        assert_eq!(health_jobs.len(), 6);
+        assert_eq!(health_jobs[0]["request_id"], json!("fail-7"));
+        assert_eq!(health_jobs[0]["ok"], json!(false));
 
         state.shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
@@ -389,6 +459,7 @@ sys.stdout.flush()
             python_override: String::new(),
             ffmpeg_override: String::new(),
             auto_update: false,
+            start_minimized: false,
         };
         cfg.normalize();
         // 1 concurrent slot + 1 queue slot => 3rd concurrent request gets fast 503.

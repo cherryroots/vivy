@@ -98,7 +98,7 @@ pub(crate) fn handle_health(state: &WorkerState, stream: &mut TcpStream, request
     let rejected = state.metrics.rejected.load(Ordering::Relaxed);
     let latency = state.metrics.latency_snapshot();
     let last_error = state.metrics.last_error();
-    let recent_jobs = state.recent_jobs();
+    let recent_jobs = state.tray_recent_jobs();
     let uptime_secs = state.metrics.uptime_secs();
     let gpu = detect_gpu_name();
 

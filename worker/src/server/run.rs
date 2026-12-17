@@ -25,7 +25,10 @@ use super::http::{
     MAX_BODY_BYTES, ParsedHeaders, check_auth, read_body_with_timeout, respond_json,
     validate_body_headers,
 };
-use super::state::{ActiveRenderGuard, JobRecord, ReadyRuntime, WorkerPhase, WorkerState};
+use super::state::{
+    ActiveJob, ActiveRenderGuard, JobRecord, JobStatus, MAX_JOB_ERROR_CHARS, ReadyRuntime,
+    WorkerPhase, WorkerState, sanitize_error_text,
+};
 
 const MIN_RENDER_TIMEOUT_SECS: u64 = 5;
 const MAX_RENDER_TIMEOUT_SECS: u64 = 300;
@@ -233,8 +236,25 @@ pub(crate) fn handle_run(
 
     let effective_timeout =
         resolve_request_timeout(run_req.timeout_secs, state.config.timeout_secs);
+    let backend = if rt.pool.is_some() {
+        "hot_pool"
+    } else {
+        "cold"
+    };
 
-    let active_guard = ActiveRenderGuard::enter(state);
+    let started = Instant::now();
+    let active_guard = ActiveRenderGuard::enter(
+        state,
+        ActiveJob {
+            job_seq: state.next_job_seq(),
+            request_id: request_id.to_string(),
+            script: script_name.clone(),
+            started_at: started,
+            started_at_label: Local::now().format("%H:%M:%S").to_string(),
+            timeout_secs: effective_timeout,
+            backend: backend.to_string(),
+        },
+    );
     if state.is_draining() || state.shutdown.load(Ordering::SeqCst) {
         drop(active_guard);
         state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
@@ -246,7 +266,6 @@ pub(crate) fn handle_run(
         );
         return;
     }
-    let started = Instant::now();
     log::info(&format!(
         "[req={request_id}] Starting render: {script_name} (timeout={effective_timeout}s)"
     ));
@@ -269,15 +288,20 @@ pub(crate) fn handle_run(
     match outcome {
         Ok((result, files)) => {
             state.metrics.completed.fetch_add(1, Ordering::Relaxed);
+            let output_files = files.len();
             state.record_job(JobRecord {
                 script: script_name.clone(),
                 ok: true,
                 elapsed_ms,
                 finished_at,
+                request_id: request_id.to_string(),
+                status: JobStatus::Ok,
+                output_files,
+                backend: backend.to_string(),
+                error: None,
             });
             log::info(&format!(
-                "[req={request_id}] Finished {script_name} in {elapsed_ms}ms ({} output file(s))",
-                files.len()
+                "[req={request_id}] Finished {script_name} in {elapsed_ms}ms ({output_files} output file(s))"
             ));
             respond_json(
                 reader.get_mut(),
@@ -292,11 +316,25 @@ pub(crate) fn handle_run(
             }
             state.metrics.failed.fetch_add(1, Ordering::Relaxed);
             state.metrics.set_last_error(&err, &state.config.token);
+            let job_status = if status == 504 {
+                JobStatus::TimedOut
+            } else {
+                JobStatus::Failed
+            };
             state.record_job(JobRecord {
                 script: script_name.clone(),
                 ok: false,
                 elapsed_ms,
                 finished_at,
+                request_id: request_id.to_string(),
+                status: job_status,
+                output_files: 0,
+                backend: backend.to_string(),
+                error: Some(sanitize_error_text(
+                    &err,
+                    &state.config.token,
+                    MAX_JOB_ERROR_CHARS,
+                )),
             });
             log::warn(&format!(
                 "[req={request_id}] Failed {script_name} in {elapsed_ms}ms: {err}"
@@ -663,6 +701,7 @@ mod tests {
             python_override: String::new(),
             ffmpeg_override: String::new(),
             auto_update: false,
+            start_minimized: false,
         })
     }
 
