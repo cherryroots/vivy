@@ -63,8 +63,8 @@ const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(
 #[serde(default)]
 pub struct GeminiConfig {
     pub model: String,
-    /// How much it thinks: "low", "medium", "high" or "xhigh" ("xhigh" only on Neon and
-    /// Hydrogen; other models get "high" instead).
+    /// How much it thinks: "minimal", "low", "medium", "high" or "xhigh" ("xhigh" on Helium,
+    /// Neon and Hydrogen; "minimal" on Helium, clamped to "low" on Gemini 4 models).
     pub thinking_level: String,
     /// Show short summaries of its thinking in the reply's status line while it works
     /// (only for requests with the bot's tools: chat, chime-ins, reflection, diary).
@@ -73,9 +73,10 @@ pub struct GeminiConfig {
     /// looks one up with Gemini's tool search, in the same round. About 4k fewer tokens on
     /// every request (see [`ALWAYS_LOADED`]).
     pub defer_tools: bool,
-    /// How a posted video is watched: "static" (frames once a second with the sound, in one
-    /// go; best for short clips) or "agentic" (the model looks through the video for what
-    /// it needs; cheaper on long ones, slower on short ones).
+    /// How a posted video is watched: "auto" (short clips static, long videos agentic),
+    /// "static" (frames once a second with the sound, in one go; best for short clips) or
+    /// "agentic" (the model looks through the video for what it needs; cheaper on long ones,
+    /// slower on short ones).
     pub video_processing: String,
     /// The same for YouTube links, which are often long.
     pub youtube_processing: String,
@@ -459,18 +460,27 @@ fn should_disable_cache_writes(request: &ChatRequest, tools: &[Value], has_previ
 /// Whether `model` accepts mid-conversation `system_input` steps. Other Gemini models
 /// reject them with HTTP 400, so their `Part::System` parts fall back to plain text.
 fn supports_system_input(model: &str) -> bool {
-    model.starts_with("gemini-4-carbon")
+    model.starts_with("gemini-helium")
+        || model.starts_with("gemini-4-carbon")
         || model.starts_with("gemini-4-neon")
         || model.starts_with("gemini-4-hydrogen")
 }
 
-/// The thinking level `model` takes for `wanted`. Only Neon and Hydrogen think at "xhigh";
-/// the other Gemini 4 models refuse it, so a job that sets it on one of them thinks at
-/// "high" instead. Anything else goes as it is (`config_warnings` checks the words).
+/// The thinking level `model` takes for `wanted`.
+///
+/// Only Helium, Neon and Hydrogen accept `"xhigh"` (other models clamp to `"high"`), and
+/// Gemini 4 models (and `gemini-3.8-flash`) reject `"minimal"` (clamped to `"low"` so a
+/// per-job or global setting can't break a request). Anything else goes as it is
+/// (`config_warnings` checks the words).
 fn thinking_level<'a>(model: &str, wanted: &'a str) -> &'a str {
-    let takes_xhigh = model.starts_with("gemini-4-neon") || model.starts_with("gemini-4-hydrogen");
+    let takes_xhigh = model.starts_with("gemini-helium")
+        || model.starts_with("gemini-4-neon")
+        || model.starts_with("gemini-4-hydrogen");
+    let rejects_minimal = model.starts_with("gemini-4-") || model.starts_with("gemini-3.8-flash");
     if wanted == "xhigh" && !takes_xhigh {
         "high"
+    } else if wanted == "minimal" && rejects_minimal {
+        "low"
     } else {
         wanted
     }
@@ -609,7 +619,7 @@ const ALWAYS_LOADED: [&str; 1] = ["memory"];
 const YOUTUBE_CLIP: u64 = 120;
 
 /// The cheap model, for chime-ins, describing emoji and the Apps menu helpers.
-const CHEAP_MODEL: &str = "gemini-4-hydrogen";
+const CHEAP_MODEL: &str = "gemini-helium";
 
 /// What the model reads of a file that isn't a picture, video or document. Gemini's Files API
 /// refuses most other kinds and its code execution only takes text, so a text file (one
@@ -1460,7 +1470,7 @@ mod tests {
         // A mood check can wait: the flex tier, at half price. Chat answers can't.
         assert_eq!(body["service_tier"], "flex");
 
-        // Chime-ins and the cheap jobs take Hydrogen, with no web tools or code execution.
+        // Chime-ins and the cheap jobs take Helium, with no web tools or code execution.
         for job in ["chime", "emoji", "translate", "curt"] {
             let cheap = ChatRequest {
                 job,
@@ -1754,9 +1764,14 @@ mod tests {
 
     #[test]
     fn thinking_levels_fit_the_model() {
+        assert_eq!(thinking_level("gemini-helium", "minimal"), "minimal");
+        assert_eq!(thinking_level("gemini-helium", "xhigh"), "xhigh");
         assert_eq!(thinking_level("gemini-4-neon", "xhigh"), "xhigh");
+        assert_eq!(thinking_level("gemini-4-neon", "minimal"), "low");
         assert_eq!(thinking_level("gemini-4-hydrogen", "xhigh"), "xhigh");
+        assert_eq!(thinking_level("gemini-4-hydrogen", "minimal"), "low");
         assert_eq!(thinking_level("gemini-4-argon", "xhigh"), "high");
+        assert_eq!(thinking_level("gemini-4-argon", "minimal"), "low");
         assert_eq!(thinking_level("gemini-4-argon", "low"), "low");
     }
 
@@ -1974,7 +1989,7 @@ mod tests {
         assert!(!first.to_lowercase().contains("ok") && !second.is_empty());
     }
 
-    /// Talks to the real API: a mood check on Hydrogen, which asks for the flex tier.
+    /// Talks to the real API: a mood check on Helium, which asks for the flex tier.
     /// Needs `GEMINI_API_KEY`; run with `cargo test live_flex -- --ignored --nocapture`.
     /// Takes a few minutes.
     #[tokio::test]
@@ -2551,6 +2566,7 @@ mod tests {
 
     #[test]
     fn unsupported_model_falls_back_from_system_input() {
+        assert!(supports_system_input("gemini-helium"));
         assert!(supports_system_input("gemini-4-neon"));
         assert!(supports_system_input("gemini-4-hydrogen"));
         assert!(supports_system_input("gemini-4-carbon"));
@@ -2683,7 +2699,7 @@ mod tests {
         use crate::ai::fallback::outage;
 
         let mut collector = Collector {
-            effective_model: "gemini-4-hydrogen".into(),
+            effective_model: "gemini-helium".into(),
             ..Collector::default()
         };
         collect(
@@ -2703,7 +2719,7 @@ mod tests {
         let [ChatEvent::Done(done)] = events.as_slice() else {
             panic!("expected Done");
         };
-        assert_eq!(done.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(done.model.as_deref(), Some("gemini-helium"));
         assert_eq!(done.tool_calls.len(), 1);
         assert_eq!(done.tool_calls[0].args, json!({"command": "view"}));
 
@@ -2715,13 +2731,13 @@ mod tests {
         let (events, _) = collector
             .event(&json!({
                 "event_type": "interaction.completed",
-                "interaction": {"id": "int_2", "status": "completed", "model": "gemini-4-hydrogen"}
+                "interaction": {"id": "int_2", "status": "completed", "model": "gemini-helium"}
             }))
             .unwrap();
         let [ChatEvent::Done(done)] = events.as_slice() else {
             panic!("expected Done");
         };
-        assert_eq!(done.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(done.model.as_deref(), Some("gemini-helium"));
 
         // `incomplete` and `cancelled` return plain Err (must NOT trip Outage::Down).
         for status in ["incomplete", "cancelled"] {

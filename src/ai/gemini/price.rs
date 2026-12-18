@@ -31,8 +31,8 @@ const fn prices(input: f64, cache_read: f64, output: f64) -> Prices {
 
 /// Gemini 4 Neon.
 const NEON: Prices = prices(3.0, 0.15, 15.0);
-/// Gemini 4 Hydrogen, the cheap model.
-const HYDROGEN: Prices = prices(1.5, 0.075, 7.5);
+/// Gemini Helium (and its predecessor Gemini 4 Hydrogen), the cheap model.
+const HELIUM: Prices = prices(1.5, 0.075, 7.5);
 /// Gemini 4 Carbon until 2026-11-30, and from [`CARBON_PRICE_RISE`]. Argon's own price
 /// wasn't checked; it's priced like Carbon.
 const CARBON_LAUNCH: Prices = prices(2.0, 0.10, 10.0);
@@ -50,8 +50,8 @@ fn per_token(count: u64, price: f64) -> f64 {
 fn prices_for(model: &str, now: DateTime<Utc>) -> Prices {
     if model.starts_with("gemini-4-neon") {
         NEON
-    } else if model.starts_with("gemini-4-hydrogen") {
-        HYDROGEN
+    } else if model.starts_with("gemini-helium") || model.starts_with("gemini-4-hydrogen") {
+        HELIUM
     } else if now.date_naive() < CARBON_PRICE_RISE {
         CARBON_LAUNCH
     } else {
@@ -117,9 +117,11 @@ mod tests {
         let used = cost("gemini-4-neon", &usage, &[], false, december);
         assert!((used.usd - (1.8 + 0.06 + 1.5)).abs() < 1e-9);
 
-        // Hydrogen is half of Neon.
-        let used = cost("gemini-4-hydrogen", &usage, &[], false, december);
+        // Helium (and predecessor Hydrogen) is half of Neon.
+        let used = cost("gemini-helium", &usage, &[], false, december);
         assert!((used.usd - (0.9 + 0.03 + 0.75)).abs() < 1e-9);
+        let used_legacy = cost("gemini-4-hydrogen", &usage, &[], false, december);
+        assert!((used_legacy.usd - used.usd).abs() < 1e-9);
 
         // The flex tier halves the tokens, not the searches.
         let used = cost("gemini-4-neon", &usage, &steps, true, december);

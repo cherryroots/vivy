@@ -568,9 +568,9 @@ pub struct AiConfig {
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const OPENAI_EFFORTS: [&str; 5] = ["none", "low", "medium", "high", "xhigh"];
-const GEMINI_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+const GEMINI_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 const VERBOSITIES: [&str; 3] = ["low", "medium", "high"];
-const VIDEO_PROCESSING: [&str; 2] = ["static", "agentic"];
+const VIDEO_PROCESSING: [&str; 3] = ["auto", "static", "agentic"];
 
 /// Settings the APIs would refuse, found at startup instead of on the first answer: an
 /// `effort` or `verbosity` that isn't one of the allowed words. Each gives one warning
@@ -971,5 +971,26 @@ mod tests {
         assert_eq!(routines.web, Some(true));
         assert_eq!(routines.code, Some(false));
         assert_eq!(routines.batch, None);
+    }
+
+    #[test]
+    fn config_warnings_allow_helium_minimal_and_auto_video() {
+        let mut config = AiConfig::default();
+        config.gemini.thinking_level = "minimal".into();
+        config.gemini.video_processing = "auto".into();
+        config.gemini.youtube_processing = "auto".into();
+        config.gemini.jobs.insert(
+            "chime".into(),
+            Job {
+                effort: Some("minimal".into()),
+                ..Job::default()
+            },
+        );
+        assert!(config_warnings(&config).is_empty());
+
+        config.gemini.thinking_level = "bogus".into();
+        config.gemini.video_processing = "bogus".into();
+        let warnings = config_warnings(&config);
+        assert_eq!(warnings.len(), 2);
     }
 }

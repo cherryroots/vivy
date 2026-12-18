@@ -1694,7 +1694,7 @@ mod tests {
                 Ok(vec![
                     ChatEvent::TextDelta("Recovered!".into()),
                     ChatEvent::Done(Done {
-                        model: Some("gemini-4-hydrogen".into()),
+                        model: Some("gemini-helium".into()),
                         ..Done::default()
                     }),
                 ]),
@@ -1785,7 +1785,7 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        assert_eq!(done.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(done.model.as_deref(), Some("gemini-helium"));
         assert_eq!(screen.text, "Recovered!");
         let recorded = provider.inputs.lock().unwrap();
         assert_eq!(recorded.len(), 2);
