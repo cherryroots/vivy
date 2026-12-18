@@ -38,20 +38,20 @@ impl ToolRunner for CountingToolRunner {
 
 #[tokio::test]
 async fn complete_tool_loop_enforces_max_rounds_and_records_effective_model() {
-    let provider = FakeChatProvider::new("gemini-4-hydrogen");
+    let provider = FakeChatProvider::new("gemini-helium");
     provider.push_events(vec![Ok(ChatEvent::Done(Done {
         tool_calls: vec![ToolCall {
             id: "c1".into(),
             name: "memory".into(),
             args: json!({"command": "view"}),
         }],
-        model: Some("gemini-4-hydrogen".into()),
+        model: Some("gemini-helium".into()),
         ..Done::default()
     }))]);
     provider.push_events(vec![
         Ok(ChatEvent::TextDelta("All set!".into())),
         Ok(ChatEvent::Done(Done {
-            model: Some("gemini-4-hydrogen".into()),
+            model: Some("gemini-helium".into()),
             ..Done::default()
         })),
     ]);
@@ -77,7 +77,7 @@ async fn complete_tool_loop_enforces_max_rounds_and_records_effective_model() {
 
     let done = complete(&provider, req, &runner, 1).await.unwrap();
     assert_eq!(done.text, "All set!");
-    assert_eq!(done.model.as_deref(), Some("gemini-4-hydrogen"));
+    assert_eq!(done.model.as_deref(), Some("gemini-helium"));
     assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
 
     let recorded = provider.recorded_requests();
@@ -444,7 +444,7 @@ async fn gemini_incomplete_and_cancelled_status_error_without_outage_and_flush_a
 async fn gemini_and_openai_populate_done_model_from_job_or_response() {
     let server = MockHttpServer::start().await;
 
-    // Gemini: chime job uses cheap_model ("gemini-4-hydrogen") even when response omits `model`.
+    // Gemini: chime job uses cheap_model ("gemini-helium") even when response omits `model`.
     let gemini_sse = concat!(
         "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_chime\"}}\n\n",
         "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[]}}\n\n",
@@ -483,10 +483,7 @@ async fn gemini_and_openai_populate_done_model_from_job_or_response() {
             gemini_done = Some(d);
         }
     }
-    assert_eq!(
-        gemini_done.unwrap().model.as_deref(),
-        Some("gemini-4-hydrogen")
-    );
+    assert_eq!(gemini_done.unwrap().model.as_deref(), Some("gemini-helium"));
 
     // OpenAI: `parse_done` extracts `response.model` (or falls back to effective_model).
     let openai_sse = concat!(
