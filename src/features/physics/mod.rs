@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::ai::{ReplyFile, ToolDef, ToolReply};
+use crate::ai::{ReplyFile, ToolConcurrency, ToolDef, ToolReply};
 use crate::core::interaction::{ComponentInteraction, ModalInteraction};
 use crate::core::{Asker, BotCtx, Command, Feature, Result, Stat, user_error};
 use crate::util::media::ModelImage;
@@ -135,6 +135,10 @@ For clean Filament PBR renders: `<option integrator=\"implicitfast\"/>`, gradien
             }
             _ => None,
         }
+    }
+
+    fn tool_concurrency(&self, _tool: &str, _args: &Value) -> ToolConcurrency {
+        ToolConcurrency::Mutating
     }
 
     async fn stats(&self, _ctx: &BotCtx) -> Result<Vec<Stat>> {

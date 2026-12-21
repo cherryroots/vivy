@@ -24,8 +24,9 @@ use twilight_model::channel::message::component::{
 };
 
 use super::{
-    MediaOp, ProcessedMedia, Settings, download_discord_cdn, execute_edit_media_for_sources,
-    message_media_urls, validate_edit_media_params,
+    MAX_TOTAL_INPUT_BYTES, MediaOp, ProcessedMedia, Settings, download_discord_cdn,
+    execute_edit_media_for_inputs, execute_edit_media_for_sources, message_media_urls,
+    validate_edit_media_params,
 };
 use crate::ai::{
     ChatRequest, Input, ModelFile, Part, Role, ToolCall, ToolReply, ToolRunner, Turn, complete,
@@ -1916,27 +1917,16 @@ async fn handle_read_aloud(ctx: &BotCtx, i: &ComponentInteraction, msg_id: u64) 
         return Ok(());
     }
     let clipped = shorten(&cleaned, 1500);
-    let script = format!(
-        "import vivy_tts\n\
-         text = {}\n\
-         vivy_tts.speak(text, '/work/out/read_aloud.mp3', voice='af_heart')\n",
-        serde_json::to_string(&clipped).unwrap_or_else(|_| "\"\"".into())
-    );
     let client = crate::util::sandbox::SandboxClient::from_bot_config(&ctx.config);
-    let req = crate::util::sandbox::RunRequest {
-        workspace_id: None,
+    let job = crate::util::sandbox::TtsJob {
         user_id: i.user.id.get().to_string(),
-        language: crate::util::sandbox::Language::Python,
-        code: script,
-        stdin_text: None,
-        network: false,
+        text: clipped,
+        voice: "af_heart".to_string(),
+        output: "read_aloud.mp3".to_string(),
         timeout_secs: 60,
-        inputs: Vec::new(),
-        fetch_outputs: vec!["read_aloud.mp3".to_string()],
-        expect_page: false,
         request_id: None,
     };
-    match client.run(req, Vec::new()).await {
+    match client.run_tts(job).await {
         Ok(res) if res.meta.exit_code == 0 => {
             if let Some(file) = res.files.into_iter().find(|f| f.path.ends_with(".mp3")) {
                 let data = Arc::new(file.data);
@@ -2211,19 +2201,29 @@ async fn run_auto_subtitles(
     let settings: Settings = ctx.config.feature("media_studio")?;
     let runner = Runner::from_config(settings.python.as_deref(), settings.timeout_secs);
 
+    // Download the source video once and reuse its bytes for both audio extraction and subtitle burn.
+    let max_input = settings
+        .max_input_bytes
+        .clamp(1024 * 1024, MAX_TOTAL_INPUT_BYTES);
+    let video_bytes = download_discord_cdn(&url, max_input).await.map_err(|err| {
+        warn!(%channel, url, "auto_subtitles download failed: {err:#}");
+        user_error(format!("Could not download attachment: {err:#}"))
+    })?;
+    let input_name = format!("input_0.{ext}");
+
     let (audio_payload, audio_ext) = validate_edit_media_params(
         MediaOp::EditAudio,
         &json!({ "op": "edit_audio", "format": "mp3", "duration": 60.0 }),
     )
     .map_err(user_error)?;
-    let extracted = execute_edit_media_for_sources(
+    let extracted = execute_edit_media_for_inputs(
         &settings,
         &runner,
         channel,
         MediaOp::EditAudio,
         audio_payload,
         audio_ext,
-        &[(url.clone(), ext.clone())],
+        vec![(input_name.clone(), video_bytes.clone())],
         MAX_AUDIO_TRANSCRIBE_BYTES,
     )
     .await?;
@@ -2265,14 +2265,14 @@ async fn run_auto_subtitles(
         validate_edit_media_params(MediaOp::BurnSubtitles, &args).map_err(user_error)?;
     let guild = guild_id.or_else(|| ctx.cache.channel(channel).and_then(|c| c.guild_id));
     let max_output_bytes = ctx.upload_limit(guild);
-    execute_edit_media_for_sources(
+    execute_edit_media_for_inputs(
         &settings,
         &runner,
         channel,
         MediaOp::BurnSubtitles,
         burn_payload,
         burn_ext,
-        &[(url, ext)],
+        vec![(input_name, video_bytes)],
         max_output_bytes,
     )
     .await

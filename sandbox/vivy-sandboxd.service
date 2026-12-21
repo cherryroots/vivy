@@ -28,6 +28,11 @@ Environment=VIVY_SANDBOX_CPUS=2
 Environment=VIVY_SANDBOX_MEMORY=2g
 Environment=VIVY_SANDBOX_PIDS=256
 Environment=VIVY_SANDBOX_WORKSPACE_QUOTA_BYTES=4294967296
+# Warm --network=none Kokoro-82M TTS worker and 1-slot ephemeral Python pool (also read from
+# [sandbox] in config.toml if readable; env vars override). Idle containers reap automatically.
+Environment=VIVY_SANDBOX_WARM_KOKORO=true
+Environment=VIVY_SANDBOX_WARM_POOL_SIZE=1
+Environment=VIVY_SANDBOX_WARM_IDLE_SECS=900
 Restart=on-failure
 RestartSec=3
 UMask=0007

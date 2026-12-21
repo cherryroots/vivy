@@ -23,12 +23,35 @@ use tokio::sync::mpsc;
 use crate::util::media::ModelImage;
 
 pub use claude::{Claude, ClaudeConfig};
-pub use complete::{ToolRunner, complete, last_tools};
+pub use complete::{
+    MAX_CONCURRENT_READONLY_TOOLS, ToolRunner, complete, last_tools, partition_tool_batches,
+};
 pub use gemini::music::{AudioReference, Music, MusicRequest};
 pub use gemini::{Gemini, GeminiConfig};
 pub use openai::images::{Images, PictureRequest};
 pub use openai::{OpenAi, OpenAiConfig};
 pub use spend::{AdminKey, Bill, Spend};
+
+/// Whether a tool call is safe to run concurrently alongside adjacent read-only calls or
+/// mutates state and acts as a sequential ordering barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolConcurrency {
+    ReadOnly,
+    Mutating,
+}
+
+/// Metadata for a provider-cached media/file upload referenced by [`Part::CachedUpload`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedMediaRef {
+    pub key: [u8; 32],
+    pub mime: String,
+    pub name: String,
+}
+
+/// Computes the deterministic content-key bytes for an uploadable media payload.
+pub fn cached_media_key(data: &[u8]) -> [u8; 32] {
+    claude::ContentKey::of(data).to_bytes()
+}
 
 /// Who said something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +73,14 @@ pub enum Part {
     Image(ModelImage),
     /// A file someone attached that isn't a picture or video: a PDF, a spreadsheet, a zip...
     File(ModelFile),
+    /// A picture or file already uploaded to the provider's Files API (resolved by `key`
+    /// without re-downloading `url` unless the provider-side upload has expired).
+    CachedUpload {
+        key: [u8; 32],
+        url: String,
+        mime: String,
+        name: String,
+    },
     /// A video as it is, for a provider that watches videos itself
     /// ([`ChatProvider::watches_video`]). Others get it as frame grids in `Image`s.
     Video(ModelFile),
@@ -537,6 +568,20 @@ pub trait ChatProvider: Send + Sync {
     fn opens_files(&self) -> bool {
         false
     }
+
+    /// Whether this provider supports skipping media downloads via [`Part::CachedUpload`].
+    fn supports_cached_media_refs(&self) -> bool {
+        false
+    }
+
+    /// Returns a still-valid cached upload reference for `canonical_url` when both the URL
+    /// mapping and underlying provider upload are live.
+    async fn cached_upload_for_url(&self, _canonical_url: &str) -> Option<CachedMediaRef> {
+        None
+    }
+
+    /// Associates `url` with an uploaded content `key`, `mime`, and `name` for future turns.
+    async fn record_uploaded_url(&self, _url: &str, _key: [u8; 32], _mime: &str, _name: &str) {}
 
     /// Starts an answer. Events arrive on the returned channel until [`ChatEvent::Done`] or
     /// an error. Dropping the receiver stops the request.

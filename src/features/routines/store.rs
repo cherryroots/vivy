@@ -345,7 +345,7 @@ pub fn list_for_user(
 ) -> rusqlite::Result<Vec<RoutineTask>> {
     match guild_id {
         Some(guild) => {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {SELECT_TASK_COLS} FROM routines_tasks \
                  WHERE user_id = ?1 AND guild_id = ?2 \
                  ORDER BY paused ASC, next_run_at ASC"
@@ -354,7 +354,7 @@ pub fn list_for_user(
                 .collect()
         }
         None => {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {SELECT_TASK_COLS} FROM routines_tasks \
                  WHERE user_id = ?1 AND guild_id IS NULL \
                  ORDER BY paused ASC, next_run_at ASC"
@@ -366,7 +366,7 @@ pub fn list_for_user(
 
 /// Lists all routines in a server (for bot admins), active first then paused, soonest first.
 pub fn list_for_guild(conn: &Connection, guild_id: u64) -> rusqlite::Result<Vec<RoutineTask>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {SELECT_TASK_COLS} FROM routines_tasks \
          WHERE guild_id = ?1 \
          ORDER BY paused ASC, next_run_at ASC"
@@ -376,7 +376,7 @@ pub fn list_for_guild(conn: &Connection, guild_id: u64) -> rusqlite::Result<Vec<
 
 /// Active routines that are due at or before `now`, oldest first.
 pub fn due(conn: &Connection, now: i64) -> rusqlite::Result<Vec<RoutineTask>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {SELECT_TASK_COLS} FROM routines_tasks \
          WHERE paused = 0 AND next_run_at <= ?1 \
          ORDER BY next_run_at ASC \
@@ -836,7 +836,7 @@ pub fn recent_runs(
     task_id: i64,
     limit: usize,
 ) -> rusqlite::Result<Vec<RoutineRun>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, task_id, scope, ran_at, notified, summary, error
          FROM routines_runs WHERE task_id = ?1 ORDER BY ran_at DESC, id DESC LIMIT ?2",
     )?;
@@ -856,7 +856,7 @@ pub fn recent_runs(
 
 #[cfg(test)]
 pub fn runs_for_task(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<RoutineRun>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, task_id, scope, ran_at, notified, summary, error
          FROM routines_runs WHERE task_id = ?1 ORDER BY ran_at ASC, id ASC",
     )?;

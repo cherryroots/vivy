@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::ai::ToolDef;
+use crate::ai::{ToolConcurrency, ToolDef};
 use crate::core::{Asker, BotCtx, Feature, Result, user_error};
 use crate::util::{env_key, shorten};
 
@@ -144,6 +144,13 @@ impl Feature for TinyFish {
                 })
             }
             _ => self.tool_status(tool, args).map(str::to_string),
+        }
+    }
+
+    fn tool_concurrency(&self, tool: &str, _args: &Value) -> ToolConcurrency {
+        match tool {
+            search::TOOL | fetch::TOOL => ToolConcurrency::ReadOnly,
+            _ => ToolConcurrency::Mutating,
         }
     }
 

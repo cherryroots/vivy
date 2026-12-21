@@ -21,8 +21,8 @@ use super::store::{self, RoutineTask, WatchUpdate};
 use super::watch::{self, WatchCheck, WatchSnapshot};
 use super::{job_name, settings, ui};
 use crate::ai::{
-    Activity, ChatRequest, Input, Part, ReplyFile, Role, ToolCall, ToolDef, ToolReply, ToolRunner,
-    Turn, complete,
+    Activity, ChatRequest, Input, Part, ReplyFile, Role, ToolCall, ToolConcurrency, ToolDef,
+    ToolReply, ToolRunner, Turn, complete,
 };
 use crate::core::errors::is_user_error;
 use crate::core::{Asker, BotCtx, Feature, Result, settings as user_settings};
@@ -936,6 +936,14 @@ struct RoutineToolRunner {
 
 #[async_trait]
 impl ToolRunner for RoutineToolRunner {
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
+        self.owners
+            .get(call.name.as_str())
+            .map_or(ToolConcurrency::Mutating, |feature| {
+                feature.tool_concurrency(&call.name, &call.args)
+            })
+    }
+
     fn on_activity(&self, activity: &Activity) {
         emit_progress(
             self.progress.as_ref(),
@@ -1591,5 +1599,105 @@ mod tests {
             .await;
         assert_eq!(obj_ok.text, "ok: {\"query\":\"rust\"}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct ConcurrencyTestFeature;
+
+    #[async_trait]
+    impl Feature for ConcurrencyTestFeature {
+        fn name(&self) -> &'static str {
+            "concurrency_test"
+        }
+
+        fn tool_concurrency(&self, tool: &str, args: &serde_json::Value) -> ToolConcurrency {
+            match tool {
+                "tinyfish_search" => ToolConcurrency::ReadOnly,
+                "memory"
+                    if args.get("command").and_then(serde_json::Value::as_str) == Some("view") =>
+                {
+                    ToolConcurrency::ReadOnly
+                }
+                _ => ToolConcurrency::Mutating,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn routine_tool_runner_delegates_tool_concurrency() {
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::InMemoryCache;
+        use twilight_http::Client as Http;
+        use twilight_model::id::Id;
+        use twilight_model::id::marker::ApplicationMarker;
+
+        let feature: Arc<dyn Feature> = Arc::new(ConcurrencyTestFeature);
+        let ctx = BotCtx {
+            http: Arc::new(Http::builder().token("Bot test".to_string()).build()),
+            cache: Arc::new(InMemoryCache::new()),
+            gateway: Arc::new(crate::core::gateway::Gateway::new(Vec::new())),
+            application_id: Id::<ApplicationMarker>::new(10),
+            commands: Arc::new(Vec::new()),
+            db: crate::core::db::Db::open_in_memory().await.unwrap(),
+            config: Default::default(),
+            ai: crate::ai::Ai::new(None, None, Vec::new(), Vec::new(), None, None),
+            web: reqwest::Client::new(),
+            events: tokio::sync::broadcast::channel(8).0,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: crate::core::timers::Timers::default(),
+            features: Arc::new(Vec::new()),
+            bot_id: Id::new(11),
+            bot_name: "VivyTest".to_string(),
+            app_owners: Arc::new(Vec::new()),
+            started_at: Utc::now(),
+        };
+        let runner = RoutineToolRunner {
+            ctx,
+            asker: Asker {
+                user: UserId::new(42),
+                guild: Some(GuildId::new(10)),
+                channel: ChannelId::new(20),
+                message: MessageId::new(99),
+                posted: Default::default(),
+            },
+            tools: Vec::new(),
+            owners: HashMap::from([("tinyfish_search", feature.clone()), ("memory", feature)]),
+            files: Mutex::new(Vec::new()),
+            progress: None,
+            tool_calls: AtomicUsize::new(0),
+        };
+
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "1".into(),
+                name: "tinyfish_search".into(),
+                args: serde_json::json!({ "query": "cats" }),
+            }),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "2".into(),
+                name: "memory".into(),
+                args: serde_json::json!({ "command": "view", "path": "/memories/a.md" }),
+            }),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "3".into(),
+                name: "memory".into(),
+                args: serde_json::json!({ "command": "create", "path": "/memories/a.md" }),
+            }),
+            ToolConcurrency::Mutating
+        );
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "4".into(),
+                name: "unknown_tool".into(),
+                args: serde_json::json!({}),
+            }),
+            ToolConcurrency::Mutating
+        );
     }
 }

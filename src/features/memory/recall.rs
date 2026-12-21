@@ -17,7 +17,7 @@ use text_splitter::{ChunkConfig, MarkdownSplitter};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
-use super::store::{self, NewEmbedding, StoredEmbedding};
+use super::store::{self, NewEmbedding, PrechunkedFile, StoredEmbedding};
 use crate::ai::ToolDef;
 use crate::ai::gemini::embed::{self, TaskType};
 use crate::core::{Asker, BotCtx, Result, user_error};
@@ -152,15 +152,18 @@ fn is_fence_toggle(line: &str) -> Option<u8> {
     }
 }
 
-/// Advances the active heading stack over `prefix`, ignoring headings inside fenced code blocks.
-fn headings_before(content: &str, byte_offset: usize) -> Vec<(usize, String)> {
-    let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut in_fence: Option<u8> = None;
-    for line in content[..byte_offset].lines() {
+/// Advances `(stack, in_fence)` across a slice of complete lines, ignoring headings inside
+/// fenced code blocks.
+fn advance_heading_tracker(
+    slice: &str,
+    stack: &mut Vec<(usize, String)>,
+    in_fence: &mut Option<u8>,
+) {
+    for line in slice.lines() {
         if let Some(fence) = is_fence_toggle(line) {
-            match in_fence {
-                Some(open) if open == fence => in_fence = None,
-                None => in_fence = Some(fence),
+            match *in_fence {
+                Some(open) if open == fence => *in_fence = None,
+                None => *in_fence = Some(fence),
                 _ => {}
             }
             continue;
@@ -175,12 +178,58 @@ fn headings_before(content: &str, byte_offset: usize) -> Vec<(usize, String)> {
             stack.push((level, heading.to_string()));
         }
     }
+}
+
+/// Reference helper retained for tests verifying single-pass equivalence.
+#[cfg(test)]
+fn headings_before(content: &str, byte_offset: usize) -> Vec<(usize, String)> {
+    let mut stack = Vec::new();
+    let mut in_fence = None;
+    advance_heading_tracker(&content[..byte_offset], &mut stack, &mut in_fence);
     stack
 }
 
-/// Splits a markdown memory note into chunks of roughly [`TARGET_CHUNK_CHARS`] characters
-/// using [`MarkdownSplitter`], preserving active parent markdown headings on continuation chunks
-/// and coalescing standalone heading-only chunks into their following content chunks.
+fn piece_heading_info(piece: &str, mut in_fence: Option<u8>) -> (bool, Option<usize>) {
+    let mut saw_heading = false;
+    let mut all_headings = true;
+    let mut first_level = None;
+    let mut saw_nonempty = false;
+    for line in piece.lines() {
+        if let Some(fence) = is_fence_toggle(line) {
+            match in_fence {
+                Some(open) if open == fence => in_fence = None,
+                None => in_fence = Some(fence),
+                _ => {}
+            }
+            all_headings = false;
+            saw_nonempty = true;
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let first_line = !saw_nonempty;
+        saw_nonempty = true;
+        if in_fence.is_some() {
+            all_headings = false;
+            continue;
+        }
+        if let Some((level, _)) = parse_heading(line) {
+            if first_line {
+                first_level = Some(level);
+            }
+            saw_heading = true;
+        } else {
+            all_headings = false;
+        }
+    }
+    (saw_heading && all_headings, first_level)
+}
+
+/// Splits a markdown memory note into chunks of roughly [`TARGET_CHUNK_CHARS`] characters in
+/// a single O(N) pass using [`MarkdownSplitter`], preserving active parent markdown headings
+/// on continuation chunks and coalescing standalone heading-only chunks into their following
+/// content chunks.
 pub fn chunk_markdown(content: &str) -> Vec<Chunk> {
     let trimmed_all = content.trim();
     if trimmed_all.is_empty() {
@@ -195,27 +244,50 @@ pub fn chunk_markdown(content: &str) -> Vec<Chunk> {
         })
         .collect();
 
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut in_fence: Option<u8> = None;
+    let mut scanned_to = 0usize;
+
     let mut chunks = Vec::new();
     for (i, &(offset, piece)) in raw_pieces.iter().enumerate() {
-        // If a chunk consists solely of heading lines and the next chunk sits underneath it,
-        // skip emitting a redundant heading-only chunk: the next chunk inherits those headings.
-        let heading_only = piece
-            .lines()
-            .all(|line| line.trim().is_empty() || parse_heading(line).is_some());
+        // Advance persistent tracker over newly covered complete `\n`-terminated lines once.
+        if offset > scanned_to
+            && let Some(rel_nl) = content[scanned_to..offset].rfind('\n')
+        {
+            let safe_end = scanned_to + rel_nl + 1;
+            advance_heading_tracker(&content[scanned_to..safe_end], &mut stack, &mut in_fence);
+            scanned_to = safe_end;
+        }
+
+        let mut active_scratch;
+        let (active, fence_at_start): (&[(usize, String)], Option<u8>) = if scanned_to < offset {
+            active_scratch = stack.clone();
+            let mut fence_scratch = in_fence;
+            advance_heading_tracker(
+                &content[scanned_to..offset],
+                &mut active_scratch,
+                &mut fence_scratch,
+            );
+            (&active_scratch, fence_scratch)
+        } else {
+            (&stack, in_fence)
+        };
+
+        let (heading_only, first_heading_level) = piece_heading_info(piece, fence_at_start);
+
+        // If a chunk consists solely of heading lines (outside code fences) and the next chunk
+        // sits underneath it, skip emitting a redundant heading-only chunk: the next chunk
+        // inherits those headings.
         if heading_only
             && let Some((_, next_piece)) = raw_pieces.get(i + 1)
             && let Some((last_level, _)) = piece.lines().rev().find_map(parse_heading)
         {
-            let next_first_level =
-                parse_heading(next_piece.lines().next().unwrap_or("")).map(|(l, _)| l);
+            let (_, next_first_level) = piece_heading_info(next_piece, None);
             if next_first_level.is_none_or(|nl| nl > last_level) {
                 continue;
             }
         }
 
-        let first_line = piece.lines().next().unwrap_or("");
-        let first_heading_level = parse_heading(first_line).map(|(level, _)| level);
-        let active = headings_before(content, offset);
         let context: Vec<&str> = active
             .iter()
             .filter(|(level, heading)| {
@@ -371,11 +443,14 @@ pub fn score_semantic(query_vec: &[f32], embeddings: &[StoredEmbedding], limit: 
     if query_vec.is_empty() || embeddings.is_empty() || limit == 0 {
         return Vec::new();
     }
+    let query_norm = query_vec.iter().map(|&x| x * x).sum::<f32>().sqrt();
+    if query_norm == 0.0 {
+        return Vec::new();
+    }
     let mut scored: Vec<(f32, &StoredEmbedding)> = embeddings
         .iter()
         .filter_map(|emb| {
-            let vector = embed::unpack_vector(&emb.vector)?;
-            let sim = embed::cosine_similarity(query_vec, &vector);
+            let sim = embed::cosine_similarity_bytes(&emb.vector, query_vec, query_norm);
             (sim >= MIN_SEMANTIC_SIMILARITY).then_some((sim, emb))
         })
         .collect();
@@ -469,14 +544,24 @@ pub fn rrf_fuse(fts_hits: &[Hit], semantic_hits: &[Hit], limit: usize) -> Vec<Fu
     fused
 }
 
+/// Prechunked file metadata computed outside the SQLite write lock.
+#[derive(Debug)]
+struct PlannedFile {
+    path: String,
+    expected_content: String,
+    chunk_hashes: Vec<(usize, String)>,
+}
+
 /// Chunks that need to be embedded for a set of files, skipping any chunk whose hash already
 /// matches what is stored in `memory_embeddings`.
 #[derive(Debug, Default)]
 struct IndexPlan {
-    /// `(path, total_chunks)` for every file included in this batch (for pruning shrunk files).
-    file_chunk_counts: Vec<(String, usize)>,
+    /// Per-file prechunked metadata for every file included in this batch.
+    planned_files: Vec<PlannedFile>,
     /// `(path, chunk)` pairs that are missing or stale and need an embedding call.
     to_embed: Vec<(String, Chunk)>,
+    /// `true` if `max_files` stopped planning early while more files remained to check.
+    hit_limit: bool,
 }
 
 /// Computes which chunks across `files` still need embedding given `existing_hashes`
@@ -494,6 +579,7 @@ fn plan_chunk_indexing(
     let mut planned_files = 0usize;
     for (path, content) in files {
         if planned_files >= max_files {
+            plan.hit_limit = true;
             break;
         }
         let chunks = chunk_markdown(content);
@@ -510,7 +596,11 @@ fn plan_chunk_indexing(
             continue;
         }
         planned_files += 1;
-        plan.file_chunk_counts.push((path.clone(), chunks.len()));
+        plan.planned_files.push(PlannedFile {
+            path: path.clone(),
+            expected_content: content.clone(),
+            chunk_hashes: chunks.iter().map(|c| (c.idx, c.hash.clone())).collect(),
+        });
         for chunk in stale {
             plan.to_embed.push((path.clone(), chunk));
         }
@@ -550,22 +640,39 @@ async fn index_scope_files(
     }
     let scope_lock = scope_index_lock(scope);
     let _guard = scope_lock.lock().await;
-    if ctx.shutdown.is_cancelled() {
-        return Ok(0);
+    let (saved, hit_limit) =
+        index_scope_files_locked(ctx, scope, model, only_paths, max_files).await?;
+    if hit_limit {
+        store::mark_scope_dirty(scope);
+    }
+    Ok(saved)
+}
+
+/// Inner worker for [`index_scope_files`]. Caller must hold `scope_index_lock(scope)`.
+/// Returns `(saved_chunks, hit_limit)`.
+async fn index_scope_files_locked(
+    ctx: &BotCtx,
+    scope: &str,
+    model: &str,
+    only_paths: Option<&[String]>,
+    max_files: usize,
+) -> anyhow::Result<(usize, bool)> {
+    if !embed::has_api_key() || max_files == 0 || ctx.shutdown.is_cancelled() {
+        return Ok((0, false));
     }
 
     let owned_scope = scope.to_string();
     let owned_model = model.to_string();
-    let filter: Option<HashSet<String>> = only_paths.map(|ps| ps.iter().cloned().collect());
+    let paths_filter: Option<Vec<String>> = only_paths.map(|ps| ps.to_vec());
 
     let (files, existing_hashes) = ctx
         .db
         .read(move |conn| {
-            let folder = store::load(conn, &owned_scope)?;
-            let mut files: Vec<(String, String)> = folder
-                .into_iter()
-                .filter(|(p, _)| filter.as_ref().is_none_or(|set| set.contains(p)))
-                .collect();
+            let folder = match paths_filter.as_deref() {
+                Some(paths) => store::load_paths(conn, &owned_scope, paths)?,
+                None => store::load(conn, &owned_scope)?,
+            };
+            let mut files: Vec<(String, String)> = folder.into_iter().collect();
             files.sort_by(|a, b| a.0.cmp(&b.0));
             let hashes = store::embedding_hashes_in_scope(conn, &owned_scope, &owned_model)?
                 .into_iter()
@@ -575,9 +682,12 @@ async fn index_scope_files(
         })
         .await?;
 
-    let plan = plan_chunk_indexing(&files, &existing_hashes, max_files);
+    let plan = tokio::task::spawn_blocking(move || {
+        plan_chunk_indexing(&files, &existing_hashes, max_files)
+    })
+    .await?;
     if plan.to_embed.is_empty() {
-        return Ok(0);
+        return Ok((0, plan.hit_limit));
     }
 
     let texts: Vec<&str> = plan.to_embed.iter().map(|(_, c)| c.text.as_str()).collect();
@@ -590,7 +700,7 @@ async fn index_scope_files(
     )
     .await?
     else {
-        return Ok(0);
+        return Ok((0, true));
     };
 
     let packed: Vec<(String, Chunk, usize, Vec<u8>)> = plan
@@ -603,7 +713,7 @@ async fn index_scope_files(
             (path, chunk, dims, blob)
         })
         .collect();
-    let counts = plan.file_chunk_counts;
+    let planned_files = plan.planned_files;
     let save_scope = scope.to_string();
     let save_model = model.to_string();
     let now = Utc::now().timestamp();
@@ -612,8 +722,14 @@ async fn index_scope_files(
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let count_refs: Vec<(&str, usize)> =
-                counts.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+            let prechunked: Vec<PrechunkedFile<'_>> = planned_files
+                .iter()
+                .map(|pf| PrechunkedFile {
+                    path: pf.path.as_str(),
+                    expected_content: pf.expected_content.as_str(),
+                    chunk_hashes: pf.chunk_hashes.clone(),
+                })
+                .collect();
             let row_refs: Vec<NewEmbedding<'_>> = packed
                 .iter()
                 .map(|(path, chunk, dims, blob)| NewEmbedding {
@@ -625,14 +741,20 @@ async fn index_scope_files(
                     vector: blob.as_slice(),
                 })
                 .collect();
-            let saved =
-                store::save_embeddings(&tx, &save_scope, &save_model, &count_refs, &row_refs, now)?;
+            let saved = store::save_embeddings_prechunked(
+                &tx,
+                &save_scope,
+                &save_model,
+                &prechunked,
+                &row_refs,
+                now,
+            )?;
             tx.commit()?;
             Ok(saved)
         })
         .await?;
 
-    Ok(saved)
+    Ok((saved, plan.hit_limit))
 }
 
 /// Spawns a non-blocking background task to refresh embeddings for recently changed paths,
@@ -742,9 +864,13 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     let scope = store::scope(asker.guild.map(|g| g.get()), asker.user.get());
     let settings: Settings = ctx.config.feature_part("memory").unwrap_or_default();
 
-    // 1. FTS5 keyword search (scoped strictly to `scope`).
-    let fts_hits = if let Some(fts_query) = build_fts_query(query) {
-        let fts_scope = scope.clone();
+    let run_semantic = settings.semantic_recall && embed::has_api_key();
+    let fts_query = build_fts_query(query);
+    let fts_scope = scope.clone();
+    let fts_fut = async move {
+        let Some(fts_query) = fts_query else {
+            return Ok(Vec::new());
+        };
         let rows = ctx
             .db
             .read(move |conn| {
@@ -756,7 +882,8 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
                 )?)
             })
             .await?;
-        rows.into_iter()
+        let hits: Vec<Hit> = rows
+            .into_iter()
             .map(|(path, content)| {
                 let (chunk_idx, snippet) = best_chunk_for_query(&content, query);
                 Hit {
@@ -765,26 +892,13 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
                     snippet,
                 }
             })
-            .collect()
-    } else {
-        Vec::new()
+            .collect();
+        Ok::<_, anyhow::Error>(hits)
     };
 
-    // 2. Semantic search (optional; falls back cleanly to FTS5-only on missing key or API error).
-    let semantic_hits = if settings.semantic_recall && embed::has_api_key() {
-        if let Err(err) = index_scope_files(
-            ctx,
-            &scope,
-            &settings.embed_model,
-            None,
-            MAX_LAZY_FILES_PER_RECALL,
-        )
-        .await
-        {
-            warn!(
-                scope,
-                "lazy memory embedding failed, using existing cache: {err:#}"
-            );
+    let embed_fut = async {
+        if !run_semantic {
+            return None;
         }
         match embed::embed_text(
             &ctx.web,
@@ -795,26 +909,70 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
         )
         .await
         {
-            Ok(Some(query_vec)) => {
-                let sem_scope = scope.clone();
-                let sem_model = settings.embed_model.clone();
-                let cached = ctx
-                    .db
-                    .read(move |conn| Ok(store::embeddings_in_scope(conn, &sem_scope, &sem_model)?))
-                    .await?;
-                score_semantic(&query_vec, &cached, CANDIDATE_POOL)
-            }
-            Ok(None) => Vec::new(),
+            Ok(vec) => vec,
             Err(err) => {
                 warn!(
                     scope,
                     "query embedding failed, falling back to FTS5: {err:#}"
                 );
-                Vec::new()
+                None
             }
         }
-    } else {
-        Vec::new()
+    };
+
+    let sem_scope = scope.clone();
+    let sem_model = settings.embed_model.clone();
+    let cached_fut = async move {
+        if !run_semantic {
+            return Result::Ok(Vec::new());
+        }
+        let scope_lock = scope_index_lock(&sem_scope);
+        let _guard = scope_lock.lock().await;
+        let (dirty, dirty_gen) = store::scope_dirty_gen(&sem_scope);
+        if dirty {
+            match index_scope_files_locked(
+                ctx,
+                &sem_scope,
+                &sem_model,
+                None,
+                MAX_LAZY_FILES_PER_RECALL,
+            )
+            .await
+            {
+                Ok((_, hit_limit)) => {
+                    if !hit_limit {
+                        store::mark_scope_clean_if_gen(&sem_scope, dirty_gen);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        scope = sem_scope,
+                        "lazy memory embedding failed, using existing cache: {err:#}"
+                    );
+                }
+            }
+        }
+        let read_scope = sem_scope.clone();
+        let read_model = sem_model.clone();
+        let cached = ctx
+            .db
+            .read(move |conn| Ok(store::embeddings_in_scope(conn, &read_scope, &read_model)?))
+            .await?;
+        drop(_guard);
+        Ok::<_, anyhow::Error>(cached)
+    };
+
+    let (fts_res, query_vec, cached_res) = tokio::join!(fts_fut, embed_fut, cached_fut);
+    let fts_hits = fts_res?;
+    let cached = cached_res?;
+
+    let semantic_hits = match query_vec {
+        Some(query_vec) if !cached.is_empty() => {
+            tokio::task::spawn_blocking(move || score_semantic(&query_vec, &cached, CANDIDATE_POOL))
+                .await
+                .map_err(|err| anyhow::anyhow!("semantic scoring task failed: {err}"))?
+        }
+        _ => Vec::new(),
     };
 
     let fused = rrf_fuse(&fts_hits, &semantic_hits, limit);
@@ -854,7 +1012,7 @@ mod tests {
 
         assert_eq!(
             crate::core::db::migrate(&mut conn, "memory", store::MIGRATIONS).unwrap(),
-            2
+            store::MIGRATIONS.len() - 5
         );
 
         // Backfilled row is immediately searchable in server:1 only.
@@ -1335,5 +1493,163 @@ mod tests {
         let _held = a1.try_lock().unwrap();
         assert!(a2.try_lock().is_err());
         assert!(b1.try_lock().is_ok());
+    }
+
+    #[test]
+    fn chunk_markdown_single_pass_matches_reference_headings_before() {
+        let mut doc = String::from("# Top\n## Empty Parent\n### Sub Section\n");
+        doc.push_str("```rust\n# Not a heading\n## Still fenced\n```\n");
+        for i in 0..12 {
+            doc.push_str(&format!("Paragraph {i}: {} end.\n\n", "word ".repeat(30)));
+        }
+        doc.push_str("~~~\n# Tilde fenced heading\n~~~\n");
+        doc.push_str("## Sibling Section\n");
+        for i in 0..10 {
+            doc.push_str(&format!("Sibling {i}: {} done.\n\n", "alpha ".repeat(25)));
+        }
+
+        // Compare our single-pass `chunk_markdown` output against running `headings_before`
+        // per piece directly.
+        let splitter = MarkdownSplitter::new(ChunkConfig::new(TARGET_CHUNK_CHARS));
+        let raw_pieces: Vec<(usize, &str)> = splitter
+            .chunk_indices(&doc)
+            .filter_map(|(offset, raw)| {
+                let piece = raw.trim();
+                (!piece.is_empty()).then_some((offset, piece))
+            })
+            .collect();
+        let mut expected = Vec::new();
+        for (i, &(offset, piece)) in raw_pieces.iter().enumerate() {
+            let heading_only = piece
+                .lines()
+                .all(|line| line.trim().is_empty() || parse_heading(line).is_some());
+            if heading_only
+                && let Some((_, next_piece)) = raw_pieces.get(i + 1)
+                && let Some((last_level, _)) = piece.lines().rev().find_map(parse_heading)
+            {
+                let next_first_level =
+                    parse_heading(next_piece.lines().next().unwrap_or("")).map(|(l, _)| l);
+                if next_first_level.is_none_or(|nl| nl > last_level) {
+                    continue;
+                }
+            }
+            let first_line = piece.lines().next().unwrap_or("");
+            let first_heading_level = parse_heading(first_line).map(|(level, _)| level);
+            let active = headings_before(&doc, offset);
+            let context: Vec<&str> = active
+                .iter()
+                .filter(|(level, heading)| {
+                    let under_parent = first_heading_level.is_none_or(|fl| *level < fl);
+                    under_parent && !piece.starts_with(heading.as_str())
+                })
+                .map(|(_, heading)| heading.as_str())
+                .collect();
+            let text = if context.is_empty() {
+                piece.to_string()
+            } else {
+                format!("{}\n{piece}", context.join("\n"))
+            };
+            let hash = content_hash(&text);
+            expected.push(Chunk {
+                idx: expected.len(),
+                text,
+                hash,
+            });
+        }
+        assert_eq!(chunk_markdown(&doc), expected);
+    }
+
+    #[test]
+    fn chunk_markdown_ignores_hash_comments_inside_fenced_code_blocks() {
+        // 1. A split fenced code block whose continuation chunk begins with `# comment`
+        // must keep `# Parent Heading` (and must NOT drop it as an H1 heading).
+        let filler = "x = 1234567890\n".repeat(38); // > 570 chars so splitter splits code block
+        let doc = format!("# Parent Heading\n\n```python\n{filler}# python comment\ny = 42\n```\n");
+        let chunks = chunk_markdown(&doc);
+        assert!(
+            chunks.len() >= 2,
+            "expected code block to split into multiple chunks: {chunks:?}"
+        );
+        let comment_chunk = chunks
+            .iter()
+            .find(|c| c.text.contains("# python comment"))
+            .expect("comment chunk present");
+        assert!(
+            comment_chunk.text.starts_with("# Parent Heading\n"),
+            "continuation fenced chunk must retain parent heading, got:\n{}",
+            comment_chunk.text
+        );
+
+        // 2. A fenced chunk containing only `# comment` lines must NOT be treated as a
+        // standalone heading-only chunk and discarded before the next section.
+        let filler2 = "pass\n".repeat(120);
+        let doc2 = format!(
+            "# Code Notes\n\n```python\n{filler2}\n```\n\n```python\n# standalone fenced comment\n```\n\n# Following Heading\nbody\n"
+        );
+        let chunks2 = chunk_markdown(&doc2);
+        assert!(
+            chunks2
+                .iter()
+                .any(|c| c.text.contains("# standalone fenced comment")),
+            "standalone fenced # comment chunk must not be skipped as heading_only: {chunks2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dirty_scope_generation_and_lock_prevent_concurrent_recall_race() {
+        use tokio::sync::Notify;
+
+        let scope = "server:recall-race-test-42";
+        store::mark_scope_dirty(scope);
+        let (dirty0, gen0) = store::scope_dirty_gen(scope);
+        assert!(dirty0);
+
+        let lock = scope_index_lock(scope);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let lock1 = lock.clone();
+        let h1 = tokio::spawn(async move {
+            let _g = lock1.lock().await;
+            let (d, g) = store::scope_dirty_gen(scope);
+            assert!(d);
+            entered_c.notify_one();
+            release_c.notified().await;
+            store::mark_scope_clean_if_gen(scope, g);
+            g
+        });
+
+        entered.notified().await;
+
+        // While caller 1 holds the lock, caller 2 waits cleanly (cannot prematurely skip).
+        let lock2 = lock.clone();
+        let h2 = tokio::spawn(async move {
+            let _g = lock2.lock().await;
+            store::scope_dirty_gen(scope)
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !h2.is_finished(),
+            "second recall must wait behind scope_index_lock"
+        );
+
+        // Also simulate a concurrent mutation bumping generation while caller 1 is mid-index.
+        store::mark_scope_dirty(scope);
+        release.notify_one();
+        let g1 = h1.await.unwrap();
+        assert_eq!(g1, gen0);
+
+        // Caller 2 wakes up after caller 1 drops the lock and STILL sees dirty=true because a
+        // mutation bumped generation past `gen0`.
+        let (dirty_after, gen_after) = h2.await.unwrap();
+        assert!(dirty_after);
+        assert!(gen_after > gen0);
+
+        // When no concurrent mutation occurs, mark_scope_clean_if_gen marks clean for caller 2.
+        let _g = lock.lock().await;
+        store::mark_scope_clean_if_gen(scope, gen_after);
+        assert!(!store::scope_dirty_gen(scope).0);
     }
 }

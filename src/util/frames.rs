@@ -73,6 +73,23 @@ impl Layout {
         }
     }
 
+    /// Bounded variant of [`Layout::for_kind`] for callers (like `media::load_small`) that
+    /// want at most `max_images` grids, each already sized to fit within `max_side` × `max_side`
+    /// pixels (`cell * layout.max_side <= max_side`, never upscaling past the base cell size).
+    pub fn for_kind_bounded(kind: MediaKind, max_images: usize, max_side: u32) -> Layout {
+        let base = Self::for_kind(kind);
+        let max_grids = u32::try_from(max_images)
+            .unwrap_or(u32::MAX)
+            .min(base.max_grids)
+            .max(1);
+        let cell = base.cell.min((max_side / base.max_side).max(1));
+        Layout {
+            cell,
+            max_side: base.max_side,
+            max_grids,
+        }
+    }
+
     fn max_frames(&self) -> u32 {
         self.max_side * self.max_side * self.max_grids
     }
@@ -443,5 +460,39 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ffprobe took too long"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn for_kind_bounded_caps_grids_and_fits_max_side() {
+        let vid = Layout::for_kind_bounded(MediaKind::Video, 1, 512);
+        assert_eq!(vid.max_grids, 1);
+        assert_eq!(vid.max_side, 9);
+        assert_eq!(vid.cell, 56);
+        assert!(vid.cell * vid.max_side <= 512);
+
+        let gif = Layout::for_kind_bounded(MediaKind::Gif, 2, 512);
+        assert_eq!(gif.max_grids, 2);
+        assert_eq!(gif.max_side, 3);
+        assert_eq!(gif.cell, 170);
+        assert!(gif.cell * gif.max_side <= 512);
+
+        // Does not upscale past base cell size or exceed base max_grids.
+        let large = Layout::for_kind_bounded(MediaKind::Video, 99, 4096);
+        assert_eq!(large, Layout::for_kind(MediaKind::Video));
+
+        // Clamps max_grids >= 1 and cell >= 1 even for tiny/zero bounds.
+        let tiny = Layout::for_kind_bounded(MediaKind::Gif, 0, 2);
+        assert_eq!(tiny.max_grids, 1);
+        assert_eq!(tiny.cell, 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_layout_produces_single_grid_fitting_max_side() {
+        let clip = test_clip(4, "gif").await;
+        let layout = Layout::for_kind_bounded(MediaKind::Gif, 1, 512);
+        let grids = frame_grids(&clip, layout).await.unwrap();
+        assert_eq!(grids.len(), 1);
+        let (w, h) = png_size(&grids[0]);
+        assert!(w <= 512 && h <= 512, "grid was {w}x{h}");
     }
 }

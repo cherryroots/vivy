@@ -89,6 +89,9 @@ pub struct Music {
     spend: Option<Spend>,
 }
 
+/// Payloads above this threshold offload base64 encode/decode via `spawn_blocking`.
+const ASYNC_BASE64_THRESHOLD: usize = 64 * 1024;
+
 impl Music {
     pub fn new(http: reqwest::Client, key: String, spend: Option<Spend>) -> Music {
         Music {
@@ -119,7 +122,7 @@ impl Music {
         let answer = self
             .post(&body, req.previous_interaction_id.is_some())
             .await?;
-        let mut track = read_answer(&answer, req.model, req.format)?;
+        let mut track = read_answer(&answer, req.model, req.format).await?;
         track.used_files_api = used_files_api;
         if let Some(spend) = &self.spend {
             spend
@@ -142,7 +145,15 @@ impl Music {
         audio: &AudioReference<'_>,
     ) -> anyhow::Result<(Value, bool)> {
         if audio.data.len() <= MAX_INLINE_AUDIO_BYTES {
-            Ok((inline_audio_part(audio.mime_type, audio.data), false))
+            let encoded = if audio.data.len() > ASYNC_BASE64_THRESHOLD {
+                let bytes = audio.data.to_vec();
+                tokio::task::spawn_blocking(move || BASE64_STANDARD.encode(&bytes))
+                    .await
+                    .context("encoding reference audio base64 failed")?
+            } else {
+                BASE64_STANDARD.encode(audio.data)
+            };
+            Ok((inline_audio_part_encoded(audio.mime_type, encoded), false))
         } else {
             let uri = self
                 .files
@@ -175,12 +186,17 @@ impl Music {
     }
 }
 
-fn inline_audio_part(mime_type: &str, data: &[u8]) -> Value {
+fn inline_audio_part_encoded(mime_type: &str, encoded: String) -> Value {
     json!({
         "type": "audio",
         "mime_type": mime_type,
-        "data": BASE64_STANDARD.encode(data),
+        "data": encoded,
     })
+}
+
+#[cfg(test)]
+fn inline_audio_part(mime_type: &str, data: &[u8]) -> Value {
+    inline_audio_part_encoded(mime_type, BASE64_STANDARD.encode(data))
 }
 
 fn uri_audio_part(mime_type: &str, uri: &str) -> Value {
@@ -227,7 +243,11 @@ fn price_for(model: &str) -> f64 {
 }
 
 /// Extracts the generated audio, lyrics/song plan, and interaction ID from a Lyria response.
-fn read_answer(answer: &Value, model: &str, asked_format: &str) -> anyhow::Result<MusicTrack> {
+async fn read_answer(
+    answer: &Value,
+    model: &str,
+    asked_format: &str,
+) -> anyhow::Result<MusicTrack> {
     if answer["status"].as_str() == Some("failed") {
         let code = answer["errors"]
             .as_array()
@@ -273,9 +293,17 @@ fn read_answer(answer: &Value, model: &str, asked_format: &str) -> anyhow::Resul
     }
 
     let (encoded, mime) = audio_data.context("Lyria's answer has no audio")?;
-    let data = BASE64_STANDARD
-        .decode(encoded)
-        .context("Lyria's audio isn't valid base64")?;
+    let data = if encoded.len() > ASYNC_BASE64_THRESHOLD {
+        let encoded_owned = encoded.to_string();
+        tokio::task::spawn_blocking(move || BASE64_STANDARD.decode(&encoded_owned))
+            .await
+            .context("decoding Lyria's audio task failed")?
+            .context("Lyria's audio isn't valid base64")?
+    } else {
+        BASE64_STANDARD
+            .decode(encoded)
+            .context("Lyria's audio isn't valid base64")?
+    };
     let mime_type = mime
         .unwrap_or(if asked_format.eq_ignore_ascii_case("wav") {
             "audio/wav"
@@ -419,8 +447,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reads_interleaved_lyrics_and_audio_steps() {
+    #[tokio::test]
+    async fn reads_interleaved_lyrics_and_audio_steps() {
         let answer = json!({
             "id": "int_track_42",
             "steps": [
@@ -440,7 +468,7 @@ mod tests {
                 }
             ]
         });
-        let track = read_answer(&answer, "lyria-4", "mp3").unwrap();
+        let track = read_answer(&answer, "lyria-4", "mp3").await.unwrap();
         assert_eq!(track.interaction_id, "int_track_42");
         assert_eq!(track.data, vec![1, 2]);
         assert_eq!(track.mime_type, "audio/mpeg");
@@ -459,8 +487,8 @@ mod tests {
         assert_eq!(price_for("lyria-3.5"), LYRIA_3_5_PRICE_USD);
     }
 
-    #[test]
-    fn reads_wav_mime_type() {
+    #[tokio::test]
+    async fn reads_wav_mime_type() {
         let answer = json!({
             "id": "int_wav_1",
             "steps": [{
@@ -470,7 +498,7 @@ mod tests {
                 ]
             }]
         });
-        let track = read_answer(&answer, "lyria-4", "wav").unwrap();
+        let track = read_answer(&answer, "lyria-4", "wav").await.unwrap();
         assert_eq!(track.format, "wav");
         assert_eq!(track.mime_type, "audio/wav");
         assert!(track.lyrics.is_none());

@@ -17,14 +17,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::util::discord::MessageId;
+use crate::util::discord::{Http, MessageId};
 use anyhow::anyhow;
+use futures::future::{join_all, try_join_all};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::ai::{
-    Activity, ChatEvent, ChatProvider, ChatRequest, Done, GeneratedFile, Input, NativeRound,
-    ReplyFile, ToolCall, ToolDef, ToolOutput, ToolReply, last_tools, next_input,
+    Activity, ChatEvent, ChatProvider, ChatRequest, Done, GeneratedFile, Input,
+    MAX_CONCURRENT_READONLY_TOOLS, NativeRound, ReplyFile, ToolCall, ToolConcurrency, ToolDef,
+    ToolOutput, ToolReply, last_tools, next_input, partition_tool_batches,
 };
 use crate::core::errors::is_user_error;
 use crate::core::{Asker, BotCtx, Feature};
@@ -114,10 +117,14 @@ impl Screen {
         compose_text(&self.preamble, &self.text)
     }
 
-    async fn show(&mut self, ctx: &BotCtx) -> anyhow::Result<()> {
+    fn render_parts(&self) -> Vec<String> {
         let composed = self.composed_text();
         let text = emoji::with_codes(&composed, &self.emoji);
-        let parts = render(&text, self.note.as_deref(), self.status.as_deref());
+        render(&text, self.note.as_deref(), self.status.as_deref())
+    }
+
+    async fn show(&mut self, ctx: &BotCtx) -> anyhow::Result<()> {
+        let parts = self.render_parts();
         if parts == self.shown {
             return Ok(());
         }
@@ -126,19 +133,81 @@ impl Screen {
         *self.message_ids.lock().unwrap_or_else(|e| e.into_inner()) = self.reply.message_ids();
         Ok(())
     }
+}
 
-    /// Updates Discord during streaming without aborting the answer on transient HTTP errors
-    /// or `10008 Unknown Message` (deleted placeholder).
-    async fn show_resilient(&mut self, ctx: &BotCtx) {
-        if let Err(err) = self.show(ctx).await {
-            if crate::util::reply::is_already_deleted(&err) {
-                warn!("reply placeholder was deleted (10008); resetting live reply: {err:#}");
-                self.reply.reset();
-                self.shown.clear();
-                *self.message_ids.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
-            } else {
-                warn!("couldn't update live reply during stream: {err:#}");
+/// Coalescing background Discord message updater used during streaming and tool runs so slow
+/// HTTP edits or Discord 429 retry sleeps never block `events.recv()` or `❌` cancellation.
+struct ScreenUpdater {
+    tx: Option<tokio::sync::watch::Sender<Option<Vec<String>>>>,
+    task: tokio::task::JoinHandle<(LiveReply, Vec<String>)>,
+}
+
+impl ScreenUpdater {
+    fn start(
+        http: Arc<Http>,
+        screen: &mut Screen,
+        placeholder_reply: LiveReply,
+        cancel: CancellationToken,
+    ) -> Self {
+        let (tx, mut rx) = tokio::sync::watch::channel::<Option<Vec<String>>>(None);
+        let mut reply = std::mem::replace(&mut screen.reply, placeholder_reply);
+        let mut shown = std::mem::take(&mut screen.shown);
+        let message_ids = screen.message_ids.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let changed = tokio::select! {
+                    () = cancel.cancelled() => break,
+                    res = rx.changed() => res,
+                };
+                if changed.is_err() {
+                    break;
+                }
+                let Some(parts) = rx.borrow_and_update().clone() else {
+                    continue;
+                };
+                if parts == shown {
+                    continue;
+                }
+                let res = tokio::select! {
+                    () = cancel.cancelled() => break,
+                    res = reply.show(&http, &parts) => res,
+                };
+                match res {
+                    Ok(()) => {
+                        shown = parts;
+                        *message_ids.lock().unwrap_or_else(|e| e.into_inner()) =
+                            reply.message_ids();
+                    }
+                    Err(err) => {
+                        if crate::util::reply::is_already_deleted(&err) {
+                            warn!(
+                                "reply placeholder was deleted (10008); resetting live reply: {err:#}"
+                            );
+                            reply.reset();
+                            shown.clear();
+                            *message_ids.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+                        } else {
+                            warn!("couldn't update live reply during stream: {err:#}");
+                        }
+                    }
+                }
             }
+            (reply, shown)
+        });
+        Self { tx: Some(tx), task }
+    }
+
+    fn push(&self, screen: &Screen) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Some(screen.render_parts()));
+        }
+    }
+
+    async fn finish(mut self, screen: &mut Screen) {
+        self.tx.take();
+        if let Ok((reply, shown)) = self.task.await {
+            screen.reply = reply;
+            screen.shown = shown;
         }
     }
 }
@@ -474,6 +543,48 @@ fn format_tool_status(base: &str, index: usize, total: usize, elapsed: Option<Du
     format!("{prefix}{}{suffix}", shorten(base, max_base))
 }
 
+/// Formats a coalesced status line for a parallel batch of `batch_len` read-only tools.
+fn format_batch_tool_status(
+    first_base: &str,
+    start_idx: usize,
+    batch_len: usize,
+    total: usize,
+    elapsed: Option<Duration>,
+) -> String {
+    if batch_len <= 1 {
+        return format_tool_status(first_base, start_idx, total, elapsed);
+    }
+    let prefix = if total > batch_len {
+        format!("({}–{}/{}) ", start_idx + 1, start_idx + batch_len, total)
+    } else {
+        String::new()
+    };
+    let suffix = match elapsed {
+        Some(d) if d >= Duration::from_secs(5) => {
+            format!(" · {} (❌ to stop)", format_elapsed(d))
+        }
+        _ => String::new(),
+    };
+    let trimmed = first_base.trim_end_matches('…').trim_end();
+    let combined = format!("{trimmed} (+{} more)…", batch_len - 1);
+    let max_base = STATUS_LENGTH
+        .saturating_sub(prefix.chars().count() + suffix.chars().count())
+        .max(12);
+    format!("{prefix}{}{suffix}", shorten(&combined, max_base))
+}
+
+fn tool_concurrency(
+    owners: &HashMap<&'static str, Arc<dyn Feature>>,
+    name: &str,
+    args: &serde_json::Value,
+) -> ToolConcurrency {
+    owners
+        .get(name)
+        .map_or(ToolConcurrency::Mutating, |feature| {
+            feature.tool_concurrency(name, args)
+        })
+}
+
 /// The status line while a tool runs: the label its feature gives it
 /// ([`Feature::dynamic_tool_status`]), or the tool's name as words.
 fn tool_status(
@@ -629,15 +740,47 @@ async fn stream_answer(
     ctx: &BotCtx,
     provider: &dyn ChatProvider,
     asker: &Asker,
-    mut input: Input,
+    input: Input,
     full_history: Option<&(Vec<super::store::Turn>, bool)>,
     cancel: &CancellationToken,
     screen: &mut Screen,
 ) -> anyhow::Result<Option<Finished>> {
+    let updater = ScreenUpdater::start(
+        ctx.http.clone(),
+        screen,
+        LiveReply::new(asker.channel, Some(asker.message)),
+        cancel.clone(),
+    );
+    let res = stream_answer_with_updater(
+        ctx,
+        provider,
+        asker,
+        input,
+        full_history,
+        cancel,
+        screen,
+        &updater,
+    )
+    .await;
+    updater.finish(screen).await;
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_answer_with_updater(
+    ctx: &BotCtx,
+    provider: &dyn ChatProvider,
+    asker: &Asker,
+    mut input: Input,
+    full_history: Option<&(Vec<super::store::Turn>, bool)>,
+    cancel: &CancellationToken,
+    screen: &mut Screen,
+    updater: &ScreenUpdater,
+) -> anyhow::Result<Option<Finished>> {
     let (tools, owners) = tools_for(ctx, asker, provider.opens_files());
     let mut rounds = Vec::new();
     let mut files = Vec::new();
-    screen.show_resilient(ctx).await;
+    updater.push(screen);
 
     // One round more than `max_tool_rounds`: after the last round of tools she has to
     // answer without them.
@@ -649,7 +792,10 @@ async fn stream_answer(
             system: SYSTEM_PROMPT.to_string(),
             input: input.clone(),
             tools: tools.clone(),
-            cache_key: format!("discord:{}", asker.channel),
+            cache_key: match asker.guild {
+                Some(guild) => format!("discord:guild:{guild}:{}", asker.channel),
+                None => format!("discord:dm:{}", asker.channel),
+            },
             job: "chat",
             answer_now: round == max_rounds,
         };
@@ -698,7 +844,7 @@ async fn stream_answer(
                             ));
                         }
                     }
-                    screen.show_resilient(ctx).await;
+                    updater.push(screen);
                 }
                 event = events.recv() => match event {
                     None => return Err(anyhow!("the model's stream closed early")),
@@ -790,45 +936,109 @@ async fn stream_answer(
         // muted `-# ` subtext before the tool status appears.
         screen.demote_to_preamble();
 
-        // Run the tools, then continue the answer with their results.
-        let mut results = Vec::new();
+        // Run contiguous read-only tool calls in parallel (cap 6) and mutating calls sequentially,
+        // preserving exact `done.tool_calls` result ordering.
+        let mut results = Vec::with_capacity(done.tool_calls.len());
         let total_calls = done.tool_calls.len();
-        for (idx, call) in done.tool_calls.iter().enumerate() {
-            let base = tool_status(&owners, &call.name, &call.args);
-            screen.status = Some(format_tool_status(&base, idx, total_calls, None));
-            screen.show_resilient(ctx).await;
-            let started = tokio::time::Instant::now();
-            let mut tick = tokio::time::interval(Duration::from_secs(5));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Consume the immediate t=0 tick so the first update fires at 5s.
-            tick.tick().await;
-            let tool_fut = run_tool(ctx, asker, &tools, &owners, call);
-            tokio::pin!(tool_fut);
-            let reply = loop {
-                tokio::select! {
-                    reply = &mut tool_fut => break reply,
-                    () = cancel.cancelled() => return Ok(None),
-                    _ = tick.tick() => {
-                        let elapsed = started.elapsed();
-                        if elapsed >= Duration::from_secs(5) {
-                            screen.status = Some(format_tool_status(
-                                &base,
-                                idx,
-                                total_calls,
-                                Some(elapsed),
-                            ));
-                            screen.show_resilient(ctx).await;
+        let batches = partition_tool_batches(&done.tool_calls, |call| {
+            tool_concurrency(&owners, &call.name, &call.args)
+        });
+        let mut offset_base = 0usize;
+        for (kind, batch) in batches {
+            let batch_len = batch.len();
+            if kind == ToolConcurrency::ReadOnly && batch_len > 1 {
+                let first_base = tool_status(&owners, &batch[0].name, &batch[0].args);
+                screen.status = Some(format_batch_tool_status(
+                    &first_base,
+                    offset_base,
+                    batch_len,
+                    total_calls,
+                    None,
+                ));
+                updater.push(screen);
+                let started = tokio::time::Instant::now();
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                let tools_ref = &tools;
+                let owners_ref = &owners;
+                let sem = Semaphore::new(MAX_CONCURRENT_READONLY_TOOLS);
+                let sem_ref = &sem;
+                let batch_fut = join_all(batch.iter().enumerate().map(|(i, call)| async move {
+                    let _permit = sem_ref.acquire().await.ok();
+                    (i, run_tool(ctx, asker, tools_ref, owners_ref, call).await)
+                }));
+                tokio::pin!(batch_fut);
+                let indexed = loop {
+                    tokio::select! {
+                        replies = &mut batch_fut => break replies,
+                        () = cancel.cancelled() => return Ok(None),
+                        _ = tick.tick() => {
+                            let elapsed = started.elapsed();
+                            if elapsed >= Duration::from_secs(5) {
+                                screen.status = Some(format_batch_tool_status(
+                                    &first_base,
+                                    offset_base,
+                                    batch_len,
+                                    total_calls,
+                                    Some(elapsed),
+                                ));
+                                updater.push(screen);
+                            }
                         }
                     }
+                };
+                for (i, reply) in indexed {
+                    let call = &batch[i];
+                    screen.tool_files.extend(reply.files);
+                    results.push(ToolOutput {
+                        call_id: call.id.clone(),
+                        output: reply.text,
+                        images: reply.images,
+                        files: reply.opened,
+                    });
                 }
-            };
-            screen.tool_files.extend(reply.files);
-            results.push(ToolOutput {
-                call_id: call.id.clone(),
-                output: reply.text,
-                images: reply.images,
-                files: reply.opened,
-            });
+            } else {
+                for (i, call) in batch.iter().enumerate() {
+                    let idx = offset_base + i;
+                    let base = tool_status(&owners, &call.name, &call.args);
+                    screen.status = Some(format_tool_status(&base, idx, total_calls, None));
+                    updater.push(screen);
+                    let started = tokio::time::Instant::now();
+                    let mut tick = tokio::time::interval(Duration::from_secs(5));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    // Consume the immediate t=0 tick so the first update fires at 5s.
+                    tick.tick().await;
+                    let tool_fut = run_tool(ctx, asker, &tools, &owners, call);
+                    tokio::pin!(tool_fut);
+                    let reply = loop {
+                        tokio::select! {
+                            reply = &mut tool_fut => break reply,
+                            () = cancel.cancelled() => return Ok(None),
+                            _ = tick.tick() => {
+                                let elapsed = started.elapsed();
+                                if elapsed >= Duration::from_secs(5) {
+                                    screen.status = Some(format_tool_status(
+                                        &base,
+                                        idx,
+                                        total_calls,
+                                        Some(elapsed),
+                                    ));
+                                    updater.push(screen);
+                                }
+                            }
+                        }
+                    };
+                    screen.tool_files.extend(reply.files);
+                    results.push(ToolOutput {
+                        call_id: call.id.clone(),
+                        output: reply.text,
+                        images: reply.images,
+                        files: reply.opened,
+                    });
+                }
+            }
+            offset_base += batch_len;
         }
         if round + 1 == max_rounds {
             last_tools(&mut results);
@@ -1004,10 +1214,12 @@ async fn attach_files(
         attachments.push((file.name.clone(), std::mem::take(&mut file.data)));
     }
     let room = MAX_FILES - attachments.len();
-    for file in made.iter().take(room) {
+    let downloaded = try_join_all(made.iter().take(room).map(|file| async move {
         let data = provider.download_file(file).await?;
-        attachments.push((file_name(&file.filename), data));
-    }
+        Ok::<_, anyhow::Error>((file_name(&file.filename), data))
+    }))
+    .await?;
+    attachments.extend(downloaded);
     if total_files > MAX_FILES {
         let skipped = total_files - MAX_FILES;
         append_status(
@@ -1606,7 +1818,6 @@ mod tests {
         use std::collections::VecDeque;
 
         use async_trait::async_trait;
-        use chrono::Utc;
         use tokio::sync::{broadcast, mpsc};
         use tokio_util::task::TaskTracker;
         use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
@@ -1680,7 +1891,7 @@ mod tests {
             bot_id: UserId::new(99),
             bot_name: "VivyTest".into(),
             app_owners: Arc::new(vec![UserId::new(1)]),
-            started_at: Utc::now(),
+            started_at: chrono::Utc::now(),
         };
 
         let provider = Mock404Provider {
@@ -1800,5 +2011,276 @@ mod tests {
             }
             other => panic!("expected Input::Full on retry, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn stream_answer_runs_readonly_batches_in_parallel_preserving_order() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{broadcast, mpsc};
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+
+        use crate::ai::{Ai, ChatRequest, Part, Role};
+        use crate::core::Timers;
+        use crate::core::config::Config;
+        use crate::core::db::Db;
+        use crate::core::gateway::Gateway;
+        use crate::util::discord::{ApplicationId, ChannelId, Http, UserId};
+
+        struct SpyBatchFeature {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            log: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Feature for SpyBatchFeature {
+            fn name(&self) -> &'static str {
+                "spy_batch"
+            }
+
+            fn tools(&self) -> Vec<ToolDef> {
+                vec![
+                    ToolDef {
+                        name: "ro_tool",
+                        description: "",
+                        parameters: serde_json::json!({
+                            "type": "object",
+                            "properties": { "idx": { "type": "integer" } }
+                        }),
+                    },
+                    ToolDef {
+                        name: "mut_tool",
+                        description: "",
+                        parameters: serde_json::json!({
+                            "type": "object",
+                            "properties": { "idx": { "type": "integer" } }
+                        }),
+                    },
+                ]
+            }
+
+            fn tool_concurrency(&self, tool: &str, _args: &serde_json::Value) -> ToolConcurrency {
+                if tool == "ro_tool" {
+                    ToolConcurrency::ReadOnly
+                } else {
+                    ToolConcurrency::Mutating
+                }
+            }
+
+            async fn run_tool_with_pictures(
+                &self,
+                _ctx: &BotCtx,
+                _asker: &Asker,
+                name: &str,
+                args: &serde_json::Value,
+            ) -> crate::core::Result<ToolReply> {
+                let idx = args["idx"].as_u64().unwrap_or(0);
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(cur, Ordering::SeqCst);
+                self.log.lock().unwrap().push(format!("start:{idx}"));
+                let sleep_ms = if name == "ro_tool" {
+                    (10 - idx) * 5
+                } else {
+                    10
+                };
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                self.log.lock().unwrap().push(format!("end:{idx}"));
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(ToolReply {
+                    text: format!("out:{idx}"),
+                    images: Vec::new(),
+                    files: vec![ReplyFile {
+                        name: format!("file-{idx}.txt"),
+                        data: vec![idx as u8],
+                        note: format!("note-{idx}"),
+                    }],
+                    opened: Vec::new(),
+                })
+            }
+        }
+
+        struct BatchProvider {
+            inputs: Mutex<Vec<Input>>,
+            responses: Mutex<VecDeque<Vec<ChatEvent>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ChatProvider for BatchProvider {
+            fn name(&self) -> &'static str {
+                "batch"
+            }
+
+            fn model(&self) -> &str {
+                "m1"
+            }
+
+            async fn stream(
+                &self,
+                request: ChatRequest,
+            ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<ChatEvent>>> {
+                self.inputs.lock().unwrap().push(request.input);
+                let next = self.responses.lock().unwrap().pop_front().unwrap();
+                let (tx, rx) = mpsc::channel(next.len().max(1));
+                tokio::spawn(async move {
+                    for ev in next {
+                        let _ = tx.send(Ok(ev)).await;
+                    }
+                });
+                Ok(rx)
+            }
+
+            async fn download_file(&self, _file: &GeneratedFile) -> anyhow::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let spy = Arc::new(SpyBatchFeature {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            log: Mutex::new(Vec::new()),
+        });
+        let features: Arc<Vec<Arc<dyn Feature>>> = Arc::new(vec![spy.clone()]);
+        let db = Db::open_in_memory().await.unwrap();
+        let (events, _) = broadcast::channel(8);
+        let ctx = BotCtx {
+            http: Arc::new(Http::new("Bot test".into())),
+            cache: Arc::new(
+                DefaultInMemoryCache::builder()
+                    .resource_types(ResourceType::empty())
+                    .build(),
+            ),
+            gateway: Arc::new(Gateway::new(Vec::new())),
+            application_id: ApplicationId::new(1),
+            commands: Arc::new(Vec::new()),
+            db,
+            config: Arc::new(Config::parse("").unwrap()),
+            ai: Ai::default(),
+            web: reqwest::Client::new(),
+            events,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: Timers::default(),
+            features,
+            bot_id: UserId::new(99),
+            bot_name: "VivyTest".into(),
+            app_owners: Arc::new(vec![UserId::new(1)]),
+            started_at: chrono::Utc::now(),
+        };
+
+        let mut calls: Vec<ToolCall> = (0..7)
+            .map(|i| ToolCall {
+                id: format!("c{i}"),
+                name: "ro_tool".into(),
+                args: serde_json::json!({ "idx": i }),
+            })
+            .collect();
+        calls.push(ToolCall {
+            id: "c7".into(),
+            name: "mut_tool".into(),
+            args: serde_json::json!({ "idx": 7 }),
+        });
+        calls.push(ToolCall {
+            id: "c8".into(),
+            name: "ro_tool".into(),
+            args: serde_json::json!({ "idx": 8 }),
+        });
+        let provider = BatchProvider {
+            inputs: Mutex::new(Vec::new()),
+            responses: Mutex::new(VecDeque::from([
+                vec![ChatEvent::Done(Done {
+                    tool_calls: calls,
+                    ..Done::default()
+                })],
+                vec![
+                    ChatEvent::TextDelta("All done".into()),
+                    ChatEvent::Done(Done::default()),
+                ],
+            ])),
+        };
+        let asker = Asker {
+            user: UserId::new(1),
+            guild: None,
+            channel: ChannelId::new(10),
+            message: MessageId::new(20),
+            posted: Default::default(),
+        };
+        let mut screen = Screen {
+            reply: LiveReply::new(asker.channel, Some(asker.message)),
+            preamble: Vec::new(),
+            text: String::new(),
+            note: None,
+            unanswered: Vec::new(),
+            status: None,
+            shown: Vec::new(),
+            message_ids: Arc::new(Mutex::new(Vec::new())),
+            emoji: HashMap::new(),
+            tool_files: Vec::new(),
+        };
+        let initial_input = Input::Full(vec![crate::ai::Turn {
+            role: Role::User,
+            parts: vec![Part::Text("go".into())],
+        }]);
+        let cancel = CancellationToken::new();
+        let (_done, rounds, _files) = stream_answer(
+            &ctx,
+            &provider,
+            &asker,
+            initial_input,
+            None,
+            &cancel,
+            &mut screen,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let max_seen = spy.max_active.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_CONCURRENT_READONLY_TOOLS).contains(&max_seen),
+            "expected parallel ReadOnly batch capped at 6, got {max_seen}"
+        );
+        let log = spy.log.lock().unwrap();
+        let mut_start = log.iter().position(|e| e == "start:7").unwrap();
+        let mut_end = log.iter().position(|e| e == "end:7").unwrap();
+        for i in 0..7 {
+            let end_pos = log.iter().position(|e| e == &format!("end:{i}")).unwrap();
+            assert!(
+                end_pos < mut_start,
+                "ro_tool {i} ended after mut_tool 7 started"
+            );
+        }
+        assert!(mut_end < log.iter().position(|e| e == "start:8").unwrap());
+
+        let expected_outputs: Vec<String> = (0..9).map(|i| format!("out:{i}")).collect();
+        let actual_outputs: Vec<String> =
+            rounds[0].results.iter().map(|r| r.output.clone()).collect();
+        assert_eq!(actual_outputs, expected_outputs);
+        let actual_files: Vec<String> = screen.tool_files.iter().map(|f| f.name.clone()).collect();
+        let expected_files: Vec<String> = (0..9).map(|i| format!("file-{i}.txt")).collect();
+        assert_eq!(actual_files, expected_files);
+    }
+
+    #[test]
+    fn format_batch_tool_status_formats_ranges_and_elapsed() {
+        assert_eq!(
+            format_batch_tool_status("🔍 Searching messages…", 0, 1, 3, None),
+            "(1/3) 🔍 Searching messages…"
+        );
+        assert_eq!(
+            format_batch_tool_status("🔍 Searching messages…", 0, 3, 3, None),
+            "🔍 Searching messages (+2 more)…"
+        );
+        assert_eq!(
+            format_batch_tool_status(
+                "🔍 Searching messages…",
+                2,
+                3,
+                6,
+                Some(Duration::from_secs(10))
+            ),
+            "(3–5/6) 🔍 Searching messages (+2 more)… · 10s (❌ to stop)"
+        );
     }
 }

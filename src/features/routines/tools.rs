@@ -443,7 +443,7 @@ pub async fn run(
             };
             let list = ctx
                 .db
-                .call(move |conn| {
+                .read(move |conn| {
                     if let Some(guild_id) = guild
                         && is_admin
                     {
@@ -593,7 +593,7 @@ async fn load_managed_task(
     verb: &str,
     action: ManageAction,
 ) -> Result<store::RoutineTask> {
-    let task = ctx.db.call(move |conn| Ok(store::get(conn, id)?)).await?;
+    let task = ctx.db.read(move |conn| Ok(store::get(conn, id)?)).await?;
     let Some(task) = task else {
         return Err(user_error(format!("There is no routine #{id}.")));
     };

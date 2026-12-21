@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use common::mock_http::{MockHttpServer, MockResponse};
+use common::mock_http::{MockHttpServer, MockResponse, RecordedRequest};
 use common::test_bot::{FakeChatProvider, build_test_bot};
 use serde_json::json;
 use vivy::ai::claude::{Claude, ClaudeConfig};
@@ -267,14 +267,17 @@ async fn gemini_starter_404_then_flex_503_falls_back_to_standard_tier() {
     );
     server.push_response(MockResponse::sse(sse));
 
+    let mut gemini_cfg = GeminiConfig::default();
+    gemini_cfg.jobs.insert(
+        "routines".into(),
+        vivy::ai::Job {
+            batch: Some(true),
+            ..vivy::ai::Job::default()
+        },
+    );
     let gemini = Arc::new(
-        Gemini::new(
-            reqwest::Client::new(),
-            "test-key".into(),
-            GeminiConfig::default(),
-            None,
-        )
-        .with_base_url(server.url()),
+        Gemini::new(reqwest::Client::new(), "test-key".into(), gemini_cfg, None)
+            .with_base_url(server.url()),
     );
 
     let mut rx = gemini
@@ -282,15 +285,15 @@ async fn gemini_starter_404_then_flex_503_falls_back_to_standard_tier() {
             system: "sys".into(),
             input: Input::Full(vec![Turn {
                 role: Role::User,
-                parts: vec![Part::Text("reflect".into())],
+                parts: vec![Part::Text("run routine".into())],
             }]),
             tools: vec![ToolDef {
                 name: "memory",
                 description: "notes",
                 parameters: json!({"type": "object"}),
             }],
-            cache_key: "reflect:1".into(),
-            job: "reflection", // flex tier by default!
+            cache_key: "routine:1".into(),
+            job: "routines",
             answer_now: false,
         })
         .await
@@ -602,4 +605,282 @@ async fn prepare_for_model_resizes_and_caps_oversized_images_for_claude() {
     let input_ptr = Arc::as_ptr(&input.data);
     let passthrough = prepare_for_model(input).await.unwrap();
     assert_eq!(Arc::as_ptr(&passthrough.data), input_ptr);
+}
+
+#[tokio::test]
+async fn gemini_reflection_skips_starter_creation() {
+    let server = MockHttpServer::start().await;
+    let sse = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_refl\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[]}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"Reflected\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_refl\",\"status\":\"completed\",\"steps\":[]}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    server.push_response(MockResponse::sse(sse));
+
+    let gemini = Gemini::new(
+        reqwest::Client::new(),
+        "test-key".into(),
+        GeminiConfig::default(),
+        None,
+    )
+    .with_base_url(server.url());
+
+    let mut rx = gemini
+        .stream(ChatRequest {
+            system: "sys".into(),
+            input: Input::Full(vec![Turn {
+                role: Role::User,
+                parts: vec![Part::Text("reflect".into())],
+            }]),
+            tools: vec![ToolDef {
+                name: "memory",
+                description: "notes",
+                parameters: json!({"type": "object"}),
+            }],
+            cache_key: "reflect:1".into(),
+            job: "reflection",
+            answer_now: false,
+        })
+        .await
+        .unwrap();
+
+    let mut text = String::new();
+    while let Some(ev) = rx.recv().await {
+        if let ChatEvent::TextDelta(d) = ev.unwrap() {
+            text.push_str(&d);
+        }
+    }
+    assert_eq!(text, "Reflected");
+    assert_eq!(
+        server.recorded().len(),
+        1,
+        "one-shot reflection job must not create a starter interaction"
+    );
+}
+
+#[tokio::test]
+async fn gemini_code_false_persists_across_followup_turns() {
+    let server = MockHttpServer::start().await;
+    // Turn 1 (continuing c1): 400 code execution refusal -> retry without code_execution -> succeeds with id c2.
+    server.push_response(MockResponse::json(
+        400,
+        json!({"error": {"message": "The mime type: application/pdf is not supported for code execution."}}),
+    ));
+    let sse_1 = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"c2\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[]}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"First ok\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"c2\",\"status\":\"completed\",\"steps\":[]}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    server.push_response(MockResponse::sse(sse_1));
+    // Turn 2 (continuing c2): must skip code_execution on the very first request!
+    let sse_2 = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"c3\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[]}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"Second ok\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"c3\",\"status\":\"completed\",\"steps\":[]}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    server.push_response(MockResponse::sse(sse_2));
+
+    let gemini = Gemini::new(
+        reqwest::Client::new(),
+        "test-key".into(),
+        GeminiConfig::default(),
+        None,
+    )
+    .with_base_url(server.url());
+
+    let mut rx1 = gemini
+        .stream(ChatRequest {
+            system: "sys".into(),
+            input: Input::After {
+                continuation: "c1".into(),
+                new: vec![Turn {
+                    role: Role::User,
+                    parts: vec![Part::Text("follow up 1".into())],
+                }],
+            },
+            tools: Vec::new(),
+            cache_key: "chat:1".into(),
+            job: "chat",
+            answer_now: false,
+        })
+        .await
+        .unwrap();
+    while let Some(ev) = rx1.recv().await {
+        let _ = ev.unwrap();
+    }
+
+    let mut rx2 = gemini
+        .stream(ChatRequest {
+            system: "sys".into(),
+            input: Input::After {
+                continuation: "c2".into(),
+                new: vec![Turn {
+                    role: Role::User,
+                    parts: vec![Part::Text("follow up 2".into())],
+                }],
+            },
+            tools: Vec::new(),
+            cache_key: "chat:1".into(),
+            job: "chat",
+            answer_now: false,
+        })
+        .await
+        .unwrap();
+    while let Some(ev) = rx2.recv().await {
+        let _ = ev.unwrap();
+    }
+
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 3);
+    let has_code_exec = |req: &RecordedRequest| {
+        req.body_json()["tools"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|item| item["type"] == "code_execution"))
+    };
+    assert!(has_code_exec(&recorded[0]));
+    assert!(!has_code_exec(&recorded[1]));
+    assert!(!has_code_exec(&recorded[2]));
+}
+
+#[tokio::test]
+async fn claude_cached_upload_hits_url_cache_and_falls_back_on_expired_file_id() {
+    let server = MockHttpServer::start().await;
+    // Note: Claude fetches attachment URL only if file_id 404s; put a minimal 1x1 PNG endpoint.
+    let mut img_bytes = Vec::new();
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(
+            &mut std::io::Cursor::new(&mut img_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let attachment_url = format!(
+        "{}/attachments/1/2/pic.png?ex=aaaa&is=bbbb&hm=cccc",
+        server.url()
+    );
+
+    // 1. First upload succeeds with file_1.
+    server.push_response(MockResponse::json(200, json!({"id": "file_1"})));
+    // 2. Messages call referencing file_1 succeeds.
+    let claude_sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Saw pic\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    server.push_response(MockResponse::sse(claude_sse));
+
+    let claude = Claude::new(
+        reqwest::Client::new(),
+        "test-key".into(),
+        ClaudeConfig {
+            code_execution: false,
+            ..ClaudeConfig::default()
+        },
+        None,
+    )
+    .with_base_url(server.url());
+
+    let key = vivy::ai::cached_media_key(&img_bytes);
+    claude
+        .record_uploaded_url(&attachment_url, key, "image/png", "pic.png")
+        .await;
+
+    // Turn 1: Part::Image uploads once and records file_1.
+    let mut rx1 = claude
+        .stream(ChatRequest {
+            system: "sys".into(),
+            input: Input::Full(vec![Turn {
+                role: Role::User,
+                parts: vec![
+                    Part::Image(vivy::util::media::ModelImage::new(
+                        "image/png",
+                        img_bytes.clone(),
+                    )),
+                    Part::Text("what is this?".into()),
+                ],
+            }]),
+            tools: Vec::new(),
+            cache_key: "chat:1".into(),
+            job: "chat",
+            answer_now: false,
+        })
+        .await
+        .unwrap();
+    while let Some(ev) = rx1.recv().await {
+        let _ = ev.unwrap();
+    }
+
+    // Now a refreshed Discord signature URL resolves directly from the URL cache!
+    let refreshed_url = format!(
+        "{}/attachments/1/2/pic.png?ex=dddd&is=eeee&hm=ffff",
+        server.url()
+    );
+    let cached_ref = claude
+        .cached_upload_for_url(&refreshed_url)
+        .await
+        .expect("refreshed URL should hit cached upload");
+    assert_eq!(cached_ref.key, key);
+
+    // 3. Turn 2 uses Part::CachedUpload: /messages rejects file_1 as not found (404),
+    // triggering forget() -> re-download from refreshed_url -> re-upload file_2 -> retry /messages!
+    server.push_response(MockResponse::json(
+        404,
+        json!({"error": {"message": "file_1 not found"}}),
+    ));
+    server.push_response(MockResponse {
+        status: 200,
+        content_type: "image/png".to_string(),
+        body: img_bytes,
+        extra_headers: Vec::new(),
+    });
+    server.push_response(MockResponse::json(200, json!({"id": "file_2"})));
+    server.push_response(MockResponse::sse(claude_sse));
+
+    let mut rx2 = claude
+        .stream(ChatRequest {
+            system: "sys".into(),
+            input: Input::Full(vec![Turn {
+                role: Role::User,
+                parts: vec![
+                    Part::CachedUpload {
+                        key: cached_ref.key,
+                        url: refreshed_url,
+                        mime: cached_ref.mime,
+                        name: cached_ref.name,
+                    },
+                    Part::Text("still see it?".into()),
+                ],
+            }]),
+            tools: Vec::new(),
+            cache_key: "chat:1".into(),
+            job: "chat",
+            answer_now: false,
+        })
+        .await
+        .unwrap();
+    let mut text = String::new();
+    while let Some(ev) = rx2.recv().await {
+        if let ChatEvent::TextDelta(d) = ev.unwrap() {
+            text.push_str(&d);
+        }
+    }
+    assert_eq!(text, "Saw pic");
+
+    let recorded = server.recorded();
+    let last_msg = recorded.last().unwrap().body_json();
+    assert_eq!(
+        last_msg["messages"][0]["content"][0]["source"]["file_id"],
+        "file_2"
+    );
 }

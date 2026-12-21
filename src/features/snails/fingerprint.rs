@@ -23,6 +23,10 @@ use image_hasher::{HashAlg, Hasher, HasherConfig};
 pub const HASH_BYTES: usize = 32;
 /// Hashes per picture: the whole picture, then the crops.
 pub const HASHES: usize = 81;
+/// Number of crop hashes per picture (`HASHES - 1`, excluding whole-picture `hash0`).
+pub const CROPS: usize = HASHES - 1;
+/// Raw uncompressed byte length of the 80 crop hashes.
+pub const CROPS_BYTES: usize = CROPS * HASH_BYTES;
 /// Two pictures are a candidate match at this many differing bits or fewer (out of 256).
 pub const MATCH_DISTANCE: u32 = 41;
 /// The detail check fails when any block differs by more than this.
@@ -64,6 +68,34 @@ static REGIONS: LazyLock<Vec<Region>> = LazyLock::new(|| {
 static SHAPE_RANGE: LazyLock<(f32, f32)> =
     LazyLock::new(|| ((-SHAPE_TOLERANCE).exp(), SHAPE_TOLERANCE.exp()));
 
+/// Regions grouped by their distinct `w / h` crop aspect ratio (7 groups across all 81 regions).
+struct RatioGroup {
+    ratio: f32,
+    indices: Vec<usize>,
+}
+
+fn build_ratio_groups(range: std::ops::Range<usize>) -> Vec<RatioGroup> {
+    let mut groups: Vec<RatioGroup> = Vec::with_capacity(7);
+    for i in range {
+        let (_, _, w, h) = REGIONS[i];
+        let ratio = w / h;
+        if let Some(group) = groups.iter_mut().find(|g| (g.ratio - ratio).abs() < 1e-6) {
+            group.indices.push(i);
+        } else {
+            groups.push(RatioGroup {
+                ratio,
+                indices: vec![i],
+            });
+        }
+    }
+    groups
+}
+
+static ALL_RATIO_GROUPS: LazyLock<Vec<RatioGroup>> =
+    LazyLock::new(|| build_ratio_groups(0..HASHES));
+static CROP_RATIO_GROUPS: LazyLock<Vec<RatioGroup>> =
+    LazyLock::new(|| build_ratio_groups(1..HASHES));
+
 static HASHER: LazyLock<Hasher> = LazyLock::new(|| {
     HasherConfig::new()
         .hash_alg(HashAlg::Gradient)
@@ -85,22 +117,21 @@ impl Fingerprint {
     fn hash(&self, i: usize) -> &[u8] {
         &self.hashes[i * HASH_BYTES..(i + 1) * HASH_BYTES]
     }
-
-    /// The shape of region `i`.
-    fn aspect_of(&self, i: usize) -> f32 {
-        let (_, _, w, h) = REGIONS[i];
-        self.aspect * w / h
-    }
 }
 
-/// Fingerprints a picture.
+/// Fingerprints a picture, reusing a single `GrayImage` pixel buffer across all 81 crops.
 pub fn fingerprint(img: &DynamicImage) -> Fingerprint {
     let gray = prepare(img);
     let (w, h) = gray.dimensions();
     let mut hashes = Vec::with_capacity(HASHES * HASH_BYTES);
+    let mut buf = Vec::with_capacity((w * h) as usize);
     for &region in REGIONS.iter() {
-        let crop = DynamicImage::ImageLuma8(crop(&gray, region));
-        hashes.extend_from_slice(HASHER.hash_image(&crop).as_bytes());
+        let (cw, ch) = copy_crop_into(&gray, region, &mut buf);
+        let crop_gray = GrayImage::from_raw(cw, ch, std::mem::take(&mut buf))
+            .expect("crop buffer matches crop dimensions");
+        let crop_dyn = DynamicImage::ImageLuma8(crop_gray);
+        hashes.extend_from_slice(HASHER.hash_image(&crop_dyn).as_bytes());
+        buf = crop_dyn.into_luma8().into_raw();
     }
     Fingerprint {
         aspect: w as f32 / h as f32,
@@ -149,22 +180,77 @@ pub fn merge_aspect_intervals(aspects: &[f32]) -> Vec<(f32, f32)> {
     merged
 }
 
+/// Pass 1 distance: compares all 81 regions of `a` against a stored whole-picture `hash0`,
+/// checking only the 7 distinct crop aspect ratio groups and exiting early on `0`.
+pub fn distance_checked_against_hash0(a: &Fingerprint, b_aspect: f32, b_hash0: &[u8]) -> u32 {
+    if a.hashes.len() < HASHES * HASH_BYTES || b_hash0.len() != HASH_BYTES {
+        return u32::MAX;
+    }
+    let (low, high) = *SHAPE_RANGE;
+    let mut best = u32::MAX;
+    for group in ALL_RATIO_GROUPS.iter() {
+        if (low..=high).contains(&((a.aspect * group.ratio) / b_aspect)) {
+            for &i in &group.indices {
+                best = best.min(hamming(a.hash(i), b_hash0));
+                if best == 0 {
+                    return 0;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Whether a stored picture with `b_aspect` has at least one crop ratio in `1..81` that
+/// passes [`SHAPE_RANGE`] against `a_aspect`. Used in Pass 2 to skip decompressing `crops`
+/// for aspect-incompatible rows.
+pub fn crops_might_match_aspect(a_aspect: f32, b_aspect: f32) -> bool {
+    let (low, high) = *SHAPE_RANGE;
+    CROP_RATIO_GROUPS
+        .iter()
+        .any(|group| (low..=high).contains(&(a_aspect / (b_aspect * group.ratio))))
+}
+
+/// Pass 2 distance: compares the whole-picture hash `a[0]` against the 80 uncompressed crop
+/// hashes `b_crops` (`CROPS_BYTES` = 2,560 bytes), checking only the 7 crop aspect ratio groups
+/// and exiting early on `0`.
+pub fn distance_whole_against_crops(a: &Fingerprint, b_aspect: f32, b_crops: &[u8]) -> u32 {
+    if a.hashes.len() < HASH_BYTES || b_crops.len() < CROPS_BYTES {
+        return u32::MAX;
+    }
+    let a0 = a.hash(0);
+    let (low, high) = *SHAPE_RANGE;
+    let mut best = u32::MAX;
+    for group in CROP_RATIO_GROUPS.iter() {
+        if (low..=high).contains(&(a.aspect / (b_aspect * group.ratio))) {
+            for &j in &group.indices {
+                let crop_idx = j - 1;
+                let crop_hash = &b_crops[crop_idx * HASH_BYTES..(crop_idx + 1) * HASH_BYTES];
+                best = best.min(hamming(a0, crop_hash));
+                if best == 0 {
+                    return 0;
+                }
+            }
+        }
+    }
+    best
+}
+
 /// The closest pair of regions: the whole of one picture against the whole or a crop of the
 /// other, in both directions. Lower is more alike; 0 is the same hash.
 pub fn distance(a: &Fingerprint, b: &Fingerprint) -> u32 {
-    let (low, high) = *SHAPE_RANGE;
-    let mut best = u32::MAX;
-    let mut try_pair = |a: &Fingerprint, i: usize, b: &Fingerprint, j: usize| {
-        if (low..=high).contains(&(a.aspect_of(i) / b.aspect_of(j))) {
-            best = best.min(hamming(a.hash(i), b.hash(j)));
-        }
-    };
-    try_pair(a, 0, b, 0);
-    for i in 1..HASHES {
-        try_pair(a, 0, b, i);
-        try_pair(a, i, b, 0);
+    if a.hashes.len() < HASHES * HASH_BYTES || b.hashes.len() < HASHES * HASH_BYTES {
+        return u32::MAX;
     }
-    best
+    let d1 = distance_checked_against_hash0(a, b.aspect, b.hash(0));
+    if d1 == 0 {
+        return 0;
+    }
+    d1.min(distance_whole_against_crops(
+        a,
+        b.aspect,
+        &b.hashes[HASH_BYTES..HASHES * HASH_BYTES],
+    ))
 }
 
 fn hamming(a: &[u8], b: &[u8]) -> u32 {
@@ -231,20 +317,30 @@ fn trim(gray: GrayImage) -> GrayImage {
     imageops::crop_imm(&gray, left, top, right - left, bottom - top).to_image()
 }
 
-/// The part of `gray` that `region` covers, at least 1×1.
-fn crop(gray: &GrayImage, (x, y, w, h): Region) -> GrayImage {
+/// Copies the sub-rectangle of `gray` covered by `region` into `buf`, returning `(width, height)`.
+fn copy_crop_into(gray: &GrayImage, (x, y, w, h): Region, buf: &mut Vec<u8>) -> (u32, u32) {
     let (gw, gh) = (gray.width() as f32, gray.height() as f32);
     let left = ((gw * x) as u32).min(gray.width() - 1);
     let top = ((gh * y) as u32).min(gray.height() - 1);
     let width = ((gw * w) as u32).clamp(1, gray.width() - left);
     let height = ((gh * h) as u32).clamp(1, gray.height() - top);
-    imageops::crop_imm(gray, left, top, width, height).to_image()
+    buf.clear();
+    let src = gray.as_raw();
+    let stride = gray.width() as usize;
+    let row_len = width as usize;
+    for row in top..top + height {
+        let start = row as usize * stride + left as usize;
+        buf.extend_from_slice(&src[start..start + row_len]);
+    }
+    (width, height)
 }
 
 // ---- Detail check ----
 
 /// Side of the squares compared in the detail check.
 const DETAIL_SIZE: u32 = 64;
+/// Pixels in one 64×64 normalized detail square.
+const SQUARE_LEN: usize = (DETAIL_SIZE * DETAIL_SIZE) as usize;
 /// The squares are compared in this many blocks per side.
 const BLOCKS: usize = 8;
 
@@ -260,19 +356,25 @@ pub fn same_details(a: &DynamicImage, b: &DynamicImage) -> bool {
 pub fn detail_difference(a: &DynamicImage, b: &DynamicImage) -> f32 {
     let (a, b) = (prepare(a), prepare(b));
     let whole = (0.0, 0.0, 1.0, 1.0);
-    let a_whole = square(&a, whole);
-    let b_whole = square(&b, whole);
+    let mut a_whole = vec![0.0f32; SQUARE_LEN];
+    let mut b_whole = vec![0.0f32; SQUARE_LEN];
+    let mut scratch = vec![0.0f32; SQUARE_LEN];
+    let mut fitted = vec![0.0f32; SQUARE_LEN];
+    square_into(&a, whole, &mut a_whole);
+    square_into(&b, whole, &mut b_whole);
 
     // Find the region of one picture that looks most like the whole of the other.
     let mut best: Option<(f32, bool, Region)> = None;
     for &region in REGIONS.iter() {
-        for (a_side, diff) in [
-            (false, mean_diff(&a_whole, &square(&b, region))),
-            (true, mean_diff(&b_whole, &square(&a, region))),
-        ] {
-            if best.is_none_or(|(d, _, _)| diff < d) {
-                best = Some((diff, a_side, region));
-            }
+        square_into(&b, region, &mut scratch);
+        let diff_b = mean_diff(&a_whole, &scratch);
+        if best.is_none_or(|(d, _, _)| diff_b < d) {
+            best = Some((diff_b, false, region));
+        }
+        square_into(&a, region, &mut scratch);
+        let diff_a = mean_diff(&b_whole, &scratch);
+        if best.is_none_or(|(d, _, _)| diff_a < d) {
+            best = Some((diff_a, true, region));
         }
     }
     let (_, a_side, region) = best.expect("there are regions");
@@ -283,37 +385,54 @@ pub fn detail_difference(a: &DynamicImage, b: &DynamicImage) -> f32 {
     } else {
         (&b, &a_whole)
     };
-    let fitted = refine(cropped, region, target);
+    refine_into(cropped, region, target, &mut scratch, &mut fitted);
     worst_block(&fitted, target)
 }
 
-/// A region scaled to a 64×64 square, normalized to mean 0 and standard deviation 1 so
-/// brightness and contrast changes don't count.
-fn square(gray: &GrayImage, region: Region) -> Vec<f32> {
-    let small = imageops::resize(
-        &crop(gray, region),
-        DETAIL_SIZE,
-        DETAIL_SIZE,
-        FilterType::Triangle,
-    );
-    let values: Vec<f32> = small.pixels().map(|p| p[0] as f32).collect();
-    let n = values.len() as f32;
-    let mean = values.iter().sum::<f32>() / n;
-    let std = (values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n).sqrt();
-    values.iter().map(|v| (v - mean) / (std + 1e-3)).collect()
+/// Scales `region` into a 64×64 square in `out` (`SQUARE_LEN` elements), normalized to mean 0
+/// and standard deviation 1 so brightness and contrast changes don't count.
+fn square_into(gray: &GrayImage, (x, y, w, h): Region, out: &mut [f32]) {
+    let (gw, gh) = (gray.width() as f32, gray.height() as f32);
+    let left = ((gw * x) as u32).min(gray.width() - 1);
+    let top = ((gh * y) as u32).min(gray.height() - 1);
+    let width = ((gw * w) as u32).clamp(1, gray.width() - left);
+    let height = ((gh * h) as u32).clamp(1, gray.height() - top);
+    let view = imageops::crop_imm(gray, left, top, width, height);
+    let small = imageops::resize(&*view, DETAIL_SIZE, DETAIL_SIZE, FilterType::Triangle);
+    let mut sum = 0.0f32;
+    for (dst, p) in out.iter_mut().zip(small.pixels()) {
+        let v = p[0] as f32;
+        *dst = v;
+        sum += v;
+    }
+    let n = out.len() as f32;
+    let mean = sum / n;
+    let var = out.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n;
+    let denom = var.sqrt() + 1e-3;
+    for v in out.iter_mut() {
+        *v = (*v - mean) / denom;
+    }
 }
 
 fn mean_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32
 }
 
-/// Moves the region's edges one at a time while the fit keeps improving.
-fn refine(gray: &GrayImage, region: Region, target: &[f32]) -> Vec<f32> {
+/// Moves the region's edges one at a time while the fit keeps improving, writing the best
+/// normalized square into `out`.
+fn refine_into(
+    gray: &GrayImage,
+    region: Region,
+    target: &[f32],
+    scratch: &mut [f32],
+    out: &mut [f32],
+) {
     // Work with edges (left, top, right, bottom) so each can move on its own.
     let (x, y, w, h) = region;
     let mut edges = [x, y, x + w, y + h];
     let to_region = |e: [f32; 4]| (e[0], e[1], e[2] - e[0], e[3] - e[1]);
-    let mut best = mean_diff(&square(gray, to_region(edges)), target);
+    square_into(gray, to_region(edges), scratch);
+    let mut best = mean_diff(scratch, target);
     for _ in 0..3 {
         let mut moved = false;
         for edge in 0..4 {
@@ -323,7 +442,8 @@ fn refine(gray: &GrayImage, region: Region, target: &[f32]) -> Vec<f32> {
                 if e[2] - e[0] < 0.5 || e[3] - e[1] < 0.5 {
                     continue;
                 }
-                let diff = mean_diff(&square(gray, to_region(e)), target);
+                square_into(gray, to_region(e), scratch);
+                let diff = mean_diff(scratch, target);
                 if diff < best {
                     (best, edges, moved) = (diff, e, true);
                 }
@@ -333,7 +453,7 @@ fn refine(gray: &GrayImage, region: Region, target: &[f32]) -> Vec<f32> {
             break;
         }
     }
-    square(gray, to_region(edges))
+    square_into(gray, to_region(edges), out);
 }
 
 /// The largest average difference in any of the 8×8 blocks.
@@ -542,6 +662,72 @@ mod tests {
             let b: Vec<u8> = (0..len).map(|i| (i * 53 + 7) as u8).collect();
             let expected: u32 = a.iter().zip(&b).map(|(x, y)| (x ^ y).count_ones()).sum();
             assert_eq!(hamming(&a, &b), expected, "len={len}");
+        }
+    }
+
+    /// Reference implementation of the original 81-pair `distance()` loop for parity testing.
+    fn legacy_distance(a: &Fingerprint, b: &Fingerprint) -> u32 {
+        let (low, high) = *SHAPE_RANGE;
+        let aspect_of = |fp: &Fingerprint, i: usize| {
+            let (_, _, w, h) = REGIONS[i];
+            fp.aspect * w / h
+        };
+        let mut best = u32::MAX;
+        let mut try_pair = |a: &Fingerprint, i: usize, b: &Fingerprint, j: usize| {
+            if (low..=high).contains(&(aspect_of(a, i) / aspect_of(b, j))) {
+                best = best.min(hamming(a.hash(i), b.hash(j)));
+            }
+        };
+        try_pair(a, 0, b, 0);
+        for i in 1..HASHES {
+            try_pair(a, 0, b, i);
+            try_pair(a, i, b, 0);
+        }
+        best
+    }
+
+    #[test]
+    fn ratio_groups_and_two_pass_distance_match_legacy_bit_for_bit() {
+        assert_eq!(ALL_RATIO_GROUPS.len(), 7);
+        assert_eq!(CROP_RATIO_GROUPS.len(), 7);
+        assert_eq!(
+            ALL_RATIO_GROUPS
+                .iter()
+                .map(|g| g.indices.len())
+                .sum::<usize>(),
+            HASHES
+        );
+        assert_eq!(
+            CROP_RATIO_GROUPS
+                .iter()
+                .map(|g| g.indices.len())
+                .sum::<usize>(),
+            CROPS
+        );
+
+        let samples = [
+            fingerprint(&picture(1, 400, 300)),
+            fingerprint(&picture(1, 400, 300).crop_imm(40, 0, 360, 300)),
+            fingerprint(&picture(1, 400, 300).crop_imm(0, 0, 368, 276)),
+            fingerprint(&picture(2, 300, 400)),
+            fingerprint(&picture(3, 500, 500)),
+            fingerprint(&picture(4, 600, 200)),
+        ];
+        for (idx_a, a) in samples.iter().enumerate() {
+            for (idx_b, b) in samples.iter().enumerate() {
+                let legacy = legacy_distance(a, b);
+                let d1 = distance_checked_against_hash0(a, b.aspect, b.hash(0));
+                let d2 = distance_whole_against_crops(a, b.aspect, &b.hashes[HASH_BYTES..]);
+                let two_pass = d1.min(d2);
+                assert_eq!(
+                    two_pass, legacy,
+                    "parity mismatch for ({idx_a}, {idx_b}): d1={d1}, d2={d2}, legacy={legacy}"
+                );
+                assert_eq!(distance(a, b), legacy);
+                if d2 < u32::MAX {
+                    assert!(crops_might_match_aspect(a.aspect, b.aspect));
+                }
+            }
         }
     }
 }

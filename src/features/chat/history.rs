@@ -6,6 +6,7 @@ use crate::util::discord::{GuildId, Message, UserId};
 use anyhow::Context as _;
 use futures::future::join_all;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tracing::warn;
 use twilight_model::channel::message::Embed;
 use twilight_model::channel::message::component::Component;
@@ -368,17 +369,7 @@ pub async fn build_full_input(
     } else {
         MEDIA_TURNS
     };
-    Input::Full(
-        to_model_turns(
-            ctx,
-            chain,
-            media_turns,
-            provider.watches_video(),
-            provider.hears_audio(),
-            voice_available,
-        )
-        .await,
-    )
+    Input::Full(to_model_turns(ctx, provider, chain, media_turns, voice_available).await)
 }
 
 /// Picks what to send: only the new turns when the newest answer in the chain was written
@@ -400,20 +391,10 @@ pub async fn build_input(
     } else {
         MEDIA_TURNS
     };
-    let watches_video = provider.watches_video();
-    let hears_audio = provider.hears_audio();
     match continuable {
         Some(i) => Input::After {
             continuation: chain[i].continuation_id.clone().unwrap_or_default(),
-            new: to_model_turns(
-                ctx,
-                &chain[i + 1..],
-                media_turns,
-                watches_video,
-                hears_audio,
-                voice_available,
-            )
-            .await,
+            new: to_model_turns(ctx, provider, &chain[i + 1..], media_turns, voice_available).await,
         },
         None => build_full_input(ctx, provider, chain, voice_available).await,
     }
@@ -424,14 +405,16 @@ pub async fn build_input(
 /// note, so the model knows something was there. For a model that `watches_video`, videos
 /// stay videos and YouTube links in those turns are added as videos too. For a model that
 /// `hears_audio`, voice messages are sent as audio; otherwise a note says it can't hear them.
+/// Providers that support cached media refs skip CDN downloads via [`Part::CachedUpload`].
 async fn to_model_turns(
     ctx: &BotCtx,
+    provider: &dyn ChatProvider,
     turns: &[Turn],
     media_turns: usize,
-    watches_video: bool,
-    hears_audio: bool,
     voice_available: bool,
 ) -> Vec<ai::Turn> {
+    let watches_video = provider.watches_video();
+    let hears_audio = provider.hears_audio();
     let with_media: Vec<i64> = turns
         .iter()
         .filter(|t| {
@@ -462,18 +445,22 @@ async fn to_model_turns(
         .collect();
     let fresh = refresh_urls(ctx, &urls).await;
 
-    // Download everything first, a few at a time, then put each result in its place below.
+    // Download everything first, bounded in parallel, then put each result back in its exact
+    // turn/part order.
     let to_load: Vec<&StoredPart> = turns
         .iter()
         .flat_map(|t| t.parts.iter().filter(|p| loads(t, p, loaded_turns)))
         .collect();
-    let mut loaded = Vec::new();
-    for group in to_load.chunks(PARALLEL_LOADS) {
-        let loads = group
-            .iter()
-            .map(|part| load_part(part, &fresh, watches_video, hears_audio));
-        loaded.extend(join_all(loads).await);
-    }
+    let fresh_ref = &fresh;
+    let sem = Semaphore::new(PARALLEL_LOADS);
+    let loaded = join_all(to_load.into_iter().map(|part| {
+        let sem = &sem;
+        async move {
+            let _permit = sem.acquire().await.ok();
+            load_part(part, fresh_ref, provider).await
+        }
+    }))
+    .await;
     let mut loaded = loaded.into_iter();
     let youtube = if watches_video {
         youtube_videos(turns, media_turns)
@@ -586,16 +573,34 @@ fn youtube_videos(turns: &[Turn], media_turns: usize) -> HashMap<i64, Vec<String
 async fn load_part(
     part: &StoredPart,
     fresh: &HashMap<String, String>,
-    watches_video: bool,
-    hears_audio: bool,
+    provider: &dyn ChatProvider,
 ) -> Vec<Part> {
+    let watches_video = provider.watches_video();
+    let hears_audio = provider.hears_audio();
+    let cached_refs = provider.supports_cached_media_refs();
     match part {
         StoredPart::Media { url, kind, mime } => {
+            let link = fresh.get(url).unwrap_or(url);
             let media = Media {
-                url: fresh.get(url).unwrap_or(url).clone(),
+                url: link.clone(),
                 kind: (*kind).into(),
                 mime: static_mime(mime),
             };
+            // Only static images (`MediaKind::Image`) are cached by canonical URL; videos
+            // and GIFs go through `load_for_model` frame extraction and must not leave raw
+            // MP4/GIF URLs in `claude_url_cache` for `decode_or_convert_image` recovery.
+            let cacheable_image = media.kind == MediaKind::Image;
+            if cacheable_image
+                && cached_refs
+                && let Some(cached) = provider.cached_upload_for_url(link).await
+            {
+                return vec![Part::CachedUpload {
+                    key: cached.key,
+                    url: link.clone(),
+                    mime: cached.mime,
+                    name: cached.name,
+                }];
+            }
             if watches_video && media.kind == MediaKind::Video {
                 return match media::download_video(&media.url).await {
                     Ok(data) => vec![Part::Video(ModelFile {
@@ -610,7 +615,20 @@ async fn load_part(
                 };
             }
             match media::load_for_model(&media).await {
-                Ok(images) => images.into_iter().map(Part::Image).collect(),
+                Ok(images) => {
+                    if cacheable_image && cached_refs && images.len() == 1 {
+                        let img = &images[0];
+                        provider
+                            .record_uploaded_url(
+                                link,
+                                ai::cached_media_key(&img.data),
+                                img.mime,
+                                &img.file_name(),
+                            )
+                            .await;
+                    }
+                    images.into_iter().map(Part::Image).collect()
+                }
                 Err(err) => {
                     warn!("couldn't load {url} for chat: {err:#}");
                     vec![Part::Text("[an image that couldn't be loaded]".into())]
@@ -641,12 +659,27 @@ async fn load_part(
         }
         StoredPart::File { url, name, mime } => {
             let link = fresh.get(url).unwrap_or(url);
+            if cached_refs && let Some(cached) = provider.cached_upload_for_url(link).await {
+                return vec![Part::CachedUpload {
+                    key: cached.key,
+                    url: link.clone(),
+                    mime: cached.mime,
+                    name: cached.name,
+                }];
+            }
             match media::download(link, MAX_FILE_BYTES).await {
-                Ok(data) => vec![Part::File(ModelFile {
-                    name: name.clone(),
-                    mime: mime.clone(),
-                    data: std::sync::Arc::new(data),
-                })],
+                Ok(data) => {
+                    if cached_refs {
+                        provider
+                            .record_uploaded_url(link, ai::cached_media_key(&data), mime, name)
+                            .await;
+                    }
+                    vec![Part::File(ModelFile {
+                        name: name.clone(),
+                        mime: mime.clone(),
+                        data: std::sync::Arc::new(data),
+                    })]
+                }
                 Err(err) => {
                     warn!("couldn't load {name} for chat: {err:#}");
                     vec![Part::Text(format!(
@@ -718,19 +751,45 @@ fn is_discord_attachment(url: &str) -> bool {
 /// Discord's `/attachments/refresh-urls` accepts at most 50 URLs per request.
 const MAX_REFRESH_URLS: usize = 50;
 
-/// Deduplicates `urls`, keeps only Discord attachment links, and splits them into batches
-/// of at most [`MAX_REFRESH_URLS`].
-fn refresh_url_chunks(urls: &[String]) -> Vec<Vec<String>> {
+/// Safety margin (1 hour) before expiry: Discord URLs whose `?ex=<hex>` timestamp is
+/// further ahead than this do not need a `/attachments/refresh-urls` round trip.
+const URL_REFRESH_MARGIN_SECS: i64 = 3600;
+
+/// Whether a Discord attachment URL carries a hex `?ex=` timestamp still more than an
+/// hour ahead of `now_unix`.
+fn url_is_fresh(url: &str, now_unix: i64) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some((_, ex)) = parsed.query_pairs().find(|(k, _)| k == "ex") else {
+        return false;
+    };
+    let Ok(expires_at) = i64::from_str_radix(&ex, 16) else {
+        return false;
+    };
+    expires_at > now_unix + URL_REFRESH_MARGIN_SECS
+}
+
+/// Deduplicates `urls`, keeps only Discord attachment links that are expired or near
+/// expiry relative to `now_unix`, and splits them into batches of at most
+/// [`MAX_REFRESH_URLS`].
+fn refresh_url_chunks_at(urls: &[String], now_unix: i64) -> Vec<Vec<String>> {
     let mut seen = HashSet::new();
     let unique: Vec<String> = urls
         .iter()
-        .filter(|u| is_discord_attachment(u) && seen.insert(u.as_str()))
+        .filter(|u| {
+            is_discord_attachment(u) && !url_is_fresh(u, now_unix) && seen.insert(u.as_str())
+        })
         .cloned()
         .collect();
     unique
         .chunks(MAX_REFRESH_URLS)
         .map(|chunk| chunk.to_vec())
         .collect()
+}
+
+fn refresh_url_chunks(urls: &[String]) -> Vec<Vec<String>> {
+    refresh_url_chunks_at(urls, chrono::Utc::now().timestamp())
 }
 
 /// Asks Discord for fresh copies of expired attachment links. Returns old → new. On any
@@ -1032,6 +1091,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn refresh_url_chunks_skips_fresh_discord_urls() {
+        let now = 1_800_000_000i64;
+        let fresh = format!(
+            "https://cdn.discordapp.com/attachments/1/2/fresh.png?ex={:x}&is=1&hm=2",
+            now + 7200
+        );
+        let borderline = format!(
+            "https://cdn.discordapp.com/attachments/1/2/soon.png?ex={:x}&is=1&hm=2",
+            now + 3600
+        );
+        let missing_ex = "https://cdn.discordapp.com/attachments/1/2/no_ex.png".to_string();
+        let bad_ex = "https://cdn.discordapp.com/attachments/1/2/bad_ex.png?ex=nothex".to_string();
+        let non_discord = "https://example.com/pic.png".to_string();
+
+        let chunks = refresh_url_chunks_at(
+            &[
+                fresh,
+                borderline.clone(),
+                missing_ex.clone(),
+                bad_ex.clone(),
+                non_discord,
+            ],
+            now,
+        );
+        assert_eq!(chunks, vec![vec![borderline, missing_ex, bad_ex]]);
+    }
+
+    struct DummyHistoryProvider {
+        cached_refs: bool,
+        cached_url: Option<ai::CachedMediaRef>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatProvider for DummyHistoryProvider {
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+        fn model(&self) -> &str {
+            "dummy-1"
+        }
+        fn supports_cached_media_refs(&self) -> bool {
+            self.cached_refs
+        }
+        async fn cached_upload_for_url(&self, _url: &str) -> Option<ai::CachedMediaRef> {
+            self.cached_url.clone()
+        }
+        async fn stream(
+            &self,
+            _request: ai::ChatRequest,
+        ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<ai::ChatEvent>>> {
+            unreachable!()
+        }
+        async fn download_file(&self, _file: &ai::GeneratedFile) -> anyhow::Result<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
     #[tokio::test]
     async fn audio_part_falls_back_when_provider_cannot_hear() {
         let part = StoredPart::Audio {
@@ -1039,12 +1156,45 @@ mod tests {
             name: "voice-message.ogg".into(),
             mime: "audio/ogg".into(),
         };
-        let parts = load_part(&part, &HashMap::new(), false, false).await;
+        let provider = DummyHistoryProvider {
+            cached_refs: false,
+            cached_url: None,
+        };
+        let parts = load_part(&part, &HashMap::new(), &provider).await;
         assert_eq!(parts.len(), 1);
         match &parts[0] {
             Part::Text(text) => assert!(text.contains("can't hear audio")),
             other => panic!("expected fallback text note, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn load_part_emits_cached_upload_without_downloading() {
+        let key = ai::cached_media_key(b"already uploaded");
+        let provider = DummyHistoryProvider {
+            cached_refs: true,
+            cached_url: Some(ai::CachedMediaRef {
+                key,
+                mime: "image/png".into(),
+                name: "cat.png".into(),
+            }),
+        };
+        let media = StoredPart::Media {
+            // Unreachable loopback address proves no HTTP download or ffmpeg ran.
+            url: "https://127.0.0.1:9/attachments/1/2/cat.png".into(),
+            kind: super::super::store::StoredKind::Image,
+            mime: "image/png".into(),
+        };
+        let parts = load_part(&media, &HashMap::new(), &provider).await;
+        assert_eq!(
+            parts,
+            vec![Part::CachedUpload {
+                key,
+                url: "https://127.0.0.1:9/attachments/1/2/cat.png".into(),
+                mime: "image/png".into(),
+                name: "cat.png".into(),
+            }]
+        );
     }
 
     #[test]
@@ -1159,5 +1309,42 @@ mod tests {
                 "Status: OK"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn load_part_skips_cached_upload_for_videos_and_gifs() {
+        let key = ai::cached_media_key(b"frame grid");
+        let provider = DummyHistoryProvider {
+            cached_refs: true,
+            cached_url: Some(ai::CachedMediaRef {
+                key,
+                mime: "image/png".into(),
+                name: "grid.png".into(),
+            }),
+        };
+
+        for (kind, mime, url) in [
+            (
+                super::super::store::StoredKind::Video,
+                "video/mp4",
+                "https://127.0.0.1:9/attachments/1/2/clip.mp4",
+            ),
+            (
+                super::super::store::StoredKind::Gif,
+                "image/gif",
+                "https://127.0.0.1:9/attachments/1/2/anim.gif",
+            ),
+        ] {
+            let part = StoredPart::Media {
+                url: url.into(),
+                kind,
+                mime: mime.into(),
+            };
+            let loaded = load_part(&part, &HashMap::new(), &provider).await;
+            assert!(
+                !matches!(loaded.first(), Some(Part::CachedUpload { .. })),
+                "Video/GIF must not reuse Part::CachedUpload, got {loaded:?}"
+            );
+        }
     }
 }

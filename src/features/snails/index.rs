@@ -416,8 +416,36 @@ pub async fn sync_message(
     })
 }
 
+/// Downloads links & pictures for an unindexed message during backfill without touching SQLite
+/// (so the caller can commit an entire backfill page in one transaction).
+pub async fn prepare_unindexed_message(guild: GuildId, msg: &Message) -> Option<(Indexed, usize)> {
+    let links = link_keys(msg).await;
+    let pictures_spec: Vec<(usize, Picture)> =
+        collect::pictures(msg).into_iter().enumerate().collect();
+    let (loaded, failed) = load_all(msg, &pictures_spec).await;
+    if links.is_empty() && loaded.is_empty() && failed.is_empty() {
+        return None;
+    }
+    let count = loaded.len();
+    let pictures: Vec<StoredPicture> = loaded.iter().map(LoadedPicture::stored).collect();
+    Some((
+        Indexed {
+            guild: guild.get(),
+            channel: msg.channel_id.get(),
+            message: msg.id.get(),
+            author: msg.author.id.get(),
+            links,
+            pictures,
+            failed,
+            waiting: Vec::new(),
+        },
+        count,
+    ))
+}
+
 /// Indexes one message from history unless it was read before. Returns how many pictures
 /// were saved.
+#[cfg(test)]
 pub async fn index_message(ctx: &BotCtx, guild: GuildId, msg: &Message) -> anyhow::Result<usize> {
     let id = msg.id.get();
     if ctx

@@ -57,7 +57,7 @@ pub async fn update_all(ctx: &BotCtx) {
     }
     let moods = ctx
         .db
-        .call(|conn| Ok(store::every_file(conn, reflect::MOOD_FILE)?))
+        .read(|conn| Ok(store::every_file(conn, reflect::MOOD_FILE)?))
         .await;
     let scopes = match moods {
         Ok(moods) => moods.into_iter().map(|(scope, _)| scope),

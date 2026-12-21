@@ -4,10 +4,97 @@
 //! Each server has one memory folder, and each person has a private one for DMs. A folder
 //! is named by its scope: `server:<guild id>` or `dm:<user id>`.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::folder::Folder;
 use super::sweep;
+
+const MAX_CLEAN_SCOPES: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+struct ScopeDirtyState {
+    dirty: bool,
+    generation: u64,
+}
+
+static SCOPE_DIRTY_STATE: LazyLock<Mutex<HashMap<String, ScopeDirtyState>>> =
+    LazyLock::new(Default::default);
+
+fn evict_dirty_state_if_full(state: &mut HashMap<String, ScopeDirtyState>) {
+    if state.len() >= MAX_CLEAN_SCOPES {
+        state.retain(|_, v| v.dirty);
+        if state.len() >= MAX_CLEAN_SCOPES {
+            state.clear();
+        }
+    }
+}
+
+/// Marks `scope` as needing a semantic-index refresh on the next `recall_memory` lookup,
+/// advancing its per-scope generation counter so concurrent indexers cannot mark stale
+/// snapshots clean.
+pub fn mark_scope_dirty(scope: &str) {
+    let mut state = SCOPE_DIRTY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = state.get_mut(scope) {
+        entry.dirty = true;
+        entry.generation = entry.generation.wrapping_add(1);
+    } else {
+        evict_dirty_state_if_full(&mut state);
+        state.insert(
+            scope.to_string(),
+            ScopeDirtyState {
+                dirty: true,
+                generation: 1,
+            },
+        );
+    }
+}
+
+/// Returns `(is_dirty, current_gen)` for `scope` without clearing the dirty flag.
+pub fn scope_dirty_gen(scope: &str) -> (bool, u64) {
+    let state = SCOPE_DIRTY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match state.get(scope) {
+        Some(entry) => (entry.dirty, entry.generation),
+        None => (true, 0),
+    }
+}
+
+/// Marks `scope` clean only if its generation counter still equals `expected_gen`, preserving
+/// dirty state when a concurrent mutation occurred while indexing was in flight.
+pub fn mark_scope_clean_if_gen(scope: &str, expected_gen: u64) {
+    let mut state = SCOPE_DIRTY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match state.get_mut(scope) {
+        Some(entry) => {
+            if entry.generation == expected_gen {
+                entry.dirty = false;
+            }
+        }
+        None if expected_gen == 0 => {
+            evict_dirty_state_if_full(&mut state);
+            state.insert(
+                scope.to_string(),
+                ScopeDirtyState {
+                    dirty: false,
+                    generation: 0,
+                },
+            );
+        }
+        None => {}
+    }
+}
+
+/// Compatibility helper: returns `true` if `scope` is currently dirty and marks its
+/// captured generation clean immediately. Prefer [`scope_dirty_gen`] +
+/// [`mark_scope_clean_if_gen`] so concurrent readers wait until indexing completes.
+pub fn take_scope_dirty(scope: &str) -> bool {
+    let (dirty, generation) = scope_dirty_gen(scope);
+    if dirty {
+        mark_scope_clean_if_gen(scope, generation);
+    }
+    dirty
+}
 
 pub const MIGRATIONS: &[&str] = &[
     // 1
@@ -95,6 +182,8 @@ pub const MIGRATIONS: &[&str] = &[
         tokenize='porter unicode61'
     );
     INSERT INTO memory_fts(memory_fts) VALUES('rebuild');",
+    // 8: accelerate `newest_file` & `every_file` filtering by `path` and ordering by `updated_at DESC`.
+    "CREATE INDEX IF NOT EXISTS memory_files_path_updated ON memory_files (path, updated_at DESC);",
 ];
 
 /// The folder of a server, or of a person's DMs.
@@ -107,28 +196,60 @@ pub fn scope(guild: Option<u64>, user: u64) -> String {
 
 /// Every file in a folder.
 pub fn load(conn: &Connection, scope: &str) -> rusqlite::Result<Folder> {
-    let mut stmt = conn.prepare("SELECT path, content FROM memory_files WHERE scope = ?1")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT path, content FROM memory_files WHERE scope = ?1")?;
     let rows = stmt.query_map([scope], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect()
 }
 
+/// Specific files in `scope` by path, avoiding loading the full scope when only a subset is
+/// needed.
+pub fn load_paths(conn: &Connection, scope: &str, paths: &[String]) -> rusqlite::Result<Folder> {
+    const CHUNK_SIZE: usize = 500;
+    let mut out = Folder::new();
+    if paths.is_empty() {
+        return Ok(out);
+    }
+    let mut unique: Vec<&str> = paths.iter().map(String::as_str).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    for chunk in unique.chunks(CHUNK_SIZE) {
+        let placeholders = (2..=chunk.len() + 1)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT path, content FROM memory_files WHERE scope = ?1 AND path IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+        args.push(&scope);
+        for p in chunk {
+            args.push(p);
+        }
+        let rows = stmt.query_map(args.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (path, content) = row?;
+            out.insert(path, content);
+        }
+    }
+    Ok(out)
+}
+
 /// One file's content in `scope`, if it exists.
 pub fn load_one(conn: &Connection, scope: &str, path: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT content FROM memory_files WHERE scope = ?1 AND path = ?2",
-        params![scope, path],
-        |row| row.get(0),
-    )
-    .optional()
+    conn.prepare_cached("SELECT content FROM memory_files WHERE scope = ?1 AND path = ?2")?
+        .query_row(params![scope, path], |row| row.get(0))
+        .optional()
 }
 
 /// Number of files in `scope`.
 pub fn count_files(conn: &Connection, scope: &str) -> rusqlite::Result<usize> {
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM memory_files WHERE scope = ?1",
-        [scope],
-        |row| row.get(0),
-    )?;
+    let count: i64 = conn
+        .prepare_cached("SELECT count(*) FROM memory_files WHERE scope = ?1")?
+        .query_row([scope], |row| row.get(0))?;
     Ok(count as usize)
 }
 
@@ -191,11 +312,14 @@ pub fn save(
                 )?;
             }
         }
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO memory_changes (scope, path, at, user_id, before, after)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![scope, path, now, user, before.get(*path), content],
-        )?;
+        )?
+        .execute(params![scope, path, now, user, before.get(*path), content])?;
+    }
+    if !changes.is_empty() {
+        mark_scope_dirty(scope);
     }
     Ok(changes.len())
 }
@@ -203,6 +327,34 @@ pub fn save(
 /// Merges `memory_fts` b-tree segments to keep search latency and index footprint tight.
 pub fn optimize_fts(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')", [])?;
+    Ok(())
+}
+
+/// Drops any cached `memory_embeddings` chunks for `(scope, path)` that no longer match the
+/// precomputed `chunk_hashes` (shrunk chunk count or changed chunk hash), while keeping intact
+/// chunks whose `(chunk_idx, content_hash)` are unchanged so re-indexing skips them.
+pub fn prune_stale_embeddings_for_chunks(
+    conn: &Connection,
+    scope: &str,
+    path: &str,
+    chunk_hashes: &[&str],
+) -> rusqlite::Result<()> {
+    if chunk_hashes.is_empty() {
+        conn.prepare_cached("DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2")?
+            .execute(params![scope, path])?;
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2 AND chunk_idx >= ?3",
+    )?
+    .execute(params![scope, path, chunk_hashes.len() as i64])?;
+    let mut stmt = conn.prepare_cached(
+        "DELETE FROM memory_embeddings
+         WHERE scope = ?1 AND path = ?2 AND chunk_idx = ?3 AND content_hash != ?4",
+    )?;
+    for (idx, hash) in chunk_hashes.iter().enumerate() {
+        stmt.execute(params![scope, path, idx as i64, *hash])?;
+    }
     Ok(())
 }
 
@@ -216,25 +368,8 @@ fn prune_stale_embeddings(
     content: &str,
 ) -> rusqlite::Result<()> {
     let chunks = super::recall::chunk_markdown(content);
-    if chunks.is_empty() {
-        conn.execute(
-            "DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2",
-            params![scope, path],
-        )?;
-        return Ok(());
-    }
-    conn.execute(
-        "DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2 AND chunk_idx >= ?3",
-        params![scope, path, chunks.len() as i64],
-    )?;
-    for chunk in &chunks {
-        conn.execute(
-            "DELETE FROM memory_embeddings
-             WHERE scope = ?1 AND path = ?2 AND chunk_idx = ?3 AND content_hash != ?4",
-            params![scope, path, chunk.idx as i64, chunk.hash],
-        )?;
-    }
-    Ok(())
+    let hashes: Vec<&str> = chunks.iter().map(|c| c.hash.as_str()).collect();
+    prune_stale_embeddings_for_chunks(conn, scope, path, &hashes)
 }
 
 /// One cached chunk embedding loaded from `memory_embeddings`.
@@ -254,7 +389,7 @@ pub fn search_fts(
     fts_query: &str,
     limit: usize,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT path, content FROM memory_fts
          WHERE memory_fts MATCH ?1 AND scope = ?2
          ORDER BY bm25(memory_fts)
@@ -273,7 +408,7 @@ pub fn embeddings_in_scope(
     scope: &str,
     model: &str,
 ) -> rusqlite::Result<Vec<StoredEmbedding>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT e.path, e.chunk_idx, e.chunk_text, e.vector
          FROM memory_embeddings e
          INNER JOIN memory_files f
@@ -298,7 +433,7 @@ pub fn embedding_hashes_in_scope(
     scope: &str,
     model: &str,
 ) -> rusqlite::Result<Vec<(String, usize, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT path, chunk_idx, content_hash FROM memory_embeddings
          WHERE scope = ?1 AND model = ?2",
     )?;
@@ -310,7 +445,7 @@ pub fn embedding_hashes_in_scope(
 
 /// Every distinct scope that currently holds at least one file in `memory_files`.
 pub fn all_scopes(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT DISTINCT scope FROM memory_files ORDER BY scope")?;
+    let mut stmt = conn.prepare_cached("SELECT DISTINCT scope FROM memory_files ORDER BY scope")?;
     let rows = stmt.query_map([], |row| row.get(0))?;
     rows.collect()
 }
@@ -323,6 +458,116 @@ pub struct NewEmbedding<'a> {
     pub content_hash: &'a str,
     pub dims: usize,
     pub vector: &'a [u8],
+}
+
+/// Precomputed chunk hashes for a file, produced outside SQLite's write lock.
+pub struct PrechunkedFile<'a> {
+    pub path: &'a str,
+    /// Snapshot of `memory_files.content` used when chunking, so concurrent edits can be
+    /// detected inside the write transaction without re-running `chunk_markdown`.
+    pub expected_content: &'a str,
+    pub chunk_hashes: Vec<(usize, String)>,
+}
+
+/// Saves newly embedded chunks for `scope` using precomputed `chunk_hashes` (avoiding
+/// `chunk_markdown` inside the SQLite write transaction) while still verifying that each
+/// `(scope, path)` still exists and matches `expected_content`.
+pub fn save_embeddings_prechunked(
+    conn: &Connection,
+    scope: &str,
+    model: &str,
+    prechunked: &[PrechunkedFile<'_>],
+    rows: &[NewEmbedding<'_>],
+    now: i64,
+) -> rusqlite::Result<usize> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut by_path: HashMap<&str, &PrechunkedFile<'_>> = HashMap::with_capacity(prechunked.len());
+    let mut paths: HashSet<&str> = HashSet::with_capacity(prechunked.len() + rows.len());
+    for pf in prechunked {
+        by_path.insert(pf.path, pf);
+        paths.insert(pf.path);
+    }
+    for row in rows {
+        paths.insert(row.path);
+    }
+
+    let mut live_hashes: HashMap<(&str, usize), String> = HashMap::new();
+    let mut select_stmt =
+        conn.prepare_cached("SELECT content FROM memory_files WHERE scope = ?1 AND path = ?2")?;
+    let mut del_file_stmt =
+        conn.prepare_cached("DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2")?;
+    let mut del_stale_stmt = conn.prepare_cached(
+        "DELETE FROM memory_embeddings
+         WHERE scope = ?1 AND path = ?2 AND (chunk_idx >= ?3 OR model != ?4)",
+    )?;
+    for path in paths {
+        let current: Option<String> = select_stmt
+            .query_row(params![scope, path], |row| row.get(0))
+            .optional()?;
+        match current {
+            None => {
+                del_file_stmt.execute(params![scope, path])?;
+            }
+            Some(content) => {
+                if let Some(pf) = by_path.get(path)
+                    && pf.expected_content == content
+                {
+                    del_stale_stmt.execute(params![
+                        scope,
+                        path,
+                        pf.chunk_hashes.len() as i64,
+                        model
+                    ])?;
+                    for (idx, hash) in &pf.chunk_hashes {
+                        live_hashes.insert((path, *idx), hash.clone());
+                    }
+                } else {
+                    // Fallback only if file mutated concurrently while embedding was in flight.
+                    let chunks = super::recall::chunk_markdown(&content);
+                    del_stale_stmt.execute(params![scope, path, chunks.len() as i64, model])?;
+                    for chunk in chunks {
+                        live_hashes.insert((path, chunk.idx), chunk.hash);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO memory_embeddings
+            (scope, path, chunk_idx, chunk_text, content_hash, model, dims, vector, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (scope, path, chunk_idx) DO UPDATE SET
+            chunk_text = excluded.chunk_text,
+            content_hash = excluded.content_hash,
+            model = excluded.model,
+            dims = excluded.dims,
+            vector = excluded.vector,
+            updated_at = excluded.updated_at",
+    )?;
+    let mut saved = 0usize;
+    for row in rows {
+        let matches_live = live_hashes
+            .get(&(row.path, row.chunk_idx))
+            .is_some_and(|h| h == row.content_hash);
+        if !matches_live {
+            continue;
+        }
+        stmt.execute(params![
+            scope,
+            row.path,
+            row.chunk_idx as i64,
+            row.chunk_text,
+            row.content_hash,
+            model,
+            row.dims as i64,
+            row.vector,
+            now
+        ])?;
+        saved += 1;
+    }
+    Ok(saved)
 }
 
 /// Saves newly embedded chunks for `scope` while verifying inside the caller's transaction
@@ -348,28 +593,25 @@ pub fn save_embeddings(
     // Re-read current content for every touched path so an in-flight delete or redaction edit
     // can never be resurrected by a slow embedding batch.
     let mut live_hashes: HashMap<(&str, usize), String> = HashMap::new();
+    let mut select_stmt =
+        conn.prepare_cached("SELECT content FROM memory_files WHERE scope = ?1 AND path = ?2")?;
+    let mut del_file_stmt =
+        conn.prepare_cached("DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2")?;
+    let mut del_stale_stmt = conn.prepare_cached(
+        "DELETE FROM memory_embeddings
+         WHERE scope = ?1 AND path = ?2 AND (chunk_idx >= ?3 OR model != ?4)",
+    )?;
     for path in paths {
-        let current: Option<String> = conn
-            .query_row(
-                "SELECT content FROM memory_files WHERE scope = ?1 AND path = ?2",
-                params![scope, path],
-                |row| row.get(0),
-            )
+        let current: Option<String> = select_stmt
+            .query_row(params![scope, path], |row| row.get(0))
             .optional()?;
         match current {
             None => {
-                conn.execute(
-                    "DELETE FROM memory_embeddings WHERE scope = ?1 AND path = ?2",
-                    params![scope, path],
-                )?;
+                del_file_stmt.execute(params![scope, path])?;
             }
             Some(content) => {
                 let chunks = super::recall::chunk_markdown(&content);
-                conn.execute(
-                    "DELETE FROM memory_embeddings
-                     WHERE scope = ?1 AND path = ?2 AND (chunk_idx >= ?3 OR model != ?4)",
-                    params![scope, path, chunks.len() as i64, model],
-                )?;
+                del_stale_stmt.execute(params![scope, path, chunks.len() as i64, model])?;
                 for chunk in chunks {
                     live_hashes.insert((path, chunk.idx), chunk.hash);
                 }
@@ -377,7 +619,7 @@ pub fn save_embeddings(
         }
     }
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO memory_embeddings
             (scope, path, chunk_idx, chunk_text, content_hash, model, dims, vector, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -415,7 +657,7 @@ pub fn save_embeddings(
 
 /// The paths and sizes (in bytes) of a folder's files, without their contents.
 pub fn list(conn: &Connection, scope: &str) -> rusqlite::Result<Vec<(String, usize)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT path, length(CAST(content AS BLOB)) FROM memory_files
          WHERE scope = ?1 ORDER BY path",
     )?;
@@ -429,13 +671,17 @@ pub fn files_under(
     scope: &str,
     dir: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    // substr instead of LIKE, so a _ or % in a path is just a character.
-    let prefix = format!("{dir}/");
-    let mut stmt = conn.prepare(
+    // Half-open B-tree range (`'/' = 0x2F`, `'0' = 0x30`) avoids `substr()` scan and `LIKE`
+    // wildcard escaping (`_`, `%`).
+    let lower = format!("{dir}/");
+    let upper = format!("{dir}0");
+    let mut stmt = conn.prepare_cached(
         "SELECT path, content FROM memory_files
-         WHERE scope = ?1 AND substr(path, 1, length(?2)) = ?2 ORDER BY path",
+         WHERE scope = ?1 AND path >= ?2 AND path < ?3 ORDER BY path",
     )?;
-    let rows = stmt.query_map(params![scope, prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = stmt.query_map(params![scope, lower, upper], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
     rows.collect()
 }
 
@@ -450,7 +696,7 @@ pub fn due_reflections(
     every: i64,
     bot: u64,
 ) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT c.scope FROM memory_changes c
          LEFT JOIN memory_reflections r ON r.scope = c.scope
          WHERE c.scope GLOB 'server:*' AND c.user_id != ?2
@@ -465,7 +711,7 @@ pub fn due_reflections(
 /// Every file of a folder with when it last changed and who asked, in path order, for the
 /// sweep.
 pub fn sweep_files(conn: &Connection, scope: &str) -> rusqlite::Result<Vec<sweep::File>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT path, content, updated_at, updated_by FROM memory_files
          WHERE scope = ?1 ORDER BY path",
     )?;
@@ -519,7 +765,7 @@ pub fn changes_since_reflection(
     scope: &str,
     bot: u64,
 ) -> rusqlite::Result<Vec<(String, u64, i64)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT path, user_id, count(*) FROM memory_changes
          WHERE scope = ?1 AND user_id != ?2 AND path != '/memories/vivy/mood.md'
            AND at > coalesce((SELECT at FROM memory_reflections WHERE scope = ?1), 0)
@@ -584,19 +830,18 @@ pub fn prune_stale_changes(
 /// The newest version of `path` in any server's folder: (scope, content). Whoever asked
 /// for it, Vivy decided to write it through the memory tool, so every version counts.
 pub fn newest_file(conn: &Connection, path: &str) -> rusqlite::Result<Option<(String, String)>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT scope, content FROM memory_files
          WHERE path = ?1 AND scope GLOB 'server:*'
          ORDER BY updated_at DESC LIMIT 1",
-        [path],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
+    )?
+    .query_row([path], |row| Ok((row.get(0)?, row.get(1)?)))
     .optional()
 }
 
 /// `path` in every server's folder that has it: (scope, content).
 pub fn every_file(conn: &Connection, path: &str) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT scope, content FROM memory_files
          WHERE path = ?1 AND scope GLOB 'server:*' ORDER BY scope",
     )?;
@@ -662,7 +907,7 @@ pub fn changed_since(
     scope: &str,
     since: i64,
 ) -> rusqlite::Result<Vec<(String, Option<String>)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT c.path, f.content FROM memory_changes c
          LEFT JOIN memory_files f ON f.scope = c.scope AND f.path = c.path
          WHERE c.scope = ?1 AND c.at > ?2 ORDER BY c.path",
@@ -1117,6 +1362,83 @@ mod tests {
             glob_plan.iter().all(|d| !d.contains("SCAN")),
             "unexpected table scan in {glob_plan:?}"
         );
+
+        let files_under_plan = explain(
+            "SELECT path, content FROM memory_files
+             WHERE scope = 'server:1' AND path >= '/memories/people/' AND path < '/memories/people0'
+             ORDER BY path",
+        );
+        assert!(
+            files_under_plan
+                .iter()
+                .all(|d| !d.contains("SCAN") && !d.contains("TEMP B-TREE")),
+            "unexpected scan/sort in files_under plan: {files_under_plan:?}"
+        );
+
+        let newest_plan = explain(
+            "SELECT scope, content FROM memory_files
+             WHERE path = '/memories/vivy/mood.md' AND scope GLOB 'server:*'
+             ORDER BY updated_at DESC LIMIT 1",
+        );
+        assert!(
+            newest_plan
+                .iter()
+                .any(|d| d.contains("memory_files_path_updated")),
+            "expected memory_files_path_updated in {newest_plan:?}"
+        );
+        assert!(
+            newest_plan
+                .iter()
+                .all(|d| !d.contains("SCAN") && !d.contains("TEMP B-TREE")),
+            "unexpected scan/sort in newest_file plan: {newest_plan:?}"
+        );
+    }
+
+    #[test]
+    fn dirty_scope_tracking_and_files_under_literal_wildcards() {
+        let conn = db();
+        let mut f = Folder::new();
+        f.insert("/memories/100%_real/a_b.md".into(), "ok".into());
+        f.insert("/memories/100%_real0/other.md".into(), "no".into());
+        save(&conn, "server:88", &Folder::new(), &f, 1, 10).unwrap();
+
+        // Wildcard chars `_` and `%` are treated literally and `/memories/100%_real0` is excluded.
+        assert_eq!(
+            files_under(&conn, "server:88", "/memories/100%_real").unwrap(),
+            vec![("/memories/100%_real/a_b.md".to_string(), "ok".to_string())]
+        );
+
+        let s = "server:dirty_test_99";
+        assert!(take_scope_dirty(s));
+        assert!(!take_scope_dirty(s));
+        mark_scope_dirty(s);
+        assert!(take_scope_dirty(s));
+        assert!(!take_scope_dirty(s));
+
+        // Generation-tracked helpers do not clear dirty prematurely and detect concurrent writes.
+        let s2 = "server:dirty_gen_test_100";
+        let (dirty0, gen0) = scope_dirty_gen(s2);
+        assert!(dirty0);
+        assert_eq!(gen0, 0);
+        // Second concurrent reader still sees dirty while indexing hasn't finished.
+        assert_eq!(scope_dirty_gen(s2), (true, 0));
+
+        // Concurrent mutation while indexing at gen0 advances generation -> stale clean ignored.
+        mark_scope_dirty(s2);
+        mark_scope_clean_if_gen(s2, gen0);
+        let (dirty1, gen1) = scope_dirty_gen(s2);
+        assert!(dirty1);
+        assert!(gen1 > gen0);
+
+        // Indexing at current generation succeeds in marking clean.
+        mark_scope_clean_if_gen(s2, gen1);
+        assert_eq!(scope_dirty_gen(s2), (false, gen1));
+
+        // A later mutation makes it dirty again with a newer generation.
+        mark_scope_dirty(s2);
+        let (dirty2, gen2) = scope_dirty_gen(s2);
+        assert!(dirty2);
+        assert!(gen2 > gen1);
     }
 
     #[test]

@@ -10,37 +10,34 @@ pub fn add_crawl_channels(
     channels: &[(u64, String)],
 ) -> rusqlite::Result<usize> {
     let mut added = 0;
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO snail_crawl (channel_id, guild_id, name) VALUES (?1, ?2, ?3)",
+    )?;
     for (channel, name) in channels {
-        added += tx.execute(
-            "INSERT OR IGNORE INTO snail_crawl (channel_id, guild_id, name) VALUES (?1, ?2, ?3)",
-            params![channel, guild, name],
-        )?;
+        added += stmt.execute(params![channel, guild, name])?;
     }
     Ok(added)
 }
 
 pub fn set_running(conn: &Connection, guild: u64, running: bool) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO snail_backfills (guild_id, running) VALUES (?1, ?2)
          ON CONFLICT (guild_id) DO UPDATE SET running = excluded.running",
-        params![guild, running],
-    )?;
+    )?
+    .execute(params![guild, running])?;
     Ok(())
 }
 
 pub fn is_running(conn: &Connection, guild: u64) -> rusqlite::Result<bool> {
     Ok(conn
-        .query_row(
-            "SELECT running FROM snail_backfills WHERE guild_id = ?1",
-            [guild],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT running FROM snail_backfills WHERE guild_id = ?1")?
+        .query_row([guild], |row| row.get(0))
         .optional()?
         .unwrap_or(false))
 }
 
 pub fn running_guilds(conn: &Connection) -> rusqlite::Result<Vec<u64>> {
-    let mut stmt = conn.prepare("SELECT guild_id FROM snail_backfills WHERE running = 1")?;
+    let mut stmt = conn.prepare_cached("SELECT guild_id FROM snail_backfills WHERE running = 1")?;
     stmt.query_map([], |row| row.get(0))?.collect()
 }
 
@@ -59,7 +56,7 @@ pub fn unfinished_crawl_channels(
     conn: &Connection,
     guild: u64,
 ) -> rusqlite::Result<Vec<(u64, Option<u64>)>> {
-    conn.prepare(
+    conn.prepare_cached(
         "SELECT channel_id, before_id FROM snail_crawl
          WHERE guild_id = ?1 AND finished = 0 ORDER BY channel_id",
     )?
@@ -76,21 +73,27 @@ pub fn crawl_progress(
     pictures: usize,
     finished: bool,
 ) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE snail_crawl SET before_id = coalesce(?2, before_id), messages = messages + ?3,
              pictures = pictures + ?4, finished = ?5
          WHERE channel_id = ?1",
-        params![channel, before, messages as i64, pictures as i64, finished],
-    )?;
+    )?
+    .execute(params![
+        channel,
+        before,
+        messages as i64,
+        pictures as i64,
+        finished
+    ])?;
     Ok(())
 }
 
 /// Notes the newest message read in a channel (by the backfill or the catch-up).
 pub fn crawl_newest(conn: &Connection, channel: u64, newest: u64) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE snail_crawl SET newest_id = max(coalesce(newest_id, 0), ?2) WHERE channel_id = ?1",
-        params![channel, newest],
-    )?;
+    )?
+    .execute(params![channel, newest])?;
     Ok(())
 }
 
@@ -99,7 +102,7 @@ pub fn crawl_newest(conn: &Connection, channel: u64, newest: u64) -> rusqlite::R
 /// channel with neither starts after the channel's own ID, which is older than any message
 /// in it.
 pub fn catch_up_channels(conn: &Connection, guild: u64) -> rusqlite::Result<Vec<(u64, u64)>> {
-    conn.prepare(
+    conn.prepare_cached(
         "SELECT c.channel_id, max(c.channel_id, coalesce(c.newest_id, 0),
                 coalesce((SELECT max(m.message_id) FROM snail_messages m
                           WHERE m.channel_id = c.channel_id), 0))
@@ -113,17 +116,15 @@ pub fn catch_up_channels(conn: &Connection, guild: u64) -> rusqlite::Result<Vec<
 
 /// Servers with any backfill history, for the startup catch-up.
 pub fn crawled_guilds(conn: &Connection) -> rusqlite::Result<Vec<u64>> {
-    conn.prepare("SELECT DISTINCT guild_id FROM snail_crawl")?
+    conn.prepare_cached("SELECT DISTINCT guild_id FROM snail_crawl")?
         .query_map([], |row| row.get(0))?
         .collect()
 }
 
 /// Gives up on a channel the bot can't read.
 pub fn crawl_failed(conn: &Connection, channel: u64, error: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE snail_crawl SET finished = 1, error = ?2 WHERE channel_id = ?1",
-        params![channel, error],
-    )?;
+    conn.prepare_cached("UPDATE snail_crawl SET finished = 1, error = ?2 WHERE channel_id = ?1")?
+        .execute(params![channel, error])?;
     Ok(())
 }
 
@@ -132,7 +133,7 @@ pub fn failed_crawl_channels(
     conn: &Connection,
     guild: u64,
 ) -> rusqlite::Result<Vec<(u64, String)>> {
-    conn.prepare(
+    conn.prepare_cached(
         "SELECT channel_id, name FROM snail_crawl
          WHERE guild_id = ?1 AND error IS NOT NULL
          ORDER BY name, channel_id",
@@ -143,11 +144,11 @@ pub fn failed_crawl_channels(
 
 /// Re-queues channels that previously failed with no-access so the worker retries them.
 pub fn retry_failed_crawl_channels(conn: &Connection, guild: u64) -> rusqlite::Result<usize> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE snail_crawl SET finished = 0, error = NULL
          WHERE guild_id = ?1 AND error IS NOT NULL",
-        [guild],
-    )
+    )?
+    .execute([guild])
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -161,12 +162,13 @@ pub struct CrawlStatus {
 }
 
 pub fn crawl_status(conn: &Connection, guild: u64) -> rusqlite::Result<CrawlStatus> {
-    let mut status = conn.query_row(
-        "SELECT count(*), coalesce(sum(finished), 0), count(error),
-                coalesce(sum(messages), 0), coalesce(sum(pictures), 0)
-         FROM snail_crawl WHERE guild_id = ?1",
-        [guild],
-        |row| {
+    let mut status = conn
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(finished), 0), count(error),
+                    coalesce(sum(messages), 0), coalesce(sum(pictures), 0)
+             FROM snail_crawl WHERE guild_id = ?1",
+        )?
+        .query_row([guild], |row| {
             Ok(CrawlStatus {
                 running: false,
                 channels: row.get(0)?,
@@ -175,8 +177,7 @@ pub fn crawl_status(conn: &Connection, guild: u64) -> rusqlite::Result<CrawlStat
                 messages: row.get(3)?,
                 pictures: row.get(4)?,
             })
-        },
-    )?;
+        })?;
     status.running = is_running(conn, guild)?;
     Ok(status)
 }

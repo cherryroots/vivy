@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -67,13 +67,20 @@ pub enum UpdateStatus {
 
 pub struct UpdateState {
     pub status: RwLock<UpdateStatus>,
+    worker_state: Mutex<Option<Weak<crate::server::WorkerState>>>,
 }
 
 impl UpdateState {
     pub fn new() -> Self {
         Self {
             status: RwLock::new(UpdateStatus::Unknown),
+            worker_state: Mutex::new(None),
         }
+    }
+
+    pub fn bind_worker_state(&self, state: &Arc<crate::server::WorkerState>) {
+        let mut guard = self.worker_state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Arc::downgrade(state));
     }
 
     #[allow(dead_code)]
@@ -87,6 +94,15 @@ impl UpdateState {
     pub fn set(&self, next: UpdateStatus) {
         if let Ok(mut g) = self.status.write() {
             *g = next;
+        }
+        if let Some(weak) = self
+            .worker_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+        {
+            weak.bump_state_rev();
         }
     }
 }

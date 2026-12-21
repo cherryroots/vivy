@@ -35,9 +35,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use image::imageops::FilterType;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -52,9 +52,10 @@ use super::fallback::ApiError;
 use super::spend::{Spend, Used};
 use super::sse::SseParser;
 use super::{
-    ChatEvent, ChatProvider, ChatRequest, Done, GeneratedFile, Input, Job, Part, Turn, job_settings,
+    CachedMediaRef, ChatEvent, ChatProvider, ChatRequest, Done, GeneratedFile, Input, Job, Part,
+    Turn, job_settings,
 };
-use crate::util::media::{ModelImage, decode_bounded};
+use crate::util::media::ModelImage;
 
 pub(crate) const API: &str = "https://api.anthropic.com/v1";
 pub(crate) const VERSION: &str = "2023-06-01";
@@ -78,7 +79,10 @@ const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_PAUSES: usize = 5;
 /// The cheap model background jobs like describing emoji use (see [`Job::builtin`]).
 const CHEAP_MODEL: &str = "claude-haiku-5-5";
-/// Waits before retrying when Anthropic is busy or rate limited.
+/// Payloads above this byte threshold offload base64 encoding to `spawn_blocking`.
+const ASYNC_BASE64_THRESHOLD: usize = 64 * 1024;
+/// Maximum bytes downloaded when re-fetching an expired [`Part::CachedUpload`] URL.
+const MAX_CACHED_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
 const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(6)];
 
 /// `[ai.claude]` in config.toml.
@@ -180,6 +184,30 @@ impl ContentKey {
     /// The key as text, for the database: "<hash in hex>-<length>".
     fn to_text(self) -> String {
         format!("{:032x}-{}", self.0, self.1)
+    }
+
+    pub fn to_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..16].copy_from_slice(&self.0.to_be_bytes());
+        out[16..24].copy_from_slice(&(self.1 as u64).to_be_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let hash = u128::from_be_bytes(bytes[..16].try_into().expect("16-byte hash slice"));
+        let len =
+            u64::from_be_bytes(bytes[16..24].try_into().expect("8-byte length slice")) as usize;
+        ContentKey(hash, len)
+    }
+
+    pub(super) fn from_text(text: &str) -> Option<Self> {
+        let (hash_hex, len_str) = text.split_once('-')?;
+        if hash_hex.len() != 32 {
+            return None;
+        }
+        let hash = u128::from_str_radix(hash_hex, 16).ok()?;
+        let len = len_str.parse::<usize>().ok()?;
+        Some(ContentKey(hash, len))
     }
 }
 
@@ -387,15 +415,19 @@ impl Claude {
     fn run_for(&self, request: &ChatRequest) -> Run {
         let config = &self.config;
         let job = job_settings(&config.jobs, request.job, Some(CHEAP_MODEL));
+        let (default_model, default_effort) = if request.job == "chime" {
+            (CHEAP_MODEL, "low")
+        } else {
+            (config.model.as_str(), config.effort.as_str())
+        };
         // A job's own tools: the bot's tools only (no conversation to continue) means
         // one round, so caching the conversation would only cost the write.
         Run {
-            model: job.model.unwrap_or_else(|| config.model.clone()),
-            effort: job.effort.unwrap_or_else(|| config.effort.clone()),
+            model: job.model.unwrap_or_else(|| default_model.to_string()),
+            effort: job.effort.unwrap_or_else(|| default_effort.to_string()),
             web: job.web.unwrap_or(true),
             code: job.code.unwrap_or(true) && config.code_execution,
-            cache_ttl: if config.cache_prompt_for_an_hour && matches!(request.job, "chat" | "chime")
-            {
+            cache_ttl: if config.cache_prompt_for_an_hour && request.job == "chat" {
                 "1h"
             } else {
                 "5m"
@@ -471,15 +503,15 @@ impl Claude {
     /// Uploads the pictures and files of `turns` that aren't uploaded yet, and returns the
     /// IDs of all of them. One that fails to upload is left out and sent another way.
     async fn upload_all(&self, turns: &[Turn]) -> HashMap<ContentKey, String> {
-        // Each picture and file once, found by its bytes.
+        // Each picture and file once, found by its bytes or cached key.
         let mut wanted = Vec::new();
         for part in turns.iter().flat_map(|t| &t.parts) {
-            let data = match part {
-                Part::Image(image) => &image.data,
-                Part::File(file) => &file.data,
+            let key = match part {
+                Part::Image(image) => ContentKey::of(&image.data),
+                Part::File(file) => ContentKey::of(&file.data),
+                Part::CachedUpload { key, .. } => ContentKey::from_bytes(key),
                 _ => continue,
             };
-            let key = ContentKey::of(data);
             if !wanted.iter().any(|(k, _)| *k == key) {
                 wanted.push((key, part));
             }
@@ -494,33 +526,130 @@ impl Claude {
         ids
     }
 
+    async fn fetch_cached_url_bytes(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        if self.base_url != API
+            && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:"))
+        {
+            let response = self.http.get(url).send().await?.error_for_status()?;
+            return Ok(response.bytes().await?.to_vec());
+        }
+        crate::util::media::download(url, MAX_CACHED_DOWNLOAD_BYTES).await
+    }
+
     /// The ID of one picture or file: saved from before, or uploaded now. None when the
     /// upload failed.
     async fn upload_part(&self, key: ContentKey, part: &Part) -> Option<(ContentKey, String)> {
-        let (name, mime, data) = match part {
-            Part::Image(image) => (image_name(image), image.mime, &image.data),
-            Part::File(file) => (file.name.clone(), file.mime.as_str(), &file.data),
-            _ => return None,
-        };
         if let Some(id) = self.uploads.get(key, Utc::now()).await {
+            if let Part::Image(image) = part
+                && too_big(&image.data)
+            {
+                self.uploads
+                    .rename_url_for_key(key, &image_name(image))
+                    .await;
+            }
             return Some((key, id));
         }
-        // Big pictures are made smaller first. The upload is still found by the
-        // original's bytes, so this happens once per picture.
-        let smaller = match part {
-            Part::Image(_) => shrink_image(data.clone()).await,
-            _ => None,
-        };
-        let (mime, upload_bytes): (&str, &[u8]) = match &smaller {
-            Some(small) => (small.mime, &small.data),
-            None => (mime, data.as_slice()),
-        };
-        match self.upload(key, &name, mime, upload_bytes).await {
-            Ok(id) => Some((key, id)),
-            Err(err) => {
-                warn!("couldn't upload {name} to Claude: {err:#}");
-                None
+        if let Part::CachedUpload {
+            url, mime, name, ..
+        } = part
+        {
+            let raw = match self.fetch_cached_url_bytes(url).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    warn!("couldn't re-download expired cached upload {name}: {err:#}");
+                    return None;
+                }
+            };
+            if mime.starts_with("image/") {
+                let img = match crate::util::media::decode_or_convert_image(raw).await {
+                    Ok(img) => img,
+                    Err(err) => {
+                        warn!("couldn't decode re-downloaded image {name}: {err:#}");
+                        return None;
+                    }
+                };
+                let new_key = ContentKey::of(&img.data);
+                let final_name = image_name(&img);
+                let smaller = crate::util::media::shrink_image(
+                    img.data.clone(),
+                    img.mime,
+                    MAX_IMAGE_SIDE,
+                    MAX_IMAGE_BYTES,
+                )
+                .await;
+                let (upload_mime, upload_bytes): (&str, &[u8]) = match &smaller {
+                    Some(small) => (small.mime, &small.data),
+                    None => (img.mime, &img.data),
+                };
+                return match self
+                    .upload(new_key, &final_name, upload_mime, upload_bytes)
+                    .await
+                {
+                    Ok(id) => {
+                        self.uploads
+                            .put_url(url, new_key, img.mime, &final_name)
+                            .await;
+                        Some((key, id))
+                    }
+                    Err(err) => {
+                        warn!("couldn't re-upload {final_name} to Claude: {err:#}");
+                        None
+                    }
+                };
             }
+            let new_key = ContentKey::of(&raw);
+            return match self.upload(new_key, name, mime, &raw).await {
+                Ok(id) => {
+                    self.uploads.put_url(url, new_key, mime, name).await;
+                    Some((key, id))
+                }
+                Err(err) => {
+                    warn!("couldn't re-upload {name} to Claude: {err:#}");
+                    None
+                }
+            };
+        }
+
+        match part {
+            Part::Image(image) => {
+                let name = image_name(image);
+                // Big pictures are made smaller first. The upload is still found by the
+                // original's bytes, so this happens once per picture.
+                let smaller = crate::util::media::shrink_image(
+                    image.data.clone(),
+                    image.mime,
+                    MAX_IMAGE_SIDE,
+                    MAX_IMAGE_BYTES,
+                )
+                .await;
+                let (mime, upload_bytes): (&str, &[u8]) = match &smaller {
+                    Some(small) => (small.mime, &small.data),
+                    None => (image.mime, &image.data),
+                };
+                match self.upload(key, &name, mime, upload_bytes).await {
+                    Ok(id) => {
+                        if too_big(&image.data) {
+                            self.uploads.rename_url_for_key(key, &name).await;
+                        }
+                        Some((key, id))
+                    }
+                    Err(err) => {
+                        warn!("couldn't upload {name} to Claude: {err:#}");
+                        None
+                    }
+                }
+            }
+            Part::File(file) => {
+                let name = &file.name;
+                match self.upload(key, name, &file.mime, &file.data).await {
+                    Ok(id) => Some((key, id)),
+                    Err(err) => {
+                        warn!("couldn't upload {name} to Claude: {err:#}");
+                        None
+                    }
+                }
+            }
+            _ => None,
         }
     }
 
@@ -577,7 +706,15 @@ impl Claude {
                 self.config.defer_tools,
             )),
         );
-        let conversation = messages::to_messages(turns, &run.model, &setup, &uploaded, run.code);
+        let pre_encoded = pre_encode_inline_media(turns, &uploaded).await;
+        let conversation = messages::to_messages_with_base64(
+            turns,
+            &run.model,
+            &setup,
+            &uploaded,
+            run.code,
+            &pre_encoded,
+        );
         (self.request_body(request, &run, conversation), uploaded)
     }
 }
@@ -671,32 +808,60 @@ fn missing_files(
     Some(if named.is_empty() { ids } else { named })
 }
 
-/// A copy of a picture that fits [`MAX_IMAGE_SIDE`] and [`MAX_IMAGE_BYTES`], or `None`
-/// when it already does (or can't be read, in which case Claude says so).
-async fn shrink_image(data: Arc<Vec<u8>>) -> Option<ModelImage> {
-    if !too_big(&data) {
-        return None;
+/// Encodes large (> 64 KiB) inline images/PDFs off the Tokio runtime before building the
+/// JSON conversation body.
+async fn pre_encode_inline_media(
+    turns: &[Turn],
+    uploaded: &HashMap<ContentKey, String>,
+) -> HashMap<ContentKey, String> {
+    let mut to_encode: Vec<(ContentKey, Arc<Vec<u8>>)> = Vec::new();
+    for part in turns.iter().flat_map(|t| &t.parts) {
+        match part {
+            Part::Image(image) if image.data.len() > ASYNC_BASE64_THRESHOLD => {
+                let key = ContentKey::of(&image.data);
+                if !uploaded.contains_key(&key) && !to_encode.iter().any(|(k, _)| *k == key) {
+                    to_encode.push((key, image.data.clone()));
+                }
+            }
+            Part::File(file)
+                if file.mime == "application/pdf" && file.data.len() > ASYNC_BASE64_THRESHOLD =>
+            {
+                let key = ContentKey::of(&file.data);
+                if !uploaded.contains_key(&key) && !to_encode.iter().any(|(k, _)| *k == key) {
+                    to_encode.push((key, file.data.clone()));
+                }
+            }
+            Part::ToolResult { images, .. } => {
+                for image in images {
+                    if image.data.len() > ASYNC_BASE64_THRESHOLD
+                        && image.data.len().div_ceil(3) * 4 <= MAX_IMAGE_BYTES
+                    {
+                        let key = ContentKey::of(&image.data);
+                        if !to_encode.iter().any(|(k, _)| *k == key) {
+                            to_encode.push((key, image.data.clone()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if to_encode.is_empty() {
+        return HashMap::new();
     }
     tokio::task::spawn_blocking(move || {
-        let image = decode_bounded(&data).ok()?;
-        let fits = image.width() <= MAX_IMAGE_SIDE && image.height() <= MAX_IMAGE_SIDE;
-        // `resize` fills the bounds, so a picture that's only too many bytes would grow;
-        // that one is just saved again as JPEG, which is smaller.
-        let smaller = if fits {
-            image
-        } else {
-            image.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, FilterType::Lanczos3)
-        };
-        let mut out = std::io::Cursor::new(Vec::new());
-        smaller
-            .to_rgb8()
-            .write_to(&mut out, image::ImageFormat::Jpeg)
-            .ok()?;
-        Some(ModelImage::new("image/jpeg", out.into_inner()))
+        to_encode
+            .into_iter()
+            .map(|(key, data)| {
+                (
+                    key,
+                    base64::engine::general_purpose::STANDARD.encode(&*data),
+                )
+            })
+            .collect()
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or_default()
 }
 
 /// Whether a picture is over [`MAX_IMAGE_SIDE`] or [`MAX_IMAGE_BYTES`], so it's made
@@ -752,6 +917,16 @@ fn container_gone(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Distinguishes guild chat turns from DM turns so `KeepWarm` protects established guild
+/// caches against single-turn DM eviction.
+fn is_guild_request(request: &ChatRequest, turns: &[Turn]) -> bool {
+    request.cache_key.starts_with("discord:guild:")
+        || turns
+            .iter()
+            .flat_map(|t| &t.parts)
+            .any(|p| matches!(p, Part::System(s) if s.contains("<vivy_mood>")))
+}
+
 /// What a failed Claude Messages request needs to drop before retrying: an expired code
 /// execution container, missing uploads, or both when they expired together.
 fn recovery_needed(
@@ -782,6 +957,25 @@ impl ChatProvider for Claude {
 
     fn sends_full_history(&self) -> bool {
         true
+    }
+
+    fn supports_cached_media_refs(&self) -> bool {
+        true
+    }
+
+    async fn cached_upload_for_url(&self, canonical_url: &str) -> Option<CachedMediaRef> {
+        let entry = self.uploads.get_url(canonical_url, Utc::now()).await?;
+        Some(CachedMediaRef {
+            key: entry.key.to_bytes(),
+            mime: entry.mime,
+            name: entry.name,
+        })
+    }
+
+    async fn record_uploaded_url(&self, url: &str, key: [u8; 32], mime: &str, name: &str) {
+        self.uploads
+            .put_url(url, ContentKey::from_bytes(&key), mime, name)
+            .await;
     }
 
     async fn stream(
@@ -848,8 +1042,9 @@ impl ChatProvider for Claude {
             result = sender.messages(&body).await;
         }
         let response = result?;
+        let is_guild = is_guild_request(&request, turns);
         // Only once the request worked, using when it started (the cache's hour counts from then).
-        self.warm.used(&body, request.job, started).await;
+        self.warm.used(&body, request.job, started, is_guild).await;
         Ok(self.answer(sender, &request, body, Answer::Stream(response)))
     }
 
@@ -956,8 +1151,7 @@ async fn read_answer(
         );
     }
     let finished = collector.finish();
-    let mut files = Vec::new();
-    for id in finished.file_ids {
+    let files = join_all(finished.file_ids.into_iter().map(|id| async move {
         let filename = match sender.file_name(&id).await {
             Ok(name) => name,
             Err(err) => {
@@ -965,11 +1159,12 @@ async fn read_answer(
                 format!("{id}.bin")
             }
         };
-        files.push(GeneratedFile {
+        GeneratedFile {
             location: id,
             filename,
-        });
-    }
+        }
+    }))
+    .await;
     let done = Done {
         continuation: None,
         tool_calls: finished.tool_calls,
@@ -1201,12 +1396,21 @@ mod tests {
         assert!(body.get("container").is_none());
         assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
 
-        // Chime-ins skip web tools, code execution and its container, while keeping the
-        // main effort.
+        // Chime-ins use the cheap model at low effort with 5m prompt cache (only chat gets 1h),
+        // skipping web tools, code execution and its container.
         let chat = job("chat", request().tools);
         let chime = job("chime", request().tools);
-        assert_eq!(chat["system"], chime["system"]);
-        assert_eq!(chat["output_config"], chime["output_config"]);
+        assert_eq!(chat["model"], "claude-opus-5-5");
+        assert_eq!(
+            chat["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(chime["model"], CHEAP_MODEL);
+        assert_eq!(chime["output_config"], json!({"effort": "low"}));
+        assert_eq!(
+            chime["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
         assert!(chime.get("container").is_none());
         let chime_tools: Vec<&str> = chime["tools"]
             .as_array()
@@ -1233,7 +1437,27 @@ mod tests {
                 ..Job::default()
             },
         );
+        config.jobs.insert(
+            "chime".into(),
+            Job {
+                model: Some("claude-sonnet-5-5".into()),
+                effort: Some("high".into()),
+                ..Job::default()
+            },
+        );
         let claude = client(config);
+        let chime_override = ChatRequest {
+            job: "chime",
+            answer_now: false,
+            ..request()
+        };
+        let chime_body = body_of(&claude, &chime_override, Vec::new());
+        assert_eq!(chime_body["model"], "claude-sonnet-5-5");
+        assert_eq!(chime_body["output_config"], json!({"effort": "high"}));
+        assert_eq!(
+            chime_body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
         let emoji = ChatRequest {
             job: "emoji",
             answer_now: false,
@@ -1259,7 +1483,16 @@ mod tests {
                 .unwrap();
             out.into_inner()
         };
-        assert_eq!(shrink_image(Arc::new(encode(100, 50))).await, None);
+        assert_eq!(
+            crate::util::media::shrink_image(
+                Arc::new(encode(100, 50)),
+                "image/png",
+                MAX_IMAGE_SIDE,
+                MAX_IMAGE_BYTES
+            )
+            .await,
+            None
+        );
         // The name says what's uploaded: the picture as it is, or a smaller JPEG.
         let named = |data| {
             let name = image_name(&ModelImage::new("image/png", data));
@@ -1267,12 +1500,25 @@ mod tests {
         };
         assert_eq!(named(encode(100, 50)), "png");
         assert_eq!(named(encode(4000, 1000)), "jpeg");
-        let smaller = shrink_image(Arc::new(encode(4000, 1000))).await.unwrap();
+        let smaller = crate::util::media::shrink_image(
+            Arc::new(encode(4000, 1000)),
+            "image/png",
+            MAX_IMAGE_SIDE,
+            MAX_IMAGE_BYTES,
+        )
+        .await
+        .unwrap();
         assert_eq!(smaller.mime, "image/jpeg");
         let read = image::load_from_memory(&smaller.data).unwrap();
         assert_eq!((read.width(), read.height()), (2000, 500));
         assert_eq!(
-            shrink_image(Arc::new(b"not a picture".to_vec())).await,
+            crate::util::media::shrink_image(
+                Arc::new(b"not a picture".to_vec()),
+                "image/png",
+                MAX_IMAGE_SIDE,
+                MAX_IMAGE_BYTES
+            )
+            .await,
             None
         );
 
@@ -1291,7 +1537,14 @@ mod tests {
         noise.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let png = png.into_inner();
         assert!(png.len() > MAX_IMAGE_BYTES);
-        let smaller = shrink_image(Arc::new(png)).await.unwrap();
+        let smaller = crate::util::media::shrink_image(
+            Arc::new(png),
+            "image/png",
+            MAX_IMAGE_SIDE,
+            MAX_IMAGE_BYTES,
+        )
+        .await
+        .unwrap();
         let read = image::load_from_memory(&smaller.data).unwrap();
         assert_eq!((read.width(), read.height()), (1800, 1200));
     }
@@ -1470,5 +1723,126 @@ mod tests {
         for i in 5..(MAX_CONTAINERS + 5) {
             assert_eq!(cache.get(&format!("k{i}")), Some(format!("c{i}")));
         }
+    }
+
+    #[test]
+    fn dm_requests_with_search_and_memory_files_are_not_classified_as_guild() {
+        let mut dm_req = request();
+        dm_req.cache_key = "discord:dm:999".into();
+        let dm_turns = vec![Turn {
+            role: Role::User,
+            parts: vec![
+                Part::System("<memory_files>/memories/users/1/about.md</memory_files>".into()),
+                Part::Text("hi in dm".into()),
+            ],
+        }];
+        let mut dm_with_search = dm_req;
+        dm_with_search.tools.push(ToolDef {
+            name: "search_messages",
+            description: "",
+            parameters: json!({"type": "object"}),
+        });
+        assert!(!is_guild_request(&dm_with_search, &dm_turns));
+
+        let mut guild_key_req = ChatRequest {
+            cache_key: "discord:guild:1:2".into(),
+            ..request()
+        };
+        assert!(is_guild_request(&guild_key_req, &dm_turns));
+        guild_key_req.cache_key = "discord:legacy:2".into();
+        let guild_turns = vec![Turn {
+            role: Role::User,
+            parts: vec![
+                Part::System(
+                    "<vivy_mood>cozy</vivy_mood>\n<memory_files>...</memory_files>".into(),
+                ),
+                Part::Text("hi in guild".into()),
+            ],
+        }];
+        assert!(is_guild_request(&guild_key_req, &guild_turns));
+    }
+
+    #[tokio::test]
+    async fn oversized_image_cached_upload_matches_turn_1_jpeg_container_filename() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"id":"file_wide_1"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let mut png_bytes = Vec::new();
+        image::RgbImage::new(2100, 50)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let img = ModelImage::new("image/png", png_bytes);
+        let key = ContentKey::of(&img.data);
+        let expected_name = image_name(&img);
+        assert!(expected_name.ends_with(".jpeg"));
+
+        let claude = Claude::new(
+            reqwest::Client::new(),
+            "test-key".into(),
+            ClaudeConfig::default(),
+            None,
+        )
+        .with_base_url(format!("http://{addr}"));
+
+        // Simulate Turn 1 history::load_part recording the original image file_name (.png)
+        // before Claude::upload_part shrinks it to .jpeg.
+        let url = "https://cdn.discordapp.com/attachments/1/2/wide.png?ex=1111&is=2222&hm=3333";
+        claude
+            .record_uploaded_url(url, key.to_bytes(), img.mime, &img.file_name())
+            .await;
+
+        let req = ChatRequest {
+            system: "sys".into(),
+            input: Input::Full(Vec::new()),
+            tools: Vec::new(),
+            cache_key: "discord:guild:1:2".into(),
+            job: "chat",
+            answer_now: false,
+        };
+        let turn1 = vec![Turn {
+            role: Role::User,
+            parts: vec![Part::Image(img)],
+        }];
+        let (body1, _) = claude.prepare(&req, &turn1).await;
+
+        // Simulate Turn 2: history emits Part::CachedUpload using cached_upload_for_url.
+        let cached = claude
+            .cached_upload_for_url("https://cdn.discordapp.com/attachments/1/2/wide.png?ex=4444")
+            .await
+            .expect("URL cache entry present");
+        assert_eq!(cached.name, expected_name);
+        let turn2 = vec![Turn {
+            role: Role::User,
+            parts: vec![Part::CachedUpload {
+                key: cached.key,
+                url: "https://cdn.discordapp.com/attachments/1/2/wide.png?ex=4444".into(),
+                mime: cached.mime,
+                name: cached.name,
+            }],
+        }];
+        let (body2, _) = claude.prepare(&req, &turn2).await;
+
+        assert_eq!(
+            body1["messages"][0]["content"],
+            body2["messages"][0]["content"]
+        );
     }
 }

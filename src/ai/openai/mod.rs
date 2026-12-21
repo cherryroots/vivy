@@ -20,14 +20,17 @@ pub mod billing;
 pub mod images;
 mod price;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 use super::api::{self, error_message};
@@ -119,6 +122,59 @@ impl Default for OpenAiConfig {
     }
 }
 
+/// Maximum number of pixel dimensions / bytes before inline OpenAI images are shrunk.
+const MAX_IMAGE_SIDE: u32 = 2000;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const PARALLEL_UPLOADS: usize = 4;
+const MAX_UPLOAD_CACHE: usize = 256;
+/// Reuse cached OpenAI `file_id`s up to 29 days (30-day Files API retention minus 1-day
+/// safety margin).
+const UPLOAD_CACHE_TTL: TimeDelta = TimeDelta::days(29);
+
+#[derive(Default)]
+struct UploadCache {
+    entries: HashMap<[u8; 32], (String, DateTime<Utc>)>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl UploadCache {
+    fn get(&self, key: &[u8; 32], now: DateTime<Utc>) -> Option<String> {
+        let (id, expires_at) = self.entries.get(key)?;
+        (now < *expires_at).then(|| id.clone())
+    }
+
+    fn insert(&mut self, key: [u8; 32], id: String, expires_at: DateTime<Utc>) {
+        if self.entries.insert(key, (id, expires_at)).is_some() {
+            self.order.retain(|k| k != &key);
+            self.order.push_back(key);
+            return;
+        }
+        self.order.push_back(key);
+        while self.entries.len() > MAX_UPLOAD_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                if oldest != key {
+                    self.entries.remove(&oldest);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove_ids(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.entries.retain(|_, (id, _)| !ids.contains(id));
+        self.order.retain(|k| self.entries.contains_key(k));
+    }
+}
+
+struct PreparedImage {
+    image: ModelImage,
+    data_url: String,
+}
+
 pub struct OpenAi {
     http: reqwest::Client,
     token: String,
@@ -127,6 +183,8 @@ pub struct OpenAi {
     config: OpenAiConfig,
     /// Where what each response cost is added up; `None` in tests.
     spend: Option<Spend>,
+    /// Bounded content-hash cache for Files API uploads within this process.
+    upload_cache: Mutex<UploadCache>,
 }
 
 impl OpenAi {
@@ -152,19 +210,30 @@ impl OpenAi {
             base_url,
             config,
             spend,
+            upload_cache: Mutex::new(UploadCache::default()),
         }
     }
 
     /// The JSON body of a request. `uploads` has the file ID of each attached file and
     /// picture in the order they appear (see [`OpenAi::upload_files`]).
+    #[cfg(test)]
     fn request_body(&self, request: &ChatRequest, uploads: &[Option<String>]) -> Value {
+        self.request_body_with_prepared(request, uploads, &HashMap::new())
+    }
+
+    fn request_body_with_prepared(
+        &self,
+        request: &ChatRequest,
+        uploads: &[Option<String>],
+        prepared: &HashMap<usize, PreparedImage>,
+    ) -> Value {
         let turns = match &request.input {
             Input::Full(turns) => turns,
             Input::After { new, .. } => new,
         };
         let job = job_settings(&self.config.jobs, request.job, None);
         let code = job.code.unwrap_or(true);
-        let input = input_items(turns, uploads, code);
+        let input = input_items_with_prepared(turns, uploads, code, prepared);
         let previous = match &request.input {
             Input::Full(_) => None,
             Input::After { continuation, .. } => Some(continuation),
@@ -293,10 +362,68 @@ impl OpenAi {
             .context("OpenAI's upload answer has no file ID")
     }
 
+    /// Downscales oversized images and encodes `data:` URLs (> 64 KiB off-thread via
+    /// `spawn_blocking`) once before uploading and building the request JSON.
+    async fn prepare_images(turns: &[Turn]) -> HashMap<usize, PreparedImage> {
+        let mut unique: Vec<(usize, ModelImage)> = Vec::new();
+        for part in turns.iter().flat_map(|t| &t.parts) {
+            match part {
+                Part::Image(image) => {
+                    let key = Arc::as_ptr(&image.data) as usize;
+                    if !unique.iter().any(|(k, _)| *k == key) {
+                        unique.push((key, image.clone()));
+                    }
+                }
+                Part::ToolResult { images, .. } => {
+                    for image in images {
+                        let key = Arc::as_ptr(&image.data) as usize;
+                        if !unique.iter().any(|(k, _)| *k == key) {
+                            unique.push((key, image.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if unique.is_empty() {
+            return HashMap::new();
+        }
+        let sem = Semaphore::new(PARALLEL_UPLOADS);
+        let prepared_entries = join_all(unique.into_iter().map(|(key, image)| {
+            let sem = &sem;
+            async move {
+                let _permit = sem.acquire().await.ok();
+                let shrunk = crate::util::media::shrink_image(
+                    image.data.clone(),
+                    image.mime,
+                    MAX_IMAGE_SIDE,
+                    MAX_IMAGE_BYTES,
+                )
+                .await
+                .unwrap_or(image);
+                let data_url = shrunk.data_url_async().await;
+                (
+                    key,
+                    PreparedImage {
+                        image: shrunk,
+                        data_url,
+                    },
+                )
+            }
+        }))
+        .await;
+        prepared_entries.into_iter().collect()
+    }
+
     /// Uploads every file in the request that the model or the code interpreter can use,
-    /// and, when the job has the code interpreter, every picture it takes, one at a time,
-    /// in order. Other files and pictures, and ones that fail to upload, are `None`.
-    async fn upload_files(&self, request: &ChatRequest) -> Vec<Option<String>> {
+    /// and, when the job has the code interpreter, every picture it takes, concurrently in
+    /// bounded batches while preserving order. Other files and pictures, and ones that fail
+    /// to upload, are `None`.
+    async fn upload_files(
+        &self,
+        request: &ChatRequest,
+        prepared: &HashMap<usize, PreparedImage>,
+    ) -> Vec<Option<String>> {
         let turns = match &request.input {
             Input::Full(turns) => turns,
             Input::After { new, .. } => new,
@@ -304,28 +431,54 @@ impl OpenAi {
         let code = job_settings(&self.config.jobs, request.job, None)
             .code
             .unwrap_or(true);
-        let mut uploads = Vec::new();
-        for part in turns.iter().flat_map(|t| &t.parts) {
-            let upload = match part {
+        let jobs: Vec<Option<ModelFile>> = turns
+            .iter()
+            .flat_map(|t| &t.parts)
+            .filter(|p| matches!(p, Part::File(_) | Part::Image(_)))
+            .map(|part| match part {
                 Part::File(file) if is_readable(file) || (code && fits_sandbox(file)) => {
-                    self.try_upload(file).await
+                    Some(file.clone())
                 }
-                Part::Image(image) if code => match picture_file(image) {
-                    Some(file) => self.try_upload(&file).await,
+                Part::Image(image) if code => {
+                    let image = prepared
+                        .get(&(Arc::as_ptr(&image.data) as usize))
+                        .map_or(image, |p| &p.image);
+                    picture_file(image)
+                }
+                _ => None,
+            })
+            .collect();
+        let sem = Semaphore::new(PARALLEL_UPLOADS);
+        join_all(jobs.into_iter().map(|maybe_file| {
+            let sem = &sem;
+            async move {
+                match maybe_file {
+                    Some(file) => {
+                        let _permit = sem.acquire().await.ok();
+                        self.try_upload(&file).await
+                    }
                     None => None,
-                },
-                Part::File(_) | Part::Image(_) => None,
-                _ => continue,
-            };
-            uploads.push(upload);
-        }
-        uploads
+                }
+            }
+        }))
+        .await
     }
 
-    /// [`OpenAi::upload`], with a failure logged.
+    /// [`OpenAi::upload`], checking the content-hash cache first and logging any failure.
     async fn try_upload(&self, file: &ModelFile) -> Option<String> {
+        let key = super::cached_media_key(&file.data);
+        let now = Utc::now();
+        if let Some(cached) = self.upload_cache.lock().unwrap().get(&key, now) {
+            return Some(cached);
+        }
         match self.upload(file).await {
-            Ok(id) => Some(id),
+            Ok(id) => {
+                self.upload_cache
+                    .lock()
+                    .unwrap()
+                    .insert(key, id.clone(), now + UPLOAD_CACHE_TTL);
+                Some(id)
+            }
             Err(err) => {
                 warn!("couldn't upload {} to OpenAI: {err:#}", file.name);
                 None
@@ -378,7 +531,17 @@ fn file_content(
 
 /// Turns become the API's input items. Tool results are items of their own. `uploads` is
 /// what [`OpenAi::upload_files`] returned for the same turns.
+#[cfg(test)]
 fn input_items(turns: &[Turn], uploads: &[Option<String>], code: bool) -> Vec<Value> {
+    input_items_with_prepared(turns, uploads, code, &HashMap::new())
+}
+
+fn input_items_with_prepared(
+    turns: &[Turn],
+    uploads: &[Option<String>],
+    code: bool,
+    prepared: &HashMap<usize, PreparedImage>,
+) -> Vec<Value> {
     let mut uploads = uploads.iter();
     let mut readable_bytes = 0;
     let mut items = Vec::new();
@@ -393,9 +556,12 @@ fn input_items(turns: &[Turn], uploads: &[Option<String>], code: bool) -> Vec<Va
                     content.push(json!({"type": "output_text", "text": text}));
                 }
                 (Part::Image(image), _) => {
+                    let prep = prepared.get(&(Arc::as_ptr(&image.data) as usize));
+                    let effective_image = prep.map_or(image, |p| &p.image);
+                    let image_url = prep.map_or_else(|| image.data_url(), |p| p.data_url.clone());
                     content.push(json!({
                         "type": "input_image",
-                        "image_url": image.data_url(),
+                        "image_url": image_url,
                         "detail": "auto",
                     }));
                     if let Some(Some(_)) = uploads.next() {
@@ -403,7 +569,7 @@ fn input_items(turns: &[Turn], uploads: &[Option<String>], code: bool) -> Vec<Va
                             "type": "input_text",
                             "text": format!(
                                 "[The picture above is in the code interpreter's /mnt/data folder as {}]",
-                                image.file_name()
+                                effective_image.file_name()
                             ),
                         }));
                     }
@@ -411,6 +577,12 @@ fn input_items(turns: &[Turn], uploads: &[Option<String>], code: bool) -> Vec<Va
                 (Part::File(file), _) => {
                     let upload = uploads.next().and_then(|id| id.as_deref());
                     content.extend(file_content(file, upload, code, &mut readable_bytes));
+                }
+                (Part::CachedUpload { name, .. }, _) => {
+                    content.push(json!({
+                        "type": "input_text",
+                        "text": format!("[{name} is attached]"),
+                    }));
                 }
                 (
                     // Files only go to a provider that opens them (Gemini).
@@ -424,7 +596,7 @@ fn input_items(turns: &[Turn], uploads: &[Option<String>], code: bool) -> Vec<Va
                 ) => items.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": tool_output(output, images),
+                    "output": tool_output_with_prepared(output, images, prepared),
                 })),
                 // OpenAI remembers its own answers; the turn's text is enough.
                 (Part::Native { .. }, _) => {}
@@ -444,15 +616,27 @@ fn input_items(turns: &[Turn], uploads: &[Option<String>], code: bool) -> Vec<Va
 }
 
 /// A tool's answer: plain text, or a list of the text and its pictures.
+#[cfg(test)]
 fn tool_output(output: &str, images: &[ModelImage]) -> Value {
+    tool_output_with_prepared(output, images, &HashMap::new())
+}
+
+fn tool_output_with_prepared(
+    output: &str,
+    images: &[ModelImage],
+    prepared: &HashMap<usize, PreparedImage>,
+) -> Value {
     if images.is_empty() {
         return json!(output);
     }
     let mut content = vec![json!({"type": "input_text", "text": output})];
     for image in images {
+        let image_url = prepared
+            .get(&(Arc::as_ptr(&image.data) as usize))
+            .map_or_else(|| image.data_url(), |p| p.data_url.clone());
         content.push(json!({
             "type": "input_image",
-            "image_url": image.data_url(),
+            "image_url": image_url,
             "detail": "auto",
         }));
     }
@@ -605,6 +789,30 @@ fn sent_tier(body: &Value) -> Option<String> {
     body["service_tier"].as_str().map(str::to_string)
 }
 
+/// Whether an OpenAI API failure indicates an expired or missing cached `file_id`.
+fn is_invalid_file_error(err: &anyhow::Error) -> bool {
+    let Some(api) = err.downcast_ref::<ApiError>() else {
+        return false;
+    };
+    if !matches!(
+        api.status,
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
+    ) {
+        return false;
+    }
+    let msg = api.message.to_lowercase();
+    msg.contains("file")
+        && [
+            "not found",
+            "no such file",
+            "expired",
+            "invalid",
+            "does not exist",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle))
+}
+
 #[async_trait]
 impl ChatProvider for OpenAi {
     fn name(&self) -> &'static str {
@@ -619,16 +827,44 @@ impl ChatProvider for OpenAi {
         &self,
         request: ChatRequest,
     ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<ChatEvent>>> {
-        let uploads = self.upload_files(&request).await;
-        let mut body = self.request_body(&request, &uploads);
-        let mut response = match self.responses(&body).await {
-            // Flex has no room right now (or doesn't take this model): the normal tier.
-            // Info, not a warning: if that fails too, the job's own warning says so.
-            Err(err) if fallback_from_flex(&mut body, &err) => {
-                info!("OpenAI's flex tier failed, asking on the default tier: {err:#}");
-                self.responses(&body).await?
+        let turns = match &request.input {
+            Input::Full(turns) => turns,
+            Input::After { new, .. } => new,
+        };
+        let prepared = Self::prepare_images(turns).await;
+        let mut uploads = self.upload_files(&request, &prepared).await;
+        let mut body = self.request_body_with_prepared(&request, &uploads, &prepared);
+        let mut retried_files = false;
+        let mut retried_flex = false;
+        let mut response = loop {
+            match self.responses(&body).await {
+                Ok(ok) => break ok,
+                Err(err)
+                    if !retried_files
+                        && uploads.iter().any(Option::is_some)
+                        && is_invalid_file_error(&err) =>
+                {
+                    let used_ids: Vec<String> = uploads.iter().flatten().cloned().collect();
+                    info!(
+                        "OpenAI rejected {} cached upload(s), re-uploading once: {err:#}",
+                        used_ids.len()
+                    );
+                    self.upload_cache.lock().unwrap().remove_ids(&used_ids);
+                    uploads = self.upload_files(&request, &prepared).await;
+                    body = self.request_body_with_prepared(&request, &uploads, &prepared);
+                    if retried_flex && let Some(obj) = body.as_object_mut() {
+                        obj.remove("service_tier");
+                    }
+                    retried_files = true;
+                }
+                // Flex has no room right now (or doesn't take this model): the normal tier.
+                // Info, not a warning: if that fails too, the job's own warning says so.
+                Err(err) if !retried_flex && fallback_from_flex(&mut body, &err) => {
+                    info!("OpenAI's flex tier failed, asking on the default tier: {err:#}");
+                    retried_flex = true;
+                }
+                Err(err) => return Err(err),
             }
-            result => result?,
         };
 
         let (sender, receiver) = mpsc::channel(64);
@@ -710,15 +946,14 @@ impl ChatProvider for OpenAi {
     }
 }
 
-/// OpenAI's routing key for the prompt cache. Answers and chime-ins in every channel start
-/// with the same instructions and tools, so they share one key and a quiet channel reads
-/// what a busy one cached. (`request.cache_key` stays per channel: Claude keys its code
-/// containers by it.) Other jobs have prompts of their own.
+/// OpenAI's routing key for the prompt cache. Chat answers share `"vivy:chat"` across
+/// channels, chime-ins share `"vivy:chime"` (different prompt/tool surface so they don't
+/// collide with chat's prefix cache), and other jobs use `request.cache_key`.
 fn prompt_cache_key(request: &ChatRequest) -> String {
-    if matches!(request.job, "chat" | "chime") {
-        "vivy:chat".to_string()
-    } else {
-        request.cache_key.clone()
+    match request.job {
+        "chat" => "vivy:chat".to_string(),
+        "chime" => "vivy:chime".to_string(),
+        _ => request.cache_key.clone(),
     }
 }
 
@@ -820,6 +1055,18 @@ mod tests {
         let tools = body["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 3);
         assert_eq!(tools[2]["name"], "get_time");
+
+        // A chime-in uses its own prompt_cache_key ("vivy:chime") separated from "vivy:chat".
+        let chime = ChatRequest {
+            system: "Be nice.".into(),
+            input: Input::Full(Vec::new()),
+            tools: Vec::new(),
+            cache_key: "discord:1".into(),
+            job: "chime",
+            answer_now: false,
+        };
+        let chime_body = client().request_body(&chime, &[]);
+        assert_eq!(chime_body["prompt_cache_key"], "vivy:chime");
 
         // A mood check waits for the flex tier, and gets only the tools it needs.
         let mood = ChatRequest {
@@ -1101,7 +1348,10 @@ mod tests {
             job: "mood",
             answer_now: false,
         };
-        assert_eq!(openai.upload_files(&request).await, vec![None]);
+        assert_eq!(
+            openai.upload_files(&request, &HashMap::new()).await,
+            vec![None]
+        );
 
         // And with code = false, file_content does not claim /mnt/data or upload failure
         // for sandbox-only files.
@@ -1198,5 +1448,41 @@ mod tests {
                 "content": [{"type": "input_text", "text": "[Voice message]"}]
             })]
         );
+    }
+
+    #[test]
+    fn upload_cache_respects_ttl_and_removes_stale_ids() {
+        let mut cache = UploadCache::default();
+        let now = Utc::now();
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        cache.insert(k1, "file_1".into(), now + UPLOAD_CACHE_TTL);
+        cache.insert(k2, "file_2".into(), now + UPLOAD_CACHE_TTL);
+
+        assert_eq!(cache.get(&k1, now).as_deref(), Some("file_1"));
+        assert_eq!(
+            cache.get(&k1, now + TimeDelta::days(28)).as_deref(),
+            Some("file_1")
+        );
+        // Past 29 days, the entry expires and is no longer reused.
+        assert_eq!(cache.get(&k1, now + TimeDelta::days(29)), None);
+
+        // Removing a rejected file_id evicts only matching entries.
+        cache.remove_ids(&["file_1".into()]);
+        assert_eq!(cache.get(&k1, now), None);
+        assert_eq!(cache.get(&k2, now).as_deref(), Some("file_2"));
+
+        let err400 = anyhow::Error::new(ApiError {
+            provider: "openai",
+            status: reqwest::StatusCode::BAD_REQUEST,
+            message: "No such file: file_1".into(),
+        });
+        assert!(is_invalid_file_error(&err400));
+        let err500 = anyhow::Error::new(ApiError {
+            provider: "openai",
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            message: "file not found".into(),
+        });
+        assert!(!is_invalid_file_error(&err500));
     }
 }

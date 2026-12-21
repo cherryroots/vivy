@@ -904,7 +904,7 @@ pub fn list_cards(
             channel_id,
         ),
     };
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     stmt.query_map(params![scope_param, limit], |row| {
         let kind_raw: String = row.get(5)?;
         let kind = CardKind::parse(&kind_raw).unwrap_or(CardKind::Poll);
@@ -1036,7 +1036,7 @@ fn card_from_row(row: &Row) -> rusqlite::Result<Card> {
 }
 
 fn load_responses(conn: &Connection, card_id: i64) -> rusqlite::Result<Vec<CardResponse>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT option_idx, user_id, user_name, updated_at
          FROM cards_responses
          WHERE card_id = ?1

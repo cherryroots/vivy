@@ -95,7 +95,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, name: &str, args: &Value) -> Resul
         "list" => {
             let list = ctx
                 .db
-                .call(move |conn| Ok(store::list_pending_in_scope(conn, user, guild)?))
+                .read(move |conn| Ok(store::list_pending_in_scope(conn, user, guild)?))
                 .await?;
             if list.is_empty() {
                 return Ok((false, "No pending reminders.".to_string()));

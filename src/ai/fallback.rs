@@ -21,7 +21,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::{ChatEvent, ChatProvider, ChatRequest, GeneratedFile, display_name};
+use super::{CachedMediaRef, ChatEvent, ChatProvider, ChatRequest, GeneratedFile, display_name};
 
 /// Why the main provider can't answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +277,18 @@ impl ChatProvider for Watched {
         self.inner.opens_files()
     }
 
+    fn supports_cached_media_refs(&self) -> bool {
+        self.inner.supports_cached_media_refs()
+    }
+
+    async fn cached_upload_for_url(&self, canonical_url: &str) -> Option<CachedMediaRef> {
+        self.inner.cached_upload_for_url(canonical_url).await
+    }
+
+    async fn record_uploaded_url(&self, url: &str, key: [u8; 32], mime: &str, name: &str) {
+        self.inner.record_uploaded_url(url, key, mime, name).await;
+    }
+
     async fn stream(
         &self,
         request: ChatRequest,
@@ -503,5 +515,95 @@ mod tests {
         ));
         assert!(!is_not_found(&api_error(500, "server error")));
         assert!(!is_not_found(&anyhow::anyhow!("not found")));
+    }
+
+    #[tokio::test]
+    async fn watched_forwards_cached_media_ref_methods() {
+        type RecordedUpload = (String, [u8; 32], String, String);
+
+        #[derive(Default)]
+        struct SpyProvider {
+            recorded: Mutex<Vec<RecordedUpload>>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for SpyProvider {
+            fn name(&self) -> &'static str {
+                "claude"
+            }
+
+            fn model(&self) -> &str {
+                "claude-opus-5-5"
+            }
+
+            fn supports_cached_media_refs(&self) -> bool {
+                true
+            }
+
+            async fn cached_upload_for_url(&self, canonical_url: &str) -> Option<CachedMediaRef> {
+                Some(CachedMediaRef {
+                    key: [7u8; 32],
+                    mime: "image/png".into(),
+                    name: format!("hit:{canonical_url}"),
+                })
+            }
+
+            async fn record_uploaded_url(&self, url: &str, key: [u8; 32], mime: &str, name: &str) {
+                self.recorded.lock().unwrap().push((
+                    url.to_string(),
+                    key,
+                    mime.to_string(),
+                    name.to_string(),
+                ));
+            }
+
+            async fn stream(
+                &self,
+                _request: ChatRequest,
+            ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<ChatEvent>>> {
+                unreachable!()
+            }
+
+            async fn download_file(&self, _file: &GeneratedFile) -> anyhow::Result<Vec<u8>> {
+                unreachable!()
+            }
+        }
+
+        let inner = Arc::new(SpyProvider::default());
+        let watched = Watched {
+            inner: inner.clone(),
+            state: Arc::new(State::new("claude", "openai")),
+        };
+
+        assert!(watched.supports_cached_media_refs());
+        let hit = watched
+            .cached_upload_for_url("https://cdn.discordapp.com/attachments/1/2/cat.png")
+            .await
+            .unwrap();
+        assert_eq!(hit.key, [7u8; 32]);
+        assert_eq!(hit.mime, "image/png");
+        assert_eq!(
+            hit.name,
+            "hit:https://cdn.discordapp.com/attachments/1/2/cat.png"
+        );
+
+        watched
+            .record_uploaded_url(
+                "https://cdn.discordapp.com/attachments/1/2/dog.png",
+                [9u8; 32],
+                "image/jpeg",
+                "dog.jpeg",
+            )
+            .await;
+        let recorded = inner.recorded.lock().unwrap();
+        assert_eq!(
+            recorded.as_slice(),
+            &[(
+                "https://cdn.discordapp.com/attachments/1/2/dog.png".to_string(),
+                [9u8; 32],
+                "image/jpeg".to_string(),
+                "dog.jpeg".to_string(),
+            )]
+        );
     }
 }

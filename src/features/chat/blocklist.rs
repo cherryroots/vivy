@@ -381,8 +381,8 @@ fn remove(conn: &Connection, user: u64) -> rusqlite::Result<bool> {
 
 /// Everyone on the list, oldest first.
 fn list(conn: &Connection) -> rusqlite::Result<Vec<(u64, Entry)>> {
-    let mut stmt =
-        conn.prepare("SELECT user_id, reason, features FROM ai_blocklist ORDER BY added_at")?;
+    let mut stmt = conn
+        .prepare_cached("SELECT user_id, reason, features FROM ai_blocklist ORDER BY added_at")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)? as u64,

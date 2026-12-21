@@ -37,7 +37,7 @@ pub async fn dashboard_summary(ctx: &BotCtx, guild: GuildId) -> Result<String> {
     let g = guild.get();
     let summary = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let Some(id) = store::active_season(conn, g)? else {
                 return Ok("No active season yet".to_string());
             };
@@ -1294,7 +1294,7 @@ async fn render_new_season_confirm(
     let g = guild.get();
     let season = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let active = store::active_season(conn, g)?;
             if active != Some(season_id) {
                 return Err(user_error(

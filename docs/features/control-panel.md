@@ -20,7 +20,7 @@ The two halves are independent. The log channel is part of the core logging setu
 | File | What it holds |
 |---|---|
 | `src/core/timers.rs` | `Timers` and `Timer`: how background loops report when they last ran and run next. Small and self-contained. |
-| `src/features/control_panel/history.rs` | Saving and loading the numbers behind the graphs (`control_panel_samples`). |
+| `src/features/control_panel/history.rs` | Saving and loading the numbers behind the graphs (`control_panel_samples`), wrapped in `Arc<History>` on `Dashboard` so SVG rendering clones only the pointer. |
 | `src/features/control_panel/render.rs` | Lays out the status picture as SVG: `Dashboard` (everything it shows), `online_svg`, `offline_svg`. Pure functions. Its parts are in `render/`: `spend.rs` (the AI spend cards and the month's graph), `graphs.rs` (line graphs and bars) and `format.rs` (numbers, times and Discord markup as text). |
 | `src/features/control_panel/status.rs` | The refresh loop (`run`): gathers the numbers, draws the picture, edits the message, saves samples, and the fallback embed. Also the migrations. |
 | `src/features/control_panel/mod.rs` | The `ControlPanel` feature and its `Settings`. Starts the status loop. |
@@ -92,7 +92,7 @@ From top to bottom, as `online_svg` draws it:
 
 The first refresh in each 15-minute slot (`EVERY_SECS`) saves one sample per number in `control_panel_samples`: `latency_ms`, `memory_mb`, `database_mb`, `spend:claude`, `spend:openai` and `spend:gemini` (this month's spend, from `spend_key`), and `stat:<feature>:<stat name>` for every feature stat that parses as a number. All samples of a slot get the slot's start time, so they line up. Samples older than 32 days (`KEEP_DAYS`) are deleted.
 
-The samples only change every 15 minutes, so the loop keeps them between refreshes and reads them again (`load_for_graphs`) right after saving new ones: the last 7 days of everything, plus this month's spend samples. A graph needs two points (the current value counts as one), so a new install shows plain numbers for its first 15 minutes. A stat's history is keyed by its name, so renaming a stat starts its graph over.
+The samples only change every 15 minutes, so the loop keeps them between refreshes (`Arc<History>`) and reads them again (`load_for_graphs` via `ctx.db.read`) right after saving new ones: the last 7 days of everything (`ORDER BY at` using `idx_control_panel_samples_at`), plus this month's spend samples (`name >= 'spend:' AND name < 'spend;'` using the `(name, at)` primary-key B-tree range). A graph needs two points (the current value counts as one), so a new install shows plain numbers for its first 15 minutes. A stat's history is keyed by its name, so renaming a stat starts its graph over.
 
 ### Timers (`src/core/timers.rs`)
 

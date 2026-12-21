@@ -20,6 +20,7 @@
     logLevelFilter: "all",
     logSearch: "",
     configDirty: false,
+    lastConfigRev: null,
     tokenVisible: false,
     lastToastMsg: "",
     expandedDirtyFields: new WeakSet(),
@@ -290,7 +291,7 @@
 
   function renderHeader(snap) {
     const commitPart = snap.commit && snap.commit !== "dev" ? ` (${snap.commit.slice(0, 7)})` : "";
-    $("hdr-version").textContent = `v${snap.version || "0.3.1"}${commitPart}`;
+    $("hdr-version").textContent = `v${snap.version || "0.3.2"}${commitPart}`;
     $("hdr-uptime").textContent = `Uptime ${formatUptime(snap.uptime_secs)}`;
 
     const kind = String(snap.status_kind || "busy").toLowerCase();
@@ -425,6 +426,22 @@
 
   // ---------- Jobs Tab ----------
 
+  let activeJobsTimer = null;
+
+  function syncActiveJobsTimer() {
+    const hasActive =
+      state.snapshot &&
+      Array.isArray(state.snapshot.active_jobs) &&
+      state.snapshot.active_jobs.length > 0;
+    const shouldRun = Boolean(hasActive && !document.hidden);
+    if (shouldRun && activeJobsTimer === null) {
+      activeJobsTimer = setInterval(tickActiveJobs, 100);
+    } else if (!shouldRun && activeJobsTimer !== null) {
+      clearInterval(activeJobsTimer);
+      activeJobsTimer = null;
+    }
+  }
+
   function renderActiveJobs(snap) {
     const jobs = Array.isArray(snap.active_jobs) ? snap.active_jobs : [];
     const badge = $("tab-jobs-count");
@@ -438,6 +455,7 @@
 
     if (jobs.length === 0) {
       empty.hidden = false;
+      syncActiveJobsTimer();
       return;
     }
     empty.hidden = true;
@@ -487,6 +505,8 @@
       card.append(top, meta, progress, started);
       list.append(card);
     }
+
+    syncActiveJobsTimer();
   }
 
   function tickActiveJobs() {
@@ -658,6 +678,28 @@
 
   // ---------- Logs Tab ----------
 
+  function createLogRow(entry) {
+    const row = document.createElement("div");
+    row.className = "log-row";
+
+    const tsEl = document.createElement("span");
+    tsEl.className = "log-ts tabular";
+    const fullTs = String(entry.ts || "");
+    tsEl.textContent = fullTs.length > 10 ? fullTs.slice(11) : fullTs || "—";
+    tsEl.title = fullTs;
+
+    const lvl = String(entry.level || "INFO").toUpperCase();
+    const lvlEl = document.createElement("span");
+    lvlEl.className = `log-lvl log-lvl-${lvl}`;
+    lvlEl.textContent = `[${lvl}]`;
+
+    const msgEl = document.createElement("span");
+    appendHighlightedMessage(msgEl, String(entry.msg || ""));
+
+    row.append(tsEl, lvlEl, msgEl);
+    return row;
+  }
+
   function applyLogDelta(delta) {
     if (delta.reset) {
       state.logs = [];
@@ -671,7 +713,35 @@
     if (state.logs.length > MAX_LOGS) {
       state.logs.splice(0, state.logs.length - MAX_LOGS);
     }
-    renderLogs();
+
+    if (delta.reset || state.logLevelFilter !== "all" || state.logSearch.trim() !== "") {
+      renderLogs();
+      return;
+    }
+
+    const viewer = $("log-viewer");
+    const autoScroll = $("log-autoscroll").checked;
+    const emptyNote = viewer.querySelector(".empty-note");
+    if (emptyNote) emptyNote.remove();
+
+    const frag = document.createDocumentFragment();
+    for (const entry of entries) {
+      frag.append(createLogRow(entry));
+    }
+    viewer.append(frag);
+
+    while (viewer.children.length > MAX_LOGS) {
+      viewer.firstElementChild.remove();
+    }
+    if (viewer.children.length === 0) {
+      renderLogs();
+      return;
+    }
+
+    $("log-count").textContent = `${state.logs.length} lines`;
+    if (autoScroll) {
+      viewer.scrollTop = viewer.scrollHeight;
+    }
   }
 
   function filteredLogs() {
@@ -725,25 +795,7 @@
       frag.append(empty);
     } else {
       for (const entry of rows) {
-        const row = document.createElement("div");
-        row.className = "log-row";
-
-        const tsEl = document.createElement("span");
-        tsEl.className = "log-ts tabular";
-        const fullTs = String(entry.ts || "");
-        tsEl.textContent = fullTs.length > 10 ? fullTs.slice(11) : fullTs || "—";
-        tsEl.title = fullTs;
-
-        const lvl = String(entry.level || "INFO").toUpperCase();
-        const lvlEl = document.createElement("span");
-        lvlEl.className = `log-lvl log-lvl-${lvl}`;
-        lvlEl.textContent = `[${lvl}]`;
-
-        const msgEl = document.createElement("span");
-        appendHighlightedMessage(msgEl, String(entry.msg || ""));
-
-        row.append(tsEl, lvlEl, msgEl);
-        frag.append(row);
+        frag.append(createLogRow(entry));
       }
     }
 
@@ -775,9 +827,16 @@
 
   function syncConfigFromSnapshot(snap, force = false) {
     if (!snap || !snap.config || !snap.config.saved) return;
+    const rev = snap.config.config_rev;
+    if (!force && rev !== undefined && rev !== null && rev === state.lastConfigRev) {
+      return;
+    }
     if (state.configDirty && !force) {
       updateStickyBar();
       return;
+    }
+    if (rev !== undefined && rev !== null) {
+      state.lastConfigRev = rev;
     }
 
     const cfg = snap.config.saved;
@@ -1204,6 +1263,8 @@
 
   // ---------- Bootstrap ----------
 
+  document.addEventListener("visibilitychange", syncActiveJobsTimer);
+
   document.addEventListener("DOMContentLoaded", () => {
     initTabs();
     initConfigValidation();
@@ -1211,8 +1272,6 @@
     bindJobsActions();
     bindLogsActions();
     bindConfigActions();
-
-    setInterval(tickActiveJobs, 100);
 
     runAction("ready").then((res) => {
       if (res && res.ok && res.payload) {

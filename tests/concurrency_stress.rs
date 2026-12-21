@@ -721,8 +721,10 @@ fn explain_query_plan_verifies_indexed_access_on_all_hot_paths() {
          INSERT INTO cards_responses (card_id, option_idx, user_id, user_name, updated_at)
          VALUES (1, 0, 1, 'Alice', 100);
          INSERT INTO snail_messages (message_id, guild_id, channel_id, author_id) VALUES (1, 10, 20, 1);
-         INSERT INTO snail_pictures (message_id, position, guild_id, aspect, hashes, source)
-         VALUES (1, 0, 10, 1.0, zeroblob(2592), 'cdn/a.png');
+         INSERT INTO snail_pictures (message_id, position, guild_id, aspect, hash0, source)
+         VALUES (1, 0, 10, 1.0, zeroblob(32), 'cdn/a.png');
+         INSERT INTO snail_picture_crops (message_id, position, guild_id, aspect, crops)
+         VALUES (1, 0, 10, 1.0, zeroblob(64));
          INSERT INTO snail_crawl (channel_id, guild_id, name) VALUES (20, 10, 'general');
          INSERT INTO snail_failures (message_id, source, position, guild_id, channel_id, author_id, host, error, first_failed, last_tried, next_try, attempts)
          VALUES (2, 's', 0, 10, 20, 1, 'cdn', 'err', 100, 100, 200, 1);
@@ -846,7 +848,9 @@ fn explain_query_plan_verifies_indexed_access_on_all_hot_paths() {
         "memory_files.glob_server_prefix",
         "SELECT scope, content FROM memory_files WHERE scope GLOB 'server:*' AND path = '/memories/a.md' ORDER BY scope",
         &["memory_files"],
-        true,
+        // Migration 8 (`memory_files_path_updated`) intentionally prefers equality lookup on
+        // `path = ?` over scanning all `server:*` PK rows, sorting only the matched rows by `scope`.
+        false,
     );
     explain(
         "memory_changes.due_reflections_glob",
@@ -895,13 +899,21 @@ fn explain_query_plan_verifies_indexed_access_on_all_hot_paths() {
         true,
     );
 
-    // snails: snail_pictures (pictures_after), snail_crawl, snail_failures
+    // snails: snail_pictures (hash0_after), snail_picture_crops (crops_after), snail_crawl, snail_failures
     explain(
         "snails.pictures_after",
-        "SELECT message_id, position, aspect, hashes FROM snail_pictures
+        "SELECT message_id, position, aspect, hash0 FROM snail_pictures
          WHERE guild_id = 10 AND (aspect, message_id, position) > (0.5, 0, -1) AND aspect <= 2.0 AND message_id < 999
          ORDER BY aspect, message_id, position LIMIT 5000",
         &["snail_pictures"],
+        true,
+    );
+    explain(
+        "snails.picture_crops_after",
+        "SELECT message_id, position, aspect, crops FROM snail_picture_crops
+         WHERE guild_id = 10 AND (aspect, message_id, position) > (0.5, 0, -1) AND aspect <= 2.0 AND message_id < 999
+         ORDER BY aspect, message_id, position LIMIT 5000",
+        &["snail_picture_crops"],
         true,
     );
     explain(

@@ -97,22 +97,43 @@ pub fn sanitize_label(text: &str) -> String {
 /// The text attachments (`.txt`, `.md`, code files...) of a message, downloaded and tagged.
 /// Empty when there are none. Files that fail to download are skipped with a warning.
 pub async fn attachment_text(msg: &Message) -> String {
-    let mut blocks = Vec::new();
-    let text_files = msg.attachments.iter().filter(|a| {
-        a.content_type
-            .as_deref()
-            .is_some_and(|t| t.starts_with("text/"))
-    });
-    for attachment in text_files {
-        match download(&attachment.url, MAX_TEXT_BYTES).await {
-            Ok(data) => blocks.push(format!(
-                "<attachment>\n<name>{}</name>\n<text>\n{}\n</text>\n</attachment>",
-                break_inner_tags(&attachment.filename),
-                break_inner_tags(&String::from_utf8_lossy(&data))
-            )),
-            Err(err) => warn!("couldn't download {}: {err:#}", attachment.filename),
-        }
+    use futures::future::join_all;
+    use tokio::sync::Semaphore;
+
+    const PARALLEL_TEXT_DOWNLOADS: usize = 4;
+
+    let text_files: Vec<_> = msg
+        .attachments
+        .iter()
+        .filter(|a| {
+            a.content_type
+                .as_deref()
+                .is_some_and(|t| t.starts_with("text/"))
+        })
+        .collect();
+    if text_files.is_empty() {
+        return String::new();
     }
+    let sem = Semaphore::new(PARALLEL_TEXT_DOWNLOADS);
+    let results = join_all(text_files.into_iter().map(|attachment| {
+        let sem = &sem;
+        async move {
+            let _permit = sem.acquire().await.ok();
+            match download(&attachment.url, MAX_TEXT_BYTES).await {
+                Ok(data) => Some(format!(
+                    "<attachment>\n<name>{}</name>\n<text>\n{}\n</text>\n</attachment>",
+                    break_inner_tags(&attachment.filename),
+                    break_inner_tags(&String::from_utf8_lossy(&data))
+                )),
+                Err(err) => {
+                    warn!("couldn't download {}: {err:#}", attachment.filename);
+                    None
+                }
+            }
+        }
+    }))
+    .await;
+    let blocks: Vec<String> = results.into_iter().flatten().collect();
     if blocks.is_empty() {
         return String::new();
     }

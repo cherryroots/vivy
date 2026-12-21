@@ -32,6 +32,8 @@ pub struct Config {
     pub ai: crate::ai::AiConfig,
     /// Shared static interactive page publishing settings (`pages.kirei.moe`).
     pub pages: PagesConfig,
+    /// Hardened sandbox daemon warm-container preferences (`[sandbox]`).
+    pub sandbox: SandboxConfig,
     /// The raw `[features.<name>]` tables, read by [`Config::feature`].
     features: HashMap<String, toml::Table>,
     /// The gating keys of every feature section, parsed once at load.
@@ -56,6 +58,7 @@ impl Default for Config {
             logging: LoggingConfig::default(),
             ai: crate::ai::AiConfig::default(),
             pages: PagesConfig::default(),
+            sandbox: SandboxConfig::default(),
             features: HashMap::new(),
             gates: HashMap::new(),
             warnings: Vec::new(),
@@ -82,6 +85,28 @@ impl Default for LoggingConfig {
         LoggingConfig {
             log_channel: None,
             log_level: "warn".to_string(),
+        }
+    }
+}
+
+/// Hardened sandbox daemon warm-container preferences (`[sandbox]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+    /// Keep an isolated `--network=none` Kokoro-82M TTS container warm in RAM.
+    pub warm_kokoro: bool,
+    /// Number of warm `--network=none`, no-workspace Python containers (`0..=4`).
+    pub warm_pool_size: usize,
+    /// Seconds of inactivity before idle warm containers are reaped (`900` = 15 minutes).
+    pub warm_idle_secs: u64,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            warm_kokoro: true,
+            warm_pool_size: 1,
+            warm_idle_secs: 900,
         }
     }
 }
@@ -251,6 +276,7 @@ Copy config.example.toml to start one.",
                 .warnings
                 .push(format!("config.toml: unknown key `{path}` is ignored"));
         }
+        config.sandbox.warm_pool_size = config.sandbox.warm_pool_size.min(4);
         config.read_gates()?;
         Ok(config)
     }
@@ -752,5 +778,27 @@ mod tests {
             defs.pages_base_url,
             crate::util::pages::DEFAULT_PAGES_BASE_URL
         );
+    }
+
+    #[test]
+    fn sandbox_config_defaults_and_clamps_pool_size() {
+        let defaults = Config::parse("").unwrap();
+        assert!(defaults.sandbox.warm_kokoro);
+        assert_eq!(defaults.sandbox.warm_pool_size, 1);
+        assert_eq!(defaults.sandbox.warm_idle_secs, 900);
+
+        let custom = Config::parse(
+            r#"
+            [sandbox]
+            warm_kokoro = false
+            warm_pool_size = 99
+            warm_idle_secs = 1800
+            "#,
+        )
+        .unwrap();
+        assert!(!custom.sandbox.warm_kokoro);
+        assert_eq!(custom.sandbox.warm_pool_size, 4);
+        assert_eq!(custom.sandbox.warm_idle_secs, 1800);
+        assert!(custom.warnings.is_empty(), "{:?}", custom.warnings);
     }
 }

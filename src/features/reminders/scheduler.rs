@@ -39,7 +39,7 @@ async fn run(ctx: BotCtx, wake: Arc<Notify>) {
         if let Err(err) = send_due(&ctx).await {
             error!("sending due reminders: {err:#}");
         }
-        let sleep = match ctx.db.call(|conn| Ok(store::next_try_at(conn)?)).await {
+        let sleep = match ctx.db.read(|conn| Ok(store::next_try_at(conn)?)).await {
             Ok(next) => sleep_duration(next, Utc::now().timestamp()),
             Err(err) => {
                 error!("finding the next reminder: {err:#}");
@@ -94,7 +94,7 @@ async fn deliver(ctx: &BotCtx, mut reminder: Reminder) -> Result<()> {
     // pictures are in memory at a time.
     reminder.images = ctx
         .db
-        .call(move |conn| Ok(store::images(conn, id)?))
+        .read(move |conn| Ok(store::images(conn, id)?))
         .await?;
     // The owner's timezone, so a repeat reads without the zone's name for them.
     let zone = settings::timezone(&ctx.db, UserId::new(reminder.user_id))

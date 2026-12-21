@@ -422,3 +422,181 @@ def test_main_stdin_stdout_contract(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_cleanup_preserves_env_clean() -> None:
     assert os.environ.get("PYTHONUTF8") == "1"
+
+
+def test_video_to_gif_uses_single_pass_split_and_analytical_caption_dims(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_in = tmp_path / "in.mp4"
+    fake_in.write_bytes(b"mp4")
+    out_gif = tmp_path / "out.gif"
+
+    monkeypatch.setattr(
+        media_studio,
+        "_probe_media",
+        lambda _p: {
+            "has_video": True,
+            "has_audio": False,
+            "duration": 4.0,
+            "width": 640,
+            "height": 360,
+            "format_name": "mp4",
+            "has_alpha": False,
+            "is_animated_webp": False,
+        },
+    )
+
+    calls: list[list[str]] = []
+
+    def fake_ffmpeg(args: list[str], timeout: int = 120, cwd: str | None = None) -> None:
+        calls.append(args)
+        Image.new("RGBA", (480, 270), (10, 20, 30, 255)).save(out_gif, format="GIF")
+
+    monkeypatch.setattr(media_studio, "_run_ffmpeg", fake_ffmpeg)
+
+    res = media_studio.run_request({
+        "op": "video_to_gif",
+        "input_files": [str(fake_in)],
+        "output_file": str(out_gif),
+        "width": 480,
+        "fps": 12,
+        "duration": 2.0,
+        "top_text": "TOP",
+        "bottom_text": "BOT",
+    })
+    assert res["ok"] is True
+    # Single pass only: no _extract_probe_frame call and no 2nd paletteuse pass.
+    assert len(calls) == 1
+    joined = " ".join(calls[0])
+    assert "format=rgba" in joined
+    assert "overlay=0:0" in joined
+    assert "split[s0][s1]" in joined
+    assert "palettegen=stats_mode=diff" in joined
+    assert "paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle" in joined
+
+
+def test_edit_video_pure_mute_stream_copy_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_in = tmp_path / "h264.mp4"
+    fake_in.write_bytes(b"0" * 1024)
+    out_mp4 = tmp_path / "muted.mp4"
+
+    in_probe = {
+        "has_video": True,
+        "has_audio": True,
+        "duration": 10.0,
+        "width": 1280,
+        "height": 720,
+        "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        "video_codec": "h264",
+        "has_alpha": False,
+        "is_animated_webp": False,
+    }
+    monkeypatch.setattr(media_studio, "_probe_media", lambda _p: dict(in_probe))
+
+    # Case 1: pure mute uses `-c:v copy -an -movflags +faststart` in a single pass.
+    calls: list[list[str]] = []
+
+    def copy_ffmpeg(args: list[str], timeout: int = 120, cwd: str | None = None) -> None:
+        calls.append(args)
+        out_mp4.write_bytes(b"copied-mp4")
+
+    monkeypatch.setattr(media_studio, "_run_ffmpeg", copy_ffmpeg)
+    res = media_studio.run_request({
+        "op": "edit_video",
+        "input_files": [str(fake_in)],
+        "output_file": str(out_mp4),
+        "mute": True,
+        "skip_output_probe": True,
+    })
+    assert res["ok"] is True
+    assert len(calls) == 1
+    assert "-c:v" in calls[0] and calls[0][calls[0].index("-c:v") + 1] == "copy"
+    assert "-an" in calls[0]
+    assert "+faststart" in calls[0]
+
+    # Case 2: if stream-copy fails, falls back transparently to libx264 re-encode.
+    fallback_calls: list[list[str]] = []
+
+    def fail_copy_then_encode(args: list[str], timeout: int = 120, cwd: str | None = None) -> None:
+        fallback_calls.append(args)
+        if "-c:v" in args and args[args.index("-c:v") + 1] == "copy":
+            out_mp4.write_bytes(b"partial")
+            raise RuntimeError("copy failed")
+        out_mp4.write_bytes(b"reencoded-mp4")
+
+    monkeypatch.setattr(media_studio, "_run_ffmpeg", fail_copy_then_encode)
+    res_fb = media_studio.run_request({
+        "op": "edit_video",
+        "input_files": [str(fake_in)],
+        "output_file": str(out_mp4),
+        "mute": True,
+        "skip_output_probe": True,
+    })
+    assert res_fb["ok"] is True
+    assert len(fallback_calls) == 2
+    expected_h264 = media_studio._h264_args(crf=20, preset="fast")
+    expected_codec = expected_h264[expected_h264.index("-c:v") + 1]
+    assert expected_codec != "copy"
+    assert fallback_calls[1][fallback_calls[1].index("-c:v") + 1] == expected_codec
+
+
+def test_skip_output_probe_skips_trailing_ffprobe(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_in = tmp_path / "in.mp4"
+    fake_in.write_bytes(b"mp4")
+
+    probe_calls: list[str] = []
+
+    def fake_probe(path: str) -> dict[str, Any]:
+        probe_calls.append(path)
+        return {
+            "has_video": True,
+            "has_audio": True,
+            "duration": 4.0,
+            "width": 640,
+            "height": 360,
+            "format_name": "mp4",
+            "video_codec": "h264",
+            "sample_rate": 44100,
+            "has_alpha": False,
+            "is_animated_webp": False,
+        }
+
+    def fake_ffmpeg(args: list[str], timeout: int = 120, cwd: str | None = None) -> None:
+        Path(args[-1]).write_bytes(b"ok")
+
+    monkeypatch.setattr(media_studio, "_probe_media", fake_probe)
+    monkeypatch.setattr(media_studio, "_run_ffmpeg", fake_ffmpeg)
+
+    for op, extra in (
+        ("edit_video", {"mute": True}),
+        ("edit_audio", {"format": "mp3"}),
+        ("audio_visualizer", {"duration": 2.0}),
+        ("burn_subtitles", {"cues": [{"start": 0.0, "end": 1.0, "text": "Hi"}]}),
+    ):
+        probe_calls.clear()
+        out_path = tmp_path / f"{op}_no_skip.out"
+        media_studio.run_request({
+            "op": op,
+            "input_files": [str(fake_in)],
+            "output_file": str(out_path),
+            **extra,
+        })
+        assert len(probe_calls) == 2, f"{op} default should probe input + output"
+
+        probe_calls.clear()
+        out_skip = tmp_path / f"{op}_skip.out"
+        media_studio.run_request({
+            "op": op,
+            "input_files": [str(fake_in)],
+            "output_file": str(out_skip),
+            "skip_output_probe": True,
+            **extra,
+        })
+        assert len(probe_calls) == 1, f"{op} with skip_output_probe=True should probe input only"

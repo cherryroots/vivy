@@ -14,7 +14,7 @@ pub use super::sandbox_proto::{
     DEFAULT_SOCKET_PATH, DEFAULT_TIMEOUT_SECS, DaemonRequest, DaemonResponse, HealthInfo, Language,
     MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES, MAX_PAGE_BYTES, MAX_PAGE_FILES, MAX_TIMEOUT_SECS,
     MAX_TOTAL_INPUT_BYTES, MAX_TOTAL_OUTPUT_BYTES, OutputFileMeta, RunRequest, RunResponse,
-    StagedInput, WorkspaceAction, WorkspaceEntry, WorkspaceRequest, WorkspaceResponse,
+    StagedInput, TtsJob, WorkspaceAction, WorkspaceEntry, WorkspaceRequest, WorkspaceResponse,
     sanitize_page_slug, sanitize_rel_path, validate_workspace_id,
 };
 
@@ -427,6 +427,45 @@ impl SandboxClient {
 
     #[cfg(not(unix))]
     pub async fn run(&self, _req: RunRequest, _inputs: Vec<InputSource>) -> Result<RunResult> {
+        bail!("vivy-sandboxd is only supported on Unix hosts")
+    }
+
+    /// Executes a trusted structured Kokoro-82M TTS job via `DaemonRequest::RunTts`.
+    #[cfg(unix)]
+    pub async fn run_tts(&self, mut job: TtsJob) -> Result<RunResult> {
+        let clean_out = sanitize_rel_path(&job.output)?;
+        job.output = clean_out.to_string_lossy().into_owned();
+        job.timeout_secs = job.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+        let req_id = job.request_id.get_or_insert_with(new_request_id).clone();
+        let span = info_span!("sandbox.run_tts", %req_id, user_id = %job.user_id);
+        async move {
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::UnixStream::connect(&self.socket_path),
+            )
+            .await
+            .context("timed out connecting to vivy-sandboxd")?
+            .with_context(|| {
+                format!(
+                    "connecting to vivy-sandboxd at {}",
+                    self.socket_path.display()
+                )
+            })?;
+
+            write_frame(&mut stream, &DaemonRequest::RunTts(job.clone())).await?;
+            stream.flush().await?;
+
+            let read_timeout = Duration::from_secs(job.timeout_secs.saturating_add(30));
+            tokio::time::timeout(read_timeout, decode_run_response(&mut stream))
+                .await
+                .context("timed out waiting for vivy-sandboxd TTS response")?
+        }
+        .instrument(span)
+        .await
+    }
+
+    #[cfg(not(unix))]
+    pub async fn run_tts(&self, _job: TtsJob) -> Result<RunResult> {
         bail!("vivy-sandboxd is only supported on Unix hosts")
     }
 }

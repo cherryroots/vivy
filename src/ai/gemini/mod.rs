@@ -36,9 +36,10 @@ use std::time::Duration;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use base64::Engine as _;
+use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 use super::api::{self, error_message};
@@ -131,6 +132,51 @@ impl CallNames {
     }
 }
 
+/// Maximum number of `code = false` interaction IDs remembered across follow-ups.
+const MAX_NO_CODE_INTERACTIONS: usize = 512;
+/// Pictures inline on Gemini are shrunk if larger than these limits.
+const MAX_IMAGE_SIDE: u32 = 2000;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Payloads larger than this offload base64 encode/decode to `spawn_blocking`.
+const ASYNC_BASE64_THRESHOLD: usize = 64 * 1024;
+/// Maximum concurrent Gemini Files API uploads per request.
+const PARALLEL_UPLOADS: usize = 4;
+
+#[derive(Default)]
+struct NoCodeInteractions {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl NoCodeInteractions {
+    fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn insert(&mut self, id: String) {
+        if self.ids.contains(&id) {
+            self.order.retain(|existing| existing != &id);
+            self.order.push_back(id);
+            return;
+        }
+        self.order.push_back(id.clone());
+        self.ids.insert(id);
+        while self.ids.len() > MAX_NO_CODE_INTERACTIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PreparedMedia {
+    images: HashMap<usize, (ModelImage, String)>,
+    audio_b64: HashMap<usize, String>,
+}
+
 pub struct Gemini {
     http: reqwest::Client,
     key: String,
@@ -144,6 +190,8 @@ pub struct Gemini {
     spend: Option<Spend>,
     /// The stored interactions new conversations continue from (see `starter.rs`).
     starters: Starters,
+    /// Interactions known to require `code_execution = false` so follow-ups skip the 400 retry.
+    no_code_interactions: Arc<Mutex<NoCodeInteractions>>,
 }
 
 impl Gemini {
@@ -162,6 +210,7 @@ impl Gemini {
             call_names: Arc::default(),
             spend,
             starters: Starters::default(),
+            no_code_interactions: Arc::default(),
         }
     }
 
@@ -179,10 +228,12 @@ impl Gemini {
         &self,
         request: &ChatRequest,
         uploads: &[Option<String>],
+        prepared: &PreparedMedia,
         code: bool,
         allow_system_input: bool,
     ) -> anyhow::Result<(Value, reqwest::Response)> {
-        let mut body = self.request_body_with_options(request, uploads, code, allow_system_input);
+        let mut body =
+            self.request_body_with_prepared(request, uploads, prepared, code, allow_system_input);
         let new_conversation = body.get("previous_interaction_id").is_none();
         let starter = if should_use_starter(request, new_conversation) {
             self.starter(&body).await
@@ -225,35 +276,37 @@ impl Gemini {
     }
 
     /// The ID of the starter for `body`'s model, system prompt and tools, made now if
-    /// there's none yet. `None` when making one failed: the request then goes without.
+    /// there's none yet (singleflight-deduplicated per key). `None` when making one
+    /// failed: the request then goes without.
     async fn starter(&self, body: &Value) -> Option<String> {
         let key = starter::key(body);
-        if let Some(id) = self.starters.get(key) {
-            return Some(id);
-        }
-        let made = async {
-            let response = self.interactions(&starter::body(body)).await?;
-            let interaction: Value = response.json().await.context("reading the starter")?;
-            if let Some(spend) = &self.spend {
-                let model = body["model"].as_str().unwrap_or_default();
-                add_spend(spend, "starter", model, &interaction, &[], false).await;
-            }
-            interaction["id"]
-                .as_str()
-                .map(str::to_string)
-                .context("the starter has no ID")
-        };
-        match made.await {
-            Ok(id) => {
-                debug!("made a Gemini starter for new conversations: {id}");
-                self.starters.insert(key, id.clone());
-                Some(id)
-            }
-            Err(err) => {
-                warn!("couldn't make a Gemini starter: {err:#}");
-                None
-            }
-        }
+        self.starters
+            .get_or_init(key, || async {
+                let made = async {
+                    let response = self.interactions(&starter::body(body)).await?;
+                    let interaction: Value =
+                        response.json().await.context("reading the starter")?;
+                    if let Some(spend) = &self.spend {
+                        let model = body["model"].as_str().unwrap_or_default();
+                        add_spend(spend, "starter", model, &interaction, &[], false).await;
+                    }
+                    interaction["id"]
+                        .as_str()
+                        .map(str::to_string)
+                        .context("the starter has no ID")
+                };
+                match made.await {
+                    Ok(id) => {
+                        debug!("made a Gemini starter for new conversations: {id}");
+                        Some(id)
+                    }
+                    Err(err) => {
+                        warn!("couldn't make a Gemini starter: {err:#}");
+                        None
+                    }
+                }
+            })
+            .await
     }
 
     /// The JSON body of a request. `uploads` has the link of each video and PDF in the
@@ -264,10 +317,28 @@ impl Gemini {
         self.request_body_with_options(request, uploads, code, true)
     }
 
+    #[cfg(test)]
     fn request_body_with_options(
         &self,
         request: &ChatRequest,
         uploads: &[Option<String>],
+        code: bool,
+        allow_system_input: bool,
+    ) -> Value {
+        self.request_body_with_prepared(
+            request,
+            uploads,
+            &PreparedMedia::default(),
+            code,
+            allow_system_input,
+        )
+    }
+
+    fn request_body_with_prepared(
+        &self,
+        request: &ChatRequest,
+        uploads: &[Option<String>],
+        prepared: &PreparedMedia,
         code: bool,
         allow_system_input: bool,
     ) -> Value {
@@ -284,9 +355,10 @@ impl Gemini {
         }
         let model = job.model.as_deref().unwrap_or(&self.config.model);
         let names = self.call_names.lock().unwrap().by_id.clone();
-        let input = input_steps(
+        let input = input_steps_with_prepared(
             turns,
             uploads,
+            prepared,
             &self.config,
             &names,
             allow_system_input && supports_system_input(model),
@@ -385,15 +457,112 @@ impl Gemini {
         .into())
     }
 
-    /// Uploads every video and PDF in the request, in order, a few at a time. One that
-    /// fails to upload is `None`, and the model is told it couldn't be loaded.
+    /// Shrinks oversized inline images and offloads > 64 KiB base64 encoding onto
+    /// `spawn_blocking`.
+    async fn prepare_media(request: &ChatRequest) -> PreparedMedia {
+        let turns = match &request.input {
+            Input::Full(turns) => turns,
+            Input::After { new, .. } => new,
+        };
+        let mut unique_images: Vec<(usize, ModelImage)> = Vec::new();
+        let mut audio_to_encode: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
+        for part in turns.iter().flat_map(|t| &t.parts) {
+            match part {
+                Part::Image(img) => {
+                    let key = Arc::as_ptr(&img.data) as usize;
+                    if !unique_images.iter().any(|(k, _)| *k == key) {
+                        unique_images.push((key, img.clone()));
+                    }
+                }
+                Part::ToolResult { images, .. } => {
+                    for img in images {
+                        let key = Arc::as_ptr(&img.data) as usize;
+                        if !unique_images.iter().any(|(k, _)| *k == key) {
+                            unique_images.push((key, img.clone()));
+                        }
+                    }
+                }
+                Part::Audio(audio)
+                    if audio.data.len() <= MAX_INLINE_AUDIO_BYTES
+                        && audio.data.len() > ASYNC_BASE64_THRESHOLD =>
+                {
+                    let key = Arc::as_ptr(&audio.data) as usize;
+                    if !audio_to_encode.iter().any(|(k, _)| *k == key) {
+                        audio_to_encode.push((key, audio.data.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let shrunk_images: Vec<(usize, ModelImage)> = if unique_images.is_empty() {
+            Vec::new()
+        } else {
+            stream::iter(unique_images)
+                .map(|(key, img)| async move {
+                    let shrunk = crate::util::media::shrink_image(
+                        img.data.clone(),
+                        img.mime,
+                        MAX_IMAGE_SIDE,
+                        MAX_IMAGE_BYTES,
+                    )
+                    .await
+                    .unwrap_or(img);
+                    (key, shrunk)
+                })
+                .buffer_unordered(PARALLEL_UPLOADS)
+                .collect()
+                .await
+        };
+        let mut images = HashMap::new();
+        let mut big_images = Vec::new();
+        for (key, img) in shrunk_images {
+            if img.data.len() > ASYNC_BASE64_THRESHOLD {
+                big_images.push((key, img));
+            } else {
+                let encoded = base64(&img.data);
+                images.insert(key, (img, encoded));
+            }
+        }
+        if (!big_images.is_empty() || !audio_to_encode.is_empty())
+            && let Ok((encoded_images, encoded_audio)) = tokio::task::spawn_blocking(move || {
+                let imgs: Vec<(usize, ModelImage, String)> = big_images
+                    .into_iter()
+                    .map(|(key, img)| {
+                        let encoded = base64(&img.data);
+                        (key, img, encoded)
+                    })
+                    .collect();
+                let auds: HashMap<usize, String> = audio_to_encode
+                    .into_iter()
+                    .map(|(key, data)| (key, base64(&data)))
+                    .collect();
+                (imgs, auds)
+            })
+            .await
+        {
+            for (key, img, encoded) in encoded_images {
+                images.insert(key, (img, encoded));
+            }
+            return PreparedMedia {
+                images,
+                audio_b64: encoded_audio,
+            };
+        }
+        PreparedMedia {
+            images,
+            audio_b64: HashMap::new(),
+        }
+    }
+
+    /// Uploads every video and PDF in the request concurrently (up to [`PARALLEL_UPLOADS`]),
+    /// preserving positional order. One that fails to upload is `None`, and the model is
+    /// told it couldn't be loaded.
     async fn upload_files(&self, request: &ChatRequest) -> Vec<Option<String>> {
         let turns = match &request.input {
             Input::Full(turns) => turns,
             Input::After { new, .. } => new,
         };
-        // Each file with the type it's uploaded as.
-        // In the order `input_steps` reads them back.
+        // Each file with the type it's uploaded as, in the order `input_steps` reads them.
         let to_upload: Vec<(&ModelFile, &str)> = turns
             .iter()
             .flat_map(|t| &t.parts)
@@ -417,33 +586,34 @@ impl Gemini {
                 _ => Vec::new(),
             })
             .collect();
-        let mut uploads = Vec::new();
-        for group in to_upload.chunks(4) {
-            let results = futures::future::join_all(
-                group
-                    .iter()
-                    .map(|(file, mime)| self.files.upload(&file.name, mime, &file.data)),
-            )
-            .await;
-            for ((file, _), result) in group.iter().zip(results) {
-                match result {
-                    Ok(uri) => uploads.push(Some(uri)),
+        if to_upload.is_empty() {
+            return Vec::new();
+        }
+        let sem = Semaphore::new(PARALLEL_UPLOADS);
+        futures::future::join_all(to_upload.into_iter().map(|(file, mime)| {
+            let sem = &sem;
+            async move {
+                let _permit = sem.acquire().await.ok();
+                match self.files.upload(&file.name, mime, &file.data).await {
+                    Ok(uri) => Some(uri),
                     Err(err) => {
                         warn!("couldn't upload {} to Gemini: {err:#}", file.name);
-                        uploads.push(None);
+                        None
                     }
                 }
             }
-        }
-        uploads
+        }))
+        .await
     }
 }
 
 /// Whether a request should create/continue a cached starter interaction.
-/// Both chat and chime-ins benefit now that Gemini 4 persists evicted implicit caches
-/// to SSD for up to 12 hours.
+/// Restricted to reusable multi-turn jobs (`chat`, `chime`, `routines`) that include tools
+/// so one-shot background jobs like `reflection` or `diary` don't waste starter calls.
 fn should_use_starter(request: &ChatRequest, new_conversation: bool) -> bool {
-    new_conversation && !request.tools.is_empty()
+    new_conversation
+        && !request.tools.is_empty()
+        && matches!(request.job, "chat" | "chime" | "routines")
 }
 
 /// Whether a Gemini request should opt out of new cache writes (`cache_control.mode = "off"`).
@@ -653,8 +823,13 @@ fn base64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
-fn image(image: &ModelImage) -> Value {
-    json!({"type": "image", "data": base64(&image.data), "mime_type": image.mime})
+fn image_with_prepared(image: &ModelImage, prepared: &PreparedMedia) -> Value {
+    match prepared.images.get(&(Arc::as_ptr(&image.data) as usize)) {
+        Some((shrunk, encoded)) => {
+            json!({"type": "image", "data": encoded, "mime_type": shrunk.mime})
+        }
+        None => json!({"type": "image", "data": base64(&image.data), "mime_type": image.mime}),
+    }
 }
 
 /// Turns become the interaction's input steps: what people said as `user_input`, earlier
@@ -662,9 +837,28 @@ fn image(image: &ModelImage) -> Value {
 /// only text), and tool results as `function_result`s. `uploads` is what
 /// [`Gemini::upload_files`] returned for the same turns, `names` the name of each tool
 /// call, and `allow_system_input` whether the target model accepts `system_input` steps.
+#[cfg(test)]
 fn input_steps(
     turns: &[Turn],
     uploads: &[Option<String>],
+    config: &GeminiConfig,
+    names: &HashMap<String, String>,
+    allow_system_input: bool,
+) -> Vec<Value> {
+    input_steps_with_prepared(
+        turns,
+        uploads,
+        &PreparedMedia::default(),
+        config,
+        names,
+        allow_system_input,
+    )
+}
+
+fn input_steps_with_prepared(
+    turns: &[Turn],
+    uploads: &[Option<String>],
+    prepared: &PreparedMedia,
     config: &GeminiConfig,
     names: &HashMap<String, String>,
     allow_system_input: bool,
@@ -694,7 +888,7 @@ fn input_steps(
                 Part::System(text) => system.push(text.as_str()),
                 Part::Text(text) if text.trim().is_empty() => {}
                 Part::Text(text) => content.push(json!({"type": "text", "text": text})),
-                Part::Image(picture) => content.push(image(picture)),
+                Part::Image(picture) => content.push(image_with_prepared(picture, prepared)),
                 Part::Video(video) => match uploads.next().and_then(Option::as_ref) {
                     Some(uri) => content.push(json!({
                         "type": "video",
@@ -736,9 +930,14 @@ fn input_steps(
                     })),
                 },
                 Part::Audio(audio) if audio.data.len() <= MAX_INLINE_AUDIO_BYTES => {
+                    let encoded = prepared
+                        .audio_b64
+                        .get(&(Arc::as_ptr(&audio.data) as usize))
+                        .cloned()
+                        .unwrap_or_else(|| base64(&audio.data));
                     content.push(json!({
                         "type": "audio",
-                        "data": base64(&audio.data),
+                        "data": encoded,
                         "mime_type": audio.mime,
                     }));
                 }
@@ -768,6 +967,10 @@ fn input_steps(
                     })),
                 },
                 Part::File(file) => content.push(json!({"type": "text", "text": file_text(file)})),
+                Part::CachedUpload { name, .. } => content.push(json!({
+                    "type": "text",
+                    "text": format!("[{name} is attached]"),
+                })),
                 Part::ToolResult {
                     call_id,
                     output,
@@ -775,7 +978,7 @@ fn input_steps(
                     files,
                 } => {
                     let mut result = vec![json!({"type": "text", "text": output})];
-                    result.extend(images.iter().map(image));
+                    result.extend(images.iter().map(|img| image_with_prepared(img, prepared)));
                     for opened in files.iter().filter(|f| opened_kind(&f.file).is_some()) {
                         let block = uploads
                             .next()
@@ -1239,22 +1442,36 @@ impl ChatProvider for Gemini {
         &self,
         request: ChatRequest,
     ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<ChatEvent>>> {
-        let uploads = self.upload_files(&request).await;
-        let mut code = !has_video_or_document(&request);
+        let (prepared, uploads) =
+            tokio::join!(Self::prepare_media(&request), self.upload_files(&request));
+        let incoming_continuation = match &request.input {
+            Input::After { continuation, .. } => Some(continuation.clone()),
+            Input::Full(_) => None,
+        };
+        let cached_no_code = incoming_continuation
+            .as_deref()
+            .is_some_and(|id| self.no_code_interactions.lock().unwrap().contains(id));
+        let mut code = !has_video_or_document(&request) && !cached_no_code;
         let mut allow_system_input = true;
         let (body, mut response) = loop {
             match self
-                .send(&request, &uploads, code, allow_system_input)
+                .send(&request, &uploads, &prepared, code, allow_system_input)
                 .await
             {
                 Ok(ok) => break ok,
                 // An earlier turn's video or PDF is still in the conversation: ask again
-                // without code execution.
+                // without code execution and remember that continuation cannot run code.
                 Err(err) if code && refuses_code(&err) => {
                     debug!(
                         "Gemini refused code execution next to a video or PDF; asking without it"
                     );
                     code = false;
+                    if let Some(id) = incoming_continuation.as_deref() {
+                        self.no_code_interactions
+                            .lock()
+                            .unwrap()
+                            .insert(id.to_string());
+                    }
                 }
                 // Replying to a pre-update interaction (or dropping `code_execution` mid-chat):
                 // Gemini rejects top-level `tools` diffs alongside `system_input`, so retry
@@ -1269,11 +1486,19 @@ impl ChatProvider for Gemini {
             }
         };
 
+        if !code && let Some(id) = incoming_continuation.as_deref() {
+            self.no_code_interactions
+                .lock()
+                .unwrap()
+                .insert(id.to_string());
+        }
+
         let (sender, receiver) = mpsc::channel(64);
         let spend = self.spend.clone().map(|spend| (spend, request.job));
         let model = body["model"].as_str().unwrap_or_default().to_string();
         let flex = body["service_tier"] == "flex";
         let call_names = self.call_names.clone();
+        let no_code_interactions = self.no_code_interactions.clone();
         let mut collector = Collector {
             progress: self.shows_progress(&request),
             effective_model: model.clone(),
@@ -1333,6 +1558,12 @@ impl ChatProvider for Gemini {
                         }
                     }
                     for event in events {
+                        if !code
+                            && let ChatEvent::Done(done) = &event
+                            && let Some(next_id) = &done.continuation
+                        {
+                            no_code_interactions.lock().unwrap().insert(next_id.clone());
+                        }
                         if sender.send(Ok(event)).await.is_err() {
                             // The receiver is gone (the answer was stopped): stop reading.
                             return;
@@ -1355,6 +1586,17 @@ impl ChatProvider for Gemini {
     async fn download_file(&self, file: &GeneratedFile) -> anyhow::Result<Vec<u8>> {
         // The only files Gemini makes are pictures in the answer, and the location is the
         // picture itself (see `take_pictures`).
+        if file.location.len() > ASYNC_BASE64_THRESHOLD {
+            let encoded = file.location.clone();
+            let filename = file.filename.clone();
+            return tokio::task::spawn_blocking(move || {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&encoded)
+                    .with_context(|| format!("{filename} isn't a picture Gemini sent"))
+            })
+            .await
+            .context("decoding generated picture task failed")?;
+        }
         base64::engine::general_purpose::STANDARD
             .decode(&file.location)
             .with_context(|| format!("{} isn't a picture Gemini sent", file.filename))
@@ -1510,8 +1752,22 @@ mod tests {
             false
         ));
         assert!(!should_use_starter(&make("chat", Vec::new()), true));
-        assert!(should_use_starter(&make("chime", vec![tool]), true));
+        assert!(should_use_starter(&make("chime", vec![tool.clone()]), true));
         assert!(!should_use_starter(&make("chime", Vec::new()), true));
+        assert!(should_use_starter(
+            &make("routines", vec![tool.clone()]),
+            true
+        ));
+        // One-shot jobs never create starters even when tools are present.
+        assert!(!should_use_starter(
+            &make("reflection", vec![tool.clone()]),
+            true
+        ));
+        assert!(!should_use_starter(
+            &make("diary", vec![tool.clone()]),
+            true
+        ));
+        assert!(!should_use_starter(&make("mood", vec![tool]), true));
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub struct DueFailure {
 
 /// Up to `limit` failed pictures due for another try, the longest waiting first.
 pub fn due_failures(conn: &Connection, now: i64, limit: i64) -> rusqlite::Result<Vec<DueFailure>> {
-    conn.prepare(
+    conn.prepare_cached(
         "SELECT message_id, channel_id, guild_id, author_id, source FROM snail_failures
          WHERE next_try <= ?1 AND attempts < ?2 ORDER BY next_try LIMIT ?3",
     )?
@@ -45,9 +45,11 @@ pub fn due_failures(conn: &Connection, now: i64, limit: i64) -> rusqlite::Result
 
 /// Sources of a message's failed pictures that the retry loop still tries (not given up).
 pub fn waiting_failures(conn: &Connection, message: u64) -> rusqlite::Result<Vec<String>> {
-    conn.prepare("SELECT source FROM snail_failures WHERE message_id = ?1 AND attempts < ?2")?
-        .query_map(params![message, MAX_ATTEMPTS], |row| row.get(0))?
-        .collect()
+    conn.prepare_cached(
+        "SELECT source FROM snail_failures WHERE message_id = ?1 AND attempts < ?2",
+    )?
+    .query_map(params![message, MAX_ATTEMPTS], |row| row.get(0))?
+    .collect()
 }
 
 /// A retried picture downloaded: saves its fingerprint and takes it off the list. Returns
@@ -58,24 +60,24 @@ pub fn retry_succeeded(
     failure: &DueFailure,
     picture: &StoredPicture,
 ) -> rusqlite::Result<bool> {
-    let still_failing: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM snail_failures WHERE message_id = ?1 AND source = ?2)",
-        params![failure.message, failure.source],
-        |row| row.get(0),
-    )?;
+    let still_failing: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM snail_failures WHERE message_id = ?1 AND source = ?2)",
+        )?
+        .query_row(params![failure.message, failure.source], |row| row.get(0))?;
     if !still_failing {
         return Ok(false);
     }
-    tx.execute(
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO snail_messages (message_id, guild_id, channel_id, author_id)
          VALUES (?1, ?2, ?3, ?4)",
-        params![
-            failure.message,
-            failure.guild,
-            failure.channel,
-            failure.author
-        ],
-    )?;
+    )?
+    .execute(params![
+        failure.message,
+        failure.guild,
+        failure.channel,
+        failure.author
+    ])?;
     insert_picture(tx, failure.message, failure.guild, picture)?;
     drop_failure(tx, failure.message, &failure.source)?;
     Ok(true)
@@ -89,53 +91,47 @@ pub fn retry_failed(
     error: &str,
     now: i64,
 ) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE snail_failures SET attempts = attempts + 1, error = ?3, last_tried = ?4,
              next_try = ?4 + (600 << (min(attempts + 1, ?5) - 1))
          WHERE message_id = ?1 AND source = ?2",
-        params![message, source, error, now, MAX_ATTEMPTS],
-    )?;
+    )?
+    .execute(params![message, source, error, now, MAX_ATTEMPTS])?;
     Ok(())
 }
 
 /// Moves a message's failed pictures back to `until` without counting a try (used while
 /// snails is turned off in their channel).
 pub fn postpone_failures(conn: &Connection, message: u64, until: i64) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE snail_failures SET next_try = ?2 WHERE message_id = ?1",
-        params![message, until],
-    )?;
+    conn.prepare_cached("UPDATE snail_failures SET next_try = ?2 WHERE message_id = ?1")?
+        .execute(params![message, until])?;
     Ok(())
 }
 
 /// Takes a picture off the retry list, like one an edit removed.
 pub fn drop_failure(conn: &Connection, message: u64, source: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM snail_failures WHERE message_id = ?1 AND source = ?2",
-        params![message, source],
-    )?;
+    conn.prepare_cached("DELETE FROM snail_failures WHERE message_id = ?1 AND source = ?2")?
+        .execute(params![message, source])?;
     Ok(())
 }
 
 /// Takes every picture that failed [`MAX_ATTEMPTS`] times off the list and counts it in
 /// `snail_dropped` for its server and host. Returns how many were dropped.
 pub fn drop_given_up(tx: &Transaction) -> rusqlite::Result<usize> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO snail_dropped (guild_id, host, count)
          SELECT guild_id, host, count(*) FROM snail_failures WHERE attempts >= ?1
          GROUP BY guild_id, host
          ON CONFLICT (guild_id, host) DO UPDATE SET count = count + excluded.count",
-        [MAX_ATTEMPTS],
-    )?;
-    tx.execute(
-        "DELETE FROM snail_failures WHERE attempts >= ?1",
-        [MAX_ATTEMPTS],
-    )
+    )?
+    .execute([MAX_ATTEMPTS])?;
+    tx.prepare_cached("DELETE FROM snail_failures WHERE attempts >= ?1")?
+        .execute([MAX_ATTEMPTS])
 }
 
 /// How many pictures of each host were dropped in a server, the most first.
 pub fn dropped_by_host(conn: &Connection, guild: u64) -> rusqlite::Result<Vec<(String, u64)>> {
-    conn.prepare(
+    conn.prepare_cached(
         "SELECT host, count FROM snail_dropped WHERE guild_id = ?1 ORDER BY count DESC, host",
     )?
     .query_map([guild], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -144,15 +140,16 @@ pub fn dropped_by_host(conn: &Connection, guild: u64) -> rusqlite::Result<Vec<(S
 
 /// Clears the dropped-picture counters for a server.
 pub fn clear_dropped(conn: &Connection, guild: u64) -> rusqlite::Result<usize> {
-    conn.execute("DELETE FROM snail_dropped WHERE guild_id = ?1", [guild])
+    conn.prepare_cached("DELETE FROM snail_dropped WHERE guild_id = ?1")?
+        .execute([guild])
 }
 
 /// Resets waiting failed downloads in a server so the retry loop tries them immediately.
 pub fn retry_waiting_now(conn: &Connection, guild: u64, now: i64) -> rusqlite::Result<usize> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE snail_failures SET next_try = ?2, attempts = 0 WHERE guild_id = ?1",
-        params![guild, now],
-    )
+    )?
+    .execute(params![guild, now])
 }
 
 /// Failed pictures of one host in a server, waiting for another try.
@@ -167,7 +164,7 @@ pub struct HostFailures {
 /// The failed pictures of a server grouped by host, the most first.
 pub fn failures_by_host(conn: &Connection, guild: u64) -> rusqlite::Result<Vec<HostFailures>> {
     // SQLite takes the bare `error` from the row with the max(last_tried).
-    conn.prepare(
+    conn.prepare_cached(
         "SELECT host, count(*), error, max(last_tried)
          FROM snail_failures WHERE guild_id = ?1 AND attempts < ?2
          GROUP BY host ORDER BY count(*) DESC, host",

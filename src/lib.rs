@@ -24,5 +24,8 @@ pub fn migrate_all(
     for feature in features {
         ran += core::db::migrate(conn, feature.name(), feature.migrations())?;
     }
+    if features.iter().any(|f| f.name() == "snails") {
+        features::snails::store::migrate_picture_crops(conn)?;
+    }
     Ok(ran)
 }

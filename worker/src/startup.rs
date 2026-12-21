@@ -8,6 +8,8 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
@@ -17,13 +19,21 @@ use crate::bootstrap::hidden_cmd;
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "VivyWorker";
 
-/// Returns `true` if `VivyWorker` is registered in the current user's Run key.
-pub fn is_run_on_startup() -> bool {
+static STARTUP_CACHED: OnceLock<AtomicBool> = OnceLock::new();
+
+fn query_run_on_startup_registry() -> bool {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(key) = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_READ) else {
         return false;
     };
     key.get_value::<String, _>(VALUE_NAME).is_ok()
+}
+
+/// Returns `true` if `VivyWorker` is registered in the current user's Run key (cached after first read).
+pub fn is_run_on_startup() -> bool {
+    STARTUP_CACHED
+        .get_or_init(|| AtomicBool::new(query_run_on_startup_registry()))
+        .load(Ordering::Relaxed)
 }
 
 /// Format the Windows Run registry command line so auto-started workers launch minimized.
@@ -47,6 +57,12 @@ pub fn set_run_on_startup(enabled: bool) -> Result<(), String> {
         && e.kind() != std::io::ErrorKind::NotFound
     {
         return Err(format!("delete Run registry value: {e}"));
+    }
+
+    if let Some(cached) = STARTUP_CACHED.get() {
+        cached.store(enabled, Ordering::Relaxed);
+    } else {
+        let _ = STARTUP_CACHED.set(AtomicBool::new(enabled));
     }
 
     Ok(())

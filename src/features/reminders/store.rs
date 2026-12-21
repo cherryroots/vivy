@@ -146,7 +146,7 @@ pub fn next_try_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
 /// 50 reminders' pictures would all sit in memory at once, so the sender loads each one's
 /// with [`images`] just before sending it.
 pub fn due(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Reminder>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, user_id, channel_id, guild_id, message, fire_at, created_at, attempts,
                 source_message_id, missing_images, repeat
          FROM reminders WHERE sent_at IS NULL AND next_try_at <= ?1
@@ -371,7 +371,7 @@ pub fn purge_sent(conn: &Connection, before: i64) -> rusqlite::Result<usize> {
 
 /// A user's pending reminders, soonest first.
 pub fn list_pending(conn: &Connection, user_id: u64) -> rusqlite::Result<Vec<Summary>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT r.id, r.channel_id, r.guild_id, r.message, r.fire_at,
                 (SELECT count(*) FROM reminder_images i WHERE i.reminder_id = r.id), r.repeat
          FROM reminders r WHERE r.user_id = ?1 AND r.sent_at IS NULL
@@ -398,7 +398,7 @@ pub fn list_pending_in_scope(
     user_id: u64,
     guild_id: Option<u64>,
 ) -> rusqlite::Result<Vec<Summary>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT r.id, r.channel_id, r.guild_id, r.message, r.fire_at,
                 (SELECT count(*) FROM reminder_images i WHERE i.reminder_id = r.id), r.repeat
          FROM reminders r

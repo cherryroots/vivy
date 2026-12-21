@@ -11,10 +11,12 @@ use subtle::ConstantTimeEq;
 use crate::config::MIN_TOKEN_LEN;
 
 pub(crate) const MAX_BODY_BYTES: usize = 280 * 1024 * 1024;
+pub(crate) const MAX_BIN_BODY_BYTES: usize = 600 * 1024 * 1024;
 pub(crate) const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const BODY_READ_DEADLINE: Duration = Duration::from_secs(90);
+pub(crate) const BIN_BODY_READ_DEADLINE: Duration = Duration::from_secs(600);
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_REQUEST_ID_LEN: usize = 64;
@@ -166,7 +168,10 @@ fn read_line_bounded<R: BufRead>(
 
 /// Validate `Transfer-Encoding: chunked` / `Content-Length` BEFORE queue slot admission
 /// so missing `Content-Length` (`411`) or oversized/empty bodies (`413`) fail immediately.
-pub(crate) fn validate_body_headers(parsed: &ParsedHeaders) -> Result<(), (u16, String)> {
+pub(crate) fn validate_body_headers(
+    parsed: &ParsedHeaders,
+    max_bytes: usize,
+) -> Result<(), (u16, String)> {
     let is_chunked = parsed
         .header("Transfer-Encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
@@ -180,18 +185,47 @@ pub(crate) fn validate_body_headers(parsed: &ParsedHeaders) -> Result<(), (u16, 
     let len: usize = cl_raw
         .parse()
         .map_err(|_| (400, "invalid Content-Length".to_string()))?;
-    if len == 0 || len > MAX_BODY_BYTES {
+    if len == 0 || len > max_bytes {
         return Err((413, "payload too large or empty".into()));
     }
     Ok(())
 }
 
-pub(crate) fn read_body_with_timeout(
+/// Validate binary `POST /run-bin` body headers BEFORE queue slot admission:
+/// rejects `Transfer-Encoding: chunked` (`411`) and requires an explicit
+/// `Content-Length` in `1..=max_bytes`.
+pub(crate) fn validate_bin_body_headers(
+    parsed: &ParsedHeaders,
+    max_bytes: usize,
+) -> Result<u64, (u16, String)> {
+    let is_chunked = parsed
+        .header("Transfer-Encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if is_chunked {
+        return Err((
+            411,
+            "chunked Transfer-Encoding is not supported on /run-bin; Content-Length required"
+                .into(),
+        ));
+    }
+
+    let Some(cl_raw) = parsed.header("Content-Length") else {
+        return Err((411, "Content-Length header required".into()));
+    };
+    let len: u64 = cl_raw
+        .parse()
+        .map_err(|_| (400, "invalid Content-Length".to_string()))?;
+    if len == 0 || len > max_bytes as u64 {
+        return Err((413, "payload too large or empty".into()));
+    }
+    Ok(len)
+}
+
+pub(crate) fn prepare_body_reader(
     reader: &mut BufReader<TcpStream>,
     parsed: &ParsedHeaders,
     read_timeout: Duration,
-) -> Result<Vec<u8>, (u16, String)> {
-    // Always enforce socket read timeout before reading the request body.
+) -> Result<(), (u16, String)> {
     reader
         .get_ref()
         .set_read_timeout(Some(read_timeout))
@@ -204,6 +238,77 @@ pub(crate) fn read_body_with_timeout(
         let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = reader.get_mut().flush();
     }
+    Ok(())
+}
+
+pub(crate) fn read_exact_deadline(
+    reader: &mut BufReader<TcpStream>,
+    dst: &mut [u8],
+    deadline: Instant,
+) -> Result<(), (u16, String)> {
+    let mut offset = 0usize;
+    while offset < dst.len() {
+        if Instant::now() >= deadline {
+            return Err((408, "timed out reading request body".into()));
+        }
+        match reader.read(&mut dst[offset..]) {
+            Ok(0) => return Err((400, "unexpected EOF while reading request body".into())),
+            Ok(n) => offset += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err((408, "timed out reading request body".into()));
+            }
+            Err(e) => return Err((400, format!("failed to read body: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_exact_deadline<W: Write>(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut W,
+    len: u64,
+    deadline: Instant,
+) -> Result<(), (u16, String)> {
+    let mut remaining = len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        if Instant::now() >= deadline {
+            return Err((408, "timed out reading request body".into()));
+        }
+        let want = (remaining as usize).min(buf.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => return Err((400, "unexpected EOF while reading request body".into())),
+            Ok(n) => {
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| (500, format!("write streamed input file: {e}")))?;
+                remaining -= n as u64;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err((408, "timed out reading request body".into()));
+            }
+            Err(e) => return Err((400, format!("failed to read body: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_body_with_timeout(
+    reader: &mut BufReader<TcpStream>,
+    parsed: &ParsedHeaders,
+    read_timeout: Duration,
+) -> Result<Vec<u8>, (u16, String)> {
+    prepare_body_reader(reader, parsed, read_timeout)?;
 
     let is_chunked = parsed
         .header("Transfer-Encoding")
@@ -225,7 +330,7 @@ pub(crate) fn read_body_with_timeout(
         return Err((413, "payload too large or empty".into()));
     }
 
-    let mut body = Vec::with_capacity(len.min(1024 * 1024));
+    let mut body = Vec::with_capacity(len.min(MAX_BODY_BYTES).min(1024 * 1024));
     let mut remaining = len;
     let mut chunk = [0u8; 64 * 1024];
     while remaining > 0 {
@@ -473,28 +578,70 @@ mod tests {
             path: "/run".into(),
             headers: vec![],
         };
-        assert_eq!(validate_body_headers(&missing).unwrap_err().0, 411);
+        assert_eq!(
+            validate_body_headers(&missing, MAX_BODY_BYTES)
+                .unwrap_err()
+                .0,
+            411
+        );
 
         let zero = ParsedHeaders {
             method: "POST".into(),
             path: "/run".into(),
             headers: vec![("Content-Length".into(), "0".into())],
         };
-        assert_eq!(validate_body_headers(&zero).unwrap_err().0, 413);
+        assert_eq!(
+            validate_body_headers(&zero, MAX_BODY_BYTES).unwrap_err().0,
+            413
+        );
 
         let huge = ParsedHeaders {
             method: "POST".into(),
             path: "/run".into(),
             headers: vec![("Content-Length".into(), (MAX_BODY_BYTES + 1).to_string())],
         };
-        assert_eq!(validate_body_headers(&huge).unwrap_err().0, 413);
+        assert_eq!(
+            validate_body_headers(&huge, MAX_BODY_BYTES).unwrap_err().0,
+            413
+        );
 
         let chunked = ParsedHeaders {
             method: "POST".into(),
             path: "/run".into(),
             headers: vec![("Transfer-Encoding".into(), "chunked".into())],
         };
-        assert!(validate_body_headers(&chunked).is_ok());
+        assert!(validate_body_headers(&chunked, MAX_BODY_BYTES).is_ok());
+
+        // /run-bin rejects chunked and supports up to MAX_BIN_BODY_BYTES.
+        assert_eq!(
+            validate_bin_body_headers(&chunked, MAX_BIN_BODY_BYTES)
+                .unwrap_err()
+                .0,
+            411
+        );
+        let bin_ok = ParsedHeaders {
+            method: "POST".into(),
+            path: "/run-bin".into(),
+            headers: vec![("Content-Length".into(), MAX_BIN_BODY_BYTES.to_string())],
+        };
+        assert_eq!(
+            validate_bin_body_headers(&bin_ok, MAX_BIN_BODY_BYTES).unwrap(),
+            MAX_BIN_BODY_BYTES as u64
+        );
+        let bin_huge = ParsedHeaders {
+            method: "POST".into(),
+            path: "/run-bin".into(),
+            headers: vec![(
+                "Content-Length".into(),
+                (MAX_BIN_BODY_BYTES + 1).to_string(),
+            )],
+        };
+        assert_eq!(
+            validate_bin_body_headers(&bin_huge, MAX_BIN_BODY_BYTES)
+                .unwrap_err()
+                .0,
+            413
+        );
     }
 
     #[test]

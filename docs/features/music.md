@@ -30,7 +30,7 @@ Under `[features.music]` in `config.toml`:
 
 - `src/ai/gemini/music.rs` — `Music` client (`POST /v1beta/interactions` with `Api-Revision: 2026-05-20` and a 300 s read timeout), inline base64 up to 10 MiB (55-day chain retention) or Gemini Files API upload above 10 MiB (48-hour chain window), interleaved `model_output` step parsing, Lyria block-code and expired-chain error mapping, and Gemini spend tracking under job `"music"` ($0.10 for `lyria-4`, $0.08 for `lyria-3.5`).
 - `src/features/music/mod.rs` — `Music` feature, `generate_music` and `list_music_tracks` tools, prompt composer (`lyrics`, `edit_mode: "prepend"`, `reference_mode`), reply-to-track & `#id` resolution, anti-reupload auto-chaining, in-flight quota reservations, upload-limit check, and control-panel `stats`.
-- `src/features/music/store.rs` — `music_tracks` SQLite table (migrations 1–3; migration 3 adds `music_tracks_guild_at`, `music_tracks_user_at`, and `music_tracks_channel_lower_fn`) for monthly/per-user usage counts (via `ctx.db.read`), Song Plan storage, case-insensitive attachment filename matching (`find_by_filename` via `LOWER(filename) IN (LOWER(?2), LOWER(?3))`), and channel-scoped lineage queries.
+- `src/features/music/store.rs` — `music_tracks` SQLite table (migrations 1–4; migration 3 adds `music_tracks_guild_at`, `music_tracks_user_at`, and `music_tracks_channel_lower_fn`, and migration 4 adds `music_tracks_interaction` while dropping the redundant `music_tracks_channel_filename` index) for monthly/per-user usage counts (via `ctx.db.read`), Song Plan storage, case-insensitive attachment filename matching (`find_by_filename` via `LOWER(filename) IN (LOWER(?2), LOWER(?3))`), and channel-scoped lineage queries.
 
 ## Pricing and provenance
 

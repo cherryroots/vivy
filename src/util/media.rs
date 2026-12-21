@@ -14,6 +14,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use base64::Engine as _;
+use futures::stream::{self, StreamExt as _};
+use image::AnimationDecoder as _;
+use image::imageops::FilterType;
 use reqwest::Url;
 use twilight_model::channel::message::MessageFlags;
 
@@ -250,8 +253,98 @@ pub fn links(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Returns `true` for URLs that Discord never unfurls into link-preview embeds (Discord
+/// channel/message jump links and obvious non-HTML raw file or API endpoints), so
+/// [`with_previews`] avoids the 2-second REST re-fetch sleep on them.
+fn never_unfurls(link: &str) -> bool {
+    let Ok(url) = Url::parse(link) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = url.path();
+    if matches!(
+        host.as_str(),
+        "discord.com"
+            | "ptb.discord.com"
+            | "canary.discord.com"
+            | "discordapp.com"
+            | "www.discord.com"
+            | "www.discordapp.com"
+    ) && (path == "/channels" || path.starts_with("/channels/"))
+    {
+        return true;
+    }
+    if host.starts_with("api.")
+        || matches!(
+            host.as_str(),
+            "raw.githubusercontent.com" | "gist.githubusercontent.com"
+        )
+    {
+        return true;
+    }
+    let lower_path = path.to_ascii_lowercase();
+    if let Some(rest) = lower_path.strip_prefix("/api/v")
+        && rest
+            .split('/')
+            .next()
+            .is_some_and(|ver| !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    if let Some(file) = lower_path.rsplit('/').next()
+        && let Some((_, ext)) = file.rsplit_once('.')
+        && matches!(
+            ext,
+            "json"
+                | "jsonl"
+                | "ndjson"
+                | "csv"
+                | "tsv"
+                | "txt"
+                | "log"
+                | "xml"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "ini"
+                | "conf"
+                | "zip"
+                | "tar"
+                | "gz"
+                | "tgz"
+                | "bz2"
+                | "xz"
+                | "7z"
+                | "rar"
+                | "zst"
+                | "pdf"
+                | "bin"
+                | "exe"
+                | "dmg"
+                | "iso"
+                | "deb"
+                | "rpm"
+                | "apk"
+                | "wasm"
+                | "so"
+                | "dll"
+                | "dylib"
+                | "parquet"
+                | "sqlite"
+                | "db"
+                | "sql"
+                | "rss"
+                | "atom"
+        )
+    {
+        return true;
+    }
+    false
+}
+
 /// The links in a message's text that Discord may give a preview, each once: not the ones
-/// written as `<link>`, and none when the message's previews are turned off.
+/// written as `<link>`, not Discord jump links or raw/API links that never unfurl, and none
+/// when the message's previews are turned off.
 pub fn preview_links(msg: &Message) -> Vec<&str> {
     if msg
         .flags
@@ -263,7 +356,7 @@ pub fn preview_links(msg: &Message) -> Vec<&str> {
     for word in msg.content.split_whitespace() {
         for link in links(word) {
             let wrapped = word.contains(&format!("<{link}"));
-            if !wrapped && !found.contains(&link) {
+            if !wrapped && !never_unfurls(link) && !found.contains(&link) {
                 found.push(link);
             }
         }
@@ -440,6 +533,15 @@ fn seconds(value: &str) -> Option<u64> {
     number.is_empty().then_some(total)
 }
 
+/// Payloads above this size offload base64 encoding onto `tokio::task::spawn_blocking`
+/// in [`ModelImage::data_url_async`].
+const ASYNC_BASE64_THRESHOLD: usize = 64 * 1024;
+
+fn encode_data_url(mime: &str, data: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    format!("data:{mime};base64,{encoded}")
+}
+
 /// An image ready to send to a model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelImage {
@@ -457,8 +559,20 @@ impl ModelImage {
 
     /// The image as a `data:` URL, the form OpenAI accepts inline.
     pub fn data_url(&self) -> String {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&*self.data);
-        format!("data:{};base64,{encoded}", self.mime)
+        encode_data_url(self.mime, &self.data)
+    }
+
+    /// Async version of [`ModelImage::data_url`] that offloads base64 encoding onto
+    /// `tokio::task::spawn_blocking` when the image payload exceeds 64 KiB.
+    pub async fn data_url_async(&self) -> String {
+        if self.data.len() <= ASYNC_BASE64_THRESHOLD {
+            return self.data_url();
+        }
+        let mime = self.mime;
+        let data = Arc::clone(&self.data);
+        tokio::task::spawn_blocking(move || encode_data_url(mime, &data))
+            .await
+            .unwrap_or_else(|_| self.data_url())
     }
 
     /// A file name for the image, for putting it in a code sandbox: like
@@ -562,6 +676,87 @@ fn encode_jpeg(picture: &image::DynamicImage, quality: u8) -> anyhow::Result<Vec
     Ok(jpg)
 }
 
+/// Returns `true` if `data` appears to be an image exceeding `max_bytes` or `max_side` on
+/// either dimension. Invalid/unreadable headers within `max_bytes` return `false` so callers
+/// avoid spawning blocking decode work on non-images.
+fn exceeds_image_bounds(data: &[u8], max_side: u32, max_bytes: usize) -> bool {
+    if data.len() > max_bytes {
+        return true;
+    }
+    image_dimensions(data).is_some_and(|(width, height)| width > max_side || height > max_side)
+}
+
+fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+}
+
+fn is_animated_gif(data: &[u8]) -> bool {
+    let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data)) else {
+        return false;
+    };
+    decoder.into_frames().take(2).count() > 1
+}
+
+/// Returns a downscaled/re-encoded JPEG copy of `data` that fits within `max_side` pixels per
+/// side and `max_bytes` bytes, or `None` when the image already fits, is non-resizable (e.g.
+/// an animated GIF), or cannot be decoded/fit within bounds.
+///
+/// Runs image decoding, resizing, and JPEG encoding off-thread via `tokio::task::spawn_blocking`.
+pub async fn shrink_image(
+    data: Arc<Vec<u8>>,
+    mime: &'static str,
+    max_side: u32,
+    max_bytes: usize,
+) -> Option<ModelImage> {
+    if max_side == 0 || max_bytes == 0 {
+        return None;
+    }
+    if !exceeds_image_bounds(&data, max_side, max_bytes) {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        if (mime == "image/gif" || image::guess_format(&data).ok() == Some(image::ImageFormat::Gif))
+            && is_animated_gif(&data)
+        {
+            return None;
+        }
+        let image = decode_bounded(&data).ok()?;
+        let fits = image.width() <= max_side && image.height() <= max_side;
+        if fits && data.len() <= max_bytes {
+            return None;
+        }
+        // `resize` shrinks to fit within `(max_side, max_side)` preserving aspect ratio; when
+        // only bytes exceed `max_bytes`, keep the original dimensions first.
+        let mut current = if fits {
+            image
+        } else {
+            image.resize(max_side, max_side, FilterType::Lanczos3)
+        };
+        for _ in 0..6 {
+            for quality in [75u8, 60] {
+                if let Ok(jpg) = encode_jpeg(&current, quality)
+                    && jpg.len() <= max_bytes
+                {
+                    return Some(ModelImage::new("image/jpeg", jpg));
+                }
+            }
+            let max_dim = current.width().max(current.height());
+            if max_dim <= 128 {
+                break;
+            }
+            let next_side = ((max_dim * 3) / 4).max(128);
+            current = current.resize(next_side, next_side, FilterType::Lanczos3);
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// A Discord profile picture link (`.webp`, or `.gif` when animated) as a still PNG of
 /// `size` pixels, which every model reads; an animated one gives its first frame.
 pub fn png_link(url: &str, size: u32) -> String {
@@ -641,6 +836,15 @@ pub async fn decode_or_convert_image(data: Vec<u8>) -> anyhow::Result<ModelImage
 /// Downloads `media` and returns the images a model should see: the image itself, or frame
 /// grids for a GIF or video.
 pub async fn load_for_model(media: &Media) -> anyhow::Result<Vec<ModelImage>> {
+    load_for_model_with_layout(media, None).await
+}
+
+/// Downloads `media` and converts it for a model, using `layout` for GIFs/videos when
+/// supplied (otherwise [`frames::Layout::for_kind`]).
+pub async fn load_for_model_with_layout(
+    media: &Media,
+    layout: Option<frames::Layout>,
+) -> anyhow::Result<Vec<ModelImage>> {
     let max_bytes = match media.kind {
         MediaKind::Image => MAX_IMAGE_BYTES,
         MediaKind::Gif | MediaKind::Video => MAX_VIDEO_BYTES,
@@ -648,13 +852,22 @@ pub async fn load_for_model(media: &Media) -> anyhow::Result<Vec<ModelImage>> {
     let data = download(&media.url, max_bytes)
         .await
         .with_context(|| format!("downloading {}", media.url))?;
+    load_for_model_bytes(media, data, layout).await
+}
+
+async fn load_for_model_bytes(
+    media: &Media,
+    data: Vec<u8>,
+    layout: Option<frames::Layout>,
+) -> anyhow::Result<Vec<ModelImage>> {
     if media.kind == MediaKind::Image {
         let image = decode_or_convert_image(data)
             .await
             .with_context(|| format!("reading {}", media.url))?;
         return Ok(vec![image]);
     }
-    let grids = match frames::frame_grids(&data, frames::Layout::for_kind(media.kind)).await {
+    let layout = layout.unwrap_or_else(|| frames::Layout::for_kind(media.kind));
+    let grids = match frames::frame_grids(&data, layout).await {
         Ok(grids) => grids,
         // A GIF ffmpeg can't read may still decode as a picture: send its first frame, so
         // the model sees something instead of nothing.
@@ -675,6 +888,15 @@ pub async fn load_for_model(media: &Media) -> anyhow::Result<Vec<ModelImage>> {
         .collect())
 }
 
+fn small_layout(kind: MediaKind, max_side: u32, max_images: usize) -> Option<frames::Layout> {
+    match kind {
+        MediaKind::Image => None,
+        MediaKind::Gif | MediaKind::Video => {
+            Some(frames::Layout::for_kind_bounded(kind, max_images, max_side))
+        }
+    }
+}
+
 /// [`load_for_model`] made cheaper, for pictures nobody asked her to look at closely: at
 /// most `max_images` images (a long GIF or video keeps its first frame grids), each shrunk
 /// to fit in `max_side` × `max_side` pixels. Models bill a picture by its size, so a 512 px
@@ -684,11 +906,47 @@ pub async fn load_small(
     max_side: u32,
     max_images: usize,
 ) -> anyhow::Result<Vec<ModelImage>> {
-    let mut images = load_for_model(media).await?;
+    if max_images == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = small_layout(media.kind, max_side, max_images);
+    let images = load_for_model_with_layout(media, layout).await?;
+    finalize_small_images(images, max_side, max_images).await
+}
+
+#[cfg(test)]
+async fn load_small_from_bytes(
+    media: &Media,
+    data: Vec<u8>,
+    max_side: u32,
+    max_images: usize,
+) -> anyhow::Result<Vec<ModelImage>> {
+    if max_images == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = small_layout(media.kind, max_side, max_images);
+    let images = load_for_model_bytes(media, data, layout).await?;
+    finalize_small_images(images, max_side, max_images).await
+}
+
+async fn finalize_small_images(
+    mut images: Vec<ModelImage>,
+    max_side: u32,
+    max_images: usize,
+) -> anyhow::Result<Vec<ModelImage>> {
     images.truncate(max_images);
-    let mut small = Vec::new();
+    let mut small = Vec::with_capacity(images.len());
     for image in images {
-        small.push(shrink(image, max_side).await?);
+        // Bounded ffmpeg frame grids already fit `max_side` × `max_side`, so a quick header
+        // check skips the redundant Rust decode -> thumbnail -> PNG-reencode pass.
+        if let Some((width, height)) = image_dimensions(&image.data)
+            && width <= max_side
+            && height <= max_side
+        {
+            small.push(image);
+        } else {
+            small.push(shrink(image, max_side).await?);
+        }
     }
     Ok(small)
 }
@@ -852,8 +1110,24 @@ where
         }
     };
 
-    for (mid, is_current) in target_ids {
-        match fetch_msg(mid).await {
+    let msg_futs: Vec<_> = target_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &(mid, _))| {
+            let fut = fetch_msg(mid);
+            async move { (idx, fut.await) }
+        })
+        .collect();
+    let mut msg_results: Vec<Option<anyhow::Result<Message>>> = std::iter::repeat_with(|| None)
+        .take(target_ids.len())
+        .collect();
+    let mut msg_stream = stream::iter(msg_futs).buffer_unordered(4);
+    while let Some((idx, res)) = msg_stream.next().await {
+        msg_results[idx] = Some(res);
+    }
+
+    for ((mid, is_current), slot) in target_ids.into_iter().zip(msg_results) {
+        match slot.expect("all message slots populated") {
             Ok(msg) => {
                 collect_msg(&msg);
                 if is_current && let Some(ref_msg) = msg.referenced_message.as_deref() {
@@ -888,12 +1162,39 @@ where
         ));
     }
 
+    if limits.max_total_bytes == 0 {
+        for (raw_name, _) in urls {
+            warnings.push(format!(
+                "Skipped attachment '{raw_name}': total staging budget (0 bytes) reached."
+            ));
+        }
+        return Ok(StagedAttachments {
+            files: Vec::new(),
+            warnings,
+        });
+    }
+
     let per_file_cap = limits.max_file_bytes.min(limits.max_total_bytes);
+    let download_futs: Vec<_> = urls
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, url))| {
+            let fut = fetch_bytes(url.clone(), per_file_cap);
+            async move { (idx, fut.await) }
+        })
+        .collect();
+    let mut downloaded: Vec<Option<anyhow::Result<Vec<u8>>>> =
+        std::iter::repeat_with(|| None).take(urls.len()).collect();
+    let mut dl_stream = stream::iter(download_futs).buffer_unordered(4);
+    while let Some((idx, res)) = dl_stream.next().await {
+        downloaded[idx] = Some(res);
+    }
+
     let mut total = 0usize;
     let mut files = Vec::with_capacity(urls.len());
     let mut used_names = HashSet::new();
 
-    for (idx, (raw_name, url)) in urls.into_iter().enumerate() {
+    for ((idx, (raw_name, _)), slot) in urls.into_iter().enumerate().zip(downloaded) {
         let remaining = limits.max_total_bytes.saturating_sub(total);
         if remaining == 0 {
             warnings.push(format!(
@@ -902,9 +1203,15 @@ where
             ));
             continue;
         }
-        let cap = per_file_cap.min(remaining);
-        match fetch_bytes(url, cap).await {
+        match slot.expect("all download slots populated") {
             Ok(data) => {
+                if data.len() > remaining {
+                    warnings.push(format!(
+                        "Skipped attachment '{raw_name}': {} bytes exceeds remaining total staging budget ({remaining} bytes).",
+                        data.len()
+                    ));
+                    continue;
+                }
                 total = total.saturating_add(data.len());
                 let name = unique_staged_name(&raw_name, idx, &mut used_names);
                 files.push(StagedAttachment { name, data });
@@ -1119,6 +1426,44 @@ mod tests {
         msg.content = "https://b.com/y".into();
         msg.flags = Some(MessageFlags::SUPPRESS_EMBEDS);
         assert!(preview_links(&msg).is_empty());
+    }
+
+    #[test]
+    fn preview_links_skips_discord_jump_and_raw_api_links() {
+        let mut msg = crate::util::discord::test_message(json!({}));
+        msg.content = "\
+            https://discord.com/channels/1/2/3 \
+            https://ptb.discord.com/channels/1/2/3 \
+            https://canary.discord.com/channels/1/2/3 \
+            https://discordapp.com/channels/1/2/3 \
+            https://discord.com/channels/@me/2/3 \
+            https://example.com/data.json?dl=1 \
+            https://example.com/report.csv \
+            https://example.com/notes.txt \
+            https://example.com/feed.xml \
+            https://example.com/cfg.yaml \
+            https://example.com/cfg.yml \
+            https://example.com/archive.zip \
+            https://example.com/archive.tar.gz \
+            https://example.com/paper.pdf \
+            https://example.com/blob.bin \
+            https://api.github.com/repos/vivy/vivy \
+            https://example.com/api/v1/users \
+            https://raw.githubusercontent.com/org/repo/main/README \
+            https://example.com/article \
+            https://www.youtube.com/watch?v=dQw4w9WgXcQ \
+            https://discord.com/blog/announcement \
+            https://example.com/cat.png"
+            .into();
+        assert_eq!(
+            preview_links(&msg),
+            [
+                "https://example.com/article",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "https://discord.com/blog/announcement",
+                "https://example.com/cat.png",
+            ]
+        );
     }
 
     #[test]
@@ -1584,5 +1929,228 @@ mod tests {
         assert_eq!(res.files[0].data, b"a,b\n1");
         assert_eq!(res.warnings.len(), 1);
         assert!(res.warnings[0].contains("broken.png"));
+    }
+
+    #[tokio::test]
+    async fn shrink_image_downscales_reencodes_and_skips_noops() {
+        // Fits both side and byte caps -> None (no-op).
+        let small = png(100, 50);
+        assert_eq!(
+            shrink_image(Arc::clone(&small.data), small.mime, 2000, 5 * 1024 * 1024).await,
+            None
+        );
+
+        // Non-image bytes within max_bytes -> None (no-op).
+        assert_eq!(
+            shrink_image(
+                Arc::new(b"not a picture".to_vec()),
+                "image/png",
+                2000,
+                5 * 1024 * 1024
+            )
+            .await,
+            None
+        );
+
+        // Oversized dimensions -> resized JPEG fitting max_side and max_bytes.
+        let wide = png(4000, 1000);
+        let smaller = shrink_image(Arc::clone(&wide.data), wide.mime, 2000, 5 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(smaller.mime, "image/jpeg");
+        assert!(smaller.data.len() <= 5 * 1024 * 1024);
+        let decoded = image::load_from_memory(&smaller.data).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2000, 500));
+
+        // Dimensions fit, but byte size exceeds max_bytes -> re-encoded as JPEG under max_bytes.
+        let mut seed = 1u32;
+        let noise = image::RgbImage::from_fn(1200, 900, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, _] = seed.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let mut noisy_png = Vec::new();
+        noise
+            .write_to(
+                &mut std::io::Cursor::new(&mut noisy_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let tight_bytes = noisy_png.len() / 2;
+        let compressed = shrink_image(Arc::new(noisy_png), "image/png", 2000, tight_bytes)
+            .await
+            .unwrap();
+        assert_eq!(compressed.mime, "image/jpeg");
+        assert!(compressed.data.len() <= tight_bytes);
+
+        // Animated GIF is non-resizable -> None even if larger than max_side/max_bytes.
+        let mut anim_gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut anim_gif);
+            let f1 = image::Frame::new(image::RgbaImage::new(64, 64));
+            let f2 = image::Frame::new(image::RgbaImage::new(64, 64));
+            encoder.encode_frames([f1, f2]).unwrap();
+        }
+        assert_eq!(
+            shrink_image(Arc::new(anim_gif), "image/gif", 16, 100).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn data_url_async_handles_small_and_large_payloads() {
+        let small = ModelImage::new("image/png", vec![1, 2, 3]);
+        assert_eq!(small.data_url_async().await, small.data_url());
+
+        let large_bytes = vec![0xab; ASYNC_BASE64_THRESHOLD + 1024];
+        let large = ModelImage::new("image/jpeg", large_bytes);
+        assert_eq!(large.data_url_async().await, large.data_url());
+    }
+
+    #[tokio::test]
+    async fn load_small_uses_bounded_layout_for_gifs_and_shrinks_images() {
+        use std::process::Stdio;
+        let dir = tempfile::tempdir().unwrap();
+        let gif_path = dir.path().join("long.gif");
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=128x96:rate=10",
+                "-t",
+                "4",
+            ])
+            .arg(&gif_path)
+            .stdin(Stdio::null())
+            .status()
+            .await
+            .expect("ffmpeg must be installed to run this test");
+        assert!(status.success());
+        let gif_bytes = tokio::fs::read(&gif_path).await.unwrap();
+        let media = Media {
+            url: "https://example.com/long.gif".into(),
+            kind: MediaKind::Gif,
+            mime: "image/gif",
+        };
+        let grids = load_small_from_bytes(&media, gif_bytes, 512, 1)
+            .await
+            .unwrap();
+        assert_eq!(grids.len(), 1);
+        let (w, h) = image_dimensions(&grids[0].data).unwrap();
+        assert!(w <= 512 && h <= 512, "bounded grid was {w}x{h}");
+
+        // Still images larger than max_side are still shrunk.
+        let big = png(1200, 600);
+        let still_media = Media {
+            url: "https://example.com/big.png".into(),
+            kind: MediaKind::Image,
+            mime: "image/png",
+        };
+        let small = load_small_from_bytes(&still_media, (*big.data).clone(), 512, 1)
+            .await
+            .unwrap();
+        assert_eq!(small.len(), 1);
+        assert_eq!(image_dimensions(&small[0].data), Some((512, 256)));
+
+        assert!(
+            load_small_from_bytes(&still_media, (*big.data).clone(), 512, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_attachments_parallel_preserves_order_and_enforces_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let msg = crate::util::discord::test_message(json!({
+            "id": "10",
+            "content": "files",
+            "attachments": [
+                {
+                    "id": "1",
+                    "filename": "first.bin",
+                    "size": 6,
+                    "url": "https://cdn.discordapp.com/attachments/1/1/first.bin",
+                    "proxy_url": "https://cdn.discordapp.com/attachments/1/1/first.bin"
+                },
+                {
+                    "id": "2",
+                    "filename": "second.bin",
+                    "size": 6,
+                    "url": "https://cdn.discordapp.com/attachments/1/2/second.bin",
+                    "proxy_url": "https://cdn.discordapp.com/attachments/1/2/second.bin"
+                },
+                {
+                    "id": "3",
+                    "filename": "third.bin",
+                    "size": 6,
+                    "url": "https://cdn.discordapp.com/attachments/1/3/third.bin",
+                    "proxy_url": "https://cdn.discordapp.com/attachments/1/3/third.bin"
+                }
+            ]
+        }));
+        let limits = StageAttachmentLimits {
+            max_files: 4,
+            max_file_bytes: 10,
+            max_total_bytes: 12,
+        };
+        let res = stage_discord_attachments_with(
+            MessageId::new(10),
+            true,
+            &[],
+            limits,
+            move |_mid| {
+                let m = msg.clone();
+                async move { Ok(m) }
+            },
+            |url, _cap| {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    // First finishes slowest, third finishes fastest, to prove order preservation.
+                    let delay_ms = if url.contains("first") {
+                        30
+                    } else if url.contains("second") {
+                        15
+                    } else {
+                        5
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    if url.contains("first") {
+                        Ok(b"111111".to_vec())
+                    } else if url.contains("second") {
+                        Ok(b"222222".to_vec())
+                    } else {
+                        Ok(b"333333".to_vec())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            peak.load(Ordering::SeqCst) > 1,
+            "expected concurrent attachment downloads"
+        );
+        assert_eq!(res.files.len(), 2);
+        assert_eq!(res.files[0].name, "first.bin");
+        assert_eq!(res.files[0].data, b"111111");
+        assert_eq!(res.files[1].name, "second.bin");
+        assert_eq!(res.files[1].data, b"222222");
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].contains("third.bin"));
     }
 }

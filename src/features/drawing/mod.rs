@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike as _, NaiveDate, Utc};
+use futures::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -45,7 +46,7 @@ use crate::core::{Asker, BotCtx, Feature, Result, Stat, user_error};
 use crate::util::discord::{Message, Page, get_message, get_messages};
 use crate::util::media::{self, MediaKind, ModelImage};
 use crate::util::message_links::{linked_message, parse_link};
-use crate::util::people::{Lookup, profile_picture};
+use crate::util::people::{Lookup, profile_picture_cached};
 use crate::util::search::snowflake_at;
 use crate::util::{env_key, month_start};
 
@@ -238,8 +239,8 @@ async fn pictures_around(ctx: &BotCtx, msg: &Message) -> Vec<media::Media> {
         let after = Page::After(replied.id);
         // Discord lists newest first; walking away from the replied message means going
         // backwards through "before" and forwards through "after".
-        let before = neighbours(ctx, msg, before).await;
-        let mut after = neighbours(ctx, msg, after).await;
+        let (before, mut after) =
+            tokio::join!(neighbours(ctx, msg, before), neighbours(ctx, msg, after),);
         after.reverse();
         for message in own_run(ctx, before).chain(own_run(ctx, after)) {
             found.extend(
@@ -402,21 +403,46 @@ fn server_emoji(ctx: &BotCtx, asker: &Asker, name: &str) -> Option<u64> {
     Some(found.id().get())
 }
 
-/// The still pictures in `msg` itself (not GIFs or videos), downloaded. Ones that fail are
-/// left out and logged.
-async fn still_pictures(msg: &Message) -> Vec<ModelImage> {
-    let found = media::find_media(msg)
-        .into_iter()
-        .filter(|media| media.kind == MediaKind::Image)
-        .take(MAX_PICTURES);
-    let mut pictures = Vec::new();
-    for found in found {
-        match media::load_for_model(&found).await {
-            Ok(loaded) => pictures.extend(loaded),
+/// Downloads up to `MAX_PICTURES` still media entries concurrently while preserving original
+/// order; failed individual downloads are logged and skipped.
+async fn load_media_images(found: Vec<media::Media>) -> Vec<ModelImage> {
+    let items: Vec<media::Media> = found.into_iter().take(MAX_PICTURES).collect();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut slots: Vec<Option<Vec<ModelImage>>> =
+        std::iter::repeat_with(|| None).take(items.len()).collect();
+    let mut downloads = stream::iter(items.into_iter().enumerate().map(|(idx, item)| async move {
+        let res = media::load_for_model(&item).await;
+        (idx, res)
+    }))
+    .buffer_unordered(4);
+    while let Some((idx, res)) = downloads.next().await {
+        match res {
+            Ok(loaded) => slots[idx] = Some(loaded),
             Err(err) => warn!("couldn't download a picture to draw from: {err:#}"),
         }
     }
+    let mut pictures = Vec::new();
+    for loaded in slots.into_iter().flatten() {
+        if pictures.len() >= MAX_PICTURES {
+            break;
+        }
+        pictures.extend(loaded);
+    }
+    pictures.truncate(MAX_PICTURES);
     pictures
+}
+
+/// The still pictures in `msg` itself (not GIFs or videos), downloaded. Ones that fail are
+/// left out and logged.
+async fn still_pictures(msg: &Message) -> Vec<ModelImage> {
+    let found: Vec<media::Media> = media::find_media(msg)
+        .into_iter()
+        .filter(|media| media.kind == MediaKind::Image)
+        .take(MAX_PICTURES)
+        .collect();
+    load_media_images(found).await
 }
 
 /// The picture at `url` (a web link or an emoji's), downloaded safely. A failure is told to
@@ -433,6 +459,40 @@ async fn picture_at(url: &str) -> Result<Vec<ModelImage>> {
     }
 }
 
+/// Executes reference source loaders concurrently (bounded to 4 at once), preserving exact
+/// source order, propagating the first error in source order (stopping once `max_pictures`
+/// images are collected), and truncating to `max_pictures`.
+async fn load_sources_ordered<F>(loaders: Vec<F>, max_pictures: usize) -> Result<Vec<ModelImage>>
+where
+    F: std::future::Future<Output = Result<Vec<ModelImage>>>,
+{
+    if loaders.is_empty() || max_pictures == 0 {
+        return Ok(Vec::new());
+    }
+    let mut slots: Vec<Option<Result<Vec<ModelImage>>>> = std::iter::repeat_with(|| None)
+        .take(loaders.len())
+        .collect();
+    let mut downloads = stream::iter(
+        loaders
+            .into_iter()
+            .enumerate()
+            .map(|(idx, fut)| async move { (idx, fut.await) }),
+    )
+    .buffer_unordered(4);
+    while let Some((idx, res)) = downloads.next().await {
+        slots[idx] = Some(res);
+    }
+    let mut pictures = Vec::new();
+    for slot in slots {
+        if pictures.len() >= max_pictures {
+            break;
+        }
+        pictures.extend(slot.expect("all source slots populated")?);
+    }
+    pictures.truncate(max_pictures);
+    Ok(pictures)
+}
+
 /// Downloads the pictures `source` names. Errors are for the model: a person it can't find,
 /// a message without pictures, a link she may not open or can't download.
 async fn load_pictures(ctx: &BotCtx, asker: &Asker, source: &Source) -> Result<Vec<ModelImage>> {
@@ -443,20 +503,17 @@ async fn load_pictures(ctx: &BotCtx, asker: &Asker, source: &Source) -> Result<V
                 guild: asker.guild,
                 asker: asker.user,
             };
-            let picture = profile_picture(&ctx.http, &lookup, Some(who), PROFILE_SIZE).await?;
+            let picture =
+                profile_picture_cached(&ctx.cache, &ctx.http, &lookup, Some(who), PROFILE_SIZE)
+                    .await?;
             Ok(vec![picture.image])
         }
         Source::Message => {
             let msg = get_message(&ctx.http, asker.channel, asker.message)
                 .await
                 .context("reading the asker's message")?;
-            let mut pictures = Vec::new();
-            for found in pictures_around(ctx, &msg).await {
-                match media::load_for_model(&found).await {
-                    Ok(loaded) => pictures.extend(loaded),
-                    Err(err) => warn!("couldn't download a picture to draw from: {err:#}"),
-                }
-            }
+            let found = pictures_around(ctx, &msg).await;
+            let pictures = load_media_images(found).await;
             if pictures.is_empty() {
                 return Err(user_error(
                     "there are no pictures in the asker's message or the one it replies to. Leave \"message\" out of `pictures`, or ask for the picture.",
@@ -736,15 +793,15 @@ To edit or combine reference images, pass them in `pictures` (first = base) and 
             ((drawn, usd), by_asker, reservation)
         };
 
-        let mut pictures: Vec<ModelImage> = Vec::new();
-        for source in sources(args) {
-            // Enough already: the rest wouldn't be sent.
-            if pictures.len() >= MAX_PICTURES {
-                break;
-            }
-            pictures.extend(load_pictures(ctx, asker, &source).await?);
-        }
-        pictures.truncate(MAX_PICTURES);
+        let ref_sources: Vec<Source> = sources(args).into_iter().take(MAX_PICTURES).collect();
+        let pictures = load_sources_ordered(
+            ref_sources
+                .iter()
+                .map(|source| load_pictures(ctx, asker, source))
+                .collect(),
+            MAX_PICTURES,
+        )
+        .await?;
 
         let shape = args.get("shape").and_then(Value::as_str);
         let model = match pictures.is_empty() {
@@ -1336,5 +1393,40 @@ socket = "/tmp/vivy-nonexistent-sandbox-socket.sock"
             "{ws_err:#}"
         );
         assert_eq!(ctx.db.stats_snapshot().reads, 0);
+    }
+
+    #[tokio::test]
+    async fn load_sources_ordered_runs_concurrently_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let delays_ms = [30u64, 15, 5];
+        let loaders: Vec<_> = delays_ms
+            .iter()
+            .enumerate()
+            .map(|(idx, &ms)| {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(vec![ModelImage::new("image/png", vec![idx as u8; 4])])
+                }
+            })
+            .collect();
+
+        let images = load_sources_ordered(loaders, MAX_PICTURES).await.unwrap();
+        assert!(
+            peak.load(Ordering::SeqCst) > 1,
+            "expected concurrent reference image downloads"
+        );
+        assert_eq!(images.len(), 3);
+        assert_eq!(&*images[0].data, &[0, 0, 0, 0]);
+        assert_eq!(&*images[1].data, &[1, 1, 1, 1]);
+        assert_eq!(&*images[2].data, &[2, 2, 2, 2]);
     }
 }

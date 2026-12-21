@@ -393,7 +393,7 @@ When posting a Discord voice message (default mode), it is your whole answer, so
             let _gate = self.reservations.gate.lock().await;
             let (_, used) = ctx
                 .db
-                .call(move |conn| Ok(store::used_since(conn, since)?))
+                .read(move |conn| Ok(store::used_since(conn, since)?))
                 .await?;
             let reservation = self.reservations.try_reserve(
                 used,
@@ -582,7 +582,7 @@ When posting a Discord voice message (default mode), it is your whole answer, so
         let since = month_start(Utc::now());
         let (sent, used) = ctx
             .db
-            .call(move |conn| Ok(store::used_since(conn, since)?))
+            .read(move |conn| Ok(store::used_since(conn, since)?))
             .await?;
         let characters = match settings.monthly_characters {
             0 => used.to_string(),

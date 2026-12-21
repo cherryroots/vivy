@@ -14,9 +14,11 @@ pub use self::crawl::*;
 pub use self::failures::*;
 pub use self::matches::*;
 
-use rusqlite::{Connection, Transaction, params};
+use std::collections::HashSet;
 
-use super::fingerprint::Fingerprint;
+use rusqlite::{Connection, Transaction, params, params_from_iter};
+
+use super::fingerprint::{CROPS_BYTES, Fingerprint, HASH_BYTES, HASHES};
 
 pub const MIGRATIONS: &[&str] = &[
     // 1
@@ -122,7 +124,145 @@ pub const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS snail_pictures_guild_aspect ON snail_pictures (guild_id, aspect, message_id, position);
     CREATE INDEX IF NOT EXISTS snail_crawl_guild ON snail_crawl (guild_id);
     CREATE INDEX IF NOT EXISTS snail_failures_guild ON snail_failures (guild_id);",
+    // 10: split 2,592-byte `hashes` into 32-byte `hash0` + zstd-compressed `snail_picture_crops`.
+    "DROP INDEX IF EXISTS snail_pictures_guild;
+    CREATE TABLE snail_picture_crops (
+        message_id INTEGER NOT NULL REFERENCES snail_messages (message_id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        guild_id INTEGER NOT NULL,
+        aspect REAL NOT NULL,
+        crops BLOB NOT NULL,
+        PRIMARY KEY (message_id, position)
+    );
+    CREATE INDEX snail_picture_crops_guild_aspect
+        ON snail_picture_crops (guild_id, aspect, message_id, position);
+    ALTER TABLE snail_pictures ADD COLUMN hash0 BLOB;",
 ];
+
+/// Format version byte for `snail_picture_crops.crops` (`0x01 || zstd(crops, level 3)`).
+pub const CROPS_VERSION: u8 = 0x01;
+
+pub(super) fn encode_crops(raw_crops: &[u8]) -> rusqlite::Result<Vec<u8>> {
+    let compressed = zstd::bulk::compress(raw_crops, 3)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    let mut out = Vec::with_capacity(1 + compressed.len());
+    out.push(CROPS_VERSION);
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
+pub(super) fn decode_crops_into(blob: &[u8], out: &mut [u8]) -> bool {
+    if blob.first().copied() != Some(CROPS_VERSION) || out.len() != CROPS_BYTES {
+        return false;
+    }
+    matches!(
+        zstd::bulk::decompress_to_buffer(&blob[1..], out),
+        Ok(n) if n == CROPS_BYTES
+    )
+}
+
+/// Re-entrant, crash-safe backfill & table rebuild for Snails Migration 10: splits legacy
+/// `snail_pictures.hashes` (2,592 bytes) into `hash0` (32 bytes) and `zstd`-compressed
+/// `snail_picture_crops` in 2,000-row batches, then rebuilds `snail_pictures` without
+/// `hashes`. No-op once `hashes` is gone.
+pub fn migrate_picture_crops(conn: &mut Connection) -> anyhow::Result<usize> {
+    let has_hashes: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(snail_pictures)")?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for col in cols {
+            if col? == "hashes" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_hashes {
+        return Ok(0);
+    }
+
+    let mut migrated = 0usize;
+    loop {
+        let tx = conn.transaction()?;
+        let batch: Vec<(u64, i64, u64, f64, Vec<u8>)> = {
+            let mut select = tx.prepare_cached(
+                "SELECT message_id, position, guild_id, aspect, hashes
+                 FROM snail_pictures
+                 WHERE hash0 IS NULL
+                 LIMIT 2000",
+            )?;
+            select
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if batch.is_empty() {
+            drop(tx);
+            break;
+        }
+        {
+            let mut insert_crop = tx.prepare_cached(
+                "INSERT OR IGNORE INTO snail_picture_crops
+                     (message_id, position, guild_id, aspect, crops)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut update_hash0 = tx.prepare_cached(
+                "UPDATE snail_pictures SET hash0 = ?1 WHERE message_id = ?2 AND position = ?3",
+            )?;
+            for (message_id, position, guild_id, aspect, hashes) in &batch {
+                if hashes.len() == HASHES * HASH_BYTES {
+                    let hash0 = &hashes[..HASH_BYTES];
+                    let crops = encode_crops(&hashes[HASH_BYTES..])?;
+                    insert_crop.execute(params![message_id, position, guild_id, aspect, crops])?;
+                    update_hash0.execute(params![hash0, message_id, position])?;
+                } else {
+                    // Malformed legacy row: advance cursor cleanly without slice-panicking.
+                    update_hash0.execute(params![&[] as &[u8], message_id, position])?;
+                }
+            }
+        }
+        tx.commit()?;
+        migrated += batch.len();
+    }
+
+    let remaining: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM snail_pictures WHERE hash0 IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !remaining {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE snail_pictures_new (
+                message_id INTEGER NOT NULL REFERENCES snail_messages (message_id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                guild_id INTEGER NOT NULL,
+                aspect REAL NOT NULL,
+                hash0 BLOB NOT NULL,
+                source TEXT,
+                PRIMARY KEY (message_id, position)
+            );
+            INSERT INTO snail_pictures_new (message_id, position, guild_id, aspect, hash0, source)
+            SELECT message_id, position, guild_id, aspect, coalesce(hash0, X''), source
+            FROM snail_pictures;
+            DROP TABLE snail_pictures;
+            ALTER TABLE snail_pictures_new RENAME TO snail_pictures;
+            CREATE INDEX snail_pictures_guild_aspect
+                ON snail_pictures (guild_id, aspect, message_id, position);",
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(migrated)
+}
 
 /// A fingerprinted picture of a message.
 #[derive(Debug, Clone)]
@@ -161,12 +301,40 @@ pub struct Indexed {
 /// Whether a message was read before: it has saved links or pictures, or a picture waiting
 /// to be retried.
 pub fn is_indexed(conn: &Connection, message: u64) -> rusqlite::Result<bool> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM snail_messages WHERE message_id = ?1)
              OR EXISTS (SELECT 1 FROM snail_failures WHERE message_id = ?1)",
-        [message],
-        |row| row.get(0),
-    )
+    )?
+    .query_row([message], |row| row.get(0))
+}
+
+/// Returns the subset of `messages` that already have rows in `snail_messages` or `snail_failures`.
+pub fn existing_messages(conn: &Connection, messages: &[u64]) -> rusqlite::Result<HashSet<u64>> {
+    const CHUNK_SIZE: usize = 500;
+    let mut found = HashSet::new();
+    if messages.is_empty() {
+        return Ok(found);
+    }
+    let mut unique = messages.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    for chunk in unique.chunks(CHUNK_SIZE) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id FROM snail_messages WHERE message_id IN ({placeholders})
+             UNION
+             SELECT message_id FROM snail_failures WHERE message_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| row.get::<_, u64>(0))?;
+        for row in rows {
+            found.insert(row?);
+        }
+    }
+    Ok(found)
 }
 
 /// Saves what a message holds now. It replaces what was saved for it before, so links and
@@ -175,22 +343,29 @@ pub fn is_indexed(conn: &Connection, message: u64) -> rusqlite::Result<bool> {
 /// longer failing (or no longer in the message) are dropped from the retry list.
 pub fn save(tx: &Transaction, found: &Indexed, now: i64) -> rusqlite::Result<()> {
     let id = found.message;
-    tx.execute("DELETE FROM snail_links WHERE message_id = ?1", [id])?;
-    tx.execute("DELETE FROM snail_pictures WHERE message_id = ?1", [id])?;
+    tx.prepare_cached("DELETE FROM snail_links WHERE message_id = ?1")?
+        .execute([id])?;
+    tx.prepare_cached("DELETE FROM snail_picture_crops WHERE message_id = ?1")?
+        .execute([id])?;
+    tx.prepare_cached("DELETE FROM snail_pictures WHERE message_id = ?1")?
+        .execute([id])?;
     if found.links.is_empty() && found.pictures.is_empty() {
-        tx.execute("DELETE FROM snail_messages WHERE message_id = ?1", [id])?;
+        tx.prepare_cached("DELETE FROM snail_messages WHERE message_id = ?1")?
+            .execute([id])?;
     } else {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT OR IGNORE INTO snail_messages (message_id, guild_id, channel_id, author_id)
              VALUES (?1, ?2, ?3, ?4)",
-            params![id, found.guild, found.channel, found.author],
-        )?;
+        )?
+        .execute(params![id, found.guild, found.channel, found.author])?;
     }
-    for key in &found.links {
-        tx.execute(
+    {
+        let mut insert_link = tx.prepare_cached(
             "INSERT OR IGNORE INTO snail_links (guild_id, key, message_id) VALUES (?1, ?2, ?3)",
-            params![found.guild, key, id],
         )?;
+        for key in &found.links {
+            insert_link.execute(params![found.guild, key, id])?;
+        }
     }
     for picture in &found.pictures {
         insert_picture(tx, id, found.guild, picture)?;
@@ -198,7 +373,9 @@ pub fn save(tx: &Transaction, found: &Indexed, now: i64) -> rusqlite::Result<()>
 
     // Earlier failures of this message: (source, first failed, attempts).
     let earlier: Vec<(String, i64, u32)> = tx
-        .prepare("SELECT source, first_failed, attempts FROM snail_failures WHERE message_id = ?1")?
+        .prepare_cached(
+            "SELECT source, first_failed, attempts FROM snail_failures WHERE message_id = ?1",
+        )?
         .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     // Rows of pictures no longer failing (or no longer in the message) go. Waiting ones stay
@@ -208,31 +385,31 @@ pub fn save(tx: &Transaction, found: &Indexed, now: i64) -> rusqlite::Result<()>
             drop_failure(tx, id, source)?;
         }
     }
+    let mut insert_failure = tx.prepare_cached(
+        "INSERT OR REPLACE INTO snail_failures (message_id, source, position, guild_id,
+             channel_id, author_id, host, error, first_failed, last_tried, next_try, attempts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
     for failure in &found.failed {
         let (first, attempts) = earlier
             .iter()
             .find(|(source, _, _)| *source == failure.source)
             .map(|(_, first, attempts)| (*first, attempts + 1))
             .unwrap_or((now, 1));
-        tx.execute(
-            "INSERT OR REPLACE INTO snail_failures (message_id, source, position, guild_id,
-                 channel_id, author_id, host, error, first_failed, last_tried, next_try, attempts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                id,
-                failure.source,
-                failure.position as i64,
-                found.guild,
-                found.channel,
-                found.author,
-                failure.host,
-                failure.error,
-                first,
-                now,
-                now + retry_delay(attempts),
-                attempts
-            ],
-        )?;
+        insert_failure.execute(params![
+            id,
+            failure.source,
+            failure.position as i64,
+            found.guild,
+            found.channel,
+            found.author,
+            failure.host,
+            failure.error,
+            first,
+            now,
+            now + retry_delay(attempts),
+            attempts
+        ])?;
     }
     Ok(())
 }
@@ -243,24 +420,45 @@ pub(super) fn insert_picture(
     guild: u64,
     picture: &StoredPicture,
 ) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO snail_pictures (message_id, position, guild_id, aspect, hashes, source)
+    let hashes = &picture.fp.hashes;
+    let hash0 = if hashes.len() >= HASH_BYTES {
+        &hashes[..HASH_BYTES]
+    } else {
+        &[]
+    };
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO snail_pictures (message_id, position, guild_id, aspect, hash0, source)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
+    )?
+    .execute(params![
+        message,
+        picture.position as i64,
+        guild,
+        picture.fp.aspect,
+        hash0,
+        picture.source
+    ])?;
+    if hashes.len() == HASHES * HASH_BYTES {
+        let crops = encode_crops(&hashes[HASH_BYTES..])?;
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO snail_picture_crops
+                 (message_id, position, guild_id, aspect, crops)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![
             message,
             picture.position as i64,
             guild,
             picture.fp.aspect,
-            picture.fp.hashes,
-            picture.source
-        ],
-    )?;
+            crops
+        ])?;
+    }
     Ok(())
 }
 
 /// The link keys saved for a message.
 pub fn message_links(conn: &Connection, message: u64) -> rusqlite::Result<Vec<String>> {
-    conn.prepare("SELECT key FROM snail_links WHERE message_id = ?1")?
+    conn.prepare_cached("SELECT key FROM snail_links WHERE message_id = ?1")?
         .query_map([message], |row| row.get(0))?
         .collect()
 }
@@ -273,33 +471,47 @@ pub struct SavedPicture {
 }
 
 pub fn message_pictures(conn: &Connection, message: u64) -> rusqlite::Result<Vec<SavedPicture>> {
-    conn.prepare(
-        "SELECT position, source, aspect, hashes FROM snail_pictures WHERE message_id = ?1",
-    )?
-    .query_map([message], |row| {
-        Ok(SavedPicture {
-            position: row.get::<_, i64>(0)? as usize,
-            source: row.get(1)?,
-            fp: Fingerprint {
-                aspect: row.get(2)?,
-                hashes: row.get(3)?,
-            },
-        })
-    })?
-    .collect()
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.position, p.source, p.aspect, p.hash0, c.crops
+         FROM snail_pictures p
+         LEFT JOIN snail_picture_crops c
+             ON c.message_id = p.message_id AND c.position = p.position
+         WHERE p.message_id = ?1",
+    )?;
+    let mut rows = stmt.query([message])?;
+    let mut out = Vec::new();
+    let mut crops_buf = vec![0u8; CROPS_BYTES];
+    while let Some(row) = rows.next()? {
+        let position: i64 = row.get(0)?;
+        let source: Option<String> = row.get(1)?;
+        let aspect: f32 = row.get(2)?;
+        let hash0: Vec<u8> = row.get(3)?;
+        let crops_blob: Option<Vec<u8>> = row.get(4)?;
+        let Some(crops_blob) = crops_blob else {
+            continue;
+        };
+        if hash0.len() != HASH_BYTES || !decode_crops_into(&crops_blob, &mut crops_buf) {
+            continue;
+        }
+        let mut hashes = Vec::with_capacity(HASHES * HASH_BYTES);
+        hashes.extend_from_slice(&hash0);
+        hashes.extend_from_slice(&crops_buf);
+        out.push(SavedPicture {
+            position: position as usize,
+            source,
+            fp: Fingerprint { aspect, hashes },
+        });
+    }
+    Ok(out)
 }
 
 /// Forgets a message that no longer exists: its links, pictures and failed pictures. A
 /// snail it was counted as stays counted (it was posted, even if it's gone now).
 pub fn forget(conn: &Connection, message: u64) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM snail_messages WHERE message_id = ?1",
-        [message],
-    )?;
-    conn.execute(
-        "DELETE FROM snail_failures WHERE message_id = ?1",
-        [message],
-    )?;
+    conn.prepare_cached("DELETE FROM snail_messages WHERE message_id = ?1")?
+        .execute([message])?;
+    conn.prepare_cached("DELETE FROM snail_failures WHERE message_id = ?1")?
+        .execute([message])?;
     Ok(())
 }
 
@@ -328,16 +540,17 @@ pub fn drop_old_links(conn: &mut Connection, counts: fn(&str) -> bool) -> rusqli
         return Ok(0);
     }
     let keys: Vec<(i64, String)> = tx
-        .prepare("SELECT DISTINCT guild_id, key FROM snail_links")?
+        .prepare_cached("SELECT DISTINCT guild_id, key FROM snail_links")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut dropped = 0;
-    for (guild, key) in keys {
-        if !counts(&key) {
-            dropped += tx.execute(
-                "DELETE FROM snail_links WHERE guild_id = ?1 AND key = ?2",
-                params![guild, key],
-            )?;
+    {
+        let mut del_link =
+            tx.prepare_cached("DELETE FROM snail_links WHERE guild_id = ?1 AND key = ?2")?;
+        for (guild, key) in keys {
+            if !counts(&key) {
+                dropped += del_link.execute(params![guild, key])?;
+            }
         }
     }
     tx.execute("DELETE FROM snail_link_cleanup", [])?;
@@ -347,13 +560,14 @@ pub fn drop_old_links(conn: &mut Connection, counts: fn(&str) -> bool) -> rusqli
 
 /// Totals for the control panel: (links, pictures, crawl channels finished, crawl channels).
 pub fn stats(conn: &Connection) -> rusqlite::Result<(u64, u64, u64, u64)> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT (SELECT count(*) FROM snail_links), (SELECT count(*) FROM snail_pictures),
                 (SELECT coalesce(sum(finished), 0) FROM snail_crawl),
                 (SELECT count(*) FROM snail_crawl)",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )
+    )?
+    .query_row([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })
 }
 
 #[cfg(test)]
@@ -455,6 +669,81 @@ mod tests {
         assert!(message_links(&conn, 5).unwrap().is_empty());
         assert!(message_pictures(&conn, 6).unwrap().is_empty());
         assert!(waiting_failures(&conn, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_10_backfills_reentrantly_and_handles_malformed_rows() {
+        use crate::core::db::{CORE_MIGRATIONS, configure, migrate};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure(&mut conn).unwrap();
+        migrate(&mut conn, "core", CORE_MIGRATIONS).unwrap();
+        migrate(&mut conn, "snails", &MIGRATIONS[..9]).unwrap();
+
+        let valid_hashes: Vec<u8> = (0..(HASHES * HASH_BYTES))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        conn.execute(
+            "INSERT INTO snail_messages (message_id, guild_id, channel_id, author_id)
+             VALUES (1, 10, 20, 100), (2, 10, 20, 101)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO snail_pictures (message_id, position, guild_id, aspect, hashes, source)
+             VALUES (1, 0, 10, 1.5, ?1, 'cdn/good.png'),
+                    (2, 0, 10, 1.0, X'deadbeef', 'cdn/corrupt.png')",
+            params![valid_hashes],
+        )
+        .unwrap();
+
+        // Run Migration 10 SQL, simulate partial crash after inserting 1 crop row, then resume.
+        migrate(&mut conn, "snails", MIGRATIONS).unwrap();
+        conn.execute(
+            "INSERT INTO snail_picture_crops (message_id, position, guild_id, aspect, crops)
+             VALUES (1, 0, 10, 1.5, ?1)",
+            params![encode_crops(&valid_hashes[HASH_BYTES..]).unwrap()],
+        )
+        .unwrap();
+
+        assert_eq!(migrate_picture_crops(&mut conn).unwrap(), 2);
+        // Second invocation must be an instant no-op because `hashes` column is gone.
+        assert_eq!(migrate_picture_crops(&mut conn).unwrap(), 0);
+
+        // `snail_pictures_guild` was dropped; `snail_pictures` rebuilt without `hashes`.
+        let old_idx: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'snail_pictures_guild')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!old_idx);
+        let has_hashes: bool = conn
+            .prepare("PRAGMA table_info(snail_pictures)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|c| c.unwrap() == "hashes");
+        assert!(!has_hashes);
+
+        // Valid row reconstructs exact 2,592-byte fingerprint; corrupt row is skipped safely.
+        let pics1 = message_pictures(&conn, 1).unwrap();
+        assert_eq!(pics1.len(), 1);
+        assert_eq!(pics1[0].fp.hashes, valid_hashes);
+        assert!((pics1[0].fp.aspect - 1.5).abs() < 1e-6);
+        assert!(message_pictures(&conn, 2).unwrap().is_empty());
+
+        // `existing_messages` returns messages in either `snail_messages` or `snail_failures`.
+        conn.execute(
+            "INSERT INTO snail_failures (message_id, source, position, guild_id, channel_id,
+                 author_id, host, error, first_failed, last_tried, next_try, attempts)
+             VALUES (99, 'cdn/fail.png', 0, 10, 20, 102, 'cdn', '403', 1, 1, 601, 1)",
+            [],
+        )
+        .unwrap();
+        let existing = existing_messages(&conn, &[1, 2, 99, 12345]).unwrap();
+        assert_eq!(existing, HashSet::from([1, 2, 99]));
     }
 }
 

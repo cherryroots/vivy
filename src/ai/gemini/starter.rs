@@ -19,10 +19,12 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::hash::{Hash, Hasher};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 
 /// The message a starter holds. The model reads it (and its "ok") at the start of every
 /// conversation, so it says what it is.
@@ -42,6 +44,25 @@ pub(super) struct StarterCache {
 #[derive(Default)]
 pub struct Starters {
     pub(super) ids: Mutex<StarterCache>,
+    inflight: Mutex<HashMap<u64, Arc<OnceCell<Option<String>>>>>,
+}
+
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<u64, Arc<OnceCell<Option<String>>>>>,
+    key: u64,
+    cell: Arc<OnceCell<Option<String>>>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&self.key)
+            && Arc::ptr_eq(existing, &self.cell)
+            && (self.cell.initialized() || Arc::strong_count(&self.cell) <= 2)
+        {
+            map.remove(&self.key);
+        }
+    }
 }
 
 impl Starters {
@@ -51,6 +72,40 @@ impl Starters {
         cache.order.retain(|k| *k != key);
         cache.order.push_back(key);
         Some(id)
+    }
+
+    /// Returns the cached starter for `key` or deduplicates concurrent creation across tasks
+    /// sharing the same `key` (singleflight). Failed creations (`None`) are not cached so
+    /// subsequent callers can retry.
+    pub async fn get_or_init<F, Fut>(&self, key: u64, make: F) -> Option<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<String>>,
+    {
+        if let Some(id) = self.get(key) {
+            return Some(id);
+        }
+        let guard = InflightGuard {
+            inflight: &self.inflight,
+            key,
+            cell: {
+                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(OnceCell::new()))
+                    .clone()
+            },
+        };
+        let created = guard
+            .cell
+            .get_or_init(|| async {
+                let id = make().await;
+                if let Some(id) = &id {
+                    self.insert(key, id.clone());
+                }
+                id
+            })
+            .await;
+        created.clone()
     }
 
     pub fn insert(&self, key: u64, id: String) {
@@ -138,5 +193,75 @@ mod tests {
         assert_eq!(starters.get(0).as_deref(), Some("id_0"));
         assert_eq!(starters.get(1), None);
         assert_eq!(starters.get(999).as_deref(), Some("id_999"));
+    }
+
+    #[tokio::test]
+    async fn get_or_init_deduplicates_concurrent_starter_creation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let starters = Arc::new(Starters::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let starters = starters.clone();
+            let calls = calls.clone();
+            handles.push(tokio::spawn(async move {
+                starters
+                    .get_or_init(42, || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Some("starter_42".into())
+                    })
+                    .await
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.await.unwrap().as_deref(), Some("starter_42"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Failures return None without poisoning future attempts.
+        assert_eq!(starters.get_or_init(99, || async { None }).await, None);
+        assert_eq!(
+            starters
+                .get_or_init(99, || async { Some("starter_99".into()) })
+                .await
+                .as_deref(),
+            Some("starter_99")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_lone_get_or_init_removes_uninitialized_inflight_entry() {
+        use tokio::sync::Notify;
+
+        let starters = Arc::new(Starters::default());
+        let entered = Arc::new(Notify::new());
+        let entered_clone = entered.clone();
+        let starters_clone = starters.clone();
+        let fut = starters_clone.get_or_init(777, || async move {
+            entered_clone.notify_one();
+            std::future::pending::<Option<String>>().await
+        });
+
+        tokio::select! {
+            _ = fut => panic!("pending future should not resolve"),
+            _ = entered.notified() => {}
+        }
+
+        // Wait one tick for fut drop -> InflightGuard::drop to run cleanly.
+        assert!(
+            !starters.inflight.lock().unwrap().contains_key(&777),
+            "cancelling the lone inflight caller must remove the uninitialized OnceCell"
+        );
+
+        // Subsequent call creates starter cleanly instead of seeing stale/broken inflight state.
+        assert_eq!(
+            starters
+                .get_or_init(777, || async { Some("starter_777".into()) })
+                .await
+                .as_deref(),
+            Some("starter_777")
+        );
     }
 }

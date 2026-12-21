@@ -410,7 +410,7 @@ async fn run_list(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     let channel_id = asker.channel.get();
     let cards = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             Ok(store::list_cards(
                 conn,
                 guild_id,

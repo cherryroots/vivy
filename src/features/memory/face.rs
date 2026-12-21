@@ -256,7 +256,7 @@ fn retry_later(ctx: &BotCtx, scope: &str, wait: i64) {
         let owned = scope.clone();
         let mood = ctx
             .db
-            .call(move |conn| Ok(store::load(conn, &owned)?.remove(reflect::MOOD_FILE)))
+            .read(move |conn| Ok(store::load_one(conn, &owned, reflect::MOOD_FILE)?))
             .await;
         match mood {
             Ok(Some(mood)) => Box::pin(update(&ctx, &scope, &mood)).await,
@@ -305,7 +305,7 @@ pub async fn set_picture(
     let id = guild.get();
     let current = ctx
         .db
-        .call(move |conn| Ok(store::picture(conn, id, slot.field())?))
+        .read(move |conn| Ok(store::picture(conn, id, slot.field())?))
         .await?;
     if let Some((current, at)) = current {
         if current == name {
@@ -357,7 +357,7 @@ pub async fn sync_all(ctx: &BotCtx) {
     }
     let moods = ctx
         .db
-        .call(|conn| Ok(store::every_file(conn, reflect::MOOD_FILE)?))
+        .read(|conn| Ok(store::every_file(conn, reflect::MOOD_FILE)?))
         .await;
     let moods = match moods {
         Ok(moods) => moods,

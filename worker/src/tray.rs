@@ -20,18 +20,19 @@ use crate::log;
 use crate::server::{JobRecord, StatusKind, WorkerState};
 use crate::startup;
 use crate::ui::commands::{self, PlatformBridge, UiActionResult, UiCommand};
-use crate::ui::protocol::{UiContext, UiPushPayload};
+use crate::ui::protocol::UiContext;
 use crate::ui::window::{DashboardWindow, UserEvent, make_window_icon};
 use crate::updater::{self, StagedUpdate, UpdateState, UpdateStatus};
 
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(3);
 const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
-struct AtomicFlagReset(Arc<AtomicBool>);
+struct AtomicFlagReset(Arc<AtomicBool>, Arc<WorkerState>);
 
 impl Drop for AtomicFlagReset {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+        self.1.bump_state_rev();
     }
 }
 
@@ -254,6 +255,9 @@ pub fn run_tray(
     let mut last_kind = StatusKind::Busy;
     let mut last_refresh = Instant::now();
     let mut force_refresh = true;
+    let mut last_pushed_rev: u64 = 0;
+    let mut last_snapshot_at = Instant::now() - Duration::from_secs(2);
+    let mut force_snapshot = true;
 
     event_loop.run(move |event, _, control_flow| match event {
         Event::NewEvents(StartCause::Init) => {
@@ -297,6 +301,7 @@ pub fn run_tray(
             }
             UserEvent::PushNow => {
                 force_refresh = true;
+                force_snapshot = true;
             }
             UserEvent::SyncTrayStartup(enabled) => {
                 startup_item.set_checked(enabled);
@@ -340,6 +345,7 @@ pub fn run_tray(
                         log::warn(&format!("Failed to update Run on startup: {e}"));
                         startup_item.set_checked(!want);
                     } else {
+                        state.bump_state_rev();
                         log::info(&format!("Run on Windows startup set to {want}"));
                         force_refresh = true;
                     }
@@ -375,7 +381,11 @@ pub fn run_tray(
                                     )
                                     .is_ok()
                             {
-                                let guard = AtomicFlagReset(Arc::clone(&installing_update));
+                                let guard = AtomicFlagReset(
+                                    Arc::clone(&installing_update),
+                                    Arc::clone(&state),
+                                );
+                                state.bump_state_rev();
                                 let st = Arc::clone(&state);
                                 let up = Arc::clone(&updates);
                                 let upd_proxy = proxy.clone();
@@ -415,7 +425,11 @@ pub fn run_tray(
                                     )
                                     .is_ok()
                             {
-                                let guard = AtomicFlagReset(Arc::clone(&checking_updates));
+                                let guard = AtomicFlagReset(
+                                    Arc::clone(&checking_updates),
+                                    Arc::clone(&state),
+                                );
+                                state.bump_state_rev();
                                 let up = Arc::clone(&updates);
                                 let upd_proxy = proxy.clone();
                                 force_refresh = true;
@@ -556,11 +570,15 @@ pub fn run_tray(
                     && d.is_visible()
                     && d.is_ready()
                 {
-                    let payload = UiPushPayload {
-                        snapshot: ui_ctx.build_snapshot(startup::is_run_on_startup()),
-                        logs: ui_ctx.take_log_delta(),
-                    };
-                    d.push(&payload);
+                    let push_force = std::mem::take(&mut force_snapshot);
+                    if let Some(payload) = ui_ctx.build_tick_payload(
+                        &mut last_pushed_rev,
+                        &mut last_snapshot_at,
+                        push_force,
+                        startup::is_run_on_startup(),
+                    ) {
+                        d.push(&payload);
+                    }
                 }
             }
 

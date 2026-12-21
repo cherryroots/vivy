@@ -80,6 +80,8 @@ fn install_warmed_pool(
         renderer: caps.renderer,
         encoder: caps.encoder,
     });
+    drop(guard);
+    state.bump_state_rev();
 }
 
 pub(crate) fn warm_hot_pool(state: Arc<WorkerState>, env: RuntimeEnv) {
@@ -109,6 +111,8 @@ pub(crate) fn warm_hot_pool(state: Arc<WorkerState>, env: RuntimeEnv) {
                     renderer: "opengl".into(),
                     encoder: "auto".into(),
                 });
+                drop(guard);
+                state.bump_state_rev();
             }
 
             if !state.shutdown.load(Ordering::SeqCst)
@@ -147,7 +151,7 @@ pub(crate) fn drain_and_stop(state: &WorkerState) {
     if !state.begin_drain(DRAIN_TIMEOUT) {
         log::warn("Active renders did not finish within 20s drain window");
     }
-    state.shutdown.store(true, Ordering::SeqCst);
+    state.request_shutdown();
     state.shutdown_pool();
     if !state.wait_server_stopped(SERVER_STOP_TIMEOUT) {
         log::warn("HTTP server did not exit within 10s");
@@ -177,6 +181,7 @@ pub(crate) fn apply_update_with_recovery(
 #[cfg(target_os = "windows")]
 fn recover_after_failed_update(state: &Arc<WorkerState>) {
     state.shutdown.store(false, Ordering::SeqCst);
+    state.bump_state_rev();
     state.clear_drain();
     state.reset_server_stopped();
     spawn_server_thread(Arc::clone(state));
@@ -299,7 +304,13 @@ fn main() {
 
     let state = WorkerState::new(cfg.clone());
     let updates = Arc::new(UpdateState::new());
+    updates.bind_worker_state(&state);
     let installing_update = Arc::new(AtomicBool::new(false));
+
+    // Pre-warm GPU adapter detection off the UI thread before tray/dashboard queries `/health`.
+    thread::spawn(|| {
+        let _ = server::detect_gpu_name();
+    });
 
     // Periodically check GitHub Releases for a newer verified `vivy-worker.exe`.
     let upd_state = Arc::clone(&updates);
@@ -307,11 +318,12 @@ fn main() {
     let bg_installing = Arc::clone(&installing_update);
     thread::spawn(move || {
         #[cfg(target_os = "windows")]
-        struct FlagReset(Arc<AtomicBool>);
+        struct FlagReset(Arc<AtomicBool>, Arc<WorkerState>);
         #[cfg(target_os = "windows")]
         impl Drop for FlagReset {
             fn drop(&mut self) {
                 self.0.store(false, Ordering::SeqCst);
+                self.1.bump_state_rev();
             }
         }
 
@@ -340,7 +352,9 @@ fn main() {
                                     )
                                     .is_ok()
                             {
-                                let _guard = FlagReset(Arc::clone(&bg_installing));
+                                let _guard =
+                                    FlagReset(Arc::clone(&bg_installing), Arc::clone(&upd_worker));
+                                upd_worker.bump_state_rev();
                                 upd_state.set(updater::UpdateStatus::Installing(
                                     manifest.short_sha.clone(),
                                 ));

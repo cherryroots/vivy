@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::ai::{AudioReference, MusicRequest, ReplyFile, ToolDef, ToolReply};
+use crate::ai::{AudioReference, MusicRequest, ReplyFile, ToolConcurrency, ToolDef, ToolReply};
 use crate::core::{
     Asker, BotCtx, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
     DashboardTab, Feature, Respond as _, Result, Stat, user_error,
@@ -1085,6 +1085,14 @@ AUDIO REFERENCES (`reference_audio`): purely instrumental MP3/WAV only (3s–5mi
             return Some(label.to_string());
         }
         Some("🎵 Composing song with Lyria 4…".to_string())
+    }
+
+    fn tool_concurrency(&self, tool: &str, _args: &Value) -> ToolConcurrency {
+        if tool == LIST_TOOL {
+            ToolConcurrency::ReadOnly
+        } else {
+            ToolConcurrency::Mutating
+        }
     }
 
     async fn run_tool_with_pictures(

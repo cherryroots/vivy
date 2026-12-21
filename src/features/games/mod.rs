@@ -29,7 +29,7 @@ use twilight_model::channel::message::component::ButtonStyle;
 use twilight_model::id::Id;
 use twilight_model::id::marker::UserMarker;
 
-use crate::ai::ToolDef;
+use crate::ai::{ToolConcurrency, ToolDef};
 use crate::core::{
     Asker, BotCtx, Command, CommandCtx, ComponentInteraction, Feature, Respond as _, Response,
     Result, user_error,
@@ -141,6 +141,14 @@ impl Feature for Games {
 
     fn tool_status(&self, tool: &str, _args: &Value) -> Option<&'static str> {
         (tool == LEADERBOARD_TOOL).then_some("🏆 Checking game leaderboard…")
+    }
+
+    fn tool_concurrency(&self, tool: &str, _args: &Value) -> ToolConcurrency {
+        if tool == LEADERBOARD_TOOL {
+            ToolConcurrency::ReadOnly
+        } else {
+            ToolConcurrency::Mutating
+        }
     }
 
     async fn run_tool(

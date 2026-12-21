@@ -83,7 +83,34 @@ pub struct StagedInput {
 pub enum DaemonRequest {
     Health,
     Run(RunRequest),
+    RunTts(TtsJob),
     Workspace(WorkspaceRequest),
+}
+
+/// Trusted structured request for offline Kokoro-82M TTS synthesis.
+///
+/// Routed exclusively via [`DaemonRequest::RunTts`] so arbitrary `RunRequest` code
+/// from `sandbox_run` can never access the warm Kokoro worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsJob {
+    pub user_id: String,
+    pub text: String,
+    #[serde(default = "default_tts_voice")]
+    pub voice: String,
+    #[serde(default = "default_tts_output")]
+    pub output: String,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+fn default_tts_voice() -> String {
+    "af_heart".to_string()
+}
+
+fn default_tts_output() -> String {
+    "read_aloud.mp3".to_string()
 }
 
 /// Request to execute code inside an isolated gVisor container.
@@ -690,5 +717,19 @@ mod tests {
         }"#;
         let resp: RunResponse = serde_json::from_str(resp_json).unwrap();
         assert!(resp.page_files.is_empty());
+
+        let tts_req: DaemonRequest =
+            serde_json::from_str(r#"{"op":"run_tts","user_id":"42","text":"Hello world"}"#)
+                .unwrap();
+        match tts_req {
+            DaemonRequest::RunTts(job) => {
+                assert_eq!(job.user_id, "42");
+                assert_eq!(job.text, "Hello world");
+                assert_eq!(job.voice, "af_heart");
+                assert_eq!(job.output, "read_aloud.mp3");
+                assert_eq!(job.timeout_secs, DEFAULT_TIMEOUT_SECS);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

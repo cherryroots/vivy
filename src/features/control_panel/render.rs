@@ -19,6 +19,8 @@ mod format;
 mod graphs;
 mod spend;
 
+use std::sync::Arc;
+
 use chrono::{DateTime, TimeDelta, Utc};
 
 use self::format::{
@@ -66,7 +68,7 @@ pub struct Dashboard {
     pub panels: Vec<Panel>,
     /// The background loops, in the order they started.
     pub timers: Vec<TimerState>,
-    pub history: History,
+    pub history: Arc<History>,
 }
 
 pub struct AiView {
@@ -870,7 +872,7 @@ mod tests {
                 picture: Some(sample_face()),
             }],
             timers: sample_timers(now),
-            history: sample_history(now),
+            history: Arc::new(sample_history(now)),
         }
     }
 
@@ -946,8 +948,7 @@ mod tests {
         }
         for provider in ["claude", "openai"] {
             let midnight = month_bounds(now).0.timestamp();
-            first
-                .history
+            Arc::make_mut(&mut first.history)
                 .insert(history::spend_key(provider), vec![(midnight, 0.0)]);
         }
         let svg = online_svg(&first);
@@ -1014,7 +1015,7 @@ mod tests {
 
         // A new install: no history, no spend, a fallback, no errors.
         let mut fresh = sample(now);
-        fresh.history = History::new();
+        fresh.history = Arc::new(History::new());
         fresh.spends = Vec::new();
         fresh.panels = Vec::new();
         fresh.timers = Vec::new();

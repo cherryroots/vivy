@@ -11,8 +11,8 @@ use tracing::info;
 
 use super::folder::{self, Command, Folder, ROOT};
 use super::{recall, reflect, store};
-use crate::ai::{ToolCall, ToolDef, ToolReply, ToolRunner};
-use crate::core::{Asker, BotCtx, Result, user_error};
+use crate::ai::{ToolCall, ToolConcurrency, ToolDef, ToolReply, ToolRunner};
+use crate::core::{Asker, BotCtx, Feature, Result, user_error};
 use crate::util::text::break_boundary_tags;
 
 /// The most files listed next to a question. The model can view the folder for the rest.
@@ -189,6 +189,10 @@ pub struct FolderRunner {
 
 #[async_trait]
 impl ToolRunner for FolderRunner {
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
+        super::Memory.tool_concurrency(&call.name, &call.args)
+    }
+
     async fn run(&self, call: &ToolCall) -> ToolReply {
         if call.name != "memory" {
             return format!("Error: there is no tool named {}.", call.name).into();
@@ -217,14 +221,20 @@ pub async fn chat_context(ctx: &BotCtx, asker: &Asker, fresh: bool) -> Result<St
     let scope = store::scope(asker.guild.map(|g| g.get()), asker.user.get());
     let user = asker.user.get();
     let in_server = asker.guild.is_some();
-    let asker_dir = format!("{ROOT}/users/{user}");
+    let about_path = format!("{ROOT}/users/{user}/about.md");
     let (files, about_files, self_files) = ctx
         .db
         .read(move |conn| {
             let files = store::list(conn, &scope)?;
-            let about = store::files_under(conn, &scope, &asker_dir)?;
-            let self_files = if in_server || fresh {
+            let about = store::load_one(conn, &scope, &about_path)?
+                .map(|content| vec![(about_path, content)])
+                .unwrap_or_default();
+            let self_files = if fresh {
                 store::files_under(conn, &scope, SELF_DIR)?
+            } else if in_server {
+                store::load_one(conn, &scope, reflect::MOOD_FILE)?
+                    .map(|content| vec![(reflect::MOOD_FILE.to_string(), content)])
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -553,5 +563,66 @@ mod tests {
         assert!(!continued_dm.contains("<vivy_mood>"));
         assert!(continued_dm.contains("<memory_files>"));
         assert!(continued_dm.contains("<asker_about"));
+    }
+
+    #[tokio::test]
+    async fn folder_runner_delegates_tool_concurrency() {
+        use crate::core::Timers;
+        use crate::core::config::Config;
+        use crate::core::db::Db;
+        use crate::core::gateway::Gateway;
+        use crate::util::discord::{Http, UserId};
+        use std::sync::Arc;
+        use tokio::sync::broadcast;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+
+        let db = Db::open_in_memory().await.unwrap();
+        let (events, _) = broadcast::channel(4);
+        let ctx = BotCtx {
+            http: Arc::new(Http::new("Bot test".into())),
+            cache: Arc::new(
+                DefaultInMemoryCache::builder()
+                    .resource_types(ResourceType::empty())
+                    .build(),
+            ),
+            gateway: Arc::new(Gateway::new(Vec::new())),
+            application_id: UserId::new(1).cast(),
+            commands: Arc::new(Vec::new()),
+            db,
+            config: Arc::new(Config::default()),
+            ai: Default::default(),
+            web: reqwest::Client::new(),
+            events,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: Timers::default(),
+            features: Arc::new(Vec::new()),
+            bot_id: UserId::new(1),
+            bot_name: "Vivy".into(),
+            app_owners: Arc::new(Vec::new()),
+            started_at: Utc::now(),
+        };
+        let runner = FolderRunner {
+            ctx,
+            scope: "server:1".into(),
+        };
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "1".into(),
+                name: "memory".into(),
+                args: json!({"command": "view"}),
+            }),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "2".into(),
+                name: "memory".into(),
+                args: json!({"command": "str_replace"}),
+            }),
+            ToolConcurrency::Mutating
+        );
     }
 }
