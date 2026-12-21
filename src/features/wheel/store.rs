@@ -163,14 +163,15 @@ pub fn end_season(conn: &Connection, season: i64, now: i64) -> rusqlite::Result<
 
 /// The active season of every server, as (server, season).
 pub fn active_seasons(conn: &Connection) -> rusqlite::Result<Vec<(u64, i64)>> {
-    let mut stmt = conn.prepare("SELECT guild_id, id FROM wheel_seasons WHERE ended_at IS NULL")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT guild_id, id FROM wheel_seasons WHERE ended_at IS NULL")?;
     stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect()
 }
 
 /// Every season of the server, oldest first.
 pub fn seasons(conn: &Connection, guild: u64) -> rusqlite::Result<Vec<SeasonInfo>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, guild_id, started_at, ended_at FROM wheel_seasons
          WHERE guild_id = ?1 ORDER BY id",
     )?;
@@ -188,8 +189,9 @@ pub fn seasons(conn: &Connection, guild: u64) -> rusqlite::Result<Vec<SeasonInfo
 /// Reads a whole season: its options with their movies, and its rounds with their claims
 /// and bets, all in the order they were added.
 pub fn load_season(conn: &Connection, season: i64) -> rusqlite::Result<Season> {
-    let mut stmt = conn
-        .prepare("SELECT user_id, movie FROM wheel_options WHERE season_id = ?1 ORDER BY rowid")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT user_id, movie FROM wheel_options WHERE season_id = ?1 ORDER BY rowid",
+    )?;
     let rows = stmt
         .query_map([season], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<(u64, Option<String>)>>>()?;
@@ -202,7 +204,7 @@ pub fn load_season(conn: &Connection, season: i64) -> rusqlite::Result<Season> {
         }
     }
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, number, winner_id FROM wheel_rounds WHERE season_id = ?1 ORDER BY number",
     )?;
     let mut rounds = stmt
@@ -217,7 +219,7 @@ pub fn load_season(conn: &Connection, season: i64) -> rusqlite::Result<Season> {
         })?
         .collect::<rusqlite::Result<Vec<Round>>>()?;
 
-    let mut claims_stmt = conn.prepare(
+    let mut claims_stmt = conn.prepare_cached(
         "SELECT c.round_id, c.user_id
          FROM wheel_claims c
          JOIN wheel_rounds r ON r.id = c.round_id
@@ -233,7 +235,7 @@ pub fn load_season(conn: &Connection, season: i64) -> rusqlite::Result<Season> {
     }
 
     // Updating a bet keeps its row, so a changed bet stays in its place, like in voltgpt.
-    let mut bets_stmt = conn.prepare(
+    let mut bets_stmt = conn.prepare_cached(
         "SELECT b.round_id, b.by_id, b.on_id, b.amount
          FROM wheel_bets b
          JOIN wheel_rounds r ON r.id = b.round_id
@@ -377,7 +379,8 @@ pub fn set_name(
 
 /// The names players of the server chose, by user.
 pub fn chosen_names(conn: &Connection, guild: u64) -> rusqlite::Result<HashMap<u64, String>> {
-    let mut stmt = conn.prepare("SELECT user_id, name FROM wheel_names WHERE guild_id = ?1")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT user_id, name FROM wheel_names WHERE guild_id = ?1")?;
     stmt.query_map([guild], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect()
 }

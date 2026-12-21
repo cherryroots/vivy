@@ -12,6 +12,7 @@ use twilight_model::gateway::GatewayReaction;
 
 use super::interaction::{Command, ComponentInteraction, ModalInteraction};
 use super::{BotCtx, BotEvent, Result};
+pub use crate::ai::ToolConcurrency;
 use crate::ai::{ToolDef, ToolReply};
 use crate::util::discord::{ChannelId, Draft, GuildId, Message, MessageId, UserId};
 
@@ -100,6 +101,12 @@ pub trait Feature: Send + Sync + 'static {
     /// `"🔍 Searching messages for “cats”…"`. Defaults to [`Feature::tool_status`].
     fn dynamic_tool_status(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
         self.tool_status(tool, args).map(str::to_string)
+    }
+
+    /// Whether calling `tool` with `args` is read-only (safe to execute in parallel with
+    /// adjacent read-only tool calls) or mutating (runs sequentially as an ordering barrier).
+    fn tool_concurrency(&self, _tool: &str, _args: &serde_json::Value) -> ToolConcurrency {
+        ToolConcurrency::Mutating
     }
 
     /// Runs one of [`Feature::tools`] for the person who asked. Returns text for the model.

@@ -1,12 +1,21 @@
 //! Older messages with the same links or pictures, and the snails counted.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rusqlite::{Connection, params, params_from_iter};
 
+use super::decode_crops_into;
 use crate::features::snails::fingerprint::{
-    Fingerprint, HASH_BYTES, HASHES, MATCH_DISTANCE, distance,
+    CROPS_BYTES, Fingerprint, HASH_BYTES, MATCH_DISTANCE, crops_might_match_aspect,
+    distance_checked_against_hash0, distance_whole_against_crops,
 };
+#[cfg(test)]
+use crate::features::snails::fingerprint::{HASHES, distance};
+
+thread_local! {
+    static DECOMP_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; CROPS_BYTES]);
+}
 
 /// A stored message.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,7 +33,7 @@ pub fn same_links(
     before: u64,
 ) -> rusqlite::Result<Vec<Posted>> {
     let mut found = Vec::new();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT m.message_id, m.channel_id, m.author_id
          FROM snail_links l JOIN snail_messages m USING (message_id)
          WHERE l.guild_id = ?1 AND l.key = ?2 AND l.message_id < ?3
@@ -69,6 +78,7 @@ pub struct CandidateMatch {
 }
 
 /// A stored picture as [`pictures_after`] reads it, for comparing (join-deferred).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ScannedFingerprint {
     pub message: u64,
@@ -76,37 +86,54 @@ pub struct ScannedFingerprint {
     pub fp: Fingerprint,
 }
 
-/// Keyset pagination cursor `(aspect, message_id, position)` for [`pictures_after`].
+/// Pass 1 stored row: compact 32-byte `hash0` from `snail_pictures`.
+#[derive(Debug, Clone)]
+pub struct ScannedHash0 {
+    pub message: u64,
+    pub position: usize,
+    pub aspect: f32,
+    pub hash0: [u8; HASH_BYTES],
+}
+
+/// Pass 2 stored row: `zstd`-compressed crop hashes from `snail_picture_crops`.
+#[derive(Debug, Clone)]
+pub struct ScannedCrops {
+    pub message: u64,
+    pub position: usize,
+    pub aspect: f32,
+    pub crops: Vec<u8>,
+}
+
+/// Keyset pagination cursor `(aspect, message_id, position)` for [`hash0_after`] / [`crops_after`].
 pub type PictureCursor = (f64, u64, i64);
 
-/// How many stored pictures [`pictures_after`] reads per call, so other database work can
-/// run in between on a big server. (About 2.6 KB each, so a chunk is about 13 MB.)
+/// How many stored pictures each keyset page reads per call, so other database work can
+/// run in between on a big server.
 pub const SCAN_CHUNK: i64 = 5_000;
 
-/// One chunk of the server's pictures older than message `before` within `(cursor, max_aspect]`:
-/// uses keyset pagination on `(aspect, message_id, position)` so SQLite reads
-/// `snail_pictures_guild_aspect` directly without joining `snail_messages` or sorting.
-/// Start each interval with `cursor = (interval_min as f64, 0, -1)`.
-pub fn pictures_after(
+/// Pass 1: one chunk of `hash0` rows older than `before` within `(cursor, max_aspect]`,
+/// reading `snail_pictures_guild_aspect` directly without reading crop blobs or joining
+/// `snail_messages`.
+pub fn hash0_after(
     conn: &Connection,
     guild: u64,
     before: u64,
     max_aspect: f32,
     cursor: PictureCursor,
-) -> rusqlite::Result<(Vec<ScannedFingerprint>, Option<PictureCursor>)> {
-    pictures_after_limit(conn, guild, before, max_aspect, cursor, SCAN_CHUNK)
+) -> rusqlite::Result<(Vec<ScannedHash0>, Option<PictureCursor>)> {
+    hash0_after_limit(conn, guild, before, max_aspect, cursor, SCAN_CHUNK)
 }
 
-fn pictures_after_limit(
+fn hash0_after_limit(
     conn: &Connection,
     guild: u64,
     before: u64,
     max_aspect: f32,
     cursor: PictureCursor,
     limit: i64,
-) -> rusqlite::Result<(Vec<ScannedFingerprint>, Option<PictureCursor>)> {
+) -> rusqlite::Result<(Vec<ScannedHash0>, Option<PictureCursor>)> {
     let mut stmt = conn.prepare_cached(
-        "SELECT message_id, position, aspect, hashes
+        "SELECT message_id, position, aspect, hash0
          FROM snail_pictures
          WHERE guild_id = ?1
            AND (aspect, message_id, position) > (?2, ?3, ?4)
@@ -132,10 +159,140 @@ fn pictures_after_limit(
         let aspect_f64: f64 = row.get(2)?;
         last = (aspect_f64, message, position_i64);
         count += 1;
-        let hashes: Vec<u8> = row.get(3)?;
-        if hashes.len() != HASHES * HASH_BYTES {
+        let hash0_vec: Vec<u8> = row.get(3)?;
+        let Ok(hash0) = <[u8; HASH_BYTES]>::try_from(hash0_vec.as_slice()) else {
+            continue;
+        };
+        found.push(ScannedHash0 {
+            message,
+            position: position_i64 as usize,
+            aspect: aspect_f64 as f32,
+            hash0,
+        });
+    }
+    let next = (count == limit).then_some(last);
+    Ok((found, next))
+}
+
+/// Pass 2: one chunk of compressed crop rows older than `before` within `(cursor, max_aspect]`,
+/// reading `snail_picture_crops_guild_aspect` directly.
+pub fn crops_after(
+    conn: &Connection,
+    guild: u64,
+    before: u64,
+    max_aspect: f32,
+    cursor: PictureCursor,
+) -> rusqlite::Result<(Vec<ScannedCrops>, Option<PictureCursor>)> {
+    crops_after_limit(conn, guild, before, max_aspect, cursor, SCAN_CHUNK)
+}
+
+fn crops_after_limit(
+    conn: &Connection,
+    guild: u64,
+    before: u64,
+    max_aspect: f32,
+    cursor: PictureCursor,
+    limit: i64,
+) -> rusqlite::Result<(Vec<ScannedCrops>, Option<PictureCursor>)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT message_id, position, aspect, crops
+         FROM snail_picture_crops
+         WHERE guild_id = ?1
+           AND (aspect, message_id, position) > (?2, ?3, ?4)
+           AND aspect <= ?5
+           AND message_id < ?6
+         ORDER BY aspect, message_id, position
+         LIMIT ?7",
+    )?;
+    let mut rows = stmt.query(params![
+        guild,
+        cursor.0,
+        cursor.1,
+        cursor.2,
+        max_aspect as f64,
+        before,
+        limit
+    ])?;
+    let mut found = Vec::new();
+    let (mut last, mut count) = (cursor, 0);
+    while let Some(row) = rows.next()? {
+        let message: u64 = row.get(0)?;
+        let position_i64: i64 = row.get(1)?;
+        let aspect_f64: f64 = row.get(2)?;
+        last = (aspect_f64, message, position_i64);
+        count += 1;
+        let crops: Vec<u8> = row.get(3)?;
+        found.push(ScannedCrops {
+            message,
+            position: position_i64 as usize,
+            aspect: aspect_f64 as f32,
+            crops,
+        });
+    }
+    let next = (count == limit).then_some(last);
+    Ok((found, next))
+}
+
+#[cfg(test)]
+pub fn pictures_after(
+    conn: &Connection,
+    guild: u64,
+    before: u64,
+    max_aspect: f32,
+    cursor: PictureCursor,
+) -> rusqlite::Result<(Vec<ScannedFingerprint>, Option<PictureCursor>)> {
+    pictures_after_limit(conn, guild, before, max_aspect, cursor, SCAN_CHUNK)
+}
+
+#[cfg(test)]
+fn pictures_after_limit(
+    conn: &Connection,
+    guild: u64,
+    before: u64,
+    max_aspect: f32,
+    cursor: PictureCursor,
+    limit: i64,
+) -> rusqlite::Result<(Vec<ScannedFingerprint>, Option<PictureCursor>)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.message_id, p.position, p.aspect, p.hash0, c.crops
+         FROM snail_pictures p
+         LEFT JOIN snail_picture_crops c
+             ON c.message_id = p.message_id AND c.position = p.position
+         WHERE p.guild_id = ?1
+           AND (p.aspect, p.message_id, p.position) > (?2, ?3, ?4)
+           AND p.aspect <= ?5
+           AND p.message_id < ?6
+         ORDER BY p.aspect, p.message_id, p.position
+         LIMIT ?7",
+    )?;
+    let mut rows = stmt.query(params![
+        guild,
+        cursor.0,
+        cursor.1,
+        cursor.2,
+        max_aspect as f64,
+        before,
+        limit
+    ])?;
+    let mut found = Vec::new();
+    let (mut last, mut count) = (cursor, 0);
+    let mut crops_buf = vec![0u8; CROPS_BYTES];
+    while let Some(row) = rows.next()? {
+        let message: u64 = row.get(0)?;
+        let position_i64: i64 = row.get(1)?;
+        let aspect_f64: f64 = row.get(2)?;
+        last = (aspect_f64, message, position_i64);
+        count += 1;
+        let hash0: Vec<u8> = row.get(3)?;
+        let Some(crops_blob) = row.get::<_, Option<Vec<u8>>>(4)? else {
+            continue;
+        };
+        if hash0.len() != HASH_BYTES || !decode_crops_into(&crops_blob, &mut crops_buf) {
             continue;
         }
+        let mut hashes = Vec::with_capacity(HASHES * HASH_BYTES);
+        hashes.extend_from_slice(&hash0);
+        hashes.extend_from_slice(&crops_buf);
         found.push(ScannedFingerprint {
             message,
             position: position_i64 as usize,
@@ -187,8 +344,82 @@ pub fn resolve_posts(
     Ok(posts)
 }
 
+/// Pass 1 CPU check: compares all 81 hashes of each checked picture against stored `hash0`.
+pub fn close_to_hash0(checked: &[Fingerprint], stored: &[ScannedHash0]) -> Vec<CandidateMatch> {
+    let mut found = Vec::new();
+    for row in stored {
+        for (i, fp) in checked.iter().enumerate() {
+            let d = distance_checked_against_hash0(fp, row.aspect, &row.hash0);
+            if d <= MATCH_DISTANCE {
+                found.push(CandidateMatch {
+                    message: row.message,
+                    position: row.position,
+                    checked: i,
+                    distance: d,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Pass 2 CPU check: compares `checked[i][0]` against stored compressed `crops` using a
+/// thread-local 2,560-byte decompression buffer, skipping rows with incompatible crop ratios
+/// or where Pass 1 already achieved distance `0`, and returning new or tighter (`d2 < d1`)
+/// candidate matches.
+pub fn close_to_crops(
+    checked: &[Fingerprint],
+    stored: &[ScannedCrops],
+    pass1_best: &HashMap<(u64, usize, usize), u32>,
+) -> Vec<CandidateMatch> {
+    let mut found = Vec::new();
+    if checked.is_empty() || stored.is_empty() {
+        return found;
+    }
+    let mut eligible: Vec<usize> = Vec::with_capacity(checked.len());
+    DECOMP_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() != CROPS_BYTES {
+            buf.resize(CROPS_BYTES, 0);
+        }
+        for row in stored {
+            eligible.clear();
+            for (i, fp) in checked.iter().enumerate() {
+                if pass1_best.get(&(row.message, row.position, i)) == Some(&0) {
+                    continue;
+                }
+                if crops_might_match_aspect(fp.aspect, row.aspect) {
+                    eligible.push(i);
+                }
+            }
+            if eligible.is_empty() {
+                continue;
+            }
+            if !decode_crops_into(&row.crops, &mut buf) {
+                continue;
+            }
+            for &i in &eligible {
+                let d2 = distance_whole_against_crops(&checked[i], row.aspect, &buf);
+                if d2 <= MATCH_DISTANCE {
+                    let prev = pass1_best.get(&(row.message, row.position, i)).copied();
+                    if prev.is_none_or(|d1| d2 < d1) {
+                        found.push(CandidateMatch {
+                            message: row.message,
+                            position: row.position,
+                            checked: i,
+                            distance: d2,
+                        });
+                    }
+                }
+            }
+        }
+    });
+    found
+}
+
 /// All stored pictures within [`MATCH_DISTANCE`] of any of `checked` (no pre-truncation).
 /// Pure CPU work: run it on a blocking thread for a big chunk.
+#[cfg(test)]
 pub fn close_to(checked: &[Fingerprint], stored: &[ScannedFingerprint]) -> Vec<CandidateMatch> {
     let mut found = Vec::new();
     for row in stored {
@@ -222,21 +453,21 @@ pub struct Catch {
 
 /// Notes that a new message was a snail.
 pub fn record_caught(conn: &Connection, catch: &Catch) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR IGNORE INTO snail_caught
             (message_id, guild_id, author_id, caught_at, channel_id, original_id,
              original_channel_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            catch.message,
-            catch.guild,
-            catch.author,
-            catch.at,
-            catch.channel,
-            catch.original.message,
-            catch.original.channel
-        ],
-    )?;
+    )?
+    .execute(params![
+        catch.message,
+        catch.guild,
+        catch.author,
+        catch.at,
+        catch.channel,
+        catch.original.message,
+        catch.original.channel
+    ])?;
     Ok(())
 }
 
@@ -265,25 +496,37 @@ pub fn recent_caught(
 }
 
 /// Like [`recent_caught`], keeping only rows for which `allowed` returns true (used to
-/// hide snails from channels where snails is turned off).
+/// hide snails from channels where snails is turned off), optionally filtered by `author`
+/// in SQL.
 pub fn recent_caught_matching(
     conn: &Connection,
     guild: u64,
+    limit: usize,
+    allowed: impl FnMut(&RecentCatch) -> bool,
+) -> rusqlite::Result<Vec<RecentCatch>> {
+    recent_caught_matching_author(conn, guild, None, limit, allowed)
+}
+
+/// Like [`recent_caught_matching`], filtering by `author_id` in SQL when `author` is `Some`.
+pub fn recent_caught_matching_author(
+    conn: &Connection,
+    guild: u64,
+    author: Option<u64>,
     limit: usize,
     mut allowed: impl FnMut(&RecentCatch) -> bool,
 ) -> rusqlite::Result<Vec<RecentCatch>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT c.message_id, COALESCE(c.channel_id, m.channel_id), c.author_id, c.caught_at,
                 c.original_channel_id, c.original_id
          FROM snail_caught c
          LEFT JOIN snail_messages m ON m.message_id = c.message_id
-         WHERE c.guild_id = ?1
+         WHERE c.guild_id = ?1 AND (?2 IS NULL OR c.author_id = ?2)
          ORDER BY c.caught_at DESC, c.message_id DESC",
     )?;
-    let mut rows = stmt.query([guild])?;
+    let mut rows = stmt.query(params![guild, author])?;
     let mut found = Vec::new();
     while let Some(row) = rows.next()? {
         let original_channel: Option<u64> = row.get(4)?;
@@ -308,25 +551,20 @@ pub fn recent_caught_matching(
 /// Clears the server's counted snails, for a fresh leaderboard. The saved links and pictures
 /// stay, so later reposts of older posts still count. Returns how many were cleared.
 pub fn reset_caught(conn: &Connection, guild: u64) -> rusqlite::Result<usize> {
-    conn.execute("DELETE FROM snail_caught WHERE guild_id = ?1", [guild])
+    conn.prepare_cached("DELETE FROM snail_caught WHERE guild_id = ?1")?
+        .execute([guild])
 }
 
 /// Whether a message was already counted as a snail.
 pub fn is_caught(conn: &Connection, message: u64) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM snail_caught WHERE message_id = ?1)",
-        [message],
-        |row| row.get(0),
-    )
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM snail_caught WHERE message_id = ?1)")?
+        .query_row([message], |row| row.get(0))
 }
 
 /// Snails caught since `since`, in every server.
 pub fn caught_since(conn: &Connection, since: i64) -> rusqlite::Result<u64> {
-    conn.query_row(
-        "SELECT count(*) FROM snail_caught WHERE caught_at >= ?1",
-        [since],
-        |row| row.get(0),
-    )
+    conn.prepare_cached("SELECT count(*) FROM snail_caught WHERE caught_at >= ?1")?
+        .query_row([since], |row| row.get(0))
 }
 
 /// The server's top snailers since `since` (0 for all time): (author, snails), most first,
@@ -337,7 +575,7 @@ pub fn top_snailers(
     since: i64,
     limit: usize,
 ) -> rusqlite::Result<Vec<(u64, u64)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT author_id, count(*) AS snails FROM snail_caught
          WHERE guild_id = ?1 AND caught_at >= ?2
          GROUP BY author_id ORDER BY snails DESC, author_id LIMIT ?3",
@@ -346,6 +584,41 @@ pub fn top_snailers(
         Ok((row.get(0)?, row.get(1)?))
     })?
     .collect()
+}
+
+/// One author's leaderboard stats since `since` in `guild`: `Some((rank, snails, total_authors))`
+/// computed in SQL via `COUNT(*) + 1`, or `None` when the author has 0 snails.
+pub fn author_snail_stats(
+    conn: &Connection,
+    guild: u64,
+    author: u64,
+    since: i64,
+) -> rusqlite::Result<Option<(usize, u64, usize)>> {
+    let snails: u64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM snail_caught
+             WHERE guild_id = ?1 AND author_id = ?2 AND caught_at >= ?3",
+        )?
+        .query_row(params![guild, author, since], |row| row.get(0))?;
+    if snails == 0 {
+        return Ok(None);
+    }
+    let (rank, total): (usize, usize) = conn
+        .prepare_cached(
+            "WITH counts AS (
+                 SELECT author_id, count(*) AS snails
+                 FROM snail_caught
+                 WHERE guild_id = ?1 AND caught_at >= ?3
+                 GROUP BY author_id
+             )
+             SELECT
+                 1 + (SELECT count(*) FROM counts WHERE snails > ?4 OR (snails = ?4 AND author_id < ?2)),
+                 (SELECT count(*) FROM counts)",
+        )?
+        .query_row(params![guild, author, since, snails], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    Ok(Some((rank, snails, total)))
 }
 
 #[cfg(test)]
@@ -455,11 +728,12 @@ mod tests {
         let got: Vec<(u64, usize)> = scanned.iter().map(|s| (s.message, s.position)).collect();
         assert_eq!(got, [(1, 0), (1, 1), (2, 0)]);
 
-        // EXPLAIN QUERY PLAN must use snail_pictures_guild_aspect without SCAN or TEMP B-TREE.
-        let mut stmt = conn
-            .prepare(
+        // EXPLAIN QUERY PLAN must use snail_pictures_guild_aspect and snail_picture_crops_guild_aspect
+        // without SCAN or TEMP B-TREE.
+        for (sql, expected_idx) in [
+            (
                 "EXPLAIN QUERY PLAN
-                 SELECT message_id, position, aspect, hashes
+                 SELECT message_id, position, aspect, hash0
                  FROM snail_pictures
                  WHERE guild_id = ?1
                    AND (aspect, message_id, position) > (?2, ?3, ?4)
@@ -467,36 +741,174 @@ mod tests {
                    AND message_id < ?6
                  ORDER BY aspect, message_id, position
                  LIMIT ?7",
-            )
-            .unwrap();
-        let details: Vec<String> = stmt
-            .query_map(
-                params![
-                    1u64,
-                    min_a as f64,
-                    0u64,
-                    -1i64,
-                    max_a as f64,
-                    100u64,
-                    5000i64
-                ],
-                |row| row.get::<_, String>(3),
-            )
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        let joined = details.join(" | ");
-        assert!(
-            joined.contains("snail_pictures_guild_aspect"),
-            "expected snail_pictures_guild_aspect in query plan: {joined}"
+                "snail_pictures_guild_aspect",
+            ),
+            (
+                "EXPLAIN QUERY PLAN
+                 SELECT message_id, position, aspect, crops
+                 FROM snail_picture_crops
+                 WHERE guild_id = ?1
+                   AND (aspect, message_id, position) > (?2, ?3, ?4)
+                   AND aspect <= ?5
+                   AND message_id < ?6
+                 ORDER BY aspect, message_id, position
+                 LIMIT ?7",
+                "snail_picture_crops_guild_aspect",
+            ),
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(
+                    params![
+                        1u64,
+                        min_a as f64,
+                        0u64,
+                        -1i64,
+                        max_a as f64,
+                        100u64,
+                        5000i64
+                    ],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains(expected_idx),
+                "expected {expected_idx} in query plan: {joined}"
+            );
+            assert!(
+                !joined.contains("SCAN "),
+                "unexpected table scan in query plan: {joined}"
+            );
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "unexpected temp B-tree sort in query plan: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_pass_hash0_and_crops_match_legacy_close_to_bit_for_bit() {
+        let mut conn = test_connection("snails", MIGRATIONS);
+        let mk_fp = |aspect: f32, seed: u8, crop_override: Option<(usize, u8)>| {
+            let mut hashes = Vec::with_capacity(HASHES * HASH_BYTES);
+            for idx in 0..HASHES {
+                let val = if crop_override.is_some_and(|(ci, _)| ci == idx) {
+                    crop_override.unwrap().1
+                } else {
+                    seed.wrapping_add(idx as u8)
+                };
+                hashes.extend_from_slice(&[val; HASH_BYTES]);
+            }
+            Fingerprint { aspect, hashes }
+        };
+
+        // Message 10: hash0 matches checked[0] exactly (distance 0).
+        // Message 11: hash0 differs completely (all bits flipped), but crop 5 matches checked[0].hash0!
+        // Message 12: hash0 is slightly noisy (2 bytes = 16 bits), crop 10 is exact (distance 0) -> Pass 2 tightens!
+        // Message 13: completely unrelated.
+        save_now(
+            &mut conn,
+            &indexed(10, &[], vec![mk_fp(1.0, 0x10, None)]),
+            0,
         );
-        assert!(
-            !joined.contains("SCAN "),
-            "unexpected table scan in query plan: {joined}"
+        save_now(
+            &mut conn,
+            &indexed(11, &[], vec![mk_fp(1.0, 0xFF, Some((5, 0x42)))]),
+            0,
         );
-        assert!(
-            !joined.contains("TEMP B-TREE"),
-            "unexpected temp B-tree sort in query plan: {joined}"
+        let mut msg12_fp = mk_fp(1.0, 0x42, Some((10, 0x42)));
+        msg12_fp.hashes[0] ^= 0xFF;
+        msg12_fp.hashes[1] ^= 0xFF; // 16 bits difference on hash0
+        save_now(&mut conn, &indexed(12, &[], vec![msg12_fp]), 0);
+        save_now(
+            &mut conn,
+            &indexed(13, &[], vec![mk_fp(1.0, 0xAA, None)]),
+            0,
+        );
+
+        let checked = vec![mk_fp(1.0, 0x42, Some((3, 0x10)))];
+        let (min_a, max_a) = aspect_bounds(1.0);
+        let (legacy_rows, _) = pictures_after(&conn, 1, 999, max_a, (min_a as f64, 0, -1)).unwrap();
+        let mut expected = close_to(&checked, &legacy_rows);
+        expected.sort_by_key(|c| (c.distance, c.message, c.position, c.checked));
+
+        let (h0_rows, _) = hash0_after(&conn, 1, 999, max_a, (min_a as f64, 0, -1)).unwrap();
+        let p1 = close_to_hash0(&checked, &h0_rows);
+        let mut best_map: HashMap<(u64, usize, usize), u32> = HashMap::new();
+        for m in p1 {
+            best_map
+                .entry((m.message, m.position, m.checked))
+                .and_modify(|d| *d = (*d).min(m.distance))
+                .or_insert(m.distance);
+        }
+        let (crop_rows, _) = crops_after(&conn, 1, 999, max_a, (min_a as f64, 0, -1)).unwrap();
+        for m in close_to_crops(&checked, &crop_rows, &best_map) {
+            best_map
+                .entry((m.message, m.position, m.checked))
+                .and_modify(|d| *d = (*d).min(m.distance))
+                .or_insert(m.distance);
+        }
+        let mut actual: Vec<CandidateMatch> = best_map
+            .into_iter()
+            .map(|((message, position, checked), distance)| CandidateMatch {
+                message,
+                position,
+                checked,
+                distance,
+            })
+            .collect();
+        actual.sort_by_key(|c| (c.distance, c.message, c.position, c.checked));
+
+        let norm = |v: &[CandidateMatch]| {
+            v.iter()
+                .map(|c| (c.message, c.position, c.checked, c.distance))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(norm(&actual), norm(&expected));
+        // Specifically verify msg 10 (via checked[0].crop 3 == 0x10), msg 11 (via stored crop 5 == 0x42),
+        // and msg 12 (tightened from 16 -> 0 via Pass 2).
+        assert_eq!(
+            norm(&actual),
+            vec![(10, 0, 0, 0), (11, 0, 0, 0), (12, 0, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn author_snail_stats_and_author_recent_filter_match_top_snailers() {
+        let conn = test_connection("snails", MIGRATIONS);
+        for (msg, author, at) in [
+            (1, 10, 1000),
+            (2, 10, 2000),
+            (3, 10, 3000),
+            (4, 20, 2000),
+            (5, 20, 3000),
+            (6, 30, 2000),
+            (7, 30, 3000),
+        ] {
+            record_caught(&conn, &catch(1, msg, author, at)).unwrap();
+        }
+        // Author 20 and 30 tie at 2 snails; lower author_id (20) ranks #2, 30 ranks #3.
+        assert_eq!(
+            author_snail_stats(&conn, 1, 10, 0).unwrap(),
+            Some((1, 3, 3))
+        );
+        assert_eq!(
+            author_snail_stats(&conn, 1, 20, 0).unwrap(),
+            Some((2, 2, 3))
+        );
+        assert_eq!(
+            author_snail_stats(&conn, 1, 30, 0).unwrap(),
+            Some((3, 2, 3))
+        );
+        assert_eq!(author_snail_stats(&conn, 1, 99, 0).unwrap(), None);
+
+        let filtered = recent_caught_matching_author(&conn, 1, Some(20), 10, |_| true).unwrap();
+        assert_eq!(
+            filtered.iter().map(|c| c.message).collect::<Vec<_>>(),
+            vec![5, 4]
         );
     }
 

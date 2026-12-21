@@ -10,7 +10,7 @@ use super::tools::{left_out_note, list_arg};
 use crate::ai::{ToolDef, ToolReply};
 use crate::core::{Asker, BotCtx, Result, user_error};
 use crate::util::discord::UserId;
-use crate::util::people::{Lookup, ProfilePicture, profile_picture};
+use crate::util::people::{Lookup, ProfilePicture, profile_picture_cached};
 
 pub const TOOL: &str = "look_at_profile_picture";
 
@@ -52,7 +52,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<ToolReply>
     let found = join_all(
         queries
             .iter()
-            .map(|query| profile_picture(&ctx.http, &lookup, *query, SIZE)),
+            .map(|query| profile_picture_cached(&ctx.cache, &ctx.http, &lookup, *query, SIZE)),
     )
     .await;
 

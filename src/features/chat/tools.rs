@@ -29,7 +29,7 @@ pub(super) use crate::util::discord::message_link;
 pub(super) use crate::util::message_links::{
     can_read, find_message_links, linked_message, parse_link, why_not_readable,
 };
-use crate::util::people::{find_member, parse_user_id};
+use crate::util::people::{ResolvedMember, find_member_cached, parse_user_id};
 use crate::util::shorten;
 
 /// Each message is cut to this many characters in tool results.
@@ -415,6 +415,16 @@ fn snapshot_from_member(member: crate::util::discord::Member) -> MemberSnapshot 
     }
 }
 
+fn snapshot_from_resolved(member: ResolvedMember) -> MemberSnapshot {
+    MemberSnapshot {
+        user_id: member.user.id,
+        display: member_name(member.nick.as_deref(), &member.user).to_string(),
+        username: member.user.name,
+        roles: member.roles,
+        joined_at: member.joined_at,
+    }
+}
+
 async fn user_info(ctx: &BotCtx, asker: &Asker, user: Option<&str>) -> Result<String> {
     let Some(guild_id) = asker.guild else {
         // A DM has no member list to search by name, so only a mention or ID finds someone.
@@ -448,12 +458,9 @@ async fn user_info(ctx: &BotCtx, asker: &Asker, user: Option<&str>) -> Result<St
             Some(snapshot) => snapshot,
             None => snapshot_from_member(get_member(&ctx.http, guild_id, asker.user).await?),
         },
-        Some(query) => {
-            match parse_user_id(query).and_then(|id| cached_member_snapshot(ctx, guild_id, id)) {
-                Some(snapshot) => snapshot,
-                None => snapshot_from_member(find_member(&ctx.http, guild_id, query).await?),
-            }
-        }
+        Some(query) => snapshot_from_resolved(
+            find_member_cached(&ctx.cache, &ctx.http, guild_id, query).await?,
+        ),
     };
 
     // Presences come from the gateway (the Presence intent), so only the cache has them.

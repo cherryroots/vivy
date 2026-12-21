@@ -1,8 +1,8 @@
 //! `POST /run` handler, path sandboxing, and deadlock-free cold subprocess execution.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::{BufReader, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,8 +22,9 @@ use crate::log;
 use crate::scripts;
 
 use super::http::{
-    MAX_BODY_BYTES, ParsedHeaders, check_auth, read_body_with_timeout, respond_json,
-    validate_body_headers,
+    BIN_BODY_READ_DEADLINE, MAX_BIN_BODY_BYTES, MAX_BODY_BYTES, ParsedHeaders, check_auth,
+    copy_exact_deadline, prepare_body_reader, read_body_with_timeout, read_exact_deadline,
+    respond_json, validate_bin_body_headers, validate_body_headers,
 };
 use super::state::{
     ActiveJob, ActiveRenderGuard, JobRecord, JobStatus, MAX_JOB_ERROR_CHARS, ReadyRuntime,
@@ -33,6 +34,13 @@ use super::state::{
 const MIN_RENDER_TIMEOUT_SECS: u64 = 5;
 const MAX_RENDER_TIMEOUT_SECS: u64 = 300;
 const MAX_COLD_OUTPUT_BYTES: usize = 1024 * 1024;
+
+pub(crate) const VVW1_MAGIC: [u8; 4] = *b"VVW1";
+pub(crate) const MAX_FRAME_META_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BIN_INPUT_FILES: u32 = 64;
+pub(crate) const MAX_BIN_OUTPUT_FILES: u32 = 32;
+pub(crate) const MAX_BIN_KEY_BYTES: usize = 256;
+pub(crate) const MAX_BIN_OUTPUT_FILE_BYTES: u64 = 250 * 1024 * 1024;
 
 /// Fixed allowlist of top-level payload keys that may hold worker output file paths.
 const ALLOWED_OUTPUT_KEYS: [&str; 8] = [
@@ -76,7 +84,7 @@ pub(crate) fn handle_run(
     }
 
     if state.paused.load(Ordering::Relaxed) {
-        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        state.record_rejected();
         respond_json(
             reader.get_mut(),
             503,
@@ -87,7 +95,7 @@ pub(crate) fn handle_run(
     }
 
     if state.is_draining() {
-        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        state.record_rejected();
         respond_json(
             reader.get_mut(),
             503,
@@ -100,7 +108,7 @@ pub(crate) fn handle_run(
     let rt = match state.phase.read().ok().as_deref() {
         Some(WorkerPhase::Ready(rt)) => rt.clone(),
         Some(WorkerPhase::Bootstrapping(msg)) => {
-            state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            state.record_rejected();
             respond_json(
                 reader.get_mut(),
                 503,
@@ -110,7 +118,7 @@ pub(crate) fn handle_run(
             return;
         }
         Some(WorkerPhase::Error(err)) => {
-            state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            state.record_rejected();
             respond_json(
                 reader.get_mut(),
                 503,
@@ -131,7 +139,7 @@ pub(crate) fn handle_run(
     };
 
     // Validate Content-Length / Transfer-Encoding BEFORE consuming a bounded queue slot.
-    if let Err((status, msg)) = validate_body_headers(parsed) {
+    if let Err((status, msg)) = validate_body_headers(parsed, MAX_BODY_BYTES) {
         respond_json(
             reader.get_mut(),
             status,
@@ -145,7 +153,7 @@ pub(crate) fn handle_run(
     let _slot_guard = match state.acquire_render_slot() {
         Ok(g) => g,
         Err(reason) => {
-            state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            state.record_rejected();
             log::warn(&format!(
                 "[req={request_id}] Rejected render ({})",
                 reason.message()
@@ -174,7 +182,7 @@ pub(crate) fn handle_run(
     };
 
     if state.is_draining() || state.shutdown.load(Ordering::SeqCst) {
-        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        state.record_rejected();
         respond_json(
             reader.get_mut(),
             503,
@@ -257,7 +265,7 @@ pub(crate) fn handle_run(
     );
     if state.is_draining() || state.shutdown.load(Ordering::SeqCst) {
         drop(active_guard);
-        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        state.record_rejected();
         respond_json(
             reader.get_mut(),
             503,
@@ -287,9 +295,8 @@ pub(crate) fn handle_run(
 
     match outcome {
         Ok((result, files)) => {
-            state.metrics.completed.fetch_add(1, Ordering::Relaxed);
             let output_files = files.len();
-            state.record_job(JobRecord {
+            state.record_success(JobRecord {
                 script: script_name.clone(),
                 ok: true,
                 elapsed_ms,
@@ -311,31 +318,30 @@ pub(crate) fn handle_run(
             );
         }
         Err((status, err)) => {
-            if status == 504 {
-                state.metrics.timed_out.fetch_add(1, Ordering::Relaxed);
-            }
-            state.metrics.failed.fetch_add(1, Ordering::Relaxed);
-            state.metrics.set_last_error(&err, &state.config.token);
             let job_status = if status == 504 {
                 JobStatus::TimedOut
             } else {
                 JobStatus::Failed
             };
-            state.record_job(JobRecord {
-                script: script_name.clone(),
-                ok: false,
-                elapsed_ms,
-                finished_at,
-                request_id: request_id.to_string(),
-                status: job_status,
-                output_files: 0,
-                backend: backend.to_string(),
-                error: Some(sanitize_error_text(
-                    &err,
-                    &state.config.token,
-                    MAX_JOB_ERROR_CHARS,
-                )),
-            });
+            state.record_failure(
+                status == 504,
+                &err,
+                JobRecord {
+                    script: script_name.clone(),
+                    ok: false,
+                    elapsed_ms,
+                    finished_at,
+                    request_id: request_id.to_string(),
+                    status: job_status,
+                    output_files: 0,
+                    backend: backend.to_string(),
+                    error: Some(sanitize_error_text(
+                        &err,
+                        &state.config.token,
+                        MAX_JOB_ERROR_CHARS,
+                    )),
+                },
+            );
             log::warn(&format!(
                 "[req={request_id}] Failed {script_name} in {elapsed_ms}ms: {err}"
             ));
@@ -346,6 +352,809 @@ pub(crate) fn handle_run(
                 Some(request_id),
             );
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RunBinMeta {
+    script: String,
+    payload: Value,
+    #[serde(default)]
+    output_keys: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+fn read_u32_le_from_body(
+    reader: &mut BufReader<TcpStream>,
+    remaining: &mut u64,
+    deadline: Instant,
+) -> Result<u32, (u16, String)> {
+    if *remaining < 4 {
+        return Err((400, "truncated VVW1 frame (missing u32)".into()));
+    }
+    let mut buf = [0u8; 4];
+    read_exact_deadline(reader, &mut buf, deadline)?;
+    *remaining -= 4;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64_le_from_body(
+    reader: &mut BufReader<TcpStream>,
+    remaining: &mut u64,
+    deadline: Instant,
+) -> Result<u64, (u16, String)> {
+    if *remaining < 8 {
+        return Err((400, "truncated VVW1 frame (missing u64)".into()));
+    }
+    let mut buf = [0u8; 8];
+    read_exact_deadline(reader, &mut buf, deadline)?;
+    *remaining -= 8;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn write_vvw1_response(
+    stream: &mut TcpStream,
+    meta_bytes: &[u8],
+    out_files: &[(String, PathBuf, u64)],
+    request_id: &str,
+) -> io::Result<()> {
+    let mut total_len: u64 = 4 + 4 + meta_bytes.len() as u64 + 4;
+    for (key, _, file_len) in out_files {
+        total_len = total_len
+            .checked_add(4 + key.len() as u64 + 8 + *file_len)
+            .ok_or_else(|| io::Error::other("VVW1 response size overflow"))?;
+    }
+
+    let req_header = if !request_id.is_empty() {
+        format!("X-Request-Id: {request_id}\r\n")
+    } else {
+        String::new()
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\n{req_header}Connection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&VVW1_MAGIC)?;
+    stream.write_all(&(meta_bytes.len() as u32).to_le_bytes())?;
+    stream.write_all(meta_bytes)?;
+    stream.write_all(&(out_files.len() as u32).to_le_bytes())?;
+
+    let mut copy_buf = [0u8; 64 * 1024];
+    for (key, path, expected_len) in out_files {
+        stream.write_all(&(key.len() as u32).to_le_bytes())?;
+        stream.write_all(key.as_bytes())?;
+        stream.write_all(&expected_len.to_le_bytes())?;
+        if *expected_len > 0 {
+            let mut file = File::open(path)?;
+            let mut left = *expected_len;
+            while left > 0 {
+                let want = (left as usize).min(copy_buf.len());
+                let n = file.read(&mut copy_buf[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("output file '{key}' truncated during VVW1 write"),
+                    ));
+                }
+                stream.write_all(&copy_buf[..n])?;
+                left -= n as u64;
+            }
+        }
+    }
+    stream.flush()
+}
+
+pub(crate) fn handle_run_bin(
+    state: &WorkerState,
+    parsed: &ParsedHeaders,
+    reader: &mut BufReader<TcpStream>,
+    body_read_timeout: Duration,
+    request_id: &str,
+) {
+    if !check_auth(parsed.header("Authorization"), &state.config.token) {
+        respond_json(
+            reader.get_mut(),
+            401,
+            &json!({ "ok": false, "error": "unauthorized" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    if state.paused.load(Ordering::Relaxed) {
+        state.record_rejected();
+        respond_json(
+            reader.get_mut(),
+            503,
+            &json!({ "ok": false, "error": "worker is paused" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    if state.is_draining() {
+        state.record_rejected();
+        respond_json(
+            reader.get_mut(),
+            503,
+            &json!({ "ok": false, "error": "worker is draining" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let rt = match state.phase.read().ok().as_deref() {
+        Some(WorkerPhase::Ready(rt)) => rt.clone(),
+        Some(WorkerPhase::Bootstrapping(msg)) => {
+            state.record_rejected();
+            respond_json(
+                reader.get_mut(),
+                503,
+                &json!({ "ok": false, "error": format!("worker still setting up: {msg}") }),
+                Some(request_id),
+            );
+            return;
+        }
+        Some(WorkerPhase::Error(err)) => {
+            state.record_rejected();
+            respond_json(
+                reader.get_mut(),
+                503,
+                &json!({ "ok": false, "error": format!("worker setup error: {err}") }),
+                Some(request_id),
+            );
+            return;
+        }
+        None => {
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": "internal error" }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    // Validate Content-Length and reject chunked Transfer-Encoding BEFORE queue admission.
+    let content_len = match validate_bin_body_headers(parsed, MAX_BIN_BODY_BYTES) {
+        Ok(len) => len,
+        Err((status, msg)) => {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    let _slot_guard = match state.acquire_render_slot() {
+        Ok(g) => g,
+        Err(reason) => {
+            state.record_rejected();
+            log::warn(&format!(
+                "[req={request_id}] Rejected binary render ({})",
+                reason.message()
+            ));
+            respond_json(
+                reader.get_mut(),
+                503,
+                &json!({ "ok": false, "error": reason.message() }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    if let Err((status, msg)) = prepare_body_reader(reader, parsed, body_read_timeout) {
+        respond_json(
+            reader.get_mut(),
+            status,
+            &json!({ "ok": false, "error": msg }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let deadline = Instant::now() + BIN_BODY_READ_DEADLINE.max(body_read_timeout);
+    let mut remaining = content_len;
+
+    // 1. Magic ("VVW1")
+    if remaining < 4 {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": "truncated VVW1 magic" }),
+            Some(request_id),
+        );
+        return;
+    }
+    let mut magic = [0u8; 4];
+    if let Err((status, msg)) = read_exact_deadline(reader, &mut magic, deadline) {
+        respond_json(
+            reader.get_mut(),
+            status,
+            &json!({ "ok": false, "error": msg }),
+            Some(request_id),
+        );
+        return;
+    }
+    remaining -= 4;
+    if magic != VVW1_MAGIC {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": "invalid VVW1 magic" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    // 2. Metadata JSON length & payload
+    let meta_len = match read_u32_le_from_body(reader, &mut remaining, deadline) {
+        Ok(n) => n as usize,
+        Err((status, msg)) => {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+    if meta_len == 0 || meta_len > MAX_FRAME_META_BYTES || (meta_len as u64) > remaining {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": "invalid VVW1 metadata length" }),
+            Some(request_id),
+        );
+        return;
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    if let Err((status, msg)) = read_exact_deadline(reader, &mut meta_buf, deadline) {
+        respond_json(
+            reader.get_mut(),
+            status,
+            &json!({ "ok": false, "error": msg }),
+            Some(request_id),
+        );
+        return;
+    }
+    remaining -= meta_len as u64;
+
+    let mut meta: RunBinMeta = match serde_json::from_slice(&meta_buf) {
+        Ok(m) => m,
+        Err(e) => {
+            respond_json(
+                reader.get_mut(),
+                400,
+                &json!({ "ok": false, "error": format!("invalid VVW1 metadata json: {e}") }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+    drop(meta_buf);
+
+    let script_name = Path::new(&meta.script)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if !scripts::is_allowed(&script_name) {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": format!("script '{script_name}' not allowed") }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let script_path = rt.env.scripts_dir.join(&script_name);
+    if !script_path.exists() {
+        respond_json(
+            reader.get_mut(),
+            500,
+            &json!({ "ok": false, "error": format!("missing script {script_name}") }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    if !meta.payload.is_object() {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": "payload must be a JSON object" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    // 3. Stream input files directly from socket to disk in temp dir
+    let file_count = match read_u32_le_from_body(reader, &mut remaining, deadline) {
+        Ok(n) => n,
+        Err((status, msg)) => {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+    if file_count > MAX_BIN_INPUT_FILES {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": "too many input files in VVW1 frame" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let tmp = match tempfile::Builder::new().prefix("vivy-mujoco-").tempdir() {
+        Ok(t) => t,
+        Err(e) => {
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": format!("create temp dir: {e}") }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    let mut staged_inputs: HashMap<String, String> = HashMap::new();
+    for _ in 0..file_count {
+        let key_len = match read_u32_le_from_body(reader, &mut remaining, deadline) {
+            Ok(n) => n as usize,
+            Err((status, msg)) => {
+                respond_json(
+                    reader.get_mut(),
+                    status,
+                    &json!({ "ok": false, "error": msg }),
+                    Some(request_id),
+                );
+                return;
+            }
+        };
+        if key_len == 0 || key_len > MAX_BIN_KEY_BYTES || (key_len as u64) > remaining {
+            respond_json(
+                reader.get_mut(),
+                400,
+                &json!({ "ok": false, "error": "invalid VVW1 input key length" }),
+                Some(request_id),
+            );
+            return;
+        }
+        let mut key_buf = vec![0u8; key_len];
+        if let Err((status, msg)) = read_exact_deadline(reader, &mut key_buf, deadline) {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+                Some(request_id),
+            );
+            return;
+        }
+        remaining -= key_len as u64;
+
+        let Ok(key) = String::from_utf8(key_buf) else {
+            respond_json(
+                reader.get_mut(),
+                400,
+                &json!({ "ok": false, "error": "input key is not valid UTF-8" }),
+                Some(request_id),
+            );
+            return;
+        };
+        let Some(safe_name) = Path::new(&key)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| *s == key && !s.is_empty() && *s != "." && *s != "..")
+        else {
+            respond_json(
+                reader.get_mut(),
+                400,
+                &json!({ "ok": false, "error": format!("invalid input file key '{key}'") }),
+                Some(request_id),
+            );
+            return;
+        };
+        if staged_inputs.contains_key(safe_name) {
+            respond_json(
+                reader.get_mut(),
+                400,
+                &json!({ "ok": false, "error": format!("duplicate input file key '{safe_name}'") }),
+                Some(request_id),
+            );
+            return;
+        }
+
+        let data_len = match read_u64_le_from_body(reader, &mut remaining, deadline) {
+            Ok(n) => n,
+            Err((status, msg)) => {
+                respond_json(
+                    reader.get_mut(),
+                    status,
+                    &json!({ "ok": false, "error": msg }),
+                    Some(request_id),
+                );
+                return;
+            }
+        };
+        if data_len > remaining {
+            respond_json(
+                reader.get_mut(),
+                400,
+                &json!({ "ok": false, "error": "VVW1 input file length exceeds Content-Length" }),
+                Some(request_id),
+            );
+            return;
+        }
+
+        let dest = tmp.path().join(format!("in_{safe_name}"));
+        let mut out_file = match File::create(&dest) {
+            Ok(f) => f,
+            Err(e) => {
+                respond_json(
+                    reader.get_mut(),
+                    500,
+                    &json!({ "ok": false, "error": format!("create input '{safe_name}': {e}") }),
+                    Some(request_id),
+                );
+                return;
+            }
+        };
+        if let Err((status, msg)) = copy_exact_deadline(reader, &mut out_file, data_len, deadline) {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+                Some(request_id),
+            );
+            return;
+        }
+        remaining -= data_len;
+        if let Err(e) = out_file.flush() {
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": format!("flush input '{safe_name}': {e}") }),
+                Some(request_id),
+            );
+            return;
+        }
+        staged_inputs.insert(safe_name.to_string(), dest.to_string_lossy().into_owned());
+    }
+
+    if remaining != 0 {
+        respond_json(
+            reader.get_mut(),
+            400,
+            &json!({ "ok": false, "error": "trailing bytes after VVW1 frame" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    if state.is_draining() || state.shutdown.load(Ordering::SeqCst) {
+        state.record_rejected();
+        respond_json(
+            reader.get_mut(),
+            503,
+            &json!({ "ok": false, "error": "worker is draining" }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let out_paths = match prepare_payload_paths(
+        &mut meta.payload,
+        &staged_inputs,
+        &meta.output_keys,
+        tmp.path(),
+    ) {
+        Ok(paths) => paths,
+        Err((status, msg)) => {
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": msg }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    let effective_timeout = resolve_request_timeout(meta.timeout_secs, state.config.timeout_secs);
+    let backend = if rt.pool.is_some() {
+        "hot_pool"
+    } else {
+        "cold"
+    };
+
+    let started = Instant::now();
+    let active_guard = ActiveRenderGuard::enter(
+        state,
+        ActiveJob {
+            job_seq: state.next_job_seq(),
+            request_id: request_id.to_string(),
+            script: script_name.clone(),
+            started_at: started,
+            started_at_label: Local::now().format("%H:%M:%S").to_string(),
+            timeout_secs: effective_timeout,
+            backend: backend.to_string(),
+        },
+    );
+    if state.is_draining() || state.shutdown.load(Ordering::SeqCst) {
+        drop(active_guard);
+        state.record_rejected();
+        respond_json(
+            reader.get_mut(),
+            503,
+            &json!({ "ok": false, "error": "worker is draining" }),
+            Some(request_id),
+        );
+        return;
+    }
+    log::info(&format!(
+        "[req={request_id}] Starting binary render: {script_name} (timeout={effective_timeout}s)"
+    ));
+
+    let exec_res: Result<Value, (u16, String)> = if let Some(pool) = &rt.pool {
+        pool.run(&script_name, &meta.payload, effective_timeout)
+            .map_err(|e| {
+                let status = if e.contains("timed out") { 504 } else { 502 };
+                (status, e)
+            })
+    } else {
+        execute_cold_subprocess(
+            state,
+            &rt.env,
+            &script_path,
+            &meta.payload,
+            effective_timeout,
+        )
+    };
+
+    drop(active_guard);
+    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let finished_at = Local::now().format("%H:%M:%S").to_string();
+    state.metrics.record_latency(elapsed_ms);
+
+    let result = match exec_res {
+        Ok(val) => val,
+        Err((status, err)) => {
+            let job_status = if status == 504 {
+                JobStatus::TimedOut
+            } else {
+                JobStatus::Failed
+            };
+            state.record_failure(
+                status == 504,
+                &err,
+                JobRecord {
+                    script: script_name.clone(),
+                    ok: false,
+                    elapsed_ms,
+                    finished_at,
+                    request_id: request_id.to_string(),
+                    status: job_status,
+                    output_files: 0,
+                    backend: backend.to_string(),
+                    error: Some(sanitize_error_text(
+                        &err,
+                        &state.config.token,
+                        MAX_JOB_ERROR_CHARS,
+                    )),
+                },
+            );
+            log::warn(&format!(
+                "[req={request_id}] Failed {script_name} in {elapsed_ms}ms: {err}"
+            ));
+            respond_json(
+                reader.get_mut(),
+                status,
+                &json!({ "ok": false, "error": err }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let err = result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("render failed")
+            .to_string();
+        state.record_failure(
+            false,
+            &err,
+            JobRecord {
+                script: script_name.clone(),
+                ok: false,
+                elapsed_ms,
+                finished_at,
+                request_id: request_id.to_string(),
+                status: JobStatus::Failed,
+                output_files: 0,
+                backend: backend.to_string(),
+                error: Some(sanitize_error_text(
+                    &err,
+                    &state.config.token,
+                    MAX_JOB_ERROR_CHARS,
+                )),
+            },
+        );
+        log::warn(&format!(
+            "[req={request_id}] Failed {script_name} in {elapsed_ms}ms: {err}"
+        ));
+        let meta_bytes = serde_json::to_vec(&json!({
+            "ok": false,
+            "error": err,
+            "result": result,
+        }))
+        .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"render failed\"}".to_vec());
+        let _ = write_vvw1_response(reader.get_mut(), &meta_bytes, &[], request_id);
+        return;
+    }
+
+    let mut out_files: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut total_out_bytes: u64 = 0;
+    for key in &meta.output_keys {
+        let Some(path) = out_paths.get(key) else {
+            continue;
+        };
+        let Ok(file_meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            let err = format!("refusing non-regular output file for '{key}'");
+            state.record_failure(
+                false,
+                &err,
+                JobRecord {
+                    script: script_name.clone(),
+                    ok: false,
+                    elapsed_ms,
+                    finished_at,
+                    request_id: request_id.to_string(),
+                    status: JobStatus::Failed,
+                    output_files: 0,
+                    backend: backend.to_string(),
+                    error: Some(sanitize_error_text(
+                        &err,
+                        &state.config.token,
+                        MAX_JOB_ERROR_CHARS,
+                    )),
+                },
+            );
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": err }),
+                Some(request_id),
+            );
+            return;
+        }
+        let len = file_meta.len();
+        if len > MAX_BIN_OUTPUT_FILE_BYTES
+            || total_out_bytes.saturating_add(len) > MAX_BIN_BODY_BYTES as u64
+        {
+            let err = format!("output file '{key}' exceeds maximum response size");
+            state.record_failure(
+                false,
+                &err,
+                JobRecord {
+                    script: script_name.clone(),
+                    ok: false,
+                    elapsed_ms,
+                    finished_at,
+                    request_id: request_id.to_string(),
+                    status: JobStatus::Failed,
+                    output_files: 0,
+                    backend: backend.to_string(),
+                    error: Some(sanitize_error_text(
+                        &err,
+                        &state.config.token,
+                        MAX_JOB_ERROR_CHARS,
+                    )),
+                },
+            );
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": err }),
+                Some(request_id),
+            );
+            return;
+        }
+        total_out_bytes = total_out_bytes.saturating_add(len);
+        out_files.push((key.clone(), path.clone(), len));
+    }
+
+    if out_files.len() > MAX_BIN_OUTPUT_FILES as usize {
+        let err = "too many output files".to_string();
+        state.record_failure(
+            false,
+            &err,
+            JobRecord {
+                script: script_name.clone(),
+                ok: false,
+                elapsed_ms,
+                finished_at,
+                request_id: request_id.to_string(),
+                status: JobStatus::Failed,
+                output_files: 0,
+                backend: backend.to_string(),
+                error: Some(err.clone()),
+            },
+        );
+        respond_json(
+            reader.get_mut(),
+            500,
+            &json!({ "ok": false, "error": err }),
+            Some(request_id),
+        );
+        return;
+    }
+
+    let resp_meta = match serde_json::to_vec(&json!({
+        "ok": true,
+        "result": result,
+    })) {
+        Ok(b) if b.len() <= MAX_FRAME_META_BYTES => b,
+        Ok(_) => {
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": "VVW1 response metadata exceeded limit" }),
+                Some(request_id),
+            );
+            return;
+        }
+        Err(e) => {
+            respond_json(
+                reader.get_mut(),
+                500,
+                &json!({ "ok": false, "error": format!("serialize response metadata: {e}") }),
+                Some(request_id),
+            );
+            return;
+        }
+    };
+
+    let output_count = out_files.len();
+    state.record_success(JobRecord {
+        script: script_name.clone(),
+        ok: true,
+        elapsed_ms,
+        finished_at,
+        request_id: request_id.to_string(),
+        status: JobStatus::Ok,
+        output_files: output_count,
+        backend: backend.to_string(),
+        error: None,
+    });
+    log::info(&format!(
+        "[req={request_id}] Finished binary {script_name} in {elapsed_ms}ms ({output_count} output file(s), {total_out_bytes} bytes)"
+    ));
+
+    if let Err(e) = write_vvw1_response(reader.get_mut(), &resp_meta, &out_files, request_id) {
+        log::warn(&format!(
+            "[req={request_id}] Failed streaming VVW1 response for {script_name}: {e}"
+        ));
     }
 }
 

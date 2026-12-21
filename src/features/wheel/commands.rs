@@ -126,7 +126,7 @@ async fn wheel_history(ctx: CommandCtx, args: WheelHistory) -> Result<()> {
     let loaded = ctx
         .bot
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let id = match season {
                 None => match store::active_season(conn, guild.get())? {
                     Some(id) => id,

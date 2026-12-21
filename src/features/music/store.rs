@@ -31,6 +31,9 @@ pub const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS music_tracks_guild_at ON music_tracks (guild_id, at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS music_tracks_user_at ON music_tracks (user_id, at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS music_tracks_channel_lower_fn ON music_tracks (channel_id, lower(filename));",
+    // 4: index `interaction_id` and drop redundant `music_tracks_channel_filename`.
+    "CREATE INDEX IF NOT EXISTS music_tracks_interaction ON music_tracks (interaction_id);
+    DROP INDEX IF EXISTS music_tracks_channel_filename;",
 ];
 
 /// One generated or edited song to insert.
@@ -88,45 +91,39 @@ fn map_detail(row: &Row<'_>) -> rusqlite::Result<TrackDetail> {
 
 /// Inserts a track and returns its autoincrement `#id`.
 pub fn record(conn: &Connection, track: &TrackRecord) -> rusqlite::Result<i64> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO music_tracks
          (guild_id, channel_id, user_id, interaction_id, parent_interaction_id, model, title, filename, edit_mode, prompt, lyrics, usd, at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            track.guild_id,
-            track.channel_id,
-            track.user_id,
-            track.interaction_id,
-            track.parent_interaction_id,
-            track.model,
-            track.title,
-            track.filename,
-            track.edit_mode,
-            track.prompt,
-            track.lyrics,
-            track.usd,
-            track.at,
-        ],
-    )?;
+    )?
+    .execute(params![
+        track.guild_id,
+        track.channel_id,
+        track.user_id,
+        track.interaction_id,
+        track.parent_interaction_id,
+        track.model,
+        track.title,
+        track.filename,
+        track.edit_mode,
+        track.prompt,
+        track.lyrics,
+        track.usd,
+        track.at,
+    ])?;
     Ok(conn.last_insert_rowid())
 }
 
 /// How many songs were generated since `since` (Unix seconds), and what they cost.
 pub fn generated_since(conn: &Connection, since: i64) -> rusqlite::Result<(u64, f64)> {
-    conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(usd), 0) FROM music_tracks WHERE at >= ?1",
-        [since],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
+    conn.prepare_cached("SELECT COUNT(*), COALESCE(SUM(usd), 0) FROM music_tracks WHERE at >= ?1")?
+        .query_row([since], |row| Ok((row.get(0)?, row.get(1)?)))
 }
 
 /// How many songs were generated for `user` since `since`.
 pub fn generated_for_since(conn: &Connection, user: u64, since: i64) -> rusqlite::Result<u64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM music_tracks WHERE user_id = ?1 AND at >= ?2",
-        params![user, since],
-        |row| row.get(0),
-    )
+    conn.prepare_cached("SELECT COUNT(*) FROM music_tracks WHERE user_id = ?1 AND at >= ?2")?
+        .query_row(params![user, since], |row| row.get(0))
 }
 
 /// Most recent non-empty interaction ID generated in `channel_id`.
@@ -134,16 +131,13 @@ pub fn latest_in_channel(
     conn: &Connection,
     channel_id: u64,
 ) -> rusqlite::Result<Option<TrackDetail>> {
-    conn.query_row(
-        &format!(
-            "{SELECT_DETAIL}
-             WHERE channel_id = ?1 AND interaction_id != ''
-             ORDER BY at DESC, id DESC
-             LIMIT 1"
-        ),
-        [channel_id],
-        map_detail,
-    )
+    conn.prepare_cached(&format!(
+        "{SELECT_DETAIL}
+         WHERE channel_id = ?1 AND interaction_id != ''
+         ORDER BY at DESC, id DESC
+         LIMIT 1"
+    ))?
+    .query_row([channel_id], map_detail)
     .optional()
 }
 
@@ -153,15 +147,12 @@ pub fn find_by_id(
     channel_id: u64,
     id: i64,
 ) -> rusqlite::Result<Option<TrackDetail>> {
-    conn.query_row(
-        &format!(
-            "{SELECT_DETAIL}
-             WHERE channel_id = ?1 AND id = ?2 AND interaction_id != ''
-             LIMIT 1"
-        ),
-        params![channel_id, id],
-        map_detail,
-    )
+    conn.prepare_cached(&format!(
+        "{SELECT_DETAIL}
+         WHERE channel_id = ?1 AND id = ?2 AND interaction_id != ''
+         LIMIT 1"
+    ))?
+    .query_row(params![channel_id, id], map_detail)
     .optional()
 }
 
@@ -171,16 +162,13 @@ pub fn find_by_interaction_id(
     channel_id: u64,
     interaction_id: &str,
 ) -> rusqlite::Result<Option<TrackDetail>> {
-    conn.query_row(
-        &format!(
-            "{SELECT_DETAIL}
-             WHERE channel_id = ?1 AND interaction_id = ?2
-             ORDER BY at DESC, id DESC
-             LIMIT 1"
-        ),
-        params![channel_id, interaction_id],
-        map_detail,
-    )
+    conn.prepare_cached(&format!(
+        "{SELECT_DETAIL}
+         WHERE channel_id = ?1 AND interaction_id = ?2
+         ORDER BY at DESC, id DESC
+         LIMIT 1"
+    ))?
+    .query_row(params![channel_id, interaction_id], map_detail)
     .optional()
 }
 
@@ -197,18 +185,15 @@ pub fn find_by_filename(
         filename
     };
     let spoiler = format!("SPOILER_{bare}");
-    conn.query_row(
-        &format!(
-            "{SELECT_DETAIL}
-             WHERE channel_id = ?1
-               AND interaction_id != ''
-               AND LOWER(filename) IN (LOWER(?2), LOWER(?3))
-             ORDER BY at DESC, id DESC
-             LIMIT 1"
-        ),
-        params![channel_id, bare, spoiler],
-        map_detail,
-    )
+    conn.prepare_cached(&format!(
+        "{SELECT_DETAIL}
+         WHERE channel_id = ?1
+           AND interaction_id != ''
+           AND LOWER(filename) IN (LOWER(?2), LOWER(?3))
+         ORDER BY at DESC, id DESC
+         LIMIT 1"
+    ))?
+    .query_row(params![channel_id, bare, spoiler], map_detail)
     .optional()
 }
 
@@ -218,7 +203,7 @@ pub fn recent_in_channel(
     channel_id: u64,
     limit: usize,
 ) -> rusqlite::Result<Vec<TrackDetail>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "{SELECT_DETAIL}
          WHERE channel_id = ?1 AND interaction_id != ''
          ORDER BY at DESC, id DESC
@@ -236,13 +221,13 @@ pub fn recent_for_scope(
     limit: usize,
 ) -> rusqlite::Result<Vec<TrackDetail>> {
     let mut stmt = match guild_id {
-        Some(_) => conn.prepare(&format!(
+        Some(_) => conn.prepare_cached(&format!(
             "{SELECT_DETAIL}
              WHERE guild_id = ?1
              ORDER BY at DESC, id DESC
              LIMIT ?2"
         ))?,
-        None => conn.prepare(&format!(
+        None => conn.prepare_cached(&format!(
             "{SELECT_DETAIL}
              WHERE guild_id IS NULL AND user_id = ?1
              ORDER BY at DESC, id DESC
@@ -261,16 +246,14 @@ pub fn count_for_scope(
     user_id: u64,
 ) -> rusqlite::Result<usize> {
     let count: usize = match guild_id {
-        Some(gid) => conn.query_row(
-            "SELECT COUNT(*) FROM music_tracks WHERE guild_id = ?1",
-            [gid],
-            |row| row.get(0),
-        )?,
-        None => conn.query_row(
-            "SELECT COUNT(*) FROM music_tracks WHERE guild_id IS NULL AND user_id = ?1",
-            [user_id],
-            |row| row.get(0),
-        )?,
+        Some(gid) => conn
+            .prepare_cached("SELECT COUNT(*) FROM music_tracks WHERE guild_id = ?1")?
+            .query_row([gid], |row| row.get(0))?,
+        None => conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM music_tracks WHERE guild_id IS NULL AND user_id = ?1",
+            )?
+            .query_row([user_id], |row| row.get(0))?,
     };
     Ok(count)
 }
@@ -284,26 +267,20 @@ pub fn find_by_id_in_scope(
 ) -> rusqlite::Result<Option<TrackDetail>> {
     match guild_id {
         Some(gid) => conn
-            .query_row(
-                &format!(
-                    "{SELECT_DETAIL}
-                     WHERE guild_id = ?1 AND id = ?2
-                     LIMIT 1"
-                ),
-                params![gid, id],
-                map_detail,
-            )
+            .prepare_cached(&format!(
+                "{SELECT_DETAIL}
+                 WHERE guild_id = ?1 AND id = ?2
+                 LIMIT 1"
+            ))?
+            .query_row(params![gid, id], map_detail)
             .optional(),
         None => conn
-            .query_row(
-                &format!(
-                    "{SELECT_DETAIL}
-                     WHERE guild_id IS NULL AND user_id = ?1 AND id = ?2
-                     LIMIT 1"
-                ),
-                params![user_id, id],
-                map_detail,
-            )
+            .prepare_cached(&format!(
+                "{SELECT_DETAIL}
+                 WHERE guild_id IS NULL AND user_id = ?1 AND id = ?2
+                 LIMIT 1"
+            ))?
+            .query_row(params![user_id, id], map_detail)
             .optional(),
     }
 }

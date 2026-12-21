@@ -616,6 +616,9 @@ pub fn test_connection(owner: &str, migrations: &[&str]) -> Connection {
     configure(&mut conn).unwrap();
     migrate(&mut conn, "core", CORE_MIGRATIONS).unwrap();
     migrate(&mut conn, owner, migrations).unwrap();
+    if owner == "snails" {
+        crate::features::snails::store::migrate_picture_crops(&mut conn).unwrap();
+    }
     conn
 }
 

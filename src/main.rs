@@ -167,14 +167,14 @@ async fn run(config: Config, log_queue: mpsc::Receiver<LogLine>) -> anyhow::Resu
         .context("logging in to Discord (is DISCORD_TOKEN right?)")?
         .model()
         .await?;
-    let application_id = http
+    let application = http
         .current_user_application()
         .await
         .context("reading the bot's Discord application")?
         .model()
-        .await?
-        .id;
-    let app_owners = vivy::core::ctx::app_owners(&http).await;
+        .await?;
+    let application_id = application.id;
+    let app_owners = vivy::core::ctx::app_owners_from_application(&application);
 
     // Slash commands, each remembering its feature so it only runs where that feature is on.
     let mut commands = Vec::new();
@@ -212,7 +212,15 @@ async fn run(config: Config, log_queue: mpsc::Receiver<LogLine>) -> anyhow::Resu
     // aren't kept: features fetch the ones they need.
     let cache = Arc::new(
         DefaultInMemoryCache::builder()
-            .resource_types(ResourceType::all() - ResourceType::MESSAGE)
+            .resource_types(
+                ResourceType::CHANNEL
+                    | ResourceType::EMOJI
+                    | ResourceType::GUILD
+                    | ResourceType::MEMBER
+                    | ResourceType::PRESENCE
+                    | ResourceType::ROLE
+                    | ResourceType::USER,
+            )
             .build(),
     );
 

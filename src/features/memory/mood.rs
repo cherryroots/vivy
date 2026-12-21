@@ -67,12 +67,13 @@ const QUIET_SECS: i64 = 24 * 60 * 60;
 /// Whether anyone wrote in `guild` (in a channel or thread the bot sees) after `since`, from
 /// the newest message ID Discord's cache keeps per channel.
 fn talked_lately(ctx: &BotCtx, guild: GuildId, since: i64) -> bool {
-    let newest = ctx
-        .guild_channels(guild)
-        .iter()
-        .filter_map(|channel| channel.last_message_id)
-        .map(|id| created_at(id).timestamp())
-        .max();
+    let mut newest: Option<i64> = None;
+    ctx.visit_guild_channels(guild, |channel| {
+        if let Some(id) = channel.last_message_id {
+            let at = created_at(id).timestamp();
+            newest = Some(newest.map_or(at, |m| m.max(at)));
+        }
+    });
     newest.is_some_and(|at| at > since)
 }
 
@@ -92,7 +93,7 @@ pub async fn check_due(ctx: &BotCtx) -> Result<()> {
 
     let moods = ctx
         .db
-        .call(|conn| {
+        .read(|conn| {
             let moods = store::every_file(conn, reflect::MOOD_FILE)?;
             let mut checked = HashMap::new();
             for (scope, _) in &moods {
@@ -142,7 +143,7 @@ async fn check(ctx: &BotCtx, scope: &str, mood: &str, since: i64, zone: Tz) -> R
     let changed = {
         let scope = scope.to_string();
         ctx.db
-            .call(move |conn| Ok(store::changed_since(conn, &scope, since)?))
+            .read(move |conn| Ok(store::changed_since(conn, &scope, since)?))
             .await?
     };
     let notes = tool::self_notes_in(ctx, scope.to_string()).await?;

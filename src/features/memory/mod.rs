@@ -45,7 +45,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::Value;
 
-use crate::ai::ToolDef;
+use crate::ai::{ToolConcurrency, ToolDef};
 use crate::core::feature::EventInterests;
 use crate::core::{
     Asker, BotCtx, BotEvent, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
@@ -207,6 +207,16 @@ impl Feature for Memory {
         }
     }
 
+    fn tool_concurrency(&self, tool: &str, args: &Value) -> ToolConcurrency {
+        match tool {
+            recall::NAME => ToolConcurrency::ReadOnly,
+            "memory" if args.get("command").and_then(Value::as_str) == Some("view") => {
+                ToolConcurrency::ReadOnly
+            }
+            _ => ToolConcurrency::Mutating,
+        }
+    }
+
     async fn run_tool(
         &self,
         ctx: &BotCtx,
@@ -353,5 +363,31 @@ mod tests {
         assert_eq!(tab.key, "memory");
         assert_eq!(tab.label, "Memory");
         assert_eq!(tab.group, DashboardGroup::Personal);
+    }
+
+    #[test]
+    fn tool_concurrency_treats_recall_and_memory_view_only_as_read_only() {
+        assert_eq!(
+            Memory.tool_concurrency("recall_memory", &serde_json::json!({"query": "x"})),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            Memory.tool_concurrency("memory", &serde_json::json!({"command": "view"})),
+            ToolConcurrency::ReadOnly
+        );
+        for cmd in ["create", "str_replace", "insert", "delete", "rename"] {
+            assert_eq!(
+                Memory.tool_concurrency("memory", &serde_json::json!({"command": cmd})),
+                ToolConcurrency::Mutating
+            );
+        }
+        assert_eq!(
+            Memory.tool_concurrency("memory", &serde_json::json!({})),
+            ToolConcurrency::Mutating
+        );
+        assert_eq!(
+            Memory.tool_concurrency("set_mood", &serde_json::json!({})),
+            ToolConcurrency::Mutating
+        );
     }
 }

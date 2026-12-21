@@ -527,21 +527,28 @@ async fn close_pictures(
         return Ok(Vec::new());
     }
     let checked = std::sync::Arc::new(checked);
-    let mut found: Vec<CandidateMatch> = Vec::new();
-    for (min_aspect, max_aspect) in intervals {
+    let mut best_map: HashMap<(u64, usize, usize), u32> = HashMap::new();
+    // Pass 1: compact 32-byte `hash0` scan on `snail_pictures`.
+    for &(min_aspect, max_aspect) in &intervals {
         let mut cursor = (min_aspect as f64, 0u64, -1i64);
         loop {
             // The database thread only reads; comparing a chunk takes a moment of CPU, so it
             // runs on a blocking thread and other features' queries don't wait for it.
             let (rows, next) = ctx
                 .db
-                .read(move |conn| Ok(store::pictures_after(conn, g, before, max_aspect, cursor)?))
+                .read(move |conn| Ok(store::hash0_after(conn, g, before, max_aspect, cursor)?))
                 .await?;
             if !rows.is_empty() {
                 let checked = checked.clone();
                 let chunk =
-                    tokio::task::spawn_blocking(move || store::close_to(&checked, &rows)).await?;
-                found.extend(chunk);
+                    tokio::task::spawn_blocking(move || store::close_to_hash0(&checked, &rows))
+                        .await?;
+                for m in chunk {
+                    best_map
+                        .entry((m.message, m.position, m.checked))
+                        .and_modify(|d| *d = (*d).min(m.distance))
+                        .or_insert(m.distance);
+                }
             }
             match next {
                 Some(next_cursor) => cursor = next_cursor,
@@ -549,9 +556,48 @@ async fn close_pictures(
             }
         }
     }
-    if found.is_empty() {
+    // Pass 2: `zstd`-compressed crop scan on `snail_picture_crops` (aspect-gated, thread-local
+    // decompression buffer).
+    let pass1_best = std::sync::Arc::new(best_map.clone());
+    for &(min_aspect, max_aspect) in &intervals {
+        let mut cursor = (min_aspect as f64, 0u64, -1i64);
+        loop {
+            let (rows, next) = ctx
+                .db
+                .read(move |conn| Ok(store::crops_after(conn, g, before, max_aspect, cursor)?))
+                .await?;
+            if !rows.is_empty() {
+                let checked = checked.clone();
+                let pass1 = pass1_best.clone();
+                let chunk = tokio::task::spawn_blocking(move || {
+                    store::close_to_crops(&checked, &rows, &pass1)
+                })
+                .await?;
+                for m in chunk {
+                    best_map
+                        .entry((m.message, m.position, m.checked))
+                        .and_modify(|d| *d = (*d).min(m.distance))
+                        .or_insert(m.distance);
+                }
+            }
+            match next {
+                Some(next_cursor) => cursor = next_cursor,
+                None => break,
+            }
+        }
+    }
+    if best_map.is_empty() {
         return Ok(Vec::new());
     }
+    let mut found: Vec<CandidateMatch> = best_map
+        .into_iter()
+        .map(|((message, position, checked), distance)| CandidateMatch {
+            message,
+            position,
+            checked,
+            distance,
+        })
+        .collect();
     found.sort_by_key(|c| (c.distance, c.message, c.position));
 
     let mut msg_ids: Vec<u64> = found.iter().map(|c| c.message).collect();

@@ -447,6 +447,7 @@ async fn list_channels(ctx: &BotCtx, guild: GuildId) -> Result<Vec<(u64, String)
         .await?;
     let gate = ctx.gate("snails");
     let mut found = Vec::new();
+    let mut archived_targets = Vec::new();
     for channel in &channels {
         if matches!(
             channel.kind,
@@ -463,28 +464,40 @@ async fn list_channels(ctx: &BotCtx, guild: GuildId) -> Result<Vec<(u64, String)
             ChannelType::GuildText | ChannelType::GuildAnnouncement | ChannelType::GuildForum
         ) && !gate.deny_channels.contains(&channel.id.get())
         {
+            archived_targets.push((
+                channel.id,
+                channel.name.as_deref().unwrap_or_default().to_string(),
+            ));
+        }
+    }
+    let archived_results: Vec<Vec<(u64, String)>> = stream::iter(archived_targets)
+        .map(|(channel_id, channel_name)| async move {
+            let mut entries = Vec::new();
             for private in [false, true] {
-                match archived_threads(ctx, channel.id, private).await {
+                match archived_threads(ctx, channel_id, private).await {
                     Ok(threads) => {
                         for thread in &threads {
                             if ctx.allows_with_parent(
                                 "snails",
                                 Some(guild),
                                 thread.id,
-                                Some(channel.id),
+                                Some(channel_id),
                             ) {
-                                found.push(thread_entry(thread));
+                                entries.push(thread_entry(thread));
                             }
                         }
                     }
                     // Private archived threads need Manage Threads; without it they're skipped.
-                    Err(err) => debug!(
-                        "no archived threads for #{}: {err}",
-                        channel.name.as_deref().unwrap_or_default()
-                    ),
+                    Err(err) => debug!("no archived threads for #{channel_name}: {err}"),
                 }
             }
-        }
+            entries
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    for entries in archived_results {
+        found.extend(entries);
     }
     let active = ctx
         .http
@@ -671,39 +684,100 @@ async fn read_page(
     let oldest = messages.last().map(|m| m.id.get());
     let newest = messages.first().map(|m| m.id.get());
     let finished = messages.len() < PAGE as usize;
-    let jobs: Vec<_> = messages
+
+    let candidate_ids: Vec<u64> = messages
         .iter()
         .filter(|m| !m.author.bot && collect::has_content(m))
-        .map(|msg| async move {
-            match index::index_message(ctx, guild, msg).await {
-                Ok(count) => count,
-                Err(err) => {
-                    debug!(message = msg.id.get(), "couldn't index: {err:#}");
-                    0
-                }
-            }
-        })
+        .map(|m| m.id.get())
         .collect();
-    let pictures: usize = stream::iter(jobs)
+    let existing = if candidate_ids.is_empty() {
+        HashSet::new()
+    } else {
+        ctx.db
+            .read(move |conn| Ok(store::existing_messages(conn, &candidate_ids)?))
+            .await
+            .map_err(PageError::Retry)?
+    };
+
+    let jobs: Vec<_> = messages
+        .iter()
+        .filter(|m| !m.author.bot && collect::has_content(m) && !existing.contains(&m.id.get()))
+        .map(|msg| index::prepare_unindexed_message(guild, msg))
+        .collect();
+    let prepared: Vec<_> = stream::iter(jobs)
         .buffer_unordered(PARALLEL)
-        .collect::<Vec<usize>>()
+        .collect::<Vec<_>>()
         .await
         .into_iter()
-        .sum();
+        .flatten()
+        .collect();
+    let mut to_save = Vec::with_capacity(prepared.len());
+    let mut pictures = 0usize;
+    for (indexed, pic_count) in prepared {
+        to_save.push(indexed);
+        pictures += pic_count;
+    }
+
     let (id, count) = (channel.get(), messages.len());
+    let now = Utc::now().timestamp();
     ctx.db
         .call(move |conn| {
-            if let Some(newest) = newest {
-                // Where the startup catch-up starts.
-                store::crawl_newest(conn, id, newest)?;
-            }
-            Ok(store::crawl_progress(
-                conn, id, oldest, count, pictures, finished,
-            )?)
+            commit_backfill_page(
+                conn,
+                &BackfillPageCommit {
+                    channel_id: id,
+                    to_save: &to_save,
+                    newest,
+                    oldest,
+                    msg_count: count,
+                    pictures,
+                    finished,
+                    now,
+                },
+            )?;
+            Ok(())
         })
         .await
         .map_err(PageError::Retry)?;
     Ok(())
+}
+
+struct BackfillPageCommit<'a> {
+    channel_id: u64,
+    to_save: &'a [store::Indexed],
+    newest: Option<u64>,
+    oldest: Option<u64>,
+    msg_count: usize,
+    pictures: usize,
+    finished: bool,
+    now: i64,
+}
+
+/// Commits all newly indexed messages of one backfill page along with `crawl_newest` and
+/// `crawl_progress` in a single SQLite transaction.
+fn commit_backfill_page(
+    conn: &mut rusqlite::Connection,
+    page: &BackfillPageCommit<'_>,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for found in page.to_save {
+        if !store::is_indexed(&tx, found.message)? {
+            store::save(&tx, found, page.now)?;
+        }
+    }
+    if let Some(newest) = page.newest {
+        // Where the startup catch-up starts.
+        store::crawl_newest(&tx, page.channel_id, newest)?;
+    }
+    store::crawl_progress(
+        &tx,
+        page.channel_id,
+        page.oldest,
+        page.msg_count,
+        page.pictures,
+        page.finished,
+    )?;
+    tx.commit()
 }
 
 // ---- Startup catch-up ----
@@ -989,6 +1063,90 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("<#42>")
+        );
+    }
+
+    #[test]
+    fn commit_backfill_page_saves_batch_and_skips_already_indexed_messages() {
+        use super::super::fingerprint::{Fingerprint, HASH_BYTES, HASHES};
+        use crate::core::db::test_connection;
+
+        let mut conn = test_connection("snails", store::MIGRATIONS);
+        {
+            let tx = conn.transaction().unwrap();
+            store::add_crawl_channels(&tx, 1, &[(20, "general".into())]).unwrap();
+            let pre_existing = store::Indexed {
+                guild: 1,
+                channel: 20,
+                message: 100,
+                author: 7,
+                links: vec!["x:existing".into()],
+                pictures: Vec::new(),
+                failed: Vec::new(),
+                waiting: Vec::new(),
+            };
+            store::save(&tx, &pre_existing, 1000).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let fp = Fingerprint {
+            aspect: 1.0,
+            hashes: vec![0x33; HASHES * HASH_BYTES],
+        };
+        let to_save = vec![
+            // Message 100 was already indexed; commit_backfill_page must not overwrite it.
+            store::Indexed {
+                guild: 1,
+                channel: 20,
+                message: 100,
+                author: 7,
+                links: vec!["x:overwritten".into()],
+                pictures: Vec::new(),
+                failed: Vec::new(),
+                waiting: Vec::new(),
+            },
+            store::Indexed {
+                guild: 1,
+                channel: 20,
+                message: 101,
+                author: 8,
+                links: vec!["x:new".into()],
+                pictures: vec![store::StoredPicture {
+                    position: 0,
+                    source: "cdn/101.png".into(),
+                    fp,
+                }],
+                failed: Vec::new(),
+                waiting: Vec::new(),
+            },
+        ];
+
+        commit_backfill_page(
+            &mut conn,
+            &BackfillPageCommit {
+                channel_id: 20,
+                to_save: &to_save,
+                newest: Some(102),
+                oldest: Some(99),
+                msg_count: 50,
+                pictures: 1,
+                finished: false,
+                now: 2000,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(store::message_links(&conn, 100).unwrap(), ["x:existing"]);
+        assert_eq!(store::message_links(&conn, 101).unwrap(), ["x:new"]);
+        assert_eq!(store::message_pictures(&conn, 101).unwrap().len(), 1);
+        let status = store::crawl_status(&conn, 1).unwrap();
+        assert_eq!(status.messages, 50);
+        assert_eq!(status.pictures, 1);
+        assert_eq!(
+            next_allowed_channel(&store::unfinished_crawl_channels(&conn, 1).unwrap(), |_| {
+                true
+            }),
+            Some((20, Some(99)))
         );
     }
 }

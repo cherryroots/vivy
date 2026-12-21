@@ -29,7 +29,7 @@ pub fn set_timezone_sync(conn: &Connection, user: UserId, zone: Tz) -> anyhow::R
 
 /// The user's timezone, if they set one with `/timezone`.
 pub async fn timezone(db: &Db, user: UserId) -> anyhow::Result<Option<Tz>> {
-    db.call(move |conn| timezone_sync(conn, user)).await
+    db.read(move |conn| timezone_sync(conn, user)).await
 }
 
 pub async fn set_timezone(db: &Db, user: UserId, zone: Tz) -> anyhow::Result<()> {

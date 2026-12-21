@@ -21,7 +21,7 @@ use tracing::{info, warn};
 use twilight_model::channel::message::component::ButtonStyle;
 use twilight_util::builder::message::ButtonBuilder;
 
-use crate::ai::{ReplyFile, ToolDef, ToolReply};
+use crate::ai::{ReplyFile, ToolConcurrency, ToolDef, ToolReply};
 use crate::core::interaction::{ComponentInteraction, Respond as _};
 use crate::core::{
     Asker, BotCtx, DashboardCtx, DashboardGroup, DashboardSummary, DashboardTab, Feature, Result,
@@ -457,6 +457,22 @@ matter.min.js, panzoom.min.js, confetti.browser.min.js, marked.min.js, katex.min
                 })
             }
             _ => self.tool_status(tool, args).map(str::to_string),
+        }
+    }
+
+    fn tool_concurrency(&self, tool: &str, args: &Value) -> ToolConcurrency {
+        match tool {
+            TOOL_WORKSPACE => match args.get("action") {
+                None | Some(Value::Null) => ToolConcurrency::ReadOnly,
+                Some(Value::String(s)) if matches!(s.as_str(), "list" | "read" | "usage") => {
+                    ToolConcurrency::ReadOnly
+                }
+                _ => ToolConcurrency::Mutating,
+            },
+            TOOL_PUBLISH_PAGE if args.get("action").and_then(Value::as_str) == Some("list") => {
+                ToolConcurrency::ReadOnly
+            }
+            _ => ToolConcurrency::Mutating,
         }
     }
 
@@ -2191,5 +2207,48 @@ socket = "/tmp/vivy-nonexistent-sandbox-socket.sock"
             .map(|t| t.key)
             .collect();
         assert_eq!(user_tabs, vec!["pages"]);
+    }
+
+    #[test]
+    fn tool_concurrency_classifies_workspace_and_publish_page_accurately() {
+        assert_eq!(
+            Sandbox.tool_concurrency(TOOL_RUN, &json!({"code": "print(1)"})),
+            ToolConcurrency::Mutating
+        );
+        for args in [
+            json!({}),
+            json!({"action": null}),
+            json!({"action": "list"}),
+            json!({"action": "read", "path": "a.txt"}),
+            json!({"action": "usage"}),
+        ] {
+            assert_eq!(
+                Sandbox.tool_concurrency(TOOL_WORKSPACE, &args),
+                ToolConcurrency::ReadOnly,
+                "expected ReadOnly for sandbox_workspace {args}"
+            );
+        }
+        assert_eq!(
+            Sandbox.tool_concurrency(TOOL_WORKSPACE, &json!({"action": "delete", "path": "a"})),
+            ToolConcurrency::Mutating
+        );
+        assert_eq!(
+            Sandbox.tool_concurrency(TOOL_PUBLISH_PAGE, &json!({"action": "list"})),
+            ToolConcurrency::ReadOnly
+        );
+        for args in [
+            json!({}),
+            json!({"action": "publish", "title": "x", "html": "<p>hi</p>"}),
+            json!({"action": "update", "id": "1"}),
+            json!({"action": "delete", "id": "1"}),
+            json!({"action": "pin", "id": "1"}),
+            json!({"action": "unpin", "id": "1"}),
+        ] {
+            assert_eq!(
+                Sandbox.tool_concurrency(TOOL_PUBLISH_PAGE, &args),
+                ToolConcurrency::Mutating,
+                "expected Mutating for publish_page {args}"
+            );
+        }
     }
 }

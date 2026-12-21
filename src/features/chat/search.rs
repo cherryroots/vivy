@@ -15,7 +15,7 @@ use super::tools::{can_read, format_message, home_zone, message_link, parse_link
 use crate::ai::ToolDef;
 use crate::core::{Asker, BotCtx, Result, user_error};
 use crate::util::discord::{ChannelId, GuildId};
-use crate::util::people::{find_member, parse_user_id};
+use crate::util::people::{find_member_cached, parse_user_id};
 use crate::util::search::{self, AUTHOR_TYPES, HAS_TYPES, MAX_OFFSET, Search, Sort};
 
 /// How many results when the model doesn't say.
@@ -286,7 +286,12 @@ async fn people(ctx: &BotCtx, guild: GuildId, args: &Value, key: &str) -> Result
     for who in list(args, key) {
         let id = match parse_user_id(&who) {
             Some(id) => id,
-            None => find_member(&ctx.http, guild, &who).await?.user.id,
+            None => {
+                find_member_cached(&ctx.cache, &ctx.http, guild, &who)
+                    .await?
+                    .user
+                    .id
+            }
         };
         ids.push(id.get());
     }

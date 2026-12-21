@@ -23,12 +23,33 @@ use crate::util::media::ModelImage;
 /// `model` picks which earlier answers can go back as they were written. `setup` is this
 /// request's [`setup`]: answers written with another one lose their thinking, and so do
 /// all answers before them.
+#[cfg(test)]
 pub fn to_messages(
     turns: &[Turn],
     model: &str,
     setup: &str,
     uploaded: &HashMap<ContentKey, String>,
     code_execution: bool,
+) -> Vec<Value> {
+    to_messages_with_base64(
+        turns,
+        model,
+        setup,
+        uploaded,
+        code_execution,
+        &HashMap::new(),
+    )
+}
+
+/// Same as [`to_messages`], reusing pre-encoded base64 strings (for payloads > 64 KiB
+/// encoded off-thread in [`Claude::prepare`](super::Claude::prepare)).
+pub fn to_messages_with_base64(
+    turns: &[Turn],
+    model: &str,
+    setup: &str,
+    uploaded: &HashMap<ContentKey, String>,
+    code_execution: bool,
+    pre_encoded: &HashMap<ContentKey, String>,
 ) -> Vec<Value> {
     // Claude would leave out that thinking itself, and all thinking after it too, on every
     // request. Taking it out here keeps the thinking of newer answers: thinking can be
@@ -61,18 +82,31 @@ pub fn to_messages(
                     content.push(json!({"type": "text", "text": text}));
                 }
                 Part::Image(image) => {
-                    content.extend(image_blocks(image, uploaded, code_execution));
+                    content.extend(image_blocks(image, uploaded, code_execution, pre_encoded));
                     remember(
                         &mut container_files,
                         uploaded.get(&ContentKey::of(&image.data)),
                     );
                 }
                 Part::File(file) => {
-                    content.extend(file_blocks(file, uploaded, code_execution));
+                    content.extend(file_blocks(file, uploaded, code_execution, pre_encoded));
                     remember(
                         &mut container_files,
                         uploaded.get(&ContentKey::of(&file.data)),
                     );
+                }
+                Part::CachedUpload {
+                    key, mime, name, ..
+                } => {
+                    let key = ContentKey::from_bytes(key);
+                    content.extend(cached_upload_blocks(
+                        key,
+                        mime,
+                        name,
+                        uploaded,
+                        code_execution,
+                    ));
+                    remember(&mut container_files, uploaded.get(&key));
                 }
                 // Files only go to a provider that opens them (Gemini).
                 Part::ToolResult {
@@ -80,7 +114,7 @@ pub fn to_messages(
                     output,
                     images,
                     ..
-                } => content.push(tool_result(call_id, output, images)),
+                } => content.push(tool_result(call_id, output, images, pre_encoded)),
                 // Another provider's answer: its text parts stand in for it.
                 Part::Native { .. } => {}
                 // Claude reads videos as frame grids and can't hear audio; these are only made for Gemini.
@@ -148,7 +182,7 @@ fn add_round(messages: &mut Vec<Value>, round: &NativeRound, keep_thinking: bool
         let results: Vec<Value> = round
             .results
             .iter()
-            .map(|r| tool_result(&r.call_id, &r.output, &r.images))
+            .map(|r| tool_result(&r.call_id, &r.output, &r.images, &HashMap::new()))
             .collect();
         messages.push(json!({"role": "user", "content": results}));
     }
@@ -157,7 +191,19 @@ fn add_round(messages: &mut Vec<Value>, round: &NativeRound, keep_thinking: bool
 /// Anthropic rejects inline base64 images exceeding 5 MB.
 const CLAUDE_MAX_BASE64_BYTES: usize = 5 * 1024 * 1024;
 
-fn tool_result(call_id: &str, output: &str, images: &[ModelImage]) -> Value {
+fn encode_or_cached(data: &[u8], pre_encoded: &HashMap<ContentKey, String>) -> String {
+    if let Some(encoded) = pre_encoded.get(&ContentKey::of(data)) {
+        return encoded.clone();
+    }
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+fn tool_result(
+    call_id: &str,
+    output: &str,
+    images: &[ModelImage],
+    pre_encoded: &HashMap<ContentKey, String>,
+) -> Value {
     // Claude doesn't take empty results.
     let output = if output.trim().is_empty() {
         "(no output)"
@@ -181,7 +227,7 @@ fn tool_result(call_id: &str, output: &str, images: &[ModelImage]) -> Value {
         content.push(json!({"type": "image", "source": {
             "type": "base64",
             "media_type": image.mime,
-            "data": base64::engine::general_purpose::STANDARD.encode(&*image.data),
+            "data": encode_or_cached(&image.data, pre_encoded),
         }}));
     }
     json!({"type": "tool_result", "tool_use_id": call_id, "content": content})
@@ -193,6 +239,7 @@ fn image_blocks(
     image: &ModelImage,
     uploaded: &HashMap<ContentKey, String>,
     code_execution: bool,
+    pre_encoded: &HashMap<ContentKey, String>,
 ) -> Vec<Value> {
     let id = uploaded.get(&ContentKey::of(&image.data));
     let source = match id {
@@ -200,7 +247,7 @@ fn image_blocks(
         None => json!({
             "type": "base64",
             "media_type": image.mime,
-            "data": base64::engine::general_purpose::STANDARD.encode(&*image.data),
+            "data": encode_or_cached(&image.data, pre_encoded),
         }),
     };
     let mut blocks = vec![json!({"type": "image", "source": source})];
@@ -220,6 +267,7 @@ fn file_blocks(
     file: &ModelFile,
     uploaded: &HashMap<ContentKey, String>,
     code_execution: bool,
+    pre_encoded: &HashMap<ContentKey, String>,
 ) -> Vec<Value> {
     let id = uploaded.get(&ContentKey::of(&file.data));
     let pdf = file.mime == "application/pdf";
@@ -242,10 +290,65 @@ fn file_blocks(
             None => json!({
                 "type": "base64",
                 "media_type": "application/pdf",
-                "data": base64::engine::general_purpose::STANDARD.encode(&*file.data),
+                "data": encode_or_cached(&file.data, pre_encoded),
             }),
         };
         blocks.push(json!({"type": "document", "source": source, "title": file.name}));
+    }
+    blocks
+}
+
+/// Blocks for a cached Files API upload resolved via [`Part::CachedUpload`].
+fn cached_upload_blocks(
+    key: ContentKey,
+    mime: &str,
+    name: &str,
+    uploaded: &HashMap<ContentKey, String>,
+    code_execution: bool,
+) -> Vec<Value> {
+    let id = uploaded.get(&key);
+    if mime.starts_with("image/") {
+        let Some(id) = id else {
+            return vec![json!({
+                "type": "text",
+                "text": format!("[the picture {name}, which couldn't be loaded]")
+            })];
+        };
+        let mut blocks = vec![json!({"type": "image", "source": {"type": "file", "file_id": id}})];
+        if code_execution {
+            let note = format!(
+                "[The picture above is copied into your code execution environment as {name}]"
+            );
+            blocks.push(json!({"type": "text", "text": note}));
+        }
+        return blocks;
+    }
+
+    let pdf = mime == "application/pdf";
+    let Some(id) = id else {
+        let note = if pdf {
+            format!("[the document {name}, which couldn't be loaded]")
+        } else {
+            format!("[{name} is attached, but you can't open this kind of file here]")
+        };
+        return vec![json!({"type": "text", "text": note})];
+    };
+    let note = match (code_execution, pdf) {
+        (true, _) => {
+            format!("[{name} is attached, and copied into your code execution environment]")
+        }
+        (false, true) => format!("[{name} is attached]"),
+        (false, false) => {
+            format!("[{name} is attached, but you can't open this kind of file here]")
+        }
+    };
+    let mut blocks = vec![json!({"type": "text", "text": note})];
+    if pdf {
+        blocks.push(json!({
+            "type": "document",
+            "source": {"type": "file", "file_id": id},
+            "title": name,
+        }));
     }
     blocks
 }
@@ -639,20 +742,20 @@ mod tests {
     fn tool_results_can_carry_pictures() {
         let picture = ModelImage::new("image/png", vec![1]);
         assert_eq!(
-            tool_result("t1", "Cherry's picture.", &[picture]),
+            tool_result("t1", "Cherry's picture.", &[picture], &HashMap::new()),
             json!({"type": "tool_result", "tool_use_id": "t1", "content": [
                 {"type": "text", "text": "Cherry's picture."},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQ=="}},
             ]})
         );
         assert_eq!(
-            tool_result("t1", "", &[]),
+            tool_result("t1", "", &[], &HashMap::new()),
             json!({"type": "tool_result", "tool_use_id": "t1", "content": "(no output)"})
         );
 
         // Oversized (> 5 MiB base64) tool-result images are safely omitted with a note.
         let oversized = ModelImage::new("image/png", vec![0u8; 4_000_000]);
-        let guarded = tool_result("t2", "big", &[oversized]);
+        let guarded = tool_result("t2", "big", &[oversized], &HashMap::new());
         let blocks = guarded["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[1]["type"], "text");
@@ -773,6 +876,24 @@ mod tests {
         assert_eq!(
             messages,
             vec![json!({"role": "user", "content": [{"type": "text", "text": "[Voice message]"}]})]
+        );
+    }
+
+    #[test]
+    fn cached_upload_pdf_missing_id_emits_document_failure_note() {
+        let missing_pdf = Turn {
+            role: Role::User,
+            parts: vec![Part::CachedUpload {
+                key: [1u8; 32],
+                url: "https://cdn.discordapp.com/attachments/1/2/spec.pdf".into(),
+                mime: "application/pdf".into(),
+                name: "spec.pdf".into(),
+            }],
+        };
+        let messages = to_messages(&[missing_pdf], "m", "s", &HashMap::new(), false);
+        assert_eq!(
+            messages[0]["content"],
+            json!([{"type": "text", "text": "[the document spec.pdf, which couldn't be loaded]"}])
         );
     }
 }

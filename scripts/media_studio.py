@@ -415,6 +415,7 @@ def _probe_via_ffmpeg_stderr(path: str) -> dict[str, Any]:
         "rotation": 0,
         "has_alpha": False,
         "source_fps": None,
+        "video_codec": None,
         "is_animated_webp": False,
     }
     cmd = ["ffmpeg", "-hide_banner", "-protocol_whitelist", "file", "-i", path]
@@ -450,6 +451,9 @@ def _probe_via_ffmpeg_stderr(path: str) -> dict[str, Any]:
                 continue
             info["has_video"] = True
             tail = line.split("Video:", 1)[1]
+            m_codec = re.match(r"\s*([a-z0-9_]+)", tail.lower())
+            if m_codec:
+                info["video_codec"] = m_codec.group(1)
             m_dim = re.search(r"(?:,\s*|\s)(\d{1,6})x(\d{1,6})(?=[,\s\[]|$)", tail)
             if m_dim:
                 info["width"] = int(m_dim.group(1))
@@ -513,6 +517,7 @@ def _probe_media(path: str) -> dict[str, Any]:
         "rotation": 0,
         "has_alpha": False,
         "source_fps": None,
+        "video_codec": None,
         "is_animated_webp": False,
     }
     cmd = [
@@ -522,7 +527,7 @@ def _probe_media(path: str) -> dict[str, Any]:
         "-protocol_whitelist",
         "file",
         "-show_entries",
-        "format=format_name,duration:stream=codec_type,width,height,pix_fmt,sample_rate,r_frame_rate,avg_frame_rate:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation",
+        "format=format_name,duration:stream=codec_type,codec_name,width,height,pix_fmt,sample_rate,r_frame_rate,avg_frame_rate:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation",
         "-of",
         "json",
         path,
@@ -585,6 +590,8 @@ def _probe_media(path: str) -> dict[str, Any]:
                     info["height"] = h
                     pix_fmt = str(stream.get("pix_fmt") or "").strip().lower()
                     info["has_alpha"] = pix_fmt in _ALPHA_PIX_FMTS
+                    codec_name = str(stream.get("codec_name") or "").strip().lower()
+                    info["video_codec"] = codec_name or None
                     info["source_fps"] = _parse_fps_ratio(stream.get("avg_frame_rate")) or _parse_fps_ratio(
                         stream.get("r_frame_rate")
                     )
@@ -639,6 +646,21 @@ def _bounded_scale_filter(max_w: int, max_h: int) -> str:
         f"scale=w='min(iw,{w})':h='min(ih,{h})':force_original_aspect_ratio=decrease:"
         "force_divisible_by=2:flags=lanczos,setsar=1"
     )
+
+
+def _compute_bounded_dimensions(src_w: int, src_h: int, max_w: int, max_h: int) -> tuple[int, int]:
+    """Analytically compute `(out_w, out_h)` matching `_bounded_scale_filter(max_w, max_h)`."""
+    mw = _even(max(2, max_w))
+    mh = _even(max(2, max_h))
+    bw = min(max(1, int(src_w)), mw)
+    bh = min(max(1, int(src_h)), mh)
+    if bw * src_h <= bh * src_w:
+        out_w = _even(bw)
+        out_h = _even(max(2, int(out_w * src_h / max(1, src_w))))
+    else:
+        out_h = _even(bh)
+        out_w = _even(max(2, int(out_h * src_w / max(1, src_h))))
+    return out_w, out_h
 
 
 def build_atempo_chain(speed: float) -> list[str]:
@@ -867,7 +889,6 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
             effective_input = (
                 _materialize_animated_webp(input_path, tmp_path) if info.get("is_animated_webp") else input_path
             )
-            palette_png = str(tmp_path / "palette.png")
             overlay_png = str(tmp_path / "overlay.png")
             probe_png = str(tmp_path / "probe.png")
 
@@ -879,7 +900,15 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
                 cur_h = _even(max(200, min(640, round(640 * (cur_w / max(1, width))))))
                 scale_expr = _bounded_scale_filter(cur_w, cur_h)
                 if has_caption:
-                    fw, fh = _extract_probe_frame(effective_input, start, scale_expr, probe_png)
+                    if info.get("width") and info.get("height"):
+                        fw, fh = _compute_bounded_dimensions(
+                            int(info["width"]),
+                            int(info["height"]),
+                            cur_w,
+                            cur_h,
+                        )
+                    else:
+                        fw, fh = _extract_probe_frame(effective_input, start, scale_expr, probe_png)
                     render_caption_overlay(fw, fh, top_text, bottom_text).save(overlay_png, "PNG")
 
                 trim_args: list[str] = []
@@ -888,7 +917,7 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
                 trim_args += ["-t", f"{duration:.3f}", "-i", effective_input]
 
                 if has_caption:
-                    pass1_args = [
+                    gif_args = [
                         *trim_args,
                         "-i",
                         overlay_png,
@@ -896,52 +925,29 @@ def op_video_to_gif(req: dict[str, Any]) -> dict[str, Any]:
                         (
                             f"[0:v]setpts=PTS-STARTPTS,fps={cur_fps},{scale_expr},format=rgba[base];"
                             "[1:v]setpts=PTS-STARTPTS[ov];"
-                            "[base][ov]overlay=0:0:shortest=0:format=auto,palettegen=stats_mode=diff"
-                        ),
-                        palette_png,
-                    ]
-                    pass2_args = [
-                        *trim_args,
-                        "-i",
-                        overlay_png,
-                        "-i",
-                        palette_png,
-                        "-filter_complex",
-                        (
-                            f"[0:v]setpts=PTS-STARTPTS,fps={cur_fps},{scale_expr},format=rgba[base];"
-                            "[1:v]setpts=PTS-STARTPTS[ov];"
-                            "[base][ov]overlay=0:0:shortest=0:format=auto[cap];"
-                            "[cap][2:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+                            "[base][ov]overlay=0:0:shortest=0:format=auto,split[s0][s1];"
+                            "[s0]palettegen=stats_mode=diff[p];"
+                            "[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
                         ),
                         "-loop",
                         "0",
                         output_path,
                     ]
                 else:
-                    pass1_args = [
+                    gif_args = [
                         *trim_args,
-                        "-vf",
-                        f"setpts=PTS-STARTPTS,fps={cur_fps},{scale_expr},palettegen=stats_mode=diff",
-                        palette_png,
-                    ]
-                    pass2_args = [
-                        *trim_args,
-                        "-i",
-                        palette_png,
                         "-filter_complex",
                         (
-                            f"[0:v]setpts=PTS-STARTPTS,fps={cur_fps},{scale_expr}[x];"
-                            "[x][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+                            f"[0:v]setpts=PTS-STARTPTS,fps={cur_fps},{scale_expr},split[s0][s1];"
+                            "[s0]palettegen=stats_mode=diff[p];"
+                            "[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
                         ),
                         "-loop",
                         "0",
                         output_path,
                     ]
 
-                _run_ffmpeg(pass1_args, timeout=_remaining_timeout(deadline, cap=90))
-                if not os.path.isfile(palette_png) or os.path.getsize(palette_png) == 0:
-                    raise ValueError("start time is past the end of the clip")
-                _run_ffmpeg(pass2_args, timeout=_remaining_timeout(deadline, cap=90))
+                _run_ffmpeg(gif_args, timeout=_remaining_timeout(deadline, cap=90))
                 if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
                     if start > 0:
                         raise ValueError("start time is past the end of the clip")
@@ -1020,6 +1026,7 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
     top_text = _clean_text(req.get("top_text"), max_len=160)
     bottom_text = _clean_text(req.get("bottom_text"), max_len=160)
     has_caption = bool(top_text or bottom_text)
+    skip_output_probe = bool(req.get("skip_output_probe", False))
 
     info = _probe_media(input_path)
     _validate_input_media(input_path, info)
@@ -1046,6 +1053,60 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
             overlay_png = str(tmp_path / "overlay.png")
             probe_png = str(tmp_path / "probe.png")
 
+            # Fast stream-copy path for pure mute on already-H.264 MP4 inputs <= 60s & cap.
+            final_size = 0
+            used_w = base_w
+            src_dur = info.get("duration")
+            fmt_parts = {
+                p.strip().lower()
+                for p in str(info.get("format_name") or "").split(",")
+                if p.strip()
+            }
+            can_stream_copy_mute = (
+                mute
+                and abs(speed - 1.0) <= 1e-4
+                and start == 0.0
+                and width_raw is None
+                and not has_caption
+                and not has_alpha
+                and not info.get("is_animated_webp")
+                and info.get("video_codec") == "h264"
+                and ("mp4" in fmt_parts or "mov" in fmt_parts)
+                and src_dur is not None
+                and float(src_dur) <= 60.0
+                and (duration_raw is None or duration_raw >= float(src_dur))
+                and os.path.getsize(input_path) <= max_media_bytes
+            )
+            stream_copied = False
+            if can_stream_copy_mute:
+                try:
+                    _run_ffmpeg(
+                        [
+                            "-i",
+                            effective_input,
+                            "-c:v",
+                            "copy",
+                            "-an",
+                            "-movflags",
+                            "+faststart",
+                            output_path,
+                        ],
+                        timeout=_remaining_timeout(deadline, cap=60),
+                    )
+                    if os.path.isfile(output_path):
+                        copied_size = os.path.getsize(output_path)
+                        if 0 < copied_size <= max_media_bytes:
+                            final_size = copied_size
+                            stream_copied = True
+                        else:
+                            os.unlink(output_path)
+                except Exception:  # noqa: BLE001
+                    if os.path.isfile(output_path):
+                        try:
+                            os.unlink(output_path)
+                        except OSError:
+                            pass
+
             # Try quality levels so output always stays under Discord's size cap.
             attempts: list[tuple[int, float]] = [
                 (20, 1.0),
@@ -1053,10 +1114,8 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
                 (30, 0.78),
                 (34, 0.60),
             ]
-            final_size = 0
-            used_w = base_w
 
-            for crf, scale_mult in attempts:
+            for crf, scale_mult in (() if stream_copied else attempts):
                 max_h = _even(max(128, min(1280, round(1280 * scale_mult))))
                 if base_w is not None:
                     cur_w = _even(max(128, min(1280, round(base_w * scale_mult))))
@@ -1070,7 +1129,16 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
                     scale_expr = _bounded_scale_filter(1280, 1280)
 
                 if has_caption:
-                    fw, fh = _extract_probe_frame(effective_input, start, scale_expr, probe_png)
+                    if info.get("width") and info.get("height"):
+                        cap_w = cur_w if (base_w is not None or scale_mult < 0.99) else 1280
+                        fw, fh = _compute_bounded_dimensions(
+                            int(info["width"]),
+                            int(info["height"]),
+                            cap_w,
+                            max_h,
+                        )
+                    else:
+                        fw, fh = _extract_probe_frame(effective_input, start, scale_expr, probe_png)
                     render_caption_overlay(fw, fh, top_text, bottom_text).save(overlay_png, "PNG")
 
                 # Always normalize timestamps, cap VFR frame rates at 60 fps, and scale cleanly.
@@ -1146,16 +1214,23 @@ def op_edit_video(req: dict[str, Any]) -> dict[str, Any]:
                     "try trimming duration or lowering width"
                 )
 
-            out_info = _probe_media(output_path)
-            if not out_info["has_video"]:
-                if start > 0:
-                    raise ValueError("start time is past the end of the clip")
-                raise RuntimeError("rendered video contains no video frames")
-            out_w = out_info["width"] or used_w or 0
-            out_h = out_info["height"] or 0
-            out_dur = out_info["duration"] or min(60.0, duration / speed)
+            want_preview = isinstance(preview_path, str) and bool(preview_path.strip())
+            if skip_output_probe and not want_preview:
+                out_w = used_w or int(info.get("width") or 0)
+                out_h = int(info.get("height") or 0) if stream_copied else 0
+                out_dur = min(60.0, float(info.get("duration") or duration) / speed)
+            else:
+                out_info = _probe_media(output_path)
+                if not out_info["has_video"]:
+                    if start > 0:
+                        raise ValueError("start time is past the end of the clip")
+                    raise RuntimeError("rendered video contains no video frames")
+                out_w = out_info["width"] or used_w or 0
+                out_h = out_info["height"] or 0
+                out_dur = out_info["duration"] or min(60.0, duration / speed)
 
-            if isinstance(preview_path, str) and preview_path.strip():
+            if want_preview:
+                assert isinstance(preview_path, str)
                 mid_t = max(0.0, min(out_dur * 0.45, max(0.0, out_dur - 0.1)))
                 preview_scale = _bounded_scale_filter(1024, 1024)
                 try:
@@ -1259,6 +1334,7 @@ def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
     volume_db = max(-24.0, min(18.0, _require_float(req.get("volume_db"), "volume_db", 0.0)))
     fade_in = max(0.0, min(30.0, _require_float(req.get("fade_in"), "fade_in", 0.0)))
     fade_out = max(0.0, min(30.0, _require_float(req.get("fade_out"), "fade_out", 0.0)))
+    skip_output_probe = bool(req.get("skip_output_probe", False))
 
     raw_preset = req.get("preset")
     preset: str | None = None
@@ -1358,12 +1434,15 @@ def op_edit_audio(req: dict[str, Any]) -> dict[str, Any]:
                 "try a shorter duration"
             )
 
-        out_info = _probe_media(output_path)
-        if not out_info["has_audio"]:
-            if start > 0:
-                raise ValueError("start time is past the end of the clip")
-            raise RuntimeError("rendered audio contains no audio frames")
-        out_dur = out_info["duration"] or est_out_dur
+        if skip_output_probe:
+            out_dur = est_out_dur
+        else:
+            out_info = _probe_media(output_path)
+            if not out_info["has_audio"]:
+                if start > 0:
+                    raise ValueError("start time is past the end of the clip")
+                raise RuntimeError("rendered audio contains no audio frames")
+            out_dur = out_info["duration"] or est_out_dur
         result: dict[str, Any] = {
             "ok": True,
             "op": "edit_audio",
@@ -2668,12 +2747,17 @@ def op_audio_visualizer(req: dict[str, Any]) -> dict[str, Any]:
                     f"visualizer video is still too large for Discord ({final_size / 1_048_576:.1f} MB)"
                 )
 
-            out_info = _probe_media(output_path)
-            if not out_info["has_video"]:
-                raise RuntimeError("rendered visualizer contains no video frames")
-            out_dur = out_info["duration"] or duration
+            want_preview = isinstance(preview_path, str) and bool(preview_path.strip())
+            if bool(req.get("skip_output_probe", False)) and not want_preview:
+                out_dur = duration
+            else:
+                out_info = _probe_media(output_path)
+                if not out_info["has_video"]:
+                    raise RuntimeError("rendered visualizer contains no video frames")
+                out_dur = out_info["duration"] or duration
 
-            if isinstance(preview_path, str) and preview_path.strip():
+            if want_preview:
+                assert isinstance(preview_path, str)
                 mid_t = max(0.0, min(out_dur * 0.45, max(0.0, out_dur - 0.1)))
                 _extract_probe_frame(output_path, mid_t, _bounded_scale_filter(1024, 1024), preview_path.strip())
 
@@ -2869,11 +2953,16 @@ def op_burn_subtitles(req: dict[str, Any]) -> dict[str, Any]:
                     f"subtitled video is still too large for Discord ({final_size / 1_048_576:.1f} MB)"
                 )
 
-            out_info = _probe_media(output_path)
-            if not out_info["has_video"]:
-                raise RuntimeError("rendered subtitled video contains no video frames")
+            want_preview = isinstance(preview_path, str) and bool(preview_path.strip())
+            if bool(req.get("skip_output_probe", False)) and not want_preview:
+                out_info: dict[str, Any] = {"has_video": True, "duration": 1.0}
+            else:
+                out_info = _probe_media(output_path)
+                if not out_info["has_video"]:
+                    raise RuntimeError("rendered subtitled video contains no video frames")
 
-            if isinstance(preview_path, str) and preview_path.strip():
+            if want_preview:
+                assert isinstance(preview_path, str)
                 out_dur = float(out_info["duration"] or 1.0)
                 mid_t = max(0.0, min(out_dur * 0.45, max(0.0, out_dur - 0.1)))
                 _extract_probe_frame(output_path, mid_t, _bounded_scale_filter(1024, 1024), preview_path.strip())

@@ -441,7 +441,7 @@ pub async fn run(ctx: BotCtx, channel: ChannelId, interval_secs: u64, refresh: A
     let mut sampled = None;
     // The graphs' samples, read again only after new ones are saved: they don't change
     // in between.
-    let mut history = History::new();
+    let mut history = Arc::new(History::new());
     let samples = ctx.timers.add("Status graphs", "every 15m");
     // Updates that failed in a row, and whether that run has been warned about yet. The
     // warning reaches the log channel; the failures before and after it only go to the
@@ -471,12 +471,12 @@ pub async fn run(ctx: BotCtx, channel: ChannelId, interval_secs: u64, refresh: A
                 if let Err(err) = save_samples(&ctx, &dashboard).await {
                     warn!("couldn't save the status graphs' numbers: {err:#}");
                 }
-                history = load_history(&ctx, dashboard.now).await;
+                history = Arc::new(load_history(&ctx, dashboard.now).await);
                 // The first refresh in the next slot saves the next sample.
                 let next = (slot + 1) * history::EVERY_SECS;
                 samples.next_at(DateTime::from_timestamp(next, 0).unwrap_or(dashboard.now));
             }
-            dashboard.history = history.clone();
+            dashboard.history = Arc::clone(&history);
             online(dashboard).await
         };
         match show(&ctx, channel, message, status).await {
@@ -655,7 +655,7 @@ async fn gather(ctx: &BotCtx) -> Dashboard {
         panels,
         timers: ctx.timers.list(),
         // Filled in by `run`, which keeps the samples between refreshes.
-        history: History::new(),
+        history: Arc::new(History::new()),
     }
 }
 
@@ -663,7 +663,7 @@ async fn gather(ctx: &BotCtx) -> Dashboard {
 async fn load_history(ctx: &BotCtx, now: DateTime<Utc>) -> History {
     let (at, month_start) = (now.timestamp(), render::month_bounds(now).0.timestamp());
     ctx.db
-        .call(move |conn| Ok(history::load_for_graphs(conn, at, month_start)?))
+        .read(move |conn| Ok(history::load_for_graphs(conn, at, month_start)?))
         .await
         .unwrap_or_else(|err| {
             warn!("couldn't read the status graphs' numbers: {err:#}");
@@ -1042,7 +1042,7 @@ async fn database_size(ctx: &BotCtx) -> u64 {
 async fn load_message_id(ctx: &BotCtx, channel: ChannelId) -> Result<Option<MessageId>> {
     let saved: Option<String> = ctx
         .db
-        .call(|conn| {
+        .read(|conn| {
             Ok(conn
                 .query_row(
                     "SELECT value FROM control_panel_state WHERE key = 'status_message'",
@@ -1147,7 +1147,7 @@ mod tests {
                 picture: None,
             }],
             timers: Vec::new(),
-            history: History::new(),
+            history: Arc::new(History::new()),
         };
         let embed = online_embed(&dashboard);
         assert!(embed.fields.len() <= MAX_EMBED_FIELDS);
@@ -1234,7 +1234,7 @@ mod tests {
             features: Vec::new(),
             panels: Vec::new(),
             timers: Vec::new(),
-            history: History::new(),
+            history: Arc::new(History::new()),
         };
         let health = DbHealth {
             main_bytes: 10 * 1_048_576,
@@ -1325,7 +1325,7 @@ mod tests {
             features: Vec::new(),
             panels: Vec::new(),
             timers: Vec::new(),
-            history: History::new(),
+            history: Arc::new(History::new()),
         };
         let db_health = DbHealth {
             main_bytes: 12 * 1_048_576,

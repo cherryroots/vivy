@@ -5,8 +5,8 @@ FROM python:3.12-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUTF8=1 \
     PYTHONIOENCODING=utf-8 \
-    PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
+    IMAGEIO_FFMPEG_EXE=/usr/bin/ffmpeg \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright \
     NUMBA_CACHE_DIR=/tmp/numba_cache \
     SOUNDFONT_PATH=/usr/share/sounds/sf2/FluidR3_GM.sf2 \
@@ -49,7 +49,6 @@ RUN python3 -m venv /opt/venv \
         duckdb \
         httpx \
         imageio \
-        imageio-ffmpeg \
         kokoro-onnx \
         librosa \
         lxml \
@@ -113,7 +112,10 @@ COPY sitecustomize.py /opt/venv/lib/python3.12/site-packages/sitecustomize.py
 
 # Provide a `typst` CLI shim backed by the Python `typst` package.
 COPY typst_cli.py /opt/venv/bin/typst
-RUN chmod 0755 /opt/venv/bin/typst
+RUN chmod 0755 /opt/venv/bin/typst \
+    && /opt/venv/bin/python3 -m compileall -q /opt/venv
+
+ENV PYTHONDONTWRITEBYTECODE=1
 
 # Dedicated unprivileged user and mount points.
 RUN /usr/sbin/groupadd --gid 65532 sandbox \

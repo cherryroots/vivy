@@ -20,7 +20,7 @@ use tracing::{info, warn};
 
 use self::store::{CardKind, CloseOutcome, ReopenOutcome, RevealNav, ToggleOutcome};
 use self::ui::Action;
-use crate::ai::ToolDef;
+use crate::ai::{ToolConcurrency, ToolDef};
 use crate::core::{
     Asker, BotCtx, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
     DashboardTab, Feature, Respond as _, Response, Result, Stat,
@@ -169,6 +169,14 @@ impl Feature for Cards {
             ctx.can_admin(req.user),
             None,
         )))
+    }
+
+    fn tool_concurrency(&self, tool: &str, _args: &serde_json::Value) -> ToolConcurrency {
+        if tool == tools::LIST_TOOL {
+            ToolConcurrency::ReadOnly
+        } else {
+            ToolConcurrency::Mutating
+        }
     }
 
     async fn run_tool(

@@ -32,6 +32,14 @@ page_ttl_days = 30
 # Maximum total bytes per published page (default 10 MiB).
 max_page_bytes = 10485760
 
+[sandbox]
+# Keep an isolated `--network=none` Kokoro-82M TTS container warm in RAM for Read Aloud.
+warm_kokoro = true
+# Number of warm `--network=none`, no-workspace Python containers to keep ready (0..=4).
+warm_pool_size = 1
+# Seconds of inactivity before idle warm sandbox containers are reaped (900 = 15 minutes).
+warm_idle_secs = 900
+
 [ai]
 # Which provider chats: "claude", "openai" or "gemini" (left out: "openai"). Only that
 # provider's key in .env is used.
@@ -74,7 +82,7 @@ show_cache_hits = true
 # cost this month, estimated.
 show_job_costs = true
 # Keep the system prompt and tools in the prompt cache for an hour instead of 5 minutes,
-# for answers and chime-ins. Writing it costs a bit more, but it's shared by every channel,
+# for chat answers. Writing it costs a bit more, but it's shared by every channel,
 # so an answer after a quiet half hour still reads it cheaply.
 cache_prompt_for_an_hour = true
 # Keep that cache from expiring: this many minutes after chat last used it, a ping reads
@@ -94,10 +102,10 @@ batch_wait_minutes = 60
 # half-price answer: Claude's Message Batches API, the flex tier on OpenAI and Gemini;
 # minutes instead of seconds, and the normal way if that fails); what's left out keeps the
 # built-in default below. Chat answers ("chat") always use the main model. Chime-ins
-# ("chime") use it too on Claude and OpenAI, to share the prompt cache, and Gemini
-# Helium on Gemini. Jobs: "chime", "emoji", "mood",
-# "reflection", "diary", "explain", "translate", "curt". Web search and code need Opus
-# or Sonnet, not Haiku.
+# ("chime") use the main model on OpenAI (with a separate `vivy:chime` cache key), Claude
+# Haiku at low effort and 5m cache TTL on Claude, and Gemini Helium on Gemini. Jobs: "chime",
+# "emoji", "mood", "reflection", "diary", "explain", "translate", "curt". Web search and
+# code need Opus or Sonnet, not Haiku.
 #
 # The built-in defaults:
 # [ai.claude.jobs.emoji]       # describing server emoji: simple, done once per emoji

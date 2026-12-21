@@ -30,7 +30,7 @@ pub async fn run(ctx: &BotCtx, asker: &Asker, args: &Value) -> Result<String> {
     let requested_season = args.get("season").and_then(Value::as_i64);
     let (game, total_seasons): (Option<Game>, usize) = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let list = store::seasons(conn, guild.get())?;
             let total = list.len();
             if total == 0 {

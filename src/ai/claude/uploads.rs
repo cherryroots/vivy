@@ -38,7 +38,111 @@ pub const MIGRATIONS: &[&str] = &[
     // 3: indexes for forget-by-file-id and expiration pruning.
     "CREATE INDEX IF NOT EXISTS claude_uploads_file_id ON claude_uploads (file_id);
      CREATE INDEX IF NOT EXISTS claude_uploads_expires ON claude_uploads (expires_at);",
+    // 4: canonical URL -> content key cache so unchanged attachments resolve to their
+    // already-uploaded `file_id` without re-downloading Discord CDN URLs.
+    "CREATE TABLE claude_url_cache (
+        canonical_url TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        name TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS claude_url_cache_content ON claude_url_cache (content);",
 ];
+
+/// Strips Discord's rotating signature parameters (`ex`, `is`, `hm`) while keeping the
+/// canonical URL and all other query parameters intact.
+pub fn canonicalize_url(raw: &str) -> String {
+    let (without_frag, frag) = match raw.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (raw, None),
+    };
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return raw.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            !pair.is_empty()
+                && !matches!(pair.split('=').next().unwrap_or(pair), "ex" | "is" | "hm")
+        })
+        .collect();
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(base);
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Cached metadata for a URL mapped to a Claude content upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlCacheEntry {
+    pub key: ContentKey,
+    pub mime: String,
+    pub name: String,
+}
+
+/// Maximum number of canonical URL entries retained in memory.
+const MAX_KNOWN_URLS: usize = 2048;
+
+#[derive(Default)]
+struct KnownUrlCache {
+    entries: HashMap<String, UrlCacheEntry>,
+    order: VecDeque<String>,
+}
+
+impl KnownUrlCache {
+    fn get(&self, canonical_url: &str) -> Option<&UrlCacheEntry> {
+        self.entries.get(canonical_url)
+    }
+
+    fn insert(&mut self, canonical_url: String, entry: UrlCacheEntry) {
+        if self.entries.insert(canonical_url.clone(), entry).is_some() {
+            self.order.retain(|u| u != &canonical_url);
+            self.order.push_back(canonical_url);
+            return;
+        }
+        self.order.push_back(canonical_url.clone());
+        while self.entries.len() > MAX_KNOWN_URLS {
+            if let Some(oldest) = self.order.pop_front() {
+                if oldest != canonical_url {
+                    self.entries.remove(&oldest);
+                }
+            } else {
+                break;
+            }
+        }
+        self.order.retain(|u| self.entries.contains_key(u));
+    }
+
+    fn remove(&mut self, canonical_url: &str) {
+        if self.entries.remove(canonical_url).is_some() {
+            self.order.retain(|u| u != canonical_url);
+        }
+    }
+
+    fn remove_by_keys(&mut self, keys: &[ContentKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        self.entries.retain(|_, entry| !keys.contains(&entry.key));
+        self.order.retain(|u| self.entries.contains_key(u));
+    }
+
+    fn rename_by_key(&mut self, key: ContentKey, name: &str) {
+        for entry in self.entries.values_mut() {
+            if entry.key == key {
+                entry.name = name.to_string();
+            }
+        }
+    }
+}
 
 /// An upload isn't reused in the last day before it expires, so it can't expire halfway
 /// through an answer.
@@ -85,9 +189,19 @@ impl KnownUploads {
         }
     }
 
-    fn retain_by_id(&mut self, ids: &[String]) {
-        self.entries.retain(|_, (id, _)| !ids.contains(id));
-        self.order.retain(|k| self.entries.contains_key(k));
+    fn remove_by_ids(&mut self, ids: &[String]) -> Vec<ContentKey> {
+        let removed: Vec<ContentKey> = self
+            .entries
+            .iter()
+            .filter_map(|(k, (id, _))| ids.contains(id).then_some(*k))
+            .collect();
+        if !removed.is_empty() {
+            for key in &removed {
+                self.entries.remove(key);
+            }
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
+        removed
     }
 
     fn prune_expired(&mut self, now: DateTime<Utc>) -> usize {
@@ -106,6 +220,9 @@ pub struct Uploads {
     /// IDs already looked up or uploaded since the start, with when they expire, so most
     /// lookups don't need the database.
     known: Mutex<KnownUploads>,
+    /// Canonical URL -> `ContentKey` + media metadata, bounded in memory and backed by
+    /// `claude_url_cache`.
+    known_urls: Mutex<KnownUrlCache>,
 }
 
 impl Uploads {
@@ -113,6 +230,7 @@ impl Uploads {
         Uploads {
             db,
             known: Mutex::new(KnownUploads::default()),
+            known_urls: Mutex::new(KnownUrlCache::default()),
         }
     }
 
@@ -183,9 +301,118 @@ impl Uploads {
         }
     }
 
-    /// Drops uploads Claude says are gone, so they're uploaded again.
+    /// Looks up a previously cached URL if its underlying `file_id` in `claude_uploads` is
+    /// still valid at `now`.
+    pub async fn get_url(&self, raw_url: &str, now: DateTime<Utc>) -> Option<UrlCacheEntry> {
+        let canon = canonicalize_url(raw_url);
+        let cached = self.known_urls.lock().unwrap().get(&canon).cloned();
+        if let Some(entry) = cached {
+            if self.get(entry.key, now).await.is_some() {
+                return Some(entry);
+            }
+            self.known_urls.lock().unwrap().remove(&canon);
+            return None;
+        }
+        let db = self.db.as_ref()?;
+        let canon_for_db = canon.clone();
+        let found = db
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT content, mime, name FROM claude_url_cache WHERE canonical_url = ?1",
+                        [canon_for_db],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?)
+            })
+            .await;
+        let (content, mime, name) = match found {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(err) => {
+                warn!("couldn't look up a Claude URL cache entry: {err:#}");
+                return None;
+            }
+        };
+        let key = ContentKey::from_text(&content)?;
+        self.get(key, now).await.as_ref()?;
+        let entry = UrlCacheEntry { key, mime, name };
+        self.known_urls.lock().unwrap().insert(canon, entry.clone());
+        Some(entry)
+    }
+
+    /// Associates `raw_url` (by canonical URL) with an uploaded `key`, `mime`, and `name`.
+    pub async fn put_url(&self, raw_url: &str, key: ContentKey, mime: &str, name: &str) {
+        let canon = canonicalize_url(raw_url);
+        let entry = UrlCacheEntry {
+            key,
+            mime: mime.to_string(),
+            name: name.to_string(),
+        };
+        self.known_urls.lock().unwrap().insert(canon.clone(), entry);
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let (content, mime, name, updated_at) = (
+            key.to_text(),
+            mime.to_string(),
+            name.to_string(),
+            Utc::now().timestamp(),
+        );
+        let saved = db
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT INTO claude_url_cache (canonical_url, content, mime, name, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (canonical_url) DO UPDATE SET
+                         content = excluded.content,
+                         mime = excluded.mime,
+                         name = excluded.name,
+                         updated_at = excluded.updated_at",
+                    params![canon, content, mime, name, updated_at],
+                )?;
+                Ok(())
+            })
+            .await;
+        if let Err(err) = saved {
+            warn!("couldn't save a Claude URL cache entry: {err:#}");
+        }
+    }
+
+    /// Updates the cached container/attachment name for all URL entries mapped to `key`
+    /// (for example when an oversized image is shrunk and uploaded as `.jpeg`).
+    pub async fn rename_url_for_key(&self, key: ContentKey, name: &str) {
+        self.known_urls.lock().unwrap().rename_by_key(key, name);
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let content = key.to_text();
+        let name = name.to_string();
+        let updated = db
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE claude_url_cache SET name = ?1 WHERE content = ?2",
+                    params![name, content],
+                )?;
+                Ok(())
+            })
+            .await;
+        if let Err(err) = updated {
+            warn!("couldn't rename Claude URL cache entry: {err:#}");
+        }
+    }
+
+    /// Drops uploads Claude says are gone, so they're uploaded again. Also drops any URL
+    /// cache entries pointing to those uploads.
     pub async fn forget(&self, ids: &[String]) {
-        self.known.lock().unwrap().retain_by_id(ids);
+        let mem_dropped = self.known.lock().unwrap().remove_by_ids(ids);
+        self.known_urls.lock().unwrap().remove_by_keys(&mem_dropped);
         let Some(db) = self.db.as_ref() else {
             return;
         };
@@ -196,19 +423,39 @@ impl Uploads {
         let deleted = db
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                let mut dropped_keys = Vec::new();
                 {
-                    let mut stmt =
+                    let mut select =
+                        tx.prepare_cached("SELECT content FROM claude_uploads WHERE file_id = ?1")?;
+                    let mut del_urls =
+                        tx.prepare_cached("DELETE FROM claude_url_cache WHERE content = ?1")?;
+                    let mut del_uploads =
                         tx.prepare_cached("DELETE FROM claude_uploads WHERE file_id = ?1")?;
                     for id in &ids {
-                        stmt.execute([id])?;
+                        let contents: Vec<String> = select
+                            .query_map([id], |row| row.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        for content in contents {
+                            del_urls.execute([&content])?;
+                            if let Some(key) = ContentKey::from_text(&content) {
+                                dropped_keys.push(key);
+                            }
+                        }
+                        del_uploads.execute([id])?;
                     }
                 }
                 tx.commit()?;
-                Ok(())
+                Ok(dropped_keys)
             })
             .await;
-        if let Err(err) = deleted {
-            warn!("couldn't drop a Claude upload: {err:#}");
+        match deleted {
+            Ok(dropped_keys) => {
+                self.known_urls
+                    .lock()
+                    .unwrap()
+                    .remove_by_keys(&dropped_keys);
+            }
+            Err(err) => warn!("couldn't drop a Claude upload: {err:#}"),
         }
     }
 
@@ -329,5 +576,100 @@ mod tests {
                 .await;
         }
         assert!(mem_only.known.lock().unwrap().entries.len() <= MAX_KNOWN_UPLOADS);
+    }
+
+    #[tokio::test]
+    async fn url_cache_strips_discord_signatures_persists_and_cleans_up_on_forget() {
+        assert_eq!(
+            canonicalize_url(
+                "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=6789abcd&is=67880000&hm=deadbeef"
+            ),
+            "https://cdn.discordapp.com/attachments/1/2/cat.png"
+        );
+        assert_eq!(
+            canonicalize_url(
+                "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=1&format=webp&is=2&width=800&hm=3"
+            ),
+            "https://cdn.discordapp.com/attachments/1/2/cat.png?format=webp&width=800"
+        );
+
+        let db = Db::open_in_memory().await.unwrap();
+        db.call(|conn| {
+            crate::core::db::migrate(conn, "claude", MIGRATIONS)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let now = Utc::now();
+        let key = ContentKey::of(b"cached image bytes");
+        let uploads = Uploads::new(Some(db.clone()));
+        uploads
+            .put(key, "file_url_1", now + TimeDelta::days(30))
+            .await;
+        uploads
+            .put_url(
+                "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=aaaa&is=bbbb&hm=cccc",
+                key,
+                "image/png",
+                "cat.png",
+            )
+            .await;
+
+        // A refreshed Discord URL with new ex/is/hm hits the same canonical entry.
+        let hit = uploads
+            .get_url(
+                "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=dddd&is=eeee&hm=ffff",
+                now,
+            )
+            .await
+            .expect("URL cache hit");
+        assert_eq!(hit.key, key);
+        assert_eq!(hit.mime, "image/png");
+        assert_eq!(hit.name, "cat.png");
+
+        // After restart (cold memory), SQLite backs the URL cache too.
+        let restarted = Uploads::new(Some(db.clone()));
+        let restarted_hit = restarted
+            .get_url(
+                "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=9999&is=8888&hm=7777",
+                now,
+            )
+            .await
+            .expect("persisted URL cache hit");
+        assert_eq!(restarted_hit.key, key);
+
+        // Forgetting the underlying file_id invalidates both memory and SQLite URL cache.
+        restarted.forget(&["file_url_1".to_string()]).await;
+        assert_eq!(
+            restarted
+                .get_url(
+                    "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=9999&is=8888&hm=7777",
+                    now,
+                )
+                .await,
+            None
+        );
+        assert_eq!(
+            Uploads::new(Some(db))
+                .get_url("https://cdn.discordapp.com/attachments/1/2/cat.png", now)
+                .await,
+            None
+        );
+
+        // In-memory URL cache stays bounded at MAX_KNOWN_URLS.
+        let mem_only = Uploads::new(None);
+        for i in 0..(MAX_KNOWN_URLS + 50) {
+            let k = ContentKey::of(&i.to_le_bytes());
+            mem_only
+                .put_url(
+                    &format!("https://example.com/{i}.png"),
+                    k,
+                    "image/png",
+                    "p.png",
+                )
+                .await;
+        }
+        assert!(mem_only.known_urls.lock().unwrap().entries.len() <= MAX_KNOWN_URLS);
     }
 }

@@ -294,6 +294,33 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     (dot / denom) as f32
 }
 
+/// Zero-allocation cosine similarity between a packed little-endian `f32` BLOB `a` and an
+/// `f32` slice `b` whose L2 norm `b_norm` (`sqrt(sum(y*y))`) was precomputed once. Returns
+/// `0.0` for empty, malformed (`a.len() % 4 != 0`), mismatched-length, zero-norm, or
+/// non-finite inputs.
+pub fn cosine_similarity_bytes(a: &[u8], b: &[f32], b_norm: f32) -> f32 {
+    let (chunks, remainder) = a.as_chunks::<4>();
+    if !remainder.is_empty() || chunks.is_empty() || chunks.len() != b.len() {
+        return 0.0;
+    }
+    if b_norm <= 0.0 || !b_norm.is_finite() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    for (&bytes, &y) in chunks.iter().zip(b.iter()) {
+        let x = f64::from(f32::from_le_bytes(bytes));
+        let y = f64::from(y);
+        dot += x * y;
+        norm_a += x * x;
+    }
+    let denom = norm_a.sqrt() * f64::from(b_norm);
+    if denom == 0.0 || !denom.is_finite() || !dot.is_finite() {
+        return 0.0;
+    }
+    (dot / denom) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +358,12 @@ mod tests {
         let blob = pack_vector(&v2);
         let unpacked = unpack_vector(&blob).unwrap();
         assert!((cosine_similarity(&v1, &unpacked) - expected).abs() < 1e-6);
+
+        let v1_norm = v1.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        assert!((cosine_similarity_bytes(&blob, &v1, v1_norm) - expected).abs() < 1e-6);
+        assert_eq!(cosine_similarity_bytes(&[1, 2, 3], &v1, v1_norm), 0.0);
+        assert_eq!(cosine_similarity_bytes(&[], &[], 0.0), 0.0);
+        assert_eq!(cosine_similarity_bytes(&blob, &v1, 0.0), 0.0);
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine as _;
+use futures::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
@@ -34,6 +35,16 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// Maximum serialized HTTP JSON body sent to the remote GPU worker (safely under the worker's
 /// 280 MB `MAX_BODY_BYTES` limit). Larger jobs skip remote upload and run locally instead.
 const MAX_REMOTE_BODY_BYTES: usize = 275 * 1024 * 1024;
+
+/// Maximum streamed binary `VVW1` body sent to `POST /run-bin` (matches worker's 600 MiB cap).
+const MAX_REMOTE_BIN_BODY_BYTES: u64 = 600 * 1024 * 1024;
+const MAX_REMOTE_BIN_OUTPUT_FILE_BYTES: u64 = 250 * 1024 * 1024;
+const MAX_FRAME_META_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BIN_INPUT_FILES: usize = 64;
+const MAX_BIN_OUTPUT_FILES: u32 = 32;
+const MAX_BIN_KEY_BYTES: usize = 256;
+const VVW1_MAGIC: [u8; 4] = *b"VVW1";
+const VVW1_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Maximum stdout/stderr bytes retained per stream from a local MuJoCo Python process (1 MiB).
 const MAX_LOCAL_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -371,6 +382,8 @@ struct RemoteHealthResponse {
     recent_jobs: Vec<RemoteJobRecord>,
     #[serde(default)]
     hot_pool_stats: Option<RemoteHotPoolStats>,
+    #[serde(default)]
+    binary_protocol: Option<bool>,
 }
 
 /// Rolling render latency percentiles (milliseconds) reported by the GPU worker.
@@ -512,9 +525,527 @@ fn decode_remote_response(
     Ok((decoded_files, result))
 }
 
+#[derive(Serialize)]
+struct BinaryRunMeta {
+    script: String,
+    payload: Value,
+    output_keys: Vec<String>,
+    timeout_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct BinaryRunResponseMeta {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    result: Option<Value>,
+}
+
+#[derive(Clone)]
+struct BinaryInputSpec {
+    key: String,
+    path: PathBuf,
+    len: u64,
+}
+
+enum BinaryAttemptError {
+    FallbackToLegacy,
+    Remote(RemoteError),
+}
+
+async fn collect_binary_plan(
+    payload: &Value,
+) -> anyhow::Result<(Value, Vec<BinaryInputSpec>, HashMap<String, PathBuf>)> {
+    let mut cloned = payload.clone();
+    let mut inputs = Vec::new();
+    let mut output_paths = HashMap::new();
+
+    if let Some(obj) = cloned.as_object_mut() {
+        for key in REMOTE_OUTPUT_KEYS {
+            if let Some(path_str) = obj.get(key).and_then(Value::as_str)
+                && !path_str.trim().is_empty()
+            {
+                output_paths.insert(key.to_string(), PathBuf::from(path_str));
+            }
+        }
+        if let Some(paths) = obj.get_mut("input_files").and_then(Value::as_array_mut) {
+            for (idx, item) in paths.iter_mut().enumerate() {
+                if let Some(path_str) = item.as_str().map(str::to_string)
+                    && !path_str.trim().is_empty()
+                    && Path::new(&path_str).exists()
+                {
+                    let meta = tokio::fs::metadata(&path_str)
+                        .await
+                        .with_context(|| format!("stat remote input file '{path_str}'"))?;
+                    let ext = safe_extension(&path_str);
+                    let name = format!("in_{idx}{ext}");
+                    inputs.push(BinaryInputSpec {
+                        key: name.clone(),
+                        path: PathBuf::from(&path_str),
+                        len: meta.len(),
+                    });
+                    *item = Value::String(format!("@input:{name}"));
+                }
+            }
+        }
+    }
+
+    if inputs.len() > MAX_BIN_INPUT_FILES {
+        bail!("too many remote input files ({})", inputs.len());
+    }
+    Ok((cloned, inputs, output_paths))
+}
+
+struct RespFrameReader {
+    resp: reqwest::Response,
+    buf: Vec<u8>,
+    pos: usize,
+    total_read: u64,
+}
+
+enum FrameReadErr {
+    Transport(anyhow::Error),
+    Framing(anyhow::Error),
+}
+
+impl RespFrameReader {
+    fn new(resp: reqwest::Response) -> Result<Self, FrameReadErr> {
+        if let Some(len) = resp.content_length()
+            && len > MAX_REMOTE_BIN_BODY_BYTES
+        {
+            return Err(FrameReadErr::Framing(anyhow!(
+                "remote binary response too large ({len} bytes)"
+            )));
+        }
+        Ok(Self {
+            resp,
+            buf: Vec::new(),
+            pos: 0,
+            total_read: 0,
+        })
+    }
+
+    async fn fill_buf(&mut self) -> Result<bool, FrameReadErr> {
+        if self.pos < self.buf.len() {
+            return Ok(true);
+        }
+        self.buf.clear();
+        self.pos = 0;
+        loop {
+            match self.resp.chunk().await {
+                Ok(Some(chunk)) if chunk.is_empty() => continue,
+                Ok(Some(chunk)) => {
+                    self.total_read = self.total_read.saturating_add(chunk.len() as u64);
+                    if self.total_read > MAX_REMOTE_BIN_BODY_BYTES {
+                        return Err(FrameReadErr::Framing(anyhow!(
+                            "remote binary response exceeded {} byte limit",
+                            MAX_REMOTE_BIN_BODY_BYTES
+                        )));
+                    }
+                    self.buf.extend_from_slice(&chunk);
+                    return Ok(true);
+                }
+                Ok(None) => return Ok(false),
+                Err(e) => {
+                    return Err(FrameReadErr::Transport(
+                        anyhow::Error::new(e).context("reading remote binary response"),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn read_exact(&mut self, dst: &mut [u8]) -> Result<(), FrameReadErr> {
+        let mut off = 0usize;
+        while off < dst.len() {
+            if !self.fill_buf().await? {
+                return Err(FrameReadErr::Framing(anyhow!(
+                    "unexpected EOF while reading VVW1 response"
+                )));
+            }
+            let avail = (self.buf.len() - self.pos).min(dst.len() - off);
+            dst[off..off + avail].copy_from_slice(&self.buf[self.pos..self.pos + avail]);
+            self.pos += avail;
+            off += avail;
+        }
+        Ok(())
+    }
+
+    async fn read_u32_le(&mut self) -> Result<u32, FrameReadErr> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b).await?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    async fn read_u64_le(&mut self) -> Result<u64, FrameReadErr> {
+        let mut b = [0u8; 8];
+        self.read_exact(&mut b).await?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    async fn stream_to_file_or_discard(
+        &mut self,
+        dest: Option<&Path>,
+        len: u64,
+    ) -> Result<(), FrameReadErr> {
+        if len > MAX_REMOTE_BIN_OUTPUT_FILE_BYTES {
+            return Err(FrameReadErr::Framing(anyhow!(
+                "remote binary output file exceeds {} byte limit",
+                MAX_REMOTE_BIN_OUTPUT_FILE_BYTES
+            )));
+        }
+        let mut file = match dest {
+            Some(path) => Some(tokio::fs::File::create(path).await.map_err(|e| {
+                FrameReadErr::Framing(anyhow!("creating remote output '{}': {e}", path.display()))
+            })?),
+            None => None,
+        };
+        let mut remaining = len;
+        while remaining > 0 {
+            if !self.fill_buf().await? {
+                return Err(FrameReadErr::Framing(anyhow!(
+                    "unexpected EOF inside VVW1 output file"
+                )));
+            }
+            let avail = (self.buf.len() - self.pos).min(remaining as usize);
+            if let Some(f) = file.as_mut() {
+                f.write_all(&self.buf[self.pos..self.pos + avail])
+                    .await
+                    .map_err(|e| {
+                        FrameReadErr::Framing(anyhow!("writing remote binary output: {e}"))
+                    })?;
+            }
+            self.pos += avail;
+            remaining -= avail as u64;
+        }
+        if let Some(mut f) = file {
+            f.flush().await.map_err(|e| {
+                FrameReadErr::Framing(anyhow!("flushing remote binary output: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_script_remote_binary(
+    base_url: &str,
+    token: Option<&str>,
+    timeout_secs: u64,
+    script_name: &str,
+    remote_payload: &Value,
+    inputs: &[BinaryInputSpec],
+    output_paths: &HashMap<String, PathBuf>,
+    req_timeout: Duration,
+    req_id: &str,
+) -> std::result::Result<Value, BinaryAttemptError> {
+    let output_keys: Vec<String> = output_paths.keys().cloned().collect();
+    let meta = BinaryRunMeta {
+        script: script_name.to_string(),
+        payload: remote_payload.clone(),
+        output_keys,
+        timeout_secs: timeout_secs.max(1),
+    };
+    let meta_bytes = serde_json::to_vec(&meta).map_err(|e| {
+        BinaryAttemptError::Remote(RemoteError::Deterministic(
+            anyhow::Error::new(e).context("serializing VVW1 metadata"),
+        ))
+    })?;
+    if meta_bytes.is_empty() || meta_bytes.len() > MAX_FRAME_META_BYTES {
+        return Err(BinaryAttemptError::Remote(RemoteError::FallbackEligible(
+            anyhow!("VVW1 metadata exceeded {} byte limit", MAX_FRAME_META_BYTES),
+        )));
+    }
+
+    let mut content_length: u64 = 4 + 4 + meta_bytes.len() as u64 + 4;
+    for spec in inputs {
+        if spec.key.is_empty() || spec.key.len() > MAX_BIN_KEY_BYTES {
+            return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+                anyhow!("invalid binary input key '{}'", spec.key),
+            )));
+        }
+        content_length = content_length
+            .checked_add(4 + spec.key.len() as u64 + 8 + spec.len)
+            .ok_or_else(|| {
+                BinaryAttemptError::Remote(RemoteError::FallbackEligible(anyhow!(
+                    "binary payload size overflow"
+                )))
+            })?;
+    }
+    if content_length > MAX_REMOTE_BIN_BODY_BYTES {
+        return Err(BinaryAttemptError::Remote(RemoteError::FallbackEligible(
+            anyhow!(
+                "remote binary payload too large ({:.1} MB; worker limit {:.1} MB)",
+                content_length as f64 / (1024.0 * 1024.0),
+                MAX_REMOTE_BIN_BODY_BYTES as f64 / (1024.0 * 1024.0),
+            ),
+        )));
+    }
+
+    let mut preamble = Vec::with_capacity(12 + meta_bytes.len());
+    preamble.extend_from_slice(&VVW1_MAGIC);
+    preamble.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    preamble.extend_from_slice(&meta_bytes);
+    preamble.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
+
+    enum UploadStage {
+        Preamble(Option<Vec<u8>>),
+        NextFile(usize),
+        StreamingFile {
+            idx: usize,
+            file: tokio::fs::File,
+            remaining: u64,
+        },
+    }
+
+    let specs = inputs.to_vec();
+    let body_stream = stream::try_unfold(
+        (UploadStage::Preamble(Some(preamble)), specs),
+        |(stage, specs)| async move {
+            match stage {
+                UploadStage::Preamble(Some(bytes)) => {
+                    Ok::<_, std::io::Error>(Some((bytes, (UploadStage::NextFile(0), specs))))
+                }
+                UploadStage::Preamble(None) => Ok(None),
+                UploadStage::NextFile(idx) => {
+                    let Some(spec) = specs.get(idx) else {
+                        return Ok(None);
+                    };
+                    let mut entry_hdr = Vec::with_capacity(4 + spec.key.len() + 8);
+                    entry_hdr.extend_from_slice(&(spec.key.len() as u32).to_le_bytes());
+                    entry_hdr.extend_from_slice(spec.key.as_bytes());
+                    entry_hdr.extend_from_slice(&spec.len.to_le_bytes());
+                    if spec.len == 0 {
+                        Ok(Some((entry_hdr, (UploadStage::NextFile(idx + 1), specs))))
+                    } else {
+                        let file = tokio::fs::File::open(&spec.path).await?;
+                        Ok(Some((
+                            entry_hdr,
+                            (
+                                UploadStage::StreamingFile {
+                                    idx,
+                                    file,
+                                    remaining: spec.len,
+                                },
+                                specs,
+                            ),
+                        )))
+                    }
+                }
+                UploadStage::StreamingFile {
+                    idx,
+                    mut file,
+                    remaining,
+                } => {
+                    let want = (remaining as usize).min(VVW1_STREAM_CHUNK_BYTES);
+                    let mut chunk = vec![0u8; want];
+                    let n = file.read(&mut chunk).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("input file '{}' shrunk while streaming", specs[idx].key),
+                        ));
+                    }
+                    chunk.truncate(n);
+                    let left = remaining - n as u64;
+                    let next = if left == 0 {
+                        UploadStage::NextFile(idx + 1)
+                    } else {
+                        UploadStage::StreamingFile {
+                            idx,
+                            file,
+                            remaining: left,
+                        }
+                    };
+                    Ok(Some((chunk, (next, specs))))
+                }
+            }
+        },
+    );
+
+    let url = format!("{}/run-bin", base_url.trim_end_matches('/'));
+    let mut req = http::internal_client()
+        .post(&url)
+        .timeout(req_timeout)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::CONTENT_LENGTH, content_length.to_string())
+        .header("X-Request-Id", req_id)
+        .body(reqwest::Body::wrap_stream(body_stream));
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+
+    let sent_at = Instant::now();
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            if err.is_timeout()
+                && !err.is_connect()
+                && sent_at.elapsed() >= req_timeout.saturating_sub(Duration::from_secs(1))
+            {
+                return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+                    anyhow!(
+                        "remote MuJoCo script '{script_name}' timed out after {}s",
+                        req_timeout.as_secs()
+                    ),
+                )));
+            }
+            return Err(BinaryAttemptError::Remote(RemoteError::FallbackEligible(
+                anyhow::Error::new(err).context("connecting to remote worker (/run-bin)"),
+            )));
+        }
+    };
+
+    let status = resp.status();
+    if matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            | reqwest::StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Err(BinaryAttemptError::FallbackToLegacy);
+    }
+
+    if !status.is_success() {
+        let bytes = http::read_bounded(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let err = anyhow!("remote worker returned HTTP {status}: {}", text.trim());
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(BinaryAttemptError::Remote(RemoteError::FallbackEligible(
+                err,
+            )));
+        }
+        return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(err)));
+    }
+
+    let is_json = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+    if is_json {
+        let bytes = http::read_bounded(resp, 1024 * 1024)
+            .await
+            .context("reading remote worker JSON error response")
+            .map_err(|e| BinaryAttemptError::Remote(RemoteError::FallbackEligible(e)))?;
+        let parsed: BinaryRunResponseMeta = serde_json::from_slice(&bytes)
+            .context("parsing remote worker JSON response")
+            .map_err(|e| BinaryAttemptError::Remote(RemoteError::Deterministic(e)))?;
+        if parsed.ok != Some(true) {
+            let err = parsed.error.as_deref().unwrap_or("remote render failed");
+            return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+                anyhow!("MuJoCo error: {err}"),
+            )));
+        }
+        let mut result = parsed.result.ok_or_else(|| {
+            BinaryAttemptError::Remote(RemoteError::Deterministic(anyhow!(
+                "remote worker response missing 'result'"
+            )))
+        })?;
+        rewrite_remote_result_paths(&mut result, output_paths);
+        return Ok(result);
+    }
+
+    let map_frame_err = |e: FrameReadErr| match e {
+        FrameReadErr::Transport(err) => {
+            BinaryAttemptError::Remote(RemoteError::FallbackEligible(err))
+        }
+        FrameReadErr::Framing(err) => BinaryAttemptError::Remote(RemoteError::Deterministic(err)),
+    };
+
+    let mut reader = RespFrameReader::new(resp).map_err(map_frame_err)?;
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).await.map_err(map_frame_err)?;
+    if magic != VVW1_MAGIC {
+        return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+            anyhow!("invalid VVW1 response magic"),
+        )));
+    }
+    let meta_len = reader.read_u32_le().await.map_err(map_frame_err)? as usize;
+    if meta_len == 0 || meta_len > MAX_FRAME_META_BYTES {
+        return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+            anyhow!("invalid VVW1 response metadata length ({meta_len})"),
+        )));
+    }
+    let mut meta_bytes = vec![0u8; meta_len];
+    reader
+        .read_exact(&mut meta_bytes)
+        .await
+        .map_err(map_frame_err)?;
+    let parsed_meta: BinaryRunResponseMeta = serde_json::from_slice(&meta_bytes)
+        .context("parsing VVW1 response metadata")
+        .map_err(|e| BinaryAttemptError::Remote(RemoteError::Deterministic(e)))?;
+
+    let file_count = reader.read_u32_le().await.map_err(map_frame_err)?;
+    if file_count > MAX_BIN_OUTPUT_FILES {
+        return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+            anyhow!("too many output files in VVW1 response ({file_count})"),
+        )));
+    }
+    for _ in 0..file_count {
+        let key_len = reader.read_u32_le().await.map_err(map_frame_err)? as usize;
+        if key_len == 0 || key_len > MAX_BIN_KEY_BYTES {
+            return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+                anyhow!("invalid VVW1 output key length"),
+            )));
+        }
+        let mut key_buf = vec![0u8; key_len];
+        reader
+            .read_exact(&mut key_buf)
+            .await
+            .map_err(map_frame_err)?;
+        let key = String::from_utf8(key_buf)
+            .context("invalid UTF-8 in VVW1 output key")
+            .map_err(|e| BinaryAttemptError::Remote(RemoteError::Deterministic(e)))?;
+        let data_len = reader.read_u64_le().await.map_err(map_frame_err)?;
+        let dest = output_paths.get(&key).map(PathBuf::as_path);
+        reader
+            .stream_to_file_or_discard(dest, data_len)
+            .await
+            .map_err(map_frame_err)?;
+    }
+    if reader.fill_buf().await.map_err(map_frame_err)? {
+        return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+            anyhow!("unexpected trailing bytes after VVW1 response"),
+        )));
+    }
+
+    if parsed_meta.ok != Some(true) {
+        let err = parsed_meta
+            .error
+            .as_deref()
+            .unwrap_or("remote render failed");
+        warn!(script = script_name, "remote MuJoCo script error: {err}");
+        return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+            anyhow!("MuJoCo error: {err}"),
+        )));
+    }
+
+    let mut result = parsed_meta.result.ok_or_else(|| {
+        BinaryAttemptError::Remote(RemoteError::Deterministic(anyhow!(
+            "remote worker response missing 'result'"
+        )))
+    })?;
+    if let Some(err) = result.get("error").and_then(Value::as_str)
+        && result.get("ok").and_then(Value::as_bool) != Some(true)
+    {
+        warn!(script = script_name, "remote MuJoCo script error: {err}");
+        return Err(BinaryAttemptError::Remote(RemoteError::Deterministic(
+            anyhow!("MuJoCo error: {err}"),
+        )));
+    }
+    rewrite_remote_result_paths(&mut result, output_paths);
+    Ok(result)
+}
+
 /// Packs local input/output file paths in `payload`, sends the job to a remote MuJoCo GPU
-/// worker over HTTP (e.g. Tailscale), and writes returned base64 output files back to the
-/// caller's local paths.
+/// worker over HTTP (e.g. Tailscale), and writes returned output files back to the caller's
+/// local paths (using streamed `VVW1` `POST /run-bin` when supported, falling back cleanly
+/// to legacy JSON `POST /run`).
 async fn run_script_remote(
     base_url: &str,
     token: Option<&str>,
@@ -530,12 +1061,42 @@ async fn run_script_remote(
             RemoteError::Deterministic(anyhow!("invalid script path '{script_rel_path}'"))
         })?;
 
+    let req_timeout = Duration::from_secs(timeout_secs.max(5).saturating_add(15));
+    let (binary_payload, binary_inputs, binary_outputs) = collect_binary_plan(payload)
+        .await
+        .map_err(RemoteError::FallbackEligible)?;
+    let has_files = !binary_inputs.is_empty() || !binary_outputs.is_empty();
+
+    if HEALTH_CACHE
+        .cached_or_probe_binary(base_url, has_files)
+        .await
+    {
+        match run_script_remote_binary(
+            base_url,
+            token,
+            timeout_secs,
+            script_name,
+            &binary_payload,
+            &binary_inputs,
+            &binary_outputs,
+            req_timeout,
+            req_id,
+        )
+        .await
+        {
+            Ok(result) => return Ok(result),
+            Err(BinaryAttemptError::FallbackToLegacy) => {
+                HEALTH_CACHE.mark_binary_unsupported(base_url).await;
+            }
+            Err(BinaryAttemptError::Remote(err)) => return Err(err),
+        }
+    }
+
     let (body_bytes, output_paths) =
         build_remote_request_body(script_name, payload, timeout_secs, MAX_REMOTE_BODY_BYTES)
             .await
             .map_err(RemoteError::FallbackEligible)?;
 
-    let req_timeout = Duration::from_secs(timeout_secs.max(5).saturating_add(15));
     let url = format!("{}/run", base_url.trim_end_matches('/'));
     let mut req = http::internal_client()
         .post(&url)
@@ -767,29 +1328,45 @@ const HEALTH_TTL_ONLINE: Duration = Duration::from_secs(15);
 const HEALTH_BACKOFF_OFFLINE: Duration = Duration::from_secs(30);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 
+const MAX_HEALTH_CACHE_ENTRIES: usize = 32;
+
 struct CachedRemoteHealth {
-    base_url: String,
     fetched_at: Instant,
     stats: RemoteWorkerStats,
+    binary_protocol: bool,
 }
 
 struct HealthCache {
-    inner: AsyncMutex<Option<CachedRemoteHealth>>,
+    inner: AsyncMutex<HashMap<String, CachedRemoteHealth>>,
 }
 
 impl HealthCache {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            inner: AsyncMutex::const_new(None),
+            inner: AsyncMutex::new(HashMap::new()),
         }
+    }
+
+    fn insert_bounded(
+        map: &mut HashMap<String, CachedRemoteHealth>,
+        base_url: &str,
+        entry: CachedRemoteHealth,
+    ) {
+        if map.len() >= MAX_HEALTH_CACHE_ENTRIES
+            && !map.contains_key(base_url)
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+        map.insert(base_url.to_string(), entry);
     }
 
     async fn get(&self, base_url: &str, fresh: bool) -> RemoteWorkerStats {
         let mut guard = self.inner.lock().await;
-        if !fresh
-            && let Some(cached) = guard.as_ref()
-            && cached.base_url == base_url
-        {
+        if !fresh && let Some(cached) = guard.get(base_url) {
             let ttl = match cached.stats.health {
                 RemoteHealth::Offline => HEALTH_BACKOFF_OFFLINE,
                 _ => HEALTH_TTL_ONLINE,
@@ -798,13 +1375,51 @@ impl HealthCache {
                 return cached.stats.clone();
             }
         }
-        let stats = probe_remote_health_stats(base_url).await;
-        *guard = Some(CachedRemoteHealth {
-            base_url: base_url.to_string(),
-            fetched_at: Instant::now(),
-            stats: stats.clone(),
-        });
+        let (stats, binary_protocol) = probe_remote_health_with_caps(base_url).await;
+        Self::insert_bounded(
+            &mut guard,
+            base_url,
+            CachedRemoteHealth {
+                fetched_at: Instant::now(),
+                stats: stats.clone(),
+                binary_protocol,
+            },
+        );
         stats
+    }
+
+    async fn cached_or_probe_binary(&self, base_url: &str, probe_if_empty: bool) -> bool {
+        let mut guard = self.inner.lock().await;
+        if let Some(cached) = guard.get(base_url) {
+            let ttl = match cached.stats.health {
+                RemoteHealth::Offline => HEALTH_BACKOFF_OFFLINE,
+                _ => HEALTH_TTL_ONLINE,
+            };
+            if cached.fetched_at.elapsed() < ttl {
+                return cached.binary_protocol;
+            }
+        }
+        if !probe_if_empty {
+            return false;
+        }
+        let (stats, binary_protocol) = probe_remote_health_with_caps(base_url).await;
+        Self::insert_bounded(
+            &mut guard,
+            base_url,
+            CachedRemoteHealth {
+                fetched_at: Instant::now(),
+                stats,
+                binary_protocol,
+            },
+        );
+        binary_protocol
+    }
+
+    async fn mark_binary_unsupported(&self, base_url: &str) {
+        let mut guard = self.inner.lock().await;
+        if let Some(cached) = guard.get_mut(base_url) {
+            cached.binary_protocol = false;
+        }
     }
 }
 
@@ -867,7 +1482,12 @@ fn offline_worker_stats() -> RemoteWorkerStats {
     }
 }
 
+#[cfg(test)]
 async fn probe_remote_health_stats(base_url: &str) -> RemoteWorkerStats {
+    probe_remote_health_with_caps(base_url).await.0
+}
+
+async fn probe_remote_health_with_caps(base_url: &str) -> (RemoteWorkerStats, bool) {
     let url = format!("{}/health", base_url.trim_end_matches('/'));
     let resp = match http::internal_client()
         .get(&url)
@@ -876,7 +1496,7 @@ async fn probe_remote_health_stats(base_url: &str) -> RemoteWorkerStats {
         .await
     {
         Ok(r) => r,
-        Err(_) => return offline_worker_stats(),
+        Err(_) => return (offline_worker_stats(), false),
     };
 
     let status = resp.status();
@@ -918,10 +1538,16 @@ async fn probe_remote_health_stats(base_url: &str) -> RemoteWorkerStats {
             RemoteHealth::Unavailable("unavailable".to_string())
         }
     } else {
-        return offline_worker_stats();
+        return (offline_worker_stats(), false);
     };
 
-    match parsed {
+    let binary_protocol = status.is_success()
+        && parsed
+            .as_ref()
+            .and_then(|p| p.binary_protocol)
+            .unwrap_or(false);
+
+    let stats = match parsed {
         Some(p) => {
             let renders = p.renders.or(p.completed).unwrap_or(0);
             let completed = p.completed.unwrap_or(renders);
@@ -954,7 +1580,8 @@ async fn probe_remote_health_stats(base_url: &str) -> RemoteWorkerStats {
             base.health = health;
             base
         }
-    }
+    };
+    (stats, binary_protocol)
 }
 
 #[cfg(unix)]
@@ -1977,5 +2604,318 @@ mod tests {
             raw_req.contains("x-request-id: 0123456789abcdef"),
             "missing X-Request-Id header in:\n{raw_req}"
         );
+    }
+
+    async fn read_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> (String, String, HashMap<String, String>, Vec<u8>) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        let hdr_end = loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading request headers");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+        let mut lines = hdr_str.split("\r\n");
+        let req_line = lines.next().unwrap();
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap().to_string();
+        let path = parts.next().unwrap().to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let mut body = raw[hdr_end + 4..].to_vec();
+        if let Some(cl) = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            while body.len() < cl {
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading request body");
+                body.extend_from_slice(&buf[..n]);
+            }
+            body.truncate(cl);
+        }
+        (method, path, headers, body)
+    }
+
+    fn decode_vvw1_req(bytes: &[u8]) -> (Value, Vec<(String, Vec<u8>)>) {
+        assert_eq!(&bytes[..4], &VVW1_MAGIC);
+        let mut pos = 4;
+        let meta_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let meta: Value = serde_json::from_slice(&bytes[pos..pos + meta_len]).unwrap();
+        pos += meta_len;
+        let count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let mut files = Vec::with_capacity(count);
+        for _ in 0..count {
+            let klen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let key = String::from_utf8(bytes[pos..pos + klen].to_vec()).unwrap();
+            pos += klen;
+            let dlen = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            files.push((key, bytes[pos..pos + dlen].to_vec()));
+            pos += dlen;
+        }
+        assert_eq!(pos, bytes.len());
+        (meta, files)
+    }
+
+    fn encode_vvw1_resp(meta: &Value, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let meta_bytes = serde_json::to_vec(meta).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&VVW1_MAGIC);
+        out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&meta_bytes);
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        for (k, data) in files {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn binary_vvw1_round_trip_streams_multi_mb_empty_files_and_script_errors() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // 1. GET /health advertising binary_protocol: true
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (m1, p1, _, _) = read_http_request(&mut s1).await;
+            assert_eq!((m1.as_str(), p1.as_str()), ("GET", "/health"));
+            let h_body = r#"{"ok":true,"status":"ready","binary_protocol":true}"#;
+            let h_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{h_body}",
+                h_body.len()
+            );
+            s1.write_all(h_resp.as_bytes()).await.unwrap();
+
+            // 2. POST /run-bin with explicit Content-Length, multi-MB + empty files
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (m2, p2, hdr2, body2) = read_http_request(&mut s2).await;
+            assert_eq!((m2.as_str(), p2.as_str()), ("POST", "/run-bin"));
+            assert!(!hdr2.contains_key("transfer-encoding"));
+            assert_eq!(
+                hdr2.get("content-length")
+                    .and_then(|v| v.parse::<usize>().ok()),
+                Some(body2.len())
+            );
+            let (meta2, files2) = decode_vvw1_req(&body2);
+            assert_eq!(meta2["script"], serde_json::json!("media_studio.py"));
+            assert_eq!(files2.len(), 2);
+            assert_eq!(files2[0].0, "in_0.bin");
+            assert_eq!(files2[0].1.len(), 2 * 1024 * 1024 + 77);
+            assert_eq!(files2[1].0, "in_1.png");
+            assert!(files2[1].1.is_empty());
+
+            let out_blob = vec![0x3Cu8; 2 * 1024 * 1024 + 13];
+            let resp_frame = encode_vvw1_resp(
+                &serde_json::json!({
+                    "ok": true,
+                    "result": { "ok": true, "output_file": r"C:\temp\out.bin" }
+                }),
+                &[("output_file", &out_blob), ("preview_png", b"")],
+            );
+            let head2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_frame.len()
+            );
+            s2.write_all(head2.as_bytes()).await.unwrap();
+            s2.write_all(&resp_frame).await.unwrap();
+
+            // 3. Second call reuses HEALTH_CACHE (hits /run-bin directly without /health) and returns script error
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let (m3, p3, _, _) = read_http_request(&mut s3).await;
+            assert_eq!((m3.as_str(), p3.as_str()), ("POST", "/run-bin"));
+            let err_frame = encode_vvw1_resp(
+                &serde_json::json!({
+                    "ok": false,
+                    "error": "bad scene",
+                    "result": { "ok": false, "error": "bad scene" }
+                }),
+                &[],
+            );
+            let head3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                err_frame.len()
+            );
+            s3.write_all(head3.as_bytes()).await.unwrap();
+            s3.write_all(&err_frame).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let big_in = tmp.path().join("big.bin");
+        let empty_in = tmp.path().join("empty.png");
+        let out_bin = tmp.path().join("out.bin");
+        let out_preview = tmp.path().join("preview.png");
+        tokio::fs::write(&big_in, vec![0x7Eu8; 2 * 1024 * 1024 + 77])
+            .await
+            .unwrap();
+        tokio::fs::write(&empty_in, b"").await.unwrap();
+
+        let url = format!("http://{addr}");
+        let payload = serde_json::json!({
+            "input_files": [big_in.to_string_lossy(), empty_in.to_string_lossy()],
+            "output_file": out_bin.to_string_lossy(),
+            "preview_png": out_preview.to_string_lossy(),
+        });
+        let res = run_script_remote(&url, None, 10, "scripts/media_studio.py", &payload, "bin1")
+            .await
+            .unwrap();
+        assert_eq!(
+            res["output_file"],
+            serde_json::json!(out_bin.to_string_lossy())
+        );
+        assert_eq!(
+            tokio::fs::read(&out_bin).await.unwrap(),
+            vec![0x3Cu8; 2 * 1024 * 1024 + 13]
+        );
+        assert_eq!(tokio::fs::read(&out_preview).await.unwrap(), b"");
+
+        let err_res =
+            run_script_remote(&url, None, 10, "scripts/media_studio.py", &payload, "bin2")
+                .await
+                .unwrap_err();
+        assert!(matches!(err_res, RemoteError::Deterministic(_)));
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_protocol_falls_back_to_legacy_run_on_404_or_missing_health_cap() {
+        use tokio::net::TcpListener;
+
+        // Case A: /health without binary_protocol falls back directly to POST /run
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        let s1 = tokio::spawn(async move {
+            let (mut c1, _) = l1.accept().await.unwrap();
+            let (m1, p1, _, _) = read_http_request(&mut c1).await;
+            assert_eq!((m1.as_str(), p1.as_str()), ("GET", "/health"));
+            let h_body = r#"{"ok":true,"status":"ready"}"#;
+            c1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{h_body}",
+                    h_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            let (mut c2, _) = l1.accept().await.unwrap();
+            let (m2, p2, _, _) = read_http_request(&mut c2).await;
+            assert_eq!((m2.as_str(), p2.as_str()), ("POST", "/run"));
+            let r_body = format!(
+                r#"{{"ok":true,"files":{{"output_file":"{}"}},"result":{{"ok":true}}}}"#,
+                base64::engine::general_purpose::STANDARD.encode(b"legacy-ok")
+            );
+            c2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r_body}",
+                    r_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out1 = tmp.path().join("out1.bin");
+        let p1 = serde_json::json!({ "output_file": out1.to_string_lossy() });
+        let res1 = run_script_remote(
+            &format!("http://{addr1}"),
+            None,
+            10,
+            "scripts/media_studio.py",
+            &p1,
+            "fb1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1["ok"], serde_json::json!(true));
+        assert_eq!(tokio::fs::read(&out1).await.unwrap(), b"legacy-ok");
+        s1.await.unwrap();
+
+        // Case B: /health advertises binary_protocol=true, but /run-bin returns 404 -> transparent fallback to /run
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            let (mut c1, _) = l2.accept().await.unwrap();
+            let (m1, p1, _, _) = read_http_request(&mut c1).await;
+            assert_eq!((m1.as_str(), p1.as_str()), ("GET", "/health"));
+            let h_body = r#"{"ok":true,"status":"ready","binary_protocol":true}"#;
+            c1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{h_body}",
+                    h_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            let (mut c2, _) = l2.accept().await.unwrap();
+            let (m2, p2, _, _) = read_http_request(&mut c2).await;
+            assert_eq!((m2.as_str(), p2.as_str()), ("POST", "/run-bin"));
+            let e_body = r#"{"ok":false,"error":"not found"}"#;
+            c2.write_all(
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{e_body}",
+                    e_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            let (mut c3, _) = l2.accept().await.unwrap();
+            let (m3, p3, _, _) = read_http_request(&mut c3).await;
+            assert_eq!((m3.as_str(), p3.as_str()), ("POST", "/run"));
+            let r_body = format!(
+                r#"{{"ok":true,"files":{{"output_file":"{}"}},"result":{{"ok":true}}}}"#,
+                base64::engine::general_purpose::STANDARD.encode(b"fallback-404-ok")
+            );
+            c3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r_body}",
+                    r_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let out2 = tmp.path().join("out2.bin");
+        let p2 = serde_json::json!({ "output_file": out2.to_string_lossy() });
+        let res2 = run_script_remote(
+            &format!("http://{addr2}"),
+            None,
+            10,
+            "scripts/media_studio.py",
+            &p2,
+            "fb2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2["ok"], serde_json::json!(true));
+        assert_eq!(tokio::fs::read(&out2).await.unwrap(), b"fallback-404-ok");
+        s2.await.unwrap();
     }
 }

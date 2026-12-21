@@ -9,6 +9,8 @@
 //! `chat_messages` maps Discord message IDs to turns. A long answer spans several Discord
 //! messages, and replying to any of them continues the same conversation.
 
+use std::borrow::Cow;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -204,14 +206,20 @@ const OMITTED_MEDIA_BYTES: &str = "[omitted media bytes]";
 /// Replaces oversized inline `"data"` strings (> 4 KiB, e.g. base64 tool-result images)
 /// with `"[omitted media bytes]"` before persisting `native_json` so history stays compact
 /// while preserving tool calls, text outputs, and thinking signatures.
-fn strip_large_media_blobs(raw: &str) -> String {
+fn strip_large_media_blobs(raw: &str) -> Cow<'_, str> {
+    if raw.len() <= MAX_NATIVE_DATA_BYTES || !raw.contains("\"data\"") {
+        return Cow::Borrowed(raw);
+    }
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     };
     if redact_large_data(&mut value) {
-        serde_json::to_string(&value).unwrap_or_else(|_| raw.to_string())
+        match serde_json::to_string(&value) {
+            Ok(serialized) => Cow::Owned(serialized),
+            Err(_) => Cow::Borrowed(raw),
+        }
     } else {
-        raw.to_string()
+        Cow::Borrowed(raw)
     }
 }
 
@@ -244,7 +252,6 @@ fn redact_large_data(value: &mut serde_json::Value) -> bool {
 /// Adds a turn and links its Discord messages to it. Linking a message that already
 /// belongs to a turn moves it (a regenerated answer reuses the old answer's messages).
 pub fn add_turn(conn: &mut Connection, turn: &NewTurn, messages: &[u64]) -> anyhow::Result<i64> {
-    let tx = conn.transaction()?;
     let role = match turn.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -253,11 +260,14 @@ pub fn add_turn(conn: &mut Connection, turn: &NewTurn, messages: &[u64]) -> anyh
     let native_json = written
         .and_then(|w| w.native_json.as_deref())
         .map(strip_large_media_blobs);
+    let parts_json = serde_json::to_string(&turn.parts)?;
     let provider = written
         .map(|w| w.provider.as_str())
         .filter(|s| !s.is_empty());
     let model = written.map(|w| w.model.as_str()).filter(|s| !s.is_empty());
     let continuation_id = written.and_then(|w| w.continuation_id.as_deref());
+
+    let tx = conn.transaction()?;
     {
         let mut insert_turn = tx.prepare_cached(
             "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json,
@@ -270,8 +280,8 @@ pub fn add_turn(conn: &mut Connection, turn: &NewTurn, messages: &[u64]) -> anyh
             role,
             turn.author_id,
             turn.channel_id,
-            serde_json::to_string(&turn.parts)?,
-            native_json,
+            parts_json,
+            native_json.as_deref(),
             provider,
             model,
             continuation_id,

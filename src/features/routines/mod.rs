@@ -30,7 +30,7 @@ use self::scheduler::{InFlight, InFlightGuard, RunOutcome, RunProgress};
 use self::store::{PatchOutcome, SchedulePatch, TaskPatch, WatchPatch};
 use self::ui::Action;
 use self::watch::WatchCheck;
-use crate::ai::ToolDef;
+use crate::ai::{ToolConcurrency, ToolDef};
 use crate::core::{
     Asker, BotCtx, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
     DashboardTab, Feature, ModalInteraction, Respond as _, Response, Result, Stat,
@@ -210,6 +210,20 @@ impl Feature for Routines {
             "pause" => Some("⏸️ Pausing a routine…"),
             "resume" => Some("▶️ Resuming a routine…"),
             _ => Some("🗓️ Checking routines…"),
+        }
+    }
+
+    fn tool_concurrency(&self, tool: &str, args: &serde_json::Value) -> ToolConcurrency {
+        let is_list = tool == "list_routines"
+            || (tool == "routines"
+                && matches!(
+                    args.get("action").and_then(serde_json::Value::as_str),
+                    Some("list" | "list_routines")
+                ));
+        if is_list {
+            ToolConcurrency::ReadOnly
+        } else {
+            ToolConcurrency::Mutating
         }
     }
 

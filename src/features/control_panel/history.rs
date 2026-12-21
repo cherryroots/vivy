@@ -62,9 +62,9 @@ pub fn load_for_graphs(conn: &Connection, now: i64, month_start: i64) -> rusqlit
     let mut history = load(conn, now - 7 * 86_400)?;
     let mut statement = conn.prepare_cached(
         "SELECT name, at, value FROM control_panel_samples
-         WHERE name LIKE ?1 AND at >= ?2 ORDER BY name, at",
+         WHERE name >= 'spend:' AND name < 'spend;' AND at >= ?1 ORDER BY name, at",
     )?;
-    let rows = statement.query_map(params![format!("{SPEND_PREFIX}%"), month_start], |row| {
+    let rows = statement.query_map([month_start], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
@@ -86,7 +86,7 @@ pub fn load_for_graphs(conn: &Connection, now: i64, month_start: i64) -> rusqlit
 /// Every sample since `since`.
 pub fn load(conn: &Connection, since: i64) -> rusqlite::Result<History> {
     let mut statement = conn.prepare_cached(
-        "SELECT name, at, value FROM control_panel_samples WHERE at >= ?1 ORDER BY name, at",
+        "SELECT name, at, value FROM control_panel_samples WHERE at >= ?1 ORDER BY at",
     )?;
     let rows = statement.query_map([since], |row| {
         Ok((
@@ -177,5 +177,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(exists, 1);
+    }
+
+    #[test]
+    fn explain_query_plan_avoids_full_scans_on_samples() {
+        let mut conn = test_connection("control_panel", MIGRATIONS);
+        let mut values = Vec::new();
+        for i in 0..50 {
+            values.push(("stat:chat:Answers".into(), i as f64));
+            values.push((spend_key("claude"), i as f64));
+            record(&mut conn, i * EVERY_SECS, &values).unwrap();
+            values.clear();
+        }
+        conn.execute_batch("ANALYZE;").unwrap();
+
+        for (label, sql) in [
+            (
+                "load",
+                "EXPLAIN QUERY PLAN SELECT name, at, value FROM control_panel_samples WHERE at >= 100 ORDER BY at",
+            ),
+            (
+                "load_for_graphs_spend",
+                "EXPLAIN QUERY PLAN SELECT name, at, value FROM control_panel_samples WHERE name >= 'spend:' AND name < 'spend;' AND at >= 100 ORDER BY name, at",
+            ),
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let joined = details.join(" | ");
+            assert!(
+                !joined.contains("SCAN "),
+                "[{label}] unexpected full table SCAN in plan: {joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "[{label}] unexpected temp B-tree sort in plan: {joined}"
+            );
+        }
     }
 }

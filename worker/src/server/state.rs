@@ -1,6 +1,7 @@
 //! Shared worker runtime state, bounded render queue, graceful drain, and rolling metrics.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -294,6 +295,7 @@ impl<'a> ActiveRenderGuard<'a> {
             let mut guard = state.active_jobs.lock().unwrap_or_else(|e| e.into_inner());
             guard.push(job);
         }
+        state.bump_state_rev();
         Self { state, job_seq }
     }
 }
@@ -311,6 +313,7 @@ impl Drop for ActiveRenderGuard<'_> {
             }
         }
         self.state.metrics.active.fetch_sub(1, Ordering::SeqCst);
+        self.state.bump_state_rev();
         let _guard = self
             .state
             .drain_lock
@@ -333,6 +336,9 @@ pub struct WorkerState {
     recent_jobs: Mutex<VecDeque<JobRecord>>,
     recycling_pool: AtomicBool,
     pub pool_gen: AtomicU64,
+    pub state_rev: AtomicU64,
+    pub config_rev: AtomicU64,
+    listen_addr: Mutex<Option<SocketAddr>>,
     queue: RenderQueue,
     pub(crate) handler_slots: Arc<Semaphore>,
     server_stopped: (Mutex<bool>, Condvar),
@@ -365,12 +371,62 @@ impl WorkerState {
             recent_jobs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_JOBS)),
             recycling_pool: AtomicBool::new(false),
             pool_gen: AtomicU64::new(0),
+            state_rev: AtomicU64::new(1),
+            config_rev: AtomicU64::new(1),
+            listen_addr: Mutex::new(None),
             queue: RenderQueue::new(slots, max_queue, wait_timeout),
             handler_slots: Arc::new(Semaphore::new(MAX_HANDLER_THREADS)),
             server_stopped: (Mutex::new(false), Condvar::new()),
             drain_lock: Mutex::new(()),
             drain_cvar: Condvar::new(),
         })
+    }
+
+    pub fn bump_state_rev(&self) -> u64 {
+        self.state_rev.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    #[allow(dead_code)]
+    pub fn bump_config_rev(&self) -> u64 {
+        let rev = self.config_rev.fetch_add(1, Ordering::SeqCst) + 1;
+        self.bump_state_rev();
+        rev
+    }
+
+    pub fn set_listen_addr(&self, addr: SocketAddr) {
+        let mut guard = self.listen_addr.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(addr);
+    }
+
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        *self.listen_addr.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Signal shutdown, notify queued waiters, and wake the blocking accept loop.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.bump_state_rev();
+        self.queue.notify_all();
+        super::wake_server(self);
+    }
+
+    pub fn record_rejected(&self) {
+        self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        self.bump_state_rev();
+    }
+
+    pub fn record_success(&self, record: JobRecord) {
+        self.metrics.completed.fetch_add(1, Ordering::Relaxed);
+        self.record_job(record);
+    }
+
+    pub fn record_failure(&self, timed_out: bool, err: &str, record: JobRecord) {
+        if timed_out {
+            self.metrics.timed_out.fetch_add(1, Ordering::Relaxed);
+        }
+        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+        self.metrics.set_last_error(err, &self.config.token);
+        self.record_job(record);
     }
 
     fn unavailable_reason(&self) -> Option<QueueReject> {
@@ -409,11 +465,13 @@ impl WorkerState {
         impl Drop for WaitingDecrement<'_> {
             fn drop(&mut self) {
                 self.0.metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                self.0.bump_state_rev();
             }
         }
 
         guard.waiting += 1;
         self.metrics.queued.fetch_add(1, Ordering::Relaxed);
+        self.bump_state_rev();
         let _wait_metric = WaitingDecrement(self);
         let deadline = Instant::now() + self.queue.wait_timeout;
 
@@ -450,6 +508,7 @@ impl WorkerState {
     #[allow(dead_code)]
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
+        self.bump_state_rev();
         if paused {
             self.queue.notify_all();
         }
@@ -463,6 +522,7 @@ impl WorkerState {
     #[allow(dead_code)]
     pub fn set_auto_update(&self, enabled: bool) {
         self.auto_update.store(enabled, Ordering::SeqCst);
+        self.bump_state_rev();
     }
 
     pub(crate) fn next_job_seq(&self) -> u64 {
@@ -502,6 +562,7 @@ impl WorkerState {
     /// for in-flight renders to finish. Returns `true` if `active == 0`.
     pub fn begin_drain(&self, timeout: Duration) -> bool {
         self.draining.store(true, Ordering::SeqCst);
+        self.bump_state_rev();
         self.queue.notify_all();
 
         let deadline = Instant::now() + timeout;
@@ -526,6 +587,7 @@ impl WorkerState {
     #[allow(dead_code)]
     pub fn clear_drain(&self) {
         self.draining.store(false, Ordering::SeqCst);
+        self.bump_state_rev();
         self.queue.notify_all();
     }
 
@@ -535,6 +597,8 @@ impl WorkerState {
         while guard.len() > MAX_RECENT_JOBS {
             guard.pop_back();
         }
+        drop(guard);
+        self.bump_state_rev();
     }
 
     /// Up to [`TRAY_RECENT_JOBS`] (6) newest jobs for `/health` and the tray submenu.
@@ -566,8 +630,10 @@ impl WorkerState {
         impl Drop for RecycleGuard<'_> {
             fn drop(&mut self) {
                 self.0.recycling_pool.store(false, Ordering::SeqCst);
+                self.0.bump_state_rev();
             }
         }
+        state.bump_state_rev();
         let _recycle_guard = RecycleGuard(state);
 
         let pool_gen = state.pool_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -592,6 +658,8 @@ impl WorkerState {
                         renderer,
                         encoder,
                     });
+                    drop(guard);
+                    state.bump_state_rev();
                     (env, old_pool)
                 }
                 _ => return Err("Worker is not ready yet".into()),
@@ -627,6 +695,8 @@ impl WorkerState {
                     renderer: caps.renderer,
                     encoder: caps.encoder,
                 });
+                drop(guard);
+                state.bump_state_rev();
                 Ok(())
             }
             Err(e) => {
@@ -673,6 +743,8 @@ impl WorkerState {
                                 renderer: caps.renderer,
                                 encoder: caps.encoder,
                             });
+                            drop(guard);
+                            retry_state.bump_state_rev();
                         },
                     );
                 }
@@ -685,6 +757,7 @@ impl WorkerState {
         if let Ok(mut guard) = self.phase.write() {
             *guard = phase;
         }
+        self.bump_state_rev();
     }
 
     /// Marks the HTTP server thread as exited so callers waiting before relaunch can proceed.

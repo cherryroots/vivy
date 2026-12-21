@@ -16,6 +16,8 @@ pub const MIGRATIONS: &[&str] = &[
         at INTEGER NOT NULL
     );
     CREATE INDEX drawings_at ON drawings (at);",
+    // 2: accelerate per-user monthly quota counts (`drawn_for_since`).
+    "CREATE INDEX IF NOT EXISTS drawings_user_at ON drawings (user_id, at);",
 ];
 
 /// One picture she posted.
@@ -49,20 +51,14 @@ pub fn record(conn: &Connection, drawn: &Drawn) -> rusqlite::Result<()> {
 
 /// How many pictures were drawn since `since` (Unix seconds), and what they cost.
 pub fn drawn_since(conn: &Connection, since: i64) -> rusqlite::Result<(u64, f64)> {
-    conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(usd), 0) FROM drawings WHERE at >= ?1",
-        [since],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
+    conn.prepare_cached("SELECT COUNT(*), COALESCE(SUM(usd), 0) FROM drawings WHERE at >= ?1")?
+        .query_row([since], |row| Ok((row.get(0)?, row.get(1)?)))
 }
 
 /// How many pictures were drawn for `user` since `since`.
 pub fn drawn_for_since(conn: &Connection, user: u64, since: i64) -> rusqlite::Result<u64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM drawings WHERE user_id = ?1 AND at >= ?2",
-        params![user, since],
-        |row| row.get(0),
-    )
+    conn.prepare_cached("SELECT COUNT(*) FROM drawings WHERE user_id = ?1 AND at >= ?2")?
+        .query_row(params![user, since], |row| row.get(0))
 }
 
 #[cfg(test)]

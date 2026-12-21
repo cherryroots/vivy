@@ -98,11 +98,12 @@ impl UiActionResult {
     }
 }
 
-struct AtomicFlagReset(Arc<AtomicBool>);
+struct AtomicFlagReset(Arc<AtomicBool>, Arc<WorkerState>);
 
 impl Drop for AtomicFlagReset {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+        self.1.bump_state_rev();
     }
 }
 
@@ -157,6 +158,7 @@ pub fn execute_command(
         }
         UiCommand::SetRunOnStartup { enabled } => match bridge.set_run_on_startup(enabled) {
             Ok(()) => {
+                ctx.state.bump_state_rev();
                 log::info(&format!("Run on Windows startup set to {enabled}"));
                 bridge.notify_startup_changed(enabled);
                 bridge.notify_push_needed();
@@ -220,6 +222,7 @@ pub fn execute_command(
                 *guard = config.clone();
             }
             ctx.state.set_auto_update(config.auto_update);
+            ctx.state.bump_config_rev();
             let restart_required = config.structural_differs_from(&ctx.state.config);
 
             if restart {
@@ -285,7 +288,8 @@ pub fn execute_command(
                 return Some(UiActionResult::err("Update check already in progress"));
             }
 
-            let guard = AtomicFlagReset(Arc::clone(&ctx.checking_updates));
+            let guard = AtomicFlagReset(Arc::clone(&ctx.checking_updates), Arc::clone(&ctx.state));
+            ctx.state.bump_state_rev();
             bridge.notify_push_needed();
             let ctx = Arc::clone(ctx);
             let bridge = Arc::clone(bridge);
@@ -342,7 +346,8 @@ pub fn execute_command(
                 ));
             }
 
-            let guard = AtomicFlagReset(Arc::clone(&ctx.installing_update));
+            let guard = AtomicFlagReset(Arc::clone(&ctx.installing_update), Arc::clone(&ctx.state));
+            ctx.state.bump_state_rev();
             ctx.updates
                 .set(UpdateStatus::Installing(manifest.short_sha.clone()));
             bridge.notify_push_needed();

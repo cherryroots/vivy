@@ -10,11 +10,13 @@ mod apps;
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
+use futures::stream::{self, StreamExt as _};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -788,7 +790,7 @@ async fn execute_edit_media_for_sources(
     runner: &Runner,
     channel: ChannelId,
     op: MediaOp,
-    mut payload_map: serde_json::Map<String, Value>,
+    payload_map: serde_json::Map<String, Value>,
     out_ext: &'static str,
     sources: &[(String, String)],
     max_output_bytes: usize,
@@ -797,25 +799,82 @@ async fn execute_edit_media_for_sources(
         .max_input_bytes
         .clamp(1024 * 1024, MAX_TOTAL_INPUT_BYTES);
 
-    let dir = tempfile::tempdir().context("creating temp dir for media_studio")?;
-    let mut staged_paths = Vec::with_capacity(sources.len());
-    let mut total_downloaded: usize = 0;
-    for (idx, (url, ext)) in sources.iter().enumerate() {
-        let cap = next_input_byte_cap(max_input, total_downloaded, MAX_TOTAL_INPUT_BYTES)
-            .map_err(user_error)?;
-        let bytes = download_discord_cdn(url, cap).await.map_err(|err| {
-            warn!(%channel, url, "media_studio download failed: {err:#}");
-            user_error(format!("Could not download attachment: {err:#}"))
-        })?;
-        total_downloaded = total_downloaded.saturating_add(bytes.len());
-        let file_name = format!("input_{idx}.{ext}");
-        let dest = dir.path().join(&file_name);
-        tokio::fs::write(&dest, bytes)
-            .await
-            .context("writing downloaded attachment to temp file")?;
-        staged_paths.push((file_name, dest));
-    }
+    let staged_inputs: Vec<(String, Vec<u8>)> = if sources.len() <= 1 {
+        let mut out = Vec::with_capacity(sources.len());
+        if let Some((url, ext)) = sources.first() {
+            let cap = max_input.min(MAX_TOTAL_INPUT_BYTES);
+            let bytes = download_discord_cdn(url, cap).await.map_err(|err| {
+                warn!(%channel, url, "media_studio download failed: {err:#}");
+                user_error(format!("Could not download attachment: {err:#}"))
+            })?;
+            out.push((format!("input_0.{ext}"), bytes));
+        }
+        out
+    } else {
+        let total_downloaded = Arc::new(AtomicUsize::new(0));
+        let jobs = sources
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(idx, (url, ext))| {
+                let total_ref = Arc::clone(&total_downloaded);
+                async move {
+                    let prev = total_ref.load(Ordering::Relaxed);
+                    let cap = next_input_byte_cap(max_input, prev, MAX_TOTAL_INPUT_BYTES)
+                        .map_err(user_error)?;
+                    let bytes = download_discord_cdn(&url, cap).await.map_err(|err| {
+                        warn!(%channel, url, "media_studio download failed: {err:#}");
+                        user_error(format!("Could not download attachment: {err:#}"))
+                    })?;
+                    let new_total = total_ref
+                        .fetch_add(bytes.len(), Ordering::Relaxed)
+                        .saturating_add(bytes.len());
+                    if new_total > MAX_TOTAL_INPUT_BYTES {
+                        return Err(user_error(format!(
+                            "Total downloaded input size exceeds the {} MB cumulative limit.",
+                            MAX_TOTAL_INPUT_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    Ok::<_, crate::core::Error>((idx, format!("input_{idx}.{ext}"), bytes))
+                }
+            });
+        let results: Vec<Result<(usize, String, Vec<u8>)>> =
+            stream::iter(jobs).buffer_unordered(4).collect().await;
+        let mut ordered: Vec<Option<(String, Vec<u8>)>> = vec![None; sources.len()];
+        for res in results {
+            let (idx, name, data) = res?;
+            ordered[idx] = Some((name, data));
+        }
+        ordered.into_iter().flatten().collect()
+    };
 
+    execute_edit_media_for_inputs(
+        settings,
+        runner,
+        channel,
+        op,
+        payload_map,
+        out_ext,
+        staged_inputs,
+        max_output_bytes,
+    )
+    .await
+}
+
+/// Executes `scripts/media_studio.py` for pre-downloaded `(filename, bytes)` inputs, streaming
+/// `InputSource::Bytes` directly to `vivy-sandboxd` (writing temp files only on local fallback).
+#[allow(clippy::too_many_arguments)]
+async fn execute_edit_media_for_inputs(
+    settings: &Settings,
+    runner: &Runner,
+    channel: ChannelId,
+    op: MediaOp,
+    mut payload_map: serde_json::Map<String, Value>,
+    out_ext: &'static str,
+    staged_inputs: Vec<(String, Vec<u8>)>,
+    max_output_bytes: usize,
+) -> Result<ProcessedMedia> {
+    let input_count = staged_inputs.len();
     let out_name = match op {
         MediaOp::VideoToGif => "clip.gif".to_string(),
         MediaOp::EditVideo => "edited.mp4".to_string(),
@@ -823,7 +882,7 @@ async fn execute_edit_media_for_sources(
         MediaOp::BurnSubtitles => "subtitled.mp4".to_string(),
         MediaOp::EditAudio => format!("edited.{out_ext}"),
         MediaOp::EditImage => {
-            if staged_paths.len() >= 2 {
+            if input_count >= 2 {
                 format!("collage.{out_ext}")
             } else {
                 format!("edited.{out_ext}")
@@ -832,15 +891,18 @@ async fn execute_edit_media_for_sources(
     };
 
     payload_map.insert("max_output_bytes".into(), json!(max_output_bytes));
+    // Apps flow only returns output bytes to Discord and never reads probed width/height/duration.
+    payload_map.insert("skip_output_probe".into(), json!(true));
 
     let sandbox = SandboxClient::from_config(settings.sandbox_socket.as_deref());
-    let (_res, data) = if settings.use_sandbox && sandbox.is_configured_and_present() {
+    let sandboxed = settings.use_sandbox && sandbox.is_configured_and_present();
+    let (_res, data) = if sandboxed {
         run_media_studio_in_sandbox(
             &sandbox,
             settings.timeout_secs,
             op,
             payload_map,
-            &staged_paths,
+            staged_inputs,
             &out_name,
         )
         .await
@@ -856,10 +918,15 @@ async fn execute_edit_media_for_sources(
                 "vivy-sandboxd not found; falling back to local media_studio runner"
             );
         }
-        let local_inputs: Vec<String> = staged_paths
-            .iter()
-            .map(|(_, p)| p.to_string_lossy().into_owned())
-            .collect();
+        let dir = tempfile::tempdir().context("creating temp dir for media_studio")?;
+        let mut local_inputs = Vec::with_capacity(input_count);
+        for (file_name, bytes) in staged_inputs {
+            let dest = dir.path().join(&file_name);
+            tokio::fs::write(&dest, bytes)
+                .await
+                .context("writing downloaded attachment to temp file")?;
+            local_inputs.push(dest.to_string_lossy().into_owned());
+        }
         let out_path = dir.path().join(&out_name);
         payload_map.insert("input_files".into(), json!(local_inputs));
         payload_map.insert(
@@ -894,10 +961,10 @@ async fn execute_edit_media_for_sources(
     info!(
         %channel,
         op = op.as_str(),
-        inputs = staged_paths.len(),
+        inputs = input_count,
         out_name,
         bytes = data.len(),
-        sandboxed = settings.use_sandbox && sandbox.is_configured_and_present(),
+        sandboxed,
         "processed media"
     );
 
@@ -909,14 +976,14 @@ async fn run_media_studio_in_sandbox(
     timeout_secs: u64,
     op: MediaOp,
     mut payload_map: serde_json::Map<String, Value>,
-    staged_paths: &[(String, std::path::PathBuf)],
+    staged_inputs: Vec<(String, Vec<u8>)>,
     out_name: &str,
 ) -> anyhow::Result<(Value, Vec<u8>)> {
     let script = tokio::fs::read_to_string(MEDIA_SCRIPT)
         .await
         .with_context(|| format!("reading {MEDIA_SCRIPT}"))?;
 
-    let container_inputs: Vec<String> = staged_paths
+    let container_inputs: Vec<String> = staged_inputs
         .iter()
         .map(|(name, _)| format!("/work/inputs/{name}"))
         .collect();
@@ -926,12 +993,9 @@ async fn run_media_studio_in_sandbox(
     let fetch_outputs = vec![out_name.to_string()];
     let _ = op; // Apps flow only needs the primary output file; skip extra preview render.
 
-    let inputs: Vec<InputSource> = staged_paths
-        .iter()
-        .map(|(name, path)| InputSource::File {
-            name: name.clone(),
-            path: path.clone(),
-        })
+    let inputs: Vec<InputSource> = staged_inputs
+        .into_iter()
+        .map(|(name, data)| InputSource::Bytes { name, data })
         .collect();
 
     let req = RunRequest {

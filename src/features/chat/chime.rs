@@ -33,7 +33,8 @@ use super::look_back::one_line;
 use super::store::{self, NewTurn, StoredPart, Written};
 use super::tools::format_message;
 use crate::ai::{
-    ChatRequest, Input, Part, Role, ToolCall, ToolDef, ToolReply, ToolRunner, Turn, complete,
+    ChatRequest, Input, Part, Role, ToolCall, ToolConcurrency, ToolDef, ToolReply, ToolRunner,
+    Turn, complete,
 };
 use crate::core::{Asker, BotCtx, Feature, Result};
 use crate::util::shorten_at_word;
@@ -267,7 +268,10 @@ async fn read_and_react(
             parts,
         }]),
         tools: tools.clone(),
-        cache_key: format!("discord:{}", asker.channel),
+        cache_key: match asker.guild {
+            Some(guild) => format!("discord:guild:{guild}:{}", asker.channel),
+            None => format!("discord:dm:{}", asker.channel),
+        },
         job: "chime",
         answer_now: false,
     };
@@ -495,6 +499,14 @@ struct Runner {
 
 #[async_trait]
 impl ToolRunner for Runner {
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
+        self.owners
+            .get(call.name.as_str())
+            .map_or(ToolConcurrency::Mutating, |feature| {
+                feature.tool_concurrency(&call.name, &call.args)
+            })
+    }
+
     async fn run(&self, call: &ToolCall) -> ToolReply {
         if !UNPROMPTED_TOOLS.contains(&call.name.as_str()) {
             return format!(
@@ -690,5 +702,82 @@ mod tests {
         assert!(prompt.starts_with("You are **Vivy**, a Discord bot."));
         assert!(prompt.contains("<vivy_self>"));
         assert!(prompt.ends_with(":pog: surprised hype"));
+    }
+
+    #[tokio::test]
+    async fn chime_runner_delegates_tool_concurrency() {
+        use crate::core::Timers;
+        use crate::core::config::Config;
+        use crate::core::db::Db;
+        use crate::core::gateway::Gateway;
+        use crate::util::discord::{Http, UserId};
+        use tokio::sync::broadcast;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+
+        let db = Db::open_in_memory().await.unwrap();
+        let (events, _) = broadcast::channel(4);
+        let ctx = BotCtx {
+            http: Arc::new(Http::new("Bot test".into())),
+            cache: Arc::new(
+                DefaultInMemoryCache::builder()
+                    .resource_types(ResourceType::empty())
+                    .build(),
+            ),
+            gateway: Arc::new(Gateway::new(Vec::new())),
+            application_id: UserId::new(1).cast(),
+            commands: Arc::new(Vec::new()),
+            db,
+            config: Arc::new(Config::default()),
+            ai: Default::default(),
+            web: reqwest::Client::new(),
+            events,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: Timers::default(),
+            features: Arc::new(Vec::new()),
+            bot_id: UserId::new(1),
+            bot_name: "Vivy".into(),
+            app_owners: Arc::new(Vec::new()),
+            started_at: chrono::Utc::now(),
+        };
+        let memory: Arc<dyn Feature> = Arc::new(crate::features::memory::Memory);
+        let runner = Runner {
+            ctx,
+            asker: Asker {
+                user: UserId::new(2),
+                guild: Some(GuildId::new(3)),
+                channel: ChannelId::new(4),
+                message: crate::util::discord::MessageId::new(5),
+                posted: Default::default(),
+            },
+            tools: Vec::new(),
+            owners: HashMap::from([("memory", memory.clone()), ("recall_memory", memory)]),
+        };
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "1".into(),
+                name: "recall_memory".into(),
+                args: serde_json::json!({"query": "cats"}),
+            }),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "2".into(),
+                name: "memory".into(),
+                args: serde_json::json!({"command": "view"}),
+            }),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "3".into(),
+                name: "memory".into(),
+                args: serde_json::json!({"command": "create"}),
+            }),
+            ToolConcurrency::Mutating
+        );
     }
 }

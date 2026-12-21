@@ -168,7 +168,7 @@ pub fn record(
 /// Who killed whom in a server's earlier Games, among `ids`: (killer, victim, times, how
 /// the last time happened), by killer and victim.
 pub fn grudges(conn: &Connection, guild: u64, ids: &[u64]) -> rusqlite::Result<Vec<PastKills>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT k.killer_id, k.victim_id, k.weapon, k.place_id, k.octagon
          FROM games_hunger_kills k JOIN games_hunger_games g ON g.id = k.game_id
          WHERE g.guild_id = ?1
@@ -256,7 +256,7 @@ struct Ranked {
 /// The server's best: most wins, then most kills, then most Octagons won, then fewest
 /// games.
 fn top(conn: &Connection, guild: u64, limit: usize) -> rusqlite::Result<Vec<Ranked>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT t.user_id, COUNT(*), SUM(t.place = 1), SUM(t.kills), SUM(t.octagons)
          FROM games_hunger_tributes t JOIN games_hunger_games g ON g.id = t.game_id
          WHERE g.guild_id = ?1

@@ -99,7 +99,7 @@ pub(crate) struct Ranked {
 }
 
 pub(crate) fn top(conn: &Connection, guild: u64, limit: usize) -> rusqlite::Result<Vec<Ranked>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "WITH participations AS (
              SELECT red_user_id AS user_id, winner_user_id, outcome
              FROM games_connect4_matches

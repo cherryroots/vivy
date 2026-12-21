@@ -1,6 +1,6 @@
 [package]
 name = "vivy"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 
 [dependencies]
@@ -20,7 +20,7 @@ twilight-http = { version = "0.17.1", default-features = false, features = ["rus
 twilight-interactions = "0.17.1"
 twilight-model = "0.17.1"
 twilight-util = { version = "0.17.0", features = ["builder", "snowflake", "permission-calculator"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "multipart", "rustls-tls", "gzip", "brotli", "zstd", "stream"] }
 resvg = "0.48"
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 sentry = { version = "0.46", default-features = false, features = ["rustls", "reqwest", "backtrace", "contexts", "panic"] }
@@ -32,7 +32,7 @@ skrifa = "0.44"
 sysinfo = "0.39.6"
 tempfile = "3.27.0"
 text-splitter = { version = "0.33.0", features = ["markdown"] }
-tokio = { version = "1.53.2", features = ["full"] }
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process", "signal"] }
 tokio-rusqlite = "0.8.0"
 tokio-util = { version = "0.7.19", features = ["rt"] }
 toml = "1.1.7"
@@ -40,9 +40,15 @@ tracing = "0.1.44"
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 winnow = "1.0.4"
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 twilight-validate = "0.17.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 # While changing code: as fast as release, but rebuilt incrementally in small pieces,
 # so a one-line change takes seconds, not minutes. `cargo build --profile fast-test`

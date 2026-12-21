@@ -193,3 +193,20 @@ def test_burn_subtitles_real_ffmpeg(synthetic_mp4: Path, tmp_path: Path) -> None
     probe = media_studio._probe_media(str(out_mp4))
     assert probe["has_video"] is True
     assert probe["has_audio"] is True
+
+
+def test_edit_video_pure_mute_stream_copy_real_ffmpeg(synthetic_mp4: Path, tmp_path: Path) -> None:
+    out_mp4 = tmp_path / "muted_copy.mp4"
+    res = media_studio.run_request({
+        "op": "edit_video",
+        "input_files": [str(synthetic_mp4)],
+        "output_file": str(out_mp4),
+        "mute": True,
+        "skip_output_probe": True,
+    })
+    assert res["ok"] is True
+    assert out_mp4.is_file() and res["bytes"] > 0
+    probe = media_studio._probe_media(str(out_mp4))
+    assert probe["has_video"] is True
+    assert probe["has_audio"] is False
+    assert probe["video_codec"] == "h264"

@@ -301,7 +301,7 @@ fn newest_allowed_mood_in(
     if scope_allowed(&newest.0, &mut allows) {
         return Ok(Some(newest));
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT scope, content FROM memory_files
          WHERE path = ?1 AND scope GLOB 'server:*'
          ORDER BY updated_at DESC, scope ASC",

@@ -9,8 +9,10 @@ mod http;
 mod run;
 mod state;
 
-use std::io::{self, BufReader};
-use std::net::{TcpListener, TcpStream};
+use std::io::BufReader;
+use std::net::{
+    Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -50,25 +52,46 @@ pub fn run_server(state: Arc<WorkerState>) -> Result<(), String> {
     Ok(())
 }
 
-fn serve_loop(listener: TcpListener, state: Arc<WorkerState>, body_read_timeout: Duration) {
-    let _ = listener.set_nonblocking(true);
+/// Briefly connect to the server's loopback wake address so a blocking `accept()` exits immediately.
+pub(crate) fn wake_server(state: &WorkerState) {
+    let Some(addr) = state.listen_addr() else {
+        return;
+    };
+    let target = match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, v4.port()))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, v6.port(), 0, 0))
+        }
+        other => other,
+    };
+    let _ = TcpStream::connect_timeout(&target, Duration::from_millis(200));
+}
 
-    while !state.shutdown.load(Ordering::Relaxed) {
+fn serve_loop(listener: TcpListener, state: Arc<WorkerState>, body_read_timeout: Duration) {
+    if let Ok(addr) = listener.local_addr() {
+        state.set_listen_addr(addr);
+    }
+
+    while !state.shutdown.load(Ordering::SeqCst) {
         let stream = match listener.accept() {
             Ok((stream, _addr)) => stream,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-                continue;
-            }
             Err(e) => {
+                if state.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 log::warn(&format!("HTTP accept error: {e}"));
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
         };
 
-        // Accepted sockets on BSD/macOS may inherit O_NONBLOCK from the listener.
-        let _ = stream.set_nonblocking(false);
+        if state.shutdown.load(Ordering::SeqCst) {
+            drop(stream);
+            break;
+        }
+
         let _ = stream.set_read_timeout(Some(http::HEADER_READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(http::WRITE_TIMEOUT));
 
@@ -117,6 +140,11 @@ fn handle_connection(state: Arc<WorkerState>, stream: TcpStream, body_read_timeo
 
     if parsed.method == "POST" && parsed.path == "/run" {
         run::handle_run(&state, &parsed, &mut reader, body_read_timeout, &req_id);
+        return;
+    }
+
+    if parsed.method == "POST" && parsed.path == "/run-bin" {
+        run::handle_run_bin(&state, &parsed, &mut reader, body_read_timeout, &req_id);
         return;
     }
 
@@ -220,6 +248,7 @@ mod tests {
         assert_eq!(ready_body["encoder"], json!("h264_amf"));
         assert_eq!(ready_body["hot_pool"], json!(false));
         assert_eq!(ready_body["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(ready_body["binary_protocol"], json!(true));
         assert_eq!(ready_body["queue"], json!(0));
         assert_eq!(ready_body["rejected"], json!(0));
 
@@ -256,7 +285,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 400);
 
-        state.shutdown.store(true, Ordering::Relaxed);
+        state.request_shutdown();
         assert!(state.wait_server_stopped(Duration::from_secs(5)));
         let _ = handle.join();
     }
@@ -276,7 +305,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 401);
 
-        state.shutdown.store(true, Ordering::Relaxed);
+        state.request_shutdown();
         let _ = handle.join();
     }
 
@@ -304,7 +333,7 @@ mod tests {
             "expected 408 Request Timeout for stalled body, got: {resp:?}"
         );
 
-        state.shutdown.store(true, Ordering::Relaxed);
+        state.request_shutdown();
         let _ = handle.join();
     }
 
@@ -375,7 +404,7 @@ sys.stdout.flush()
         assert_eq!(jobs[0].backend, "cold");
         assert_eq!(jobs[0].error, None);
 
-        state.shutdown.store(true, Ordering::Relaxed);
+        state.request_shutdown();
         let _ = handle.join();
     }
 
@@ -431,7 +460,7 @@ sys.stdout.flush()
         assert_eq!(health_jobs[0]["request_id"], json!("fail-7"));
         assert_eq!(health_jobs[0]["ok"], json!(false));
 
-        state.shutdown.store(true, Ordering::Relaxed);
+        state.request_shutdown();
         let _ = handle.join();
     }
 
@@ -547,7 +576,7 @@ sys.stdout.flush()
         assert!(drain_thread.join().unwrap());
         assert!(state.metrics.rejected.load(Ordering::Relaxed) >= 2);
 
-        state.shutdown.store(true, Ordering::Relaxed);
+        state.request_shutdown();
         let _ = handle.join();
     }
 
@@ -592,7 +621,179 @@ sys.stdout.flush()
         assert!(r2.starts_with("HTTP/1.1 413"), "got: {r2:?}");
         assert_eq!(state.metrics.rejected.load(Ordering::Relaxed), 0);
 
-        state.shutdown.store(true, Ordering::Relaxed);
+        state.request_shutdown();
+        let _ = handle.join();
+    }
+
+    fn encode_vvw1_frame(meta: &serde_json::Value, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let meta_bytes = serde_json::to_vec(meta).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&run::VVW1_MAGIC);
+        out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&meta_bytes);
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        for (k, data) in files {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    fn decode_vvw1_frame(bytes: &[u8]) -> (serde_json::Value, Vec<(String, Vec<u8>)>) {
+        assert!(bytes.len() >= 12);
+        assert_eq!(&bytes[..4], &run::VVW1_MAGIC);
+        let mut pos = 4;
+        let meta_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let meta: serde_json::Value = serde_json::from_slice(&bytes[pos..pos + meta_len]).unwrap();
+        pos += meta_len;
+        let file_count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let mut files = Vec::with_capacity(file_count);
+        for _ in 0..file_count {
+            let key_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let key = String::from_utf8(bytes[pos..pos + key_len].to_vec()).unwrap();
+            pos += key_len;
+            let data_len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            files.push((key, bytes[pos..pos + data_len].to_vec()));
+            pos += data_len;
+        }
+        assert_eq!(pos, bytes.len());
+        (meta, files)
+    }
+
+    #[test]
+    fn blocking_accept_wakes_and_exits_promptly_on_request_shutdown() {
+        let state = test_state(TEST_TOKEN);
+        let (_base, handle) = spawn_test_server(Arc::clone(&state), http::BODY_READ_TIMEOUT);
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        state.request_shutdown();
+        assert!(state.wait_server_stopped(Duration::from_millis(500)));
+        handle.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "blocking accept shutdown took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_bin_round_trip_streams_multi_mb_empty_files_and_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("mujoco_render.py"),
+            r#"
+import json, sys
+req = json.load(sys.stdin)
+mode = req.get("mode", "ok")
+if mode == "err":
+    sys.stdout.write(json.dumps({"ok": False, "error": "bad scene"}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+with open(req["input_files"][0], "rb") as f:
+    in0 = f.read()
+with open(req["input_files"][1], "rb") as f:
+    in1 = f.read()
+with open(req["output_file"], "wb") as f:
+    f.write(in0 + b"-BIN")
+with open(req["preview_png"], "wb") as f:
+    f.write(in1)
+sys.stdout.write(json.dumps({"ok": True, "in0_len": len(in0), "in1_len": len(in1)}) + "\n")
+sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let state = test_state(TEST_TOKEN);
+        state.set_phase(WorkerPhase::Ready(ready_runtime(tmp.path().to_path_buf())));
+        let (base, handle) = spawn_test_server(Arc::clone(&state), http::BODY_READ_TIMEOUT);
+
+        // 1. Multi-MB input + empty (0-byte) input & output files round-trip
+        let big_in = vec![0x5Au8; 2 * 1024 * 1024 + 123];
+        let frame = encode_vvw1_frame(
+            &json!({
+                "script": "mujoco_render.py",
+                "output_keys": ["output_file", "preview_png"],
+                "payload": {
+                    "mode": "ok",
+                    "input_files": ["@input:in_0.bin", "@input:in_1.png"],
+                    "output_file": "out.bin",
+                    "preview_png": "empty.png"
+                }
+            }),
+            &[("in_0.bin", &big_in), ("in_1.png", b"")],
+        );
+        let resp = ureq::post(&format!("{base}/run-bin"))
+            .header("Authorization", &format!("Bearer {TEST_TOKEN}"))
+            .header("X-Request-Id", "bin-e2e-1")
+            .content_type("application/octet-stream")
+            .send(&frame[..])
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let resp_bytes = resp.into_body().read_to_vec().unwrap();
+        let (meta, out_files) = decode_vvw1_frame(&resp_bytes);
+        assert_eq!(meta["ok"], json!(true));
+        assert_eq!(meta["result"]["in0_len"], json!(big_in.len()));
+        assert_eq!(meta["result"]["in1_len"], json!(0));
+        assert_eq!(out_files.len(), 2);
+        assert_eq!(out_files[0].0, "output_file");
+        assert_eq!(out_files[0].1.len(), big_in.len() + 4);
+        assert!(out_files[0].1.ends_with(b"-BIN"));
+        assert_eq!(out_files[1].0, "preview_png");
+        assert!(out_files[1].1.is_empty());
+
+        // 2. Script error returns HTTP 200 VVW1 frame with ok=false and increments failed
+        let err_frame = encode_vvw1_frame(
+            &json!({
+                "script": "mujoco_render.py",
+                "output_keys": [],
+                "payload": {"mode": "err"}
+            }),
+            &[],
+        );
+        let err_resp = ureq::post(&format!("{base}/run-bin"))
+            .header("Authorization", &format!("Bearer {TEST_TOKEN}"))
+            .content_type("application/octet-stream")
+            .send(&err_frame[..])
+            .unwrap();
+        assert_eq!(err_resp.status(), 200);
+        let (err_meta, err_files) = decode_vvw1_frame(&err_resp.into_body().read_to_vec().unwrap());
+        assert_eq!(err_meta["ok"], json!(false));
+        assert_eq!(err_meta["error"], json!("bad scene"));
+        assert!(err_files.is_empty());
+
+        // 3. Bad magic returns 400 JSON
+        let bad_magic = b"NOPE\x02\x00\x00\x00{}";
+        let bad_resp = ureq::post(&format!("{base}/run-bin"))
+            .header("Authorization", &format!("Bearer {TEST_TOKEN}"))
+            .content_type("application/octet-stream")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(&bad_magic[..])
+            .unwrap();
+        assert_eq!(bad_resp.status(), 400);
+
+        // 4. Chunked Transfer-Encoding on /run-bin rejected with 411
+        let addr = state.listen_addr().unwrap();
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            sock,
+            "POST /run-bin HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .unwrap();
+        sock.flush().unwrap();
+        let mut raw_resp = String::new();
+        let _ = sock.read_to_string(&mut raw_resp);
+        assert!(raw_resp.starts_with("HTTP/1.1 411"), "got: {raw_resp:?}");
+
+        state.request_shutdown();
         let _ = handle.join();
     }
 }

@@ -113,6 +113,7 @@ pub(crate) fn handle_health(state: &WorkerState, stream: &mut TcpStream, request
         obj.insert("commit".into(), json!(updater::current_short_sha()));
         obj.insert("uptime_secs".into(), json!(uptime_secs));
         obj.insert("gpu".into(), json!(gpu));
+        obj.insert("binary_protocol".into(), json!(true));
         obj.insert("active".into(), json!(active));
         obj.insert("queue".into(), json!(queued));
         obj.insert("queued".into(), json!(queued));

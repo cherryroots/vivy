@@ -199,6 +199,11 @@ fn valid_channel_id(id: u64) -> Option<ChannelId> {
 
 /// The server a channel or thread is in.
 async fn server_of(ctx: &BotCtx, channel: ChannelId) -> Result<GuildId> {
+    if let Some(cached) = ctx.cache.channel(channel) {
+        return cached
+            .guild_id
+            .ok_or_else(|| anyhow::anyhow!("not a server channel"));
+    }
     let channel = get_channel(&ctx.http, channel).await?;
     channel
         .guild_id
@@ -210,7 +215,7 @@ async fn posted_at(ctx: &BotCtx, channels: &[ChannelId]) -> Result<Option<i64>> 
     let ids: Vec<u64> = channels.iter().map(|c| c.get()).collect();
     let last = ctx
         .db
-        .call(move |conn| {
+        .read(move |conn| {
             let mut last = None;
             for id in ids {
                 last = last.max(store::diary_posted_at(conn, id)?);
@@ -240,7 +245,7 @@ async fn write(ctx: &BotCtx, guild: GuildId, now: i64) -> Result<Option<String>>
     let (folder, changed, people) = {
         let (scope, bot) = (scope.clone(), ctx.bot_id.get());
         ctx.db
-            .call(move |conn| {
+            .read(move |conn| {
                 let since = now - EVERY_SECS;
                 Ok((
                     store::load(conn, &scope)?,

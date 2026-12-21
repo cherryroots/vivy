@@ -252,6 +252,30 @@ impl BotCtx {
             .collect()
     }
 
+    /// Visits each cached channel/thread in `guild` without cloning `Channel` structs.
+    pub fn visit_guild_channels(&self, guild: GuildId, mut f: impl FnMut(&Channel)) {
+        let Some(ids) = self.cache.guild_channels(guild) else {
+            return;
+        };
+        for &id in ids.iter() {
+            if let Some(channel) = self.cache.channel(id) {
+                f(&channel);
+            }
+        }
+    }
+
+    /// Visits each cached role in `guild` without cloning `Role` structs.
+    pub fn visit_guild_roles(&self, guild: GuildId, mut f: impl FnMut(&Role)) {
+        let Some(ids) = self.cache.guild_roles(guild) else {
+            return;
+        };
+        for &id in ids.iter() {
+            if let Some(role) = self.cache.role(id) {
+                f(role.resource());
+            }
+        }
+    }
+
     /// What someone with `roles` may do in `channel`, worked out from the cached roles
     /// and the channel's overwrites, the way Discord does. A thread has its parent
     /// channel's permissions, so pass the parent. `None` when the server isn't cached.
@@ -320,6 +344,27 @@ impl BotCtx {
     }
 }
 
+/// Extracts the application owner(s) from a fetched Discord `Application` payload:
+/// the accepted team members for team-owned apps, or the individual owner otherwise.
+pub fn app_owners_from_application(info: &twilight_model::oauth::Application) -> Vec<UserId> {
+    match &info.team {
+        // For a team, `owner` is a made-up user standing for the team, so use its members.
+        // Only people who accepted the invite are on the team.
+        Some(team) => team
+            .members
+            .iter()
+            .filter(|member| member.membership_state == TeamMembershipState::Accepted)
+            .map(|member| member.user.id)
+            .collect(),
+        None => info
+            .owner
+            .as_ref()
+            .map(|owner| owner.id)
+            .into_iter()
+            .collect(),
+    }
+}
+
 /// Who owns the bot's Discord application, asked from Discord: the owner, or the team's
 /// members when a team owns it. Empty, with a warning, when Discord can't be asked.
 pub async fn app_owners(http: &Http) -> Vec<UserId> {
@@ -336,17 +381,7 @@ pub async fn app_owners(http: &Http) -> Vec<UserId> {
             return Vec::new();
         }
     };
-    match info.team {
-        // For a team, `owner` is a made-up user standing for the team, so use its members.
-        // Only people who accepted the invite are on the team.
-        Some(team) => team
-            .members
-            .iter()
-            .filter(|member| member.membership_state == TeamMembershipState::Accepted)
-            .map(|member| member.user.id)
-            .collect(),
-        None => info.owner.map(|owner| owner.id).into_iter().collect(),
-    }
+    app_owners_from_application(&info)
 }
 
 fn upload_limit_for_tier(tier: Option<PremiumTier>) -> usize {

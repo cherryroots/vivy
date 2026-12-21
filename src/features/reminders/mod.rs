@@ -29,7 +29,7 @@ use twilight_model::guild::PremiumTier;
 
 use self::store::{Image, NewReminder, Reschedule, Summary};
 use self::ui::Action;
-use crate::ai::ToolDef;
+use crate::ai::{ToolConcurrency, ToolDef};
 use crate::core::{
     Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
     DashboardTab, Feature, Mention, ModalInteraction, Respond as _, Response, Result, Stat,
@@ -87,7 +87,7 @@ impl Feature for Reminders {
         let uid = req.user.get();
         let list = ctx
             .db
-            .call(move |conn| Ok(store::list_pending(conn, uid)?))
+            .read(move |conn| Ok(store::list_pending(conn, uid)?))
             .await?;
         let rem_detail = if list.is_empty() {
             "No pending reminders".to_string()
@@ -164,6 +164,20 @@ impl Feature for Reminders {
         }
     }
 
+    fn tool_concurrency(&self, tool: &str, args: &serde_json::Value) -> ToolConcurrency {
+        let is_list = tool == "list_reminders"
+            || (tool == "reminders"
+                && matches!(
+                    args.get("action").and_then(serde_json::Value::as_str),
+                    Some("list" | "list_reminders")
+                ));
+        if is_list {
+            ToolConcurrency::ReadOnly
+        } else {
+            ToolConcurrency::Mutating
+        }
+    }
+
     async fn run_tool(
         &self,
         ctx: &BotCtx,
@@ -179,7 +193,7 @@ impl Feature for Reminders {
     }
 
     async fn stats(&self, ctx: &BotCtx) -> Result<Vec<Stat>> {
-        let stats = ctx.db.call(|conn| Ok(store::stats(conn)?)).await?;
+        let stats = ctx.db.read(|conn| Ok(store::stats(conn)?)).await?;
         let mut lines = vec![Stat::new("Pending", stats.pending)];
         if let Some(next) = stats.next_fire_at {
             lines.push(Stat::new("Next", format!("<t:{next}:R>")));
@@ -747,7 +761,7 @@ impl Reminders {
         id: i64,
         next_fire_at: i64,
     ) -> Result<()> {
-        let owner = ctx.db.call(move |conn| Ok(store::owner(conn, id)?)).await?;
+        let owner = ctx.db.read(move |conn| Ok(store::owner(conn, id)?)).await?;
         let Some(owner) = owner else {
             return Err(user_error(
                 "This reminder is too old to stop from this button. Manage repeating reminders in `/dashboard`.",
@@ -788,7 +802,7 @@ impl Reminders {
         id: i64,
         is_snooze: bool,
     ) -> Result<()> {
-        let owner = ctx.db.call(move |conn| Ok(store::owner(conn, id)?)).await?;
+        let owner = ctx.db.read(move |conn| Ok(store::owner(conn, id)?)).await?;
         if let Some(owner) = owner
             && owner != i.user.id.get()
         {
@@ -820,7 +834,7 @@ impl Reminders {
     async fn snoozable(&self, ctx: &BotCtx, user: UserId, id: i64) -> Result<()> {
         let owner = ctx
             .db
-            .call(move |conn| Ok(store::owner(conn, id)?))
+            .read(move |conn| Ok(store::owner(conn, id)?))
             .await?
             .ok_or_else(|| user_error("This reminder is too old to snooze."))?;
         if owner != user.get() {
@@ -914,7 +928,7 @@ async fn load_pending_summary(ctx: &BotCtx, user: UserId, id: i64) -> Result<Opt
     let uid = user.get();
     let list = ctx
         .db
-        .call(move |conn| Ok(store::list_pending(conn, uid)?))
+        .read(move |conn| Ok(store::list_pending(conn, uid)?))
         .await?;
     Ok(list.into_iter().find(|r| r.id == id))
 }
@@ -923,7 +937,7 @@ async fn render_list(ctx: &BotCtx, user: UserId, page: usize, note: Option<&str>
     let uid = user.get();
     let list = ctx
         .db
-        .call(move |conn| Ok(store::list_pending(conn, uid)?))
+        .read(move |conn| Ok(store::list_pending(conn, uid)?))
         .await?;
     let user_zone = settings::timezone(&ctx.db, user).await?;
     let tz_unset = user_zone.is_none();

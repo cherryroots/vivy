@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -40,6 +41,7 @@ pub struct UiUpdateInfo {
 pub struct UiConfigState {
     pub saved: Config,
     pub restart_required: bool,
+    pub config_rev: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -81,7 +83,8 @@ pub struct LogDelta {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UiPushPayload {
-    pub snapshot: UiSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<UiSnapshot>,
     pub logs: LogDelta,
 }
 
@@ -114,6 +117,7 @@ impl UiContext {
         shutting_down: Arc<AtomicBool>,
     ) -> Self {
         let initial_cfg = state.config.clone();
+        updates.bind_worker_state(&state);
         Self {
             state,
             updates,
@@ -262,6 +266,7 @@ impl UiContext {
             config: UiConfigState {
                 saved,
                 restart_required,
+                config_rev: self.state.config_rev.load(Ordering::SeqCst),
             },
             run_on_startup,
         }
@@ -288,13 +293,46 @@ impl UiContext {
         let (entries, latest_seq) = log::entries_since(0);
         self.last_log_seq.store(latest_seq, Ordering::SeqCst);
         UiPushPayload {
-            snapshot: self.build_snapshot(run_on_startup),
+            snapshot: Some(self.build_snapshot(run_on_startup)),
             logs: LogDelta {
                 entries,
                 latest_seq,
                 reset: true,
             },
         }
+    }
+
+    /// Build a periodic 250ms tick push payload:
+    /// - Returns `None` when idle (`state_rev` unchanged, `< 1s` since last snapshot, no new logs).
+    /// - Returns `snapshot: None` when only new log entries arrived (`< 1s` and `state_rev` unchanged).
+    /// - Returns `snapshot: Some(...)` when `state_rev` changed, `force_snapshot` is set, or `>= 1s` elapsed.
+    pub fn build_tick_payload(
+        &self,
+        last_state_rev: &mut u64,
+        last_snapshot_at: &mut Instant,
+        force_snapshot: bool,
+        run_on_startup: bool,
+    ) -> Option<UiPushPayload> {
+        let cur_rev = self.state.state_rev.load(Ordering::SeqCst);
+        let need_snapshot = force_snapshot
+            || cur_rev != *last_state_rev
+            || last_snapshot_at.elapsed() >= Duration::from_secs(1);
+        let logs = self.take_log_delta();
+        let has_logs = !logs.entries.is_empty() || logs.reset;
+
+        if !need_snapshot && !has_logs {
+            return None;
+        }
+
+        let snapshot = if need_snapshot {
+            *last_state_rev = cur_rev;
+            *last_snapshot_at = Instant::now();
+            Some(self.build_snapshot(run_on_startup))
+        } else {
+            None
+        };
+
+        Some(UiPushPayload { snapshot, logs })
     }
 }
 
@@ -428,5 +466,58 @@ pub(crate) mod tests {
 
         let next = ctx.take_log_delta();
         assert!(!next.reset);
+    }
+
+    #[test]
+    fn tick_payload_skips_snapshot_when_state_rev_unchanged_and_pushes_on_transitions() {
+        let ctx = test_context();
+        let mut last_rev = ctx.state.state_rev.load(Ordering::SeqCst);
+        let mut last_snap_at = Instant::now();
+        let _ = ctx.take_log_delta(); // clear any prior log cursor
+
+        // 1. Idle tick (< 1s, unchanged state_rev, no new logs) -> None.
+        assert!(
+            ctx.build_tick_payload(&mut last_rev, &mut last_snap_at, false, false)
+                .is_none()
+        );
+
+        // 2. New log line with unchanged state_rev (< 1s) -> logs only (`snapshot: None`).
+        log::info("tick_payload_test log entry");
+        let log_only = ctx
+            .build_tick_payload(&mut last_rev, &mut last_snap_at, false, false)
+            .expect("expected log-only payload");
+        assert!(log_only.snapshot.is_none());
+        assert!(!log_only.logs.entries.is_empty());
+        let json_val = serde_json::to_value(&log_only).unwrap();
+        assert!(json_val.get("snapshot").is_none());
+
+        // 3. Idle again right after consuming logs -> None.
+        assert!(
+            ctx.build_tick_payload(&mut last_rev, &mut last_snap_at, false, false)
+                .is_none()
+        );
+
+        // 4. State transition (pause / updater / config) bumps state_rev -> snapshot: Some(...).
+        ctx.state.set_paused(true);
+        let after_pause = ctx
+            .build_tick_payload(&mut last_rev, &mut last_snap_at, false, false)
+            .expect("expected snapshot on pause transition");
+        assert!(after_pause.snapshot.as_ref().unwrap().paused);
+
+        ctx.updates.set(UpdateStatus::UpToDate);
+        let after_upd = ctx
+            .build_tick_payload(&mut last_rev, &mut last_snap_at, false, false)
+            .expect("expected snapshot on update status transition");
+        assert_eq!(
+            after_upd.snapshot.as_ref().unwrap().update.status,
+            "up_to_date"
+        );
+
+        // 5. After 1s uptime interval elapses, snapshot refreshes even when state_rev unchanged.
+        last_snap_at = Instant::now() - Duration::from_secs(2);
+        let after_1s = ctx
+            .build_tick_payload(&mut last_rev, &mut last_snap_at, false, false)
+            .expect("expected 1s uptime refresh snapshot");
+        assert!(after_1s.snapshot.is_some());
     }
 }

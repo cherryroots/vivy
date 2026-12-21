@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::ai::{ReplyFile, ToolDef, ToolReply};
+use crate::ai::{ReplyFile, ToolConcurrency, ToolDef, ToolReply};
 use crate::core::{Asker, BotCtx, Feature, Result, Stat, user_error};
 use crate::util::agy::{
     AgyClient, AgyRunRequest, DEFAULT_TIMEOUT_SECS, MAX_OUTPUT_FILES, MAX_TIMEOUT_SECS,
@@ -233,6 +233,10 @@ Files written to `out/` attach to Discord automatically (or persist into sandbox
             ));
         }
         self.tool_status(tool, args).map(str::to_string)
+    }
+
+    fn tool_concurrency(&self, _tool: &str, _args: &Value) -> ToolConcurrency {
+        ToolConcurrency::Mutating
     }
 
     async fn run_tool_with_pictures(

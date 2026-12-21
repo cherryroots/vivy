@@ -42,7 +42,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use crate::ai::ToolDef;
+use crate::ai::{ToolConcurrency, ToolDef};
 use crate::core::feature::EventInterests;
 use crate::core::{
     Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
@@ -129,6 +129,14 @@ impl Feature for Snails {
 
     fn tool_status(&self, tool: &str, _args: &Value) -> Option<&'static str> {
         (tool == board::LEADERBOARD_TOOL).then_some("🐌 Checking snail leaderboard…")
+    }
+
+    fn tool_concurrency(&self, tool: &str, _args: &Value) -> ToolConcurrency {
+        if tool == board::LEADERBOARD_TOOL {
+            ToolConcurrency::ReadOnly
+        } else {
+            ToolConcurrency::Mutating
+        }
     }
 
     async fn run_tool(

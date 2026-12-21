@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
+use serde::Deserialize;
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
 };
@@ -43,9 +44,9 @@ use proto::{
     DEFAULT_SOCKET_PATH, DEFAULT_WORKSPACE_QUOTA_BYTES, DaemonRequest, DaemonResponse, HealthInfo,
     Language, MAX_INPUT_FILE_BYTES, MAX_OUTPUT_FILE_BYTES, MAX_PAGE_BYTES, MAX_PAGE_FILES,
     MAX_STREAM_CAPTURE_BYTES, MAX_TIMEOUT_SECS, MAX_TOTAL_INPUT_BYTES, MAX_TOTAL_OUTPUT_BYTES,
-    OutputFileMeta, RunRequest, RunResponse, WorkspaceAction, WorkspaceEntry, WorkspaceRequest,
-    WorkspaceResponse, is_public_ip, read_frame, sanitize_rel_path, validate_proxy_host,
-    validate_workspace_id, write_frame,
+    OutputFileMeta, RunRequest, RunResponse, TtsJob, WorkspaceAction, WorkspaceEntry,
+    WorkspaceRequest, WorkspaceResponse, is_public_ip, read_frame, sanitize_rel_path,
+    validate_proxy_host, validate_workspace_id, write_frame,
 };
 
 const FALLBACK_CONTAINER_UID_GID: &str = "65532:65532";
@@ -63,6 +64,59 @@ const MAX_RECORDED_HOSTS: usize = 50;
 const MAX_WORKSPACE_LIST_ENTRIES: usize = 500;
 const DEFAULT_WORKSPACE_READ_BYTES: usize = 64 * 1024;
 const MAX_WORKSPACE_READ_BYTES: usize = 256 * 1024;
+const DEFAULT_WARM_KOKORO: bool = true;
+const DEFAULT_WARM_POOL_SIZE: usize = 1;
+const MAX_WARM_POOL_SIZE: usize = 4;
+const DEFAULT_WARM_IDLE_SECS: u64 = 900;
+const MIN_WARM_IDLE_SECS: u64 = 60;
+const MAX_WARM_IDLE_SECS: u64 = 86_400;
+const WARM_REAP_INTERVAL: Duration = Duration::from_secs(30);
+const WARM_KOKORO_BOOT_TIMEOUT: Duration = Duration::from_secs(45);
+const WARM_CONTAINER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileSandboxSection {
+    warm_kokoro: Option<bool>,
+    warm_pool_size: Option<usize>,
+    warm_idle_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileConfigRoot {
+    sandbox: FileSandboxSection,
+}
+
+fn parse_bool_env(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_sandbox_section_best_effort() -> FileSandboxSection {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("VIVY_CONFIG") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    candidates.push(PathBuf::from("/etc/vivy/config.toml"));
+    candidates.push(PathBuf::from("config.toml"));
+
+    for path in candidates {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(parsed) = toml::from_str::<FileConfigRoot>(&text) {
+            return parsed.sandbox;
+        }
+    }
+    FileSandboxSection::default()
+}
 
 #[derive(Debug, Clone)]
 struct DaemonConfig {
@@ -81,10 +135,18 @@ struct DaemonConfig {
     workspace_quota_bytes: u64,
     proxy_max_conns: usize,
     proxy_max_bytes: u64,
+    warm_kokoro: bool,
+    warm_pool_size: usize,
+    warm_idle_secs: u64,
 }
 
 impl DaemonConfig {
     fn from_env() -> Result<Self> {
+        let file_sandbox = read_sandbox_section_best_effort();
+        Self::from_env_with_sandbox_section(&file_sandbox)
+    }
+
+    fn from_env_with_sandbox_section(file_sandbox: &FileSandboxSection) -> Result<Self> {
         let env_str = |k: &str, default: &str| {
             std::env::var(k)
                 .ok()
@@ -118,6 +180,25 @@ impl DaemonConfig {
             (Some(addr), Some(host))
         };
 
+        let warm_kokoro = std::env::var("VIVY_SANDBOX_WARM_KOKORO")
+            .ok()
+            .and_then(|v| parse_bool_env(&v))
+            .unwrap_or_else(|| file_sandbox.warm_kokoro.unwrap_or(DEFAULT_WARM_KOKORO));
+        let warm_pool_size = env_usize(
+            "VIVY_SANDBOX_WARM_POOL_SIZE",
+            file_sandbox
+                .warm_pool_size
+                .unwrap_or(DEFAULT_WARM_POOL_SIZE),
+        )
+        .min(MAX_WARM_POOL_SIZE);
+        let warm_idle_secs = env_u64(
+            "VIVY_SANDBOX_WARM_IDLE_SECS",
+            file_sandbox
+                .warm_idle_secs
+                .unwrap_or(DEFAULT_WARM_IDLE_SECS),
+        )
+        .clamp(MIN_WARM_IDLE_SECS, MAX_WARM_IDLE_SECS);
+
         Ok(Self {
             socket_path: PathBuf::from(env_str("VIVY_SANDBOX_SOCKET", DEFAULT_SOCKET_PATH)),
             state_dir: PathBuf::from(env_str("VIVY_SANDBOX_STATE_DIR", "/var/lib/vivy-sandbox")),
@@ -137,6 +218,9 @@ impl DaemonConfig {
             ),
             proxy_max_conns: env_usize("VIVY_SANDBOX_PROXY_MAX_CONNS", 60).clamp(5, 500),
             proxy_max_bytes: env_u64("VIVY_SANDBOX_PROXY_MAX_BYTES", 100 * 1024 * 1024),
+            warm_kokoro,
+            warm_pool_size,
+            warm_idle_secs,
         })
     }
 
@@ -209,6 +293,115 @@ impl ProxyJobState {
     }
 }
 
+const TRUSTED_KOKORO_LOOP: &str = r#"
+import json
+import os
+import shutil
+import sys
+import vivy_tts
+
+proto_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+os.dup2(2, 1)
+
+def _wipe_dir(p):
+    if not os.path.isdir(p):
+        return
+    for entry in os.scandir(p):
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+
+vivy_tts.get_engine()
+proto_out.write(json.dumps({"ready": True}) + "\n")
+proto_out.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        _wipe_dir("/work/out")
+        _wipe_dir("/work/inputs")
+        _wipe_dir("/tmp")
+        _wipe_dir("/dev/shm")
+        out_rel = os.path.normpath(str(req["output"])).lstrip("/")
+        if not out_rel or out_rel.startswith("..") or "\\" in out_rel:
+            raise ValueError("invalid output path")
+        out_path = os.path.join("/work/out", out_rel)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        info = vivy_tts.speak(str(req["text"]), out_path, voice=str(req.get("voice") or "af_heart"))
+        _wipe_dir("/tmp")
+        _wipe_dir("/dev/shm")
+        proto_out.write(json.dumps({"ok": True, "info": info}) + "\n")
+        proto_out.flush()
+    except Exception as exc:
+        try:
+            _wipe_dir("/tmp")
+            _wipe_dir("/dev/shm")
+        except Exception:
+            pass
+        proto_out.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+        proto_out.flush()
+        sys.exit(1)
+"#;
+
+struct WarmKokoroWorker {
+    container_name: String,
+    work_dir: PathBuf,
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: BufReader<tokio::process::ChildStdout>,
+    stderr_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    last_used: Instant,
+}
+
+#[derive(Debug)]
+struct WarmPoolSlot {
+    container_name: String,
+    work_dir: PathBuf,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct WarmPoolState {
+    idle: Vec<WarmPoolSlot>,
+    active_count: usize,
+}
+
+enum WarmSlotLease {
+    Existing(WarmPoolSlot),
+    New,
+}
+
+struct WarmPoolActiveGuard {
+    state: Arc<DaemonState>,
+    released: bool,
+}
+
+impl WarmPoolActiveGuard {
+    async fn release(mut self) {
+        self.released = true;
+        let mut pool = self.state.warm_pool.lock().await;
+        pool.active_count = pool.active_count.saturating_sub(1);
+    }
+}
+
+impl Drop for WarmPoolActiveGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let state = Arc::clone(&self.state);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let mut pool = state.warm_pool.lock().await;
+                    pool.active_count = pool.active_count.saturating_sub(1);
+                });
+            }
+        }
+    }
+}
+
 struct DaemonState {
     config: DaemonConfig,
     global_slots: Arc<Semaphore>,
@@ -217,9 +410,27 @@ struct DaemonState {
     per_user: Mutex<HashMap<String, usize>>,
     proxy_tokens: Mutex<HashMap<String, Arc<ProxyJobState>>>,
     workspace_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    workspace_usage: Mutex<HashMap<String, u64>>,
+    warm_kokoro: tokio::sync::Mutex<Option<WarmKokoroWorker>>,
+    warm_pool: tokio::sync::Mutex<WarmPoolState>,
 }
 
 impl DaemonState {
+    fn new(config: DaemonConfig) -> Self {
+        Self {
+            global_slots: Arc::new(Semaphore::new(config.max_concurrent)),
+            proxy_conns: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS_GLOBAL)),
+            active_jobs: AtomicUsize::new(0),
+            per_user: Mutex::new(HashMap::new()),
+            proxy_tokens: Mutex::new(HashMap::new()),
+            workspace_locks: Mutex::new(HashMap::new()),
+            workspace_usage: Mutex::new(HashMap::new()),
+            warm_kokoro: tokio::sync::Mutex::new(None),
+            warm_pool: tokio::sync::Mutex::new(WarmPoolState::default()),
+            config,
+        }
+    }
+
     fn workspace_lock(&self, ws_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self
             .workspace_locks
@@ -229,6 +440,40 @@ impl DaemonState {
             map.entry(ws_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    fn cached_workspace_usage(&self, ws_id: &str) -> Option<u64> {
+        self.workspace_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ws_id)
+            .copied()
+    }
+
+    fn set_workspace_usage(&self, ws_id: &str, used: u64) {
+        self.workspace_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ws_id.to_string(), used);
+    }
+
+    fn invalidate_workspace_usage(&self, ws_id: &str) {
+        self.workspace_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ws_id);
+    }
+
+    async fn get_or_measure_workspace_usage(&self, ws_id: &str, ws_root: &Path) -> Result<u64> {
+        if let Some(used) = self.cached_workspace_usage(ws_id) {
+            return Ok(used);
+        }
+        let ws_for_size = ws_root.to_path_buf();
+        let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
+            .await
+            .context("workspace usage task failed")??;
+        self.set_workspace_usage(ws_id, used);
+        Ok(used)
     }
 
     fn acquire_user_slot(self: &Arc<Self>, user_id: &str) -> Result<UserSlotGuard> {
@@ -369,14 +614,17 @@ async fn main() -> Result<()> {
         verify_internal_network(&config).await;
     }
 
-    let state = Arc::new(DaemonState {
-        global_slots: Arc::new(Semaphore::new(config.max_concurrent)),
-        proxy_conns: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS_GLOBAL)),
-        active_jobs: AtomicUsize::new(0),
-        per_user: Mutex::new(HashMap::new()),
-        proxy_tokens: Mutex::new(HashMap::new()),
-        workspace_locks: Mutex::new(HashMap::new()),
-        config: config.clone(),
+    let state = Arc::new(DaemonState::new(config.clone()));
+
+    // Periodically reap idle warm Kokoro / warm pool containers after `warm_idle_secs`.
+    let reaper_state = Arc::clone(&state);
+    let reaper_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(WARM_REAP_INTERVAL);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            reap_idle_warm_containers(&reaper_state).await;
+        }
     });
 
     if let Some(proxy_addr) = config.proxy_bind {
@@ -472,6 +720,8 @@ async fn main() -> Result<()> {
         }
     }
 
+    reaper_handle.abort();
+    shutdown_warm_containers(&state).await;
     let _ = tokio::fs::remove_file(&config.socket_path).await;
     Ok(())
 }
@@ -624,6 +874,18 @@ async fn handle_client(state: Arc<DaemonState>, mut stream: UnixStream) -> Resul
                 let _ = stream.flush().await;
             }
         }
+        DaemonRequest::RunTts(treq) => {
+            if let Err(err) = handle_run_tts(state, treq, &mut stream).await {
+                let _ = write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: format!("{err:#}"),
+                    },
+                )
+                .await;
+                let _ = stream.flush().await;
+            }
+        }
     }
     Ok(())
 }
@@ -668,35 +930,36 @@ async fn handle_workspace_inner(
             let rel = sanitize_rel_path(&path)?;
             let ws_stat = ws_root.clone();
             let rel_stat = rel.clone();
-            let (entry, used) =
-                tokio::task::spawn_blocking(move || -> Result<(Option<WorkspaceEntry>, u64)> {
-                    let target = resolve_no_symlinks(&ws_stat, &rel_stat)?;
-                    let entry = match std::fs::symlink_metadata(&target) {
-                        Ok(meta) => {
-                            if meta.file_type().is_symlink() {
-                                anyhow::bail!("symlinks are not permitted in /workspace");
-                            }
-                            let modified_at = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs() as i64)
-                                .unwrap_or(0);
-                            Some(WorkspaceEntry {
-                                path: rel_stat.to_string_lossy().replace('\\', "/"),
-                                is_dir: meta.is_dir(),
-                                size: if meta.is_dir() { 0 } else { meta.len() },
-                                modified_at,
-                            })
+            let entry = tokio::task::spawn_blocking(move || -> Result<Option<WorkspaceEntry>> {
+                let target = resolve_no_symlinks(&ws_stat, &rel_stat)?;
+                let entry = match std::fs::symlink_metadata(&target) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            anyhow::bail!("symlinks are not permitted in /workspace");
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(e) => return Err(e.into()),
-                    };
-                    let used = dir_size_no_symlinks(&ws_stat)?;
-                    Ok((entry, used))
-                })
-                .await
-                .context("workspace stat task failed")??;
+                        let modified_at = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        Some(WorkspaceEntry {
+                            path: rel_stat.to_string_lossy().replace('\\', "/"),
+                            is_dir: meta.is_dir(),
+                            size: if meta.is_dir() { 0 } else { meta.len() },
+                            modified_at,
+                        })
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                };
+                Ok(entry)
+            })
+            .await
+            .context("workspace stat task failed")??;
+            let used = state
+                .get_or_measure_workspace_usage(&req.workspace_id, &ws_root)
+                .await?;
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -711,10 +974,9 @@ async fn handle_workspace_inner(
             )
         }
         WorkspaceAction::Usage => {
-            let ws_for_size = ws_root.clone();
-            let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
-                .await
-                .context("workspace usage task failed")??;
+            let used = state
+                .get_or_measure_workspace_usage(&req.workspace_id, &ws_root)
+                .await?;
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -730,21 +992,35 @@ async fn handle_workspace_inner(
         }
         WorkspaceAction::List { path } => {
             let ws_for_list = ws_root.clone();
-            let (entries, truncated, used) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(rel) => resolve_no_symlinks(&ws_for_list, &sanitize_rel_path(rel)?)?,
-                    None => ws_for_list.clone(),
-                };
-                let mut entries = Vec::new();
-                collect_workspace_entries(&ws_for_list, &target, &mut entries)?;
-                let truncated = entries.len() > MAX_WORKSPACE_LIST_ENTRIES;
-                entries.truncate(MAX_WORKSPACE_LIST_ENTRIES);
-                entries.sort_by(|a, b| a.path.cmp(&b.path));
-                let used = dir_size_no_symlinks(&ws_for_list)?;
-                Ok((entries, truncated, used))
-            })
-            .await
-            .context("workspace list task failed")??;
+            let is_root_list = path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none();
+            let (entries, truncated, walked_bytes, capped) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(rel) => resolve_no_symlinks(&ws_for_list, &sanitize_rel_path(rel)?)?,
+                        None => ws_for_list.clone(),
+                    };
+                    let mut entries = Vec::new();
+                    let (walked_bytes, capped) =
+                        collect_workspace_entries_with_size(&ws_for_list, &target, &mut entries)?;
+                    let truncated = entries.len() > MAX_WORKSPACE_LIST_ENTRIES;
+                    entries.truncate(MAX_WORKSPACE_LIST_ENTRIES);
+                    entries.sort_by(|a, b| a.path.cmp(&b.path));
+                    Ok((entries, truncated, walked_bytes, capped))
+                })
+                .await
+                .context("workspace list task failed")??;
+            let used = if is_root_list && !capped {
+                state.set_workspace_usage(&req.workspace_id, walked_bytes);
+                walked_bytes
+            } else {
+                state
+                    .get_or_measure_workspace_usage(&req.workspace_id, &ws_root)
+                    .await?
+            };
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -784,10 +1060,9 @@ async fn handle_workspace_inner(
                     rel.display(),
                 )
             })?;
-            let ws_for_size = ws_root.clone();
-            let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
-                .await
-                .context("workspace usage task failed")??;
+            let used = state
+                .get_or_measure_workspace_usage(&req.workspace_id, &ws_root)
+                .await?;
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -804,12 +1079,32 @@ async fn handle_workspace_inner(
         WorkspaceAction::Delete { path } => {
             let rel = sanitize_rel_path(&path)?;
             let ws_del = ws_root.clone();
-            let used = tokio::task::spawn_blocking(move || -> Result<u64> {
+            let cached_before = state.cached_workspace_usage(&req.workspace_id);
+            let del_res = tokio::task::spawn_blocking(move || -> Result<u64> {
+                let removed_bytes = if cached_before.is_some() {
+                    measure_delete_target_no_symlinks(&ws_del, &rel)
+                } else {
+                    None
+                };
                 delete_no_follow_at(&ws_del, &rel)?;
-                dir_size_no_symlinks(&ws_del)
+                if let (Some(prev), Some(rem)) = (cached_before, removed_bytes) {
+                    Ok(prev.saturating_sub(rem))
+                } else {
+                    dir_size_no_symlinks(&ws_del)
+                }
             })
             .await
-            .context("workspace delete task failed")??;
+            .context("workspace delete task failed")?;
+            let used = match del_res {
+                Ok(used) => {
+                    state.set_workspace_usage(&req.workspace_id, used);
+                    used
+                }
+                Err(err) => {
+                    state.invalidate_workspace_usage(&req.workspace_id);
+                    return Err(err);
+                }
+            };
             (
                 WorkspaceResponse {
                     used_bytes: used,
@@ -831,13 +1126,21 @@ async fn handle_workspace_inner(
                     rel.display()
                 );
             }
-            let ws_check = ws_root.clone();
-            let used_before = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_check))
-                .await
-                .context("workspace quota check failed")??;
-            if used_before.saturating_add(size) > quota {
+            let used_before = state
+                .get_or_measure_workspace_usage(&req.workspace_id, &ws_root)
+                .await?;
+            let ws_old = ws_root.clone();
+            let rel_old = rel.clone();
+            let old_size = tokio::task::spawn_blocking(move || {
+                existing_regular_file_size_no_follow(&ws_old, &rel_old)
+            })
+            .await
+            .context("workspace existing file size check failed")?;
+            let projected_used =
+                (i128::from(used_before) + i128::from(size) - i128::from(old_size)).max(0) as u64;
+            if projected_used > quota {
                 bail!(
-                    "workspace quota exceeded ({used_before} + {size} > {quota} bytes); clean up /workspace first"
+                    "workspace quota exceeded ({used_before} - {old_size} + {size} > {quota} bytes); clean up /workspace first"
                 );
             }
             let ws_create = ws_root.clone();
@@ -849,28 +1152,33 @@ async fn handle_workspace_inner(
             .context("workspace create task failed")??;
             let mut file = tokio::fs::File::from_std(std_file);
             let mut limited = stream.take(size);
-            let copied = tokio::time::timeout(
-                INPUT_STREAM_TIMEOUT,
-                tokio::io::copy(&mut limited, &mut file),
-            )
-            .await
-            .context("timed out reading workspace file payload")?
-            .with_context(|| format!("streaming payload for '{}'", rel.display()))?;
-            if copied != size {
-                bail!(
-                    "unexpected EOF while streaming workspace file '{}' ({copied}/{size} bytes)",
-                    rel.display()
-                );
-            }
-            file.flush().await?;
-            drop(file);
-            let ws_for_size = ws_root.clone();
-            let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
+            let stream_res = async {
+                let copied = tokio::time::timeout(
+                    INPUT_STREAM_TIMEOUT,
+                    tokio::io::copy(&mut limited, &mut file),
+                )
                 .await
-                .context("workspace usage task failed")??;
+                .context("timed out reading workspace file payload")?
+                .with_context(|| format!("streaming payload for '{}'", rel.display()))?;
+                if copied != size {
+                    bail!(
+                        "unexpected EOF while streaming workspace file '{}' ({copied}/{size} bytes)",
+                        rel.display()
+                    );
+                }
+                file.flush().await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            drop(file);
+            if let Err(err) = stream_res {
+                state.invalidate_workspace_usage(&req.workspace_id);
+                return Err(err);
+            }
+            state.set_workspace_usage(&req.workspace_id, projected_used);
             (
                 WorkspaceResponse {
-                    used_bytes: used,
+                    used_bytes: projected_used,
                     quota_bytes: quota,
                     entries: Vec::new(),
                     content: None,
@@ -909,10 +1217,9 @@ async fn handle_workspace_inner(
                     rel.display()
                 );
             }
-            let ws_for_size = ws_root.clone();
-            let used = tokio::task::spawn_blocking(move || dir_size_no_symlinks(&ws_for_size))
-                .await
-                .context("workspace usage task failed")??;
+            let used = state
+                .get_or_measure_workspace_usage(&req.workspace_id, &ws_root)
+                .await?;
             let byte_size = buf.len() as u64;
             (
                 WorkspaceResponse {
@@ -935,6 +1242,631 @@ async fn handle_workspace_inner(
             .write_all(&bytes)
             .await
             .context("streaming workspace file bytes")?;
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
+fn is_warm_pool_eligible(req: &RunRequest) -> bool {
+    !req.network
+        && req.workspace_id.is_none()
+        && !req.expect_page
+        && req.language == Language::Python
+}
+
+fn apply_hardened_docker_base(
+    cmd: &mut Command,
+    config: &DaemonConfig,
+    container_name: &str,
+    work_dir: &Path,
+    detached: bool,
+) {
+    let container_user = container_uid_gid();
+    cmd.env("DOCKER_CONFIG", "/tmp").arg("run");
+    if detached {
+        cmd.arg("-d");
+    } else {
+        cmd.arg("--rm").arg("-i");
+    }
+    cmd.arg("--init")
+        .args(["--name", container_name])
+        .args(["--runtime", &config.runtime])
+        .args(["--user", &container_user])
+        .arg("--read-only")
+        .args(["--cap-drop", "ALL"])
+        .args(["--security-opt", "no-new-privileges:true"])
+        .args(["--cpus", &config.cpus])
+        .args(["--memory", &config.memory])
+        .args(["--memory-swap", &config.memory])
+        .args(["--pids-limit", &config.pids_limit.to_string()])
+        .args(["--tmpfs", "/tmp:rw,nosuid,nodev,size=256m"])
+        .args(["--tmpfs", "/dev/shm:rw,nosuid,nodev,size=256m"])
+        .args([
+            "--mount",
+            &format!("type=bind,src={},dst=/work", work_dir.display()),
+        ])
+        .args(["--workdir", "/work"]);
+}
+
+fn apply_hardened_docker_env(cmd: &mut Command) {
+    cmd.args(["-e", "HOME=/tmp"])
+        .args(["-e", "TMPDIR=/tmp"])
+        .args(["-e", "PYTHONUTF8=1"])
+        .args(["-e", "PYTHONIOENCODING=utf-8"])
+        .args(["-e", "PYTHONDONTWRITEBYTECODE=1"])
+        .args(["-e", "MPLCONFIGDIR=/tmp/matplotlib"])
+        .args(["-e", "XDG_CACHE_HOME=/tmp/.cache"])
+        .args(["-e", "XDG_CONFIG_HOME=/tmp/.config"])
+        .args(["-e", "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright"]);
+}
+
+async fn docker_force_remove(container_name: &str) {
+    let mut rm_cmd = Command::new("docker");
+    rm_cmd
+        .env("DOCKER_CONFIG", "/tmp")
+        .args(["rm", "-f", container_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if tokio::time::timeout(DOCKER_CLEANUP_TIMEOUT, rm_cmd.status())
+        .await
+        .is_err()
+    {
+        warn!(container = %container_name, "timed out running `docker rm -f`");
+    }
+}
+
+async fn destroy_warm_kokoro(mut worker: WarmKokoroWorker) {
+    let _ = worker.child.kill().await;
+    let _ = tokio::time::timeout(DOCKER_CHILD_REAP_TIMEOUT, worker.child.wait()).await;
+    worker.stderr_task.abort();
+    docker_force_remove(&worker.container_name).await;
+    let work_dir = worker.work_dir;
+    let _ = tokio::task::spawn_blocking(move || {
+        make_tree_writable_no_symlinks(&work_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
+    })
+    .await;
+}
+
+async fn destroy_warm_pool_slot(slot: WarmPoolSlot) {
+    docker_force_remove(&slot.container_name).await;
+    let work_dir = slot.work_dir;
+    let _ = tokio::task::spawn_blocking(move || {
+        make_tree_writable_no_symlinks(&work_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
+    })
+    .await;
+}
+
+fn wipe_host_work_dir_contents(work_dir: &Path) -> Result<()> {
+    for sub in ["inputs", "out"] {
+        let dir = work_dir.join(sub);
+        if dir.exists() {
+            make_tree_writable_no_symlinks(&dir);
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let p = entry.path();
+                let meta = std::fs::symlink_metadata(&p)?;
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    std::fs::remove_dir_all(&p)?;
+                } else {
+                    std::fs::remove_file(&p)?;
+                }
+            }
+        }
+        std::fs::create_dir_all(&dir)?;
+        let _ =
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode_for_daemon()));
+    }
+    for entry in std::fs::read_dir(work_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "inputs" || name == "out" {
+            continue;
+        }
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            make_tree_writable_no_symlinks(&p);
+            std::fs::remove_dir_all(&p)?;
+        } else {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    Ok(())
+}
+
+async fn wipe_warm_slot_between_jobs(slot: &WarmPoolSlot) -> Result<()> {
+    let work_dir = slot.work_dir.clone();
+    tokio::task::spawn_blocking(move || wipe_host_work_dir_contents(&work_dir))
+        .await
+        .context("host warm slot cleanup task failed")??;
+
+    let mut exec_cmd = Command::new("docker");
+    exec_cmd
+        .env("DOCKER_CONFIG", "/tmp")
+        .args([
+            "exec",
+            &slot.container_name,
+            "/bin/sh",
+            "-c",
+            "rm -rf /tmp/* /tmp/.[!.]* /tmp/..?* /dev/shm/* /dev/shm/.[!.]* /dev/shm/..?* && [ -z \"$(ls -A /tmp)\" ] && [ -z \"$(ls -A /dev/shm)\" ]",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(WARM_CONTAINER_CLEANUP_TIMEOUT, exec_cmd.output())
+        .await
+        .context("timed out wiping warm container /tmp and /dev/shm")?
+        .context("running docker exec cleanup on warm container")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("warm container cleanup failed: {}", err.trim());
+    }
+    Ok(())
+}
+
+async fn reap_idle_warm_containers(state: &Arc<DaemonState>) {
+    let idle_limit = Duration::from_secs(state.config.warm_idle_secs);
+
+    let expired_kokoro = {
+        let mut guard = state.warm_kokoro.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|w| w.last_used.elapsed() >= idle_limit)
+        {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(worker) = expired_kokoro {
+        info!(container = %worker.container_name, "reaping idle warm Kokoro TTS container");
+        destroy_warm_kokoro(worker).await;
+    }
+
+    let expired_slots: Vec<WarmPoolSlot> = {
+        let mut pool = state.warm_pool.lock().await;
+        let mut keep = Vec::with_capacity(pool.idle.len());
+        let mut reap = Vec::new();
+        for slot in pool.idle.drain(..) {
+            if slot.last_used.elapsed() >= idle_limit {
+                reap.push(slot);
+            } else {
+                keep.push(slot);
+            }
+        }
+        pool.idle = keep;
+        reap
+    };
+    for slot in expired_slots {
+        info!(container = %slot.container_name, "reaping idle warm sandbox pool container");
+        destroy_warm_pool_slot(slot).await;
+    }
+}
+
+async fn shutdown_warm_containers(state: &Arc<DaemonState>) {
+    let kokoro = { state.warm_kokoro.lock().await.take() };
+    if let Some(worker) = kokoro {
+        destroy_warm_kokoro(worker).await;
+    }
+    let slots: Vec<WarmPoolSlot> = {
+        let mut pool = state.warm_pool.lock().await;
+        std::mem::take(&mut pool.idle)
+    };
+    for slot in slots {
+        destroy_warm_pool_slot(slot).await;
+    }
+}
+
+async fn spawn_warm_kokoro(config: &DaemonConfig) -> Result<WarmKokoroWorker> {
+    let slot_id = random_hex::<8>()?;
+    let container_name = format!("vivy-sbx-kokoro-{slot_id}");
+    let work_dir = config.runs_dir().join(format!("kokoro-{slot_id}"));
+    ensure_dir_accessible(&work_dir).await?;
+    ensure_dir_accessible(&work_dir.join("inputs")).await?;
+    ensure_dir_accessible(&work_dir.join("out")).await?;
+
+    let mut cmd = Command::new("docker");
+    apply_hardened_docker_base(&mut cmd, config, &container_name, &work_dir, false);
+    cmd.args(["--network", "none"]);
+    apply_hardened_docker_env(&mut cmd);
+    cmd.arg(&config.image)
+        .args(["/opt/venv/bin/python3", "-u", "-c", TRUSTED_KOKORO_LOOP])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("spawning warm Kokoro TTS container")?;
+    let stdin = child.stdin.take().context("missing warm Kokoro stdin")?;
+    let stdout_pipe = child.stdout.take().context("missing warm Kokoro stdout")?;
+    let stderr_pipe = child.stderr.take().context("missing warm Kokoro stderr")?;
+    let mut stdout = BufReader::new(stdout_pipe);
+    let stderr_task = tokio::spawn(read_capped(stderr_pipe, MAX_STREAM_CAPTURE_BYTES));
+
+    let mut ready_line = String::new();
+    let ready_res =
+        tokio::time::timeout(WARM_KOKORO_BOOT_TIMEOUT, stdout.read_line(&mut ready_line)).await;
+    let ready_ok = match ready_res {
+        Ok(Ok(n)) if n > 0 => {
+            serde_json::from_str::<serde_json::Value>(ready_line.trim())
+                .ok()
+                .and_then(|v| v.get("ready").and_then(|r| r.as_bool()))
+                == Some(true)
+        }
+        _ => false,
+    };
+    if !ready_ok {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(DOCKER_CHILD_REAP_TIMEOUT, child.wait()).await;
+        let (stderr_bytes, _) = stderr_task.await.unwrap_or_default();
+        docker_force_remove(&container_name).await;
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let err_msg = String::from_utf8_lossy(&stderr_bytes);
+        bail!(
+            "warm Kokoro TTS worker failed to become ready: {}",
+            err_msg.trim()
+        );
+    }
+
+    Ok(WarmKokoroWorker {
+        container_name,
+        work_dir,
+        child,
+        stdin,
+        stdout,
+        stderr_task,
+        last_used: Instant::now(),
+    })
+}
+
+async fn try_acquire_warm_pool_slot(
+    state: &Arc<DaemonState>,
+) -> Option<(WarmPoolSlot, WarmPoolActiveGuard)> {
+    let lease = {
+        let mut pool = state.warm_pool.lock().await;
+        if let Some(slot) = pool.idle.pop() {
+            pool.active_count += 1;
+            Some(WarmSlotLease::Existing(slot))
+        } else if pool.idle.len() + pool.active_count < state.config.warm_pool_size {
+            pool.active_count += 1;
+            Some(WarmSlotLease::New)
+        } else {
+            None
+        }
+    }?;
+
+    let guard = WarmPoolActiveGuard {
+        state: Arc::clone(state),
+        released: false,
+    };
+
+    match lease {
+        WarmSlotLease::Existing(slot) => Some((slot, guard)),
+        WarmSlotLease::New => match spawn_warm_pool_slot(&state.config).await {
+            Ok(slot) => Some((slot, guard)),
+            Err(err) => {
+                warn!(
+                    "failed to spawn warm sandbox pool container; falling back to cold run: {err:#}"
+                );
+                guard.release().await;
+                None
+            }
+        },
+    }
+}
+
+async fn spawn_warm_pool_slot(config: &DaemonConfig) -> Result<WarmPoolSlot> {
+    let slot_id = random_hex::<8>()?;
+    let container_name = format!("vivy-sbx-warm-{slot_id}");
+    let work_dir = config.runs_dir().join(format!("warm-{slot_id}"));
+    ensure_dir_accessible(&work_dir).await?;
+    ensure_dir_accessible(&work_dir.join("inputs")).await?;
+    ensure_dir_accessible(&work_dir.join("out")).await?;
+
+    let mut cmd = Command::new("docker");
+    apply_hardened_docker_base(&mut cmd, config, &container_name, &work_dir, true);
+    cmd.args(["--network", "none"]);
+    apply_hardened_docker_env(&mut cmd);
+    cmd.arg(&config.image)
+        .args([
+            "/bin/sh",
+            "-c",
+            "trap 'exit 0' TERM INT; while :; do sleep 3600; done",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .context("timed out starting warm sandbox pool container")?
+        .context("spawning warm sandbox pool container")?;
+    if !out.status.success() {
+        docker_force_remove(&container_name).await;
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("warm sandbox container failed to start: {}", err.trim());
+    }
+
+    Ok(WarmPoolSlot {
+        container_name,
+        work_dir,
+        last_used: Instant::now(),
+    })
+}
+
+async fn handle_run_tts(
+    state: Arc<DaemonState>,
+    job: TtsJob,
+    stream: &mut UnixStream,
+) -> Result<()> {
+    let rel_out = sanitize_rel_path(&job.output)?;
+    let out_rel_str = rel_out.to_string_lossy().into_owned();
+    let timeout_secs = job.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+    let job_id = random_hex::<8>()?;
+    let req_id = job
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&job_id)
+        .to_string();
+    let span = info_span!("sandbox_run_tts", %req_id, %job_id, user = %job.user_id);
+
+    async move {
+        let _user_guard = state.acquire_user_slot(&job.user_id)?;
+        let _global_permit = tokio::time::timeout(
+            Duration::from_secs(15),
+            Arc::clone(&state.global_slots).acquire_owned(),
+        )
+        .await
+        .context("sandbox is busy (all execution slots are in use); try again in a few seconds")?
+        .context("sandbox semaphore closed")?;
+        state.active_jobs.fetch_add(1, Ordering::Relaxed);
+        let _active_guard = ActiveJobGuard {
+            state: Arc::clone(&state),
+        };
+
+        if !state.config.warm_kokoro {
+            let out_container_path = format!("/work/out/{out_rel_str}");
+            let script = format!(
+                "import vivy_tts\n\
+                 text = {}\n\
+                 voice = {}\n\
+                 out_path = {}\n\
+                 vivy_tts.speak(text, out_path, voice=voice)\n",
+                serde_json::to_string(&job.text)?,
+                serde_json::to_string(&job.voice)?,
+                serde_json::to_string(&out_container_path)?,
+            );
+            let run_req = RunRequest {
+                user_id: job.user_id,
+                workspace_id: None,
+                language: Language::Python,
+                code: script,
+                stdin_text: None,
+                network: false,
+                timeout_secs,
+                inputs: Vec::new(),
+                fetch_outputs: vec![out_rel_str],
+                expect_page: false,
+                request_id: Some(req_id),
+            };
+            return execute_run_request(state, run_req, Vec::new(), stream).await;
+        }
+
+        let started = Instant::now();
+        let mut guard = state.warm_kokoro.lock().await;
+        if guard.is_none() {
+            *guard = Some(spawn_warm_kokoro(&state.config).await?);
+        }
+
+        let mut worker = guard.take().expect("warm kokoro worker initialized");
+        let work_dir = worker.work_dir.clone();
+        if let Err(err) =
+            tokio::task::spawn_blocking(move || wipe_host_work_dir_contents(&work_dir))
+                .await
+                .context("warm kokoro pre-wipe failed")
+                .and_then(|r| r)
+        {
+            destroy_warm_kokoro(worker).await;
+            return Err(err);
+        }
+
+        let payload = serde_json::json!({
+            "text": job.text,
+            "voice": job.voice,
+            "output": out_rel_str,
+        })
+        .to_string();
+
+        struct TtsExecOutcome {
+            exit_code: i32,
+            timed_out: bool,
+            stderr: String,
+            fetched_files: Vec<(OutputFileMeta, std::fs::File)>,
+            output_files: Vec<OutputFileMeta>,
+        }
+
+        let tts_res: Result<TtsExecOutcome> = async {
+            worker
+                .stdin
+                .write_all(payload.as_bytes())
+                .await
+                .context("writing job to warm Kokoro worker")?;
+            worker.stdin.write_all(b"\n").await?;
+            worker.stdin.flush().await?;
+
+            let mut resp_line = String::new();
+            match tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                worker.stdout.read_line(&mut resp_line),
+            )
+            .await
+            {
+                Ok(Ok(0)) => bail!("warm Kokoro worker exited unexpectedly"),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => bail!("reading warm Kokoro worker response: {err:#}"),
+                Err(_) => {
+                    return Ok(TtsExecOutcome {
+                        exit_code: -1,
+                        timed_out: true,
+                        stderr: String::new(),
+                        fetched_files: Vec::new(),
+                        output_files: Vec::new(),
+                    });
+                }
+            }
+
+            let parsed: serde_json::Value = serde_json::from_str(resp_line.trim())
+                .context("decoding warm Kokoro worker JSON")?;
+            if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let err_msg = parsed
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Kokoro TTS failed")
+                    .to_string();
+                return Ok(TtsExecOutcome {
+                    exit_code: 1,
+                    timed_out: false,
+                    stderr: err_msg,
+                    fetched_files: Vec::new(),
+                    output_files: Vec::new(),
+                });
+            }
+
+            let out_dir = worker.work_dir.join("out");
+            let output_files = list_regular_files_no_symlinks(&out_dir)?;
+            let (file, size) = open_file_no_follow_at(&out_dir, &rel_out).with_context(|| {
+                format!(
+                    "TTS output '/work/out/{}' not accessible",
+                    rel_out.display()
+                )
+            })?;
+            if size > MAX_OUTPUT_FILE_BYTES {
+                bail!("TTS output '{}' exceeds size limit", rel_out.display());
+            }
+            let meta = OutputFileMeta {
+                path: out_rel_str.clone(),
+                size,
+            };
+            Ok(TtsExecOutcome {
+                exit_code: 0,
+                timed_out: false,
+                stderr: String::new(),
+                fetched_files: vec![(meta, file)],
+                output_files,
+            })
+        }
+        .await;
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match tts_res {
+            Ok(TtsExecOutcome {
+                exit_code: 0,
+                timed_out: false,
+                fetched_files,
+                output_files,
+                ..
+            }) => {
+                let resp = RunResponse {
+                    exit_code: 0,
+                    timed_out: false,
+                    duration_ms,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    output_files,
+                    fetched_files: fetched_files.iter().map(|(m, _)| m.clone()).collect(),
+                    page_files: Vec::new(),
+                    network_hosts: Vec::new(),
+                    blocked_requests: 0,
+                    network_bytes: 0,
+                };
+                let stream_res = stream_run_response(stream, resp, fetched_files).await;
+                let work_dir = worker.work_dir.clone();
+                let wipe_ok =
+                    tokio::task::spawn_blocking(move || wipe_host_work_dir_contents(&work_dir))
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                if stream_res.is_ok() && wipe_ok {
+                    worker.last_used = Instant::now();
+                    *guard = Some(worker);
+                } else {
+                    destroy_warm_kokoro(worker).await;
+                }
+                stream_res
+            }
+            Ok(TtsExecOutcome {
+                exit_code,
+                timed_out,
+                stderr,
+                ..
+            }) => {
+                destroy_warm_kokoro(worker).await;
+                let resp = RunResponse {
+                    exit_code,
+                    timed_out,
+                    duration_ms,
+                    stdout: String::new(),
+                    stderr,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    output_files: Vec::new(),
+                    fetched_files: Vec::new(),
+                    page_files: Vec::new(),
+                    network_hosts: Vec::new(),
+                    blocked_requests: 0,
+                    network_bytes: 0,
+                };
+                write_frame(stream, &DaemonResponse::Run(resp)).await?;
+                stream.flush().await?;
+                Ok(())
+            }
+            Err(err) => {
+                destroy_warm_kokoro(worker).await;
+                Err(err)
+            }
+        }
+    }
+    .instrument(span)
+    .await
+}
+
+struct WorkspaceRunInvalidationGuard {
+    state: Arc<DaemonState>,
+    ws_id: String,
+}
+
+impl Drop for WorkspaceRunInvalidationGuard {
+    fn drop(&mut self) {
+        self.state.invalidate_workspace_usage(&self.ws_id);
+    }
+}
+
+async fn stream_run_response(
+    stream: &mut UnixStream,
+    resp: RunResponse,
+    files: Vec<(OutputFileMeta, std::fs::File)>,
+) -> Result<()> {
+    write_frame(stream, &DaemonResponse::Run(resp)).await?;
+    for (meta, std_file) in files {
+        let file = tokio::fs::File::from_std(std_file);
+        let mut limited = file.take(meta.size);
+        let copied = tokio::io::copy(&mut limited, stream).await?;
+        if copied != meta.size {
+            bail!(
+                "output '{}' changed size while streaming ({copied}/{})",
+                meta.path,
+                meta.size
+            );
+        }
     }
     stream.flush().await?;
     Ok(())
@@ -976,7 +1908,60 @@ async fn handle_run(
         clean_fetch.push(sanitize_rel_path(out)?);
     }
 
-    // Create ephemeral run dir and stream inputs immediately so client doesn't stall.
+    let mut staged_mem: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(clean_inputs.len());
+    for (rel, size) in clean_inputs {
+        let mut buf = vec![0u8; size as usize];
+        let mut limited = stream.take(size);
+        let copied = tokio::time::timeout(INPUT_STREAM_TIMEOUT, limited.read_exact(&mut buf))
+            .await
+            .with_context(|| format!("timed out streaming input '{}'", rel.display()))?;
+        match copied {
+            Ok(n) if n as u64 == size => {}
+            Ok(_) | Err(_) => bail!(
+                "unexpected EOF while streaming input '{}' ({size} bytes expected)",
+                rel.display()
+            ),
+        }
+        staged_mem.push((rel, buf));
+    }
+
+    // Enforce per-user and global concurrency caps.
+    let _user_guard = state.acquire_user_slot(&req.user_id)?;
+    let _global_permit = tokio::time::timeout(
+        Duration::from_secs(15),
+        Arc::clone(&state.global_slots).acquire_owned(),
+    )
+    .await
+    .context("sandbox is busy (all execution slots are in use); try again in a few seconds")?
+    .context("sandbox semaphore closed")?;
+    state.active_jobs.fetch_add(1, Ordering::Relaxed);
+    let _active_guard = ActiveJobGuard {
+        state: Arc::clone(&state),
+    };
+
+    execute_run_request_with_clean_fetch(state, req, staged_mem, clean_fetch, stream).await
+}
+
+async fn execute_run_request(
+    state: Arc<DaemonState>,
+    req: RunRequest,
+    staged_mem: Vec<(PathBuf, Vec<u8>)>,
+    stream: &mut UnixStream,
+) -> Result<()> {
+    let mut clean_fetch = Vec::with_capacity(req.fetch_outputs.len());
+    for out in &req.fetch_outputs {
+        clean_fetch.push(sanitize_rel_path(out)?);
+    }
+    execute_run_request_with_clean_fetch(state, req, staged_mem, clean_fetch, stream).await
+}
+
+async fn execute_run_request_with_clean_fetch(
+    state: Arc<DaemonState>,
+    req: RunRequest,
+    staged_mem: Vec<(PathBuf, Vec<u8>)>,
+    clean_fetch: Vec<PathBuf>,
+    stream: &mut UnixStream,
+) -> Result<()> {
     let job_id = random_hex::<8>()?;
     let req_id = req
         .request_id
@@ -992,7 +1977,40 @@ async fn handle_run(
         user = %req.user_id,
         lang = req.language.as_str()
     );
+
     async move {
+        // Warm 1-slot `--network=none` Python pool fast path for isolated ephemeral jobs.
+        if is_warm_pool_eligible(&req)
+            && state.config.warm_pool_size > 0
+            && let Some((mut slot, active_guard)) = try_acquire_warm_pool_slot(&state).await
+        {
+            let run_res = execute_in_warm_slot(
+                &state,
+                &req,
+                &job_id,
+                &mut slot,
+                &staged_mem,
+                &clean_fetch,
+                stream,
+            )
+            .await;
+            let keep_slot = match &run_res {
+                Ok(true) => wipe_warm_slot_between_jobs(&slot).await.is_ok(),
+                _ => false,
+            };
+            if keep_slot {
+                slot.last_used = Instant::now();
+                let mut pool = state.warm_pool.lock().await;
+                pool.idle.push(slot);
+                drop(pool);
+                active_guard.release().await;
+            } else {
+                destroy_warm_pool_slot(slot).await;
+                active_guard.release().await;
+            }
+            return run_res.map(|_| ());
+        }
+
         let run_dir = state.config.runs_dir().join(&job_id);
         let _run_cleanup = TempDirGuard(run_dir.clone());
         let inputs_dir = run_dir.join("inputs");
@@ -1005,41 +2023,14 @@ async fn handle_run(
             ensure_dir_accessible(&page_dir).await?;
         }
 
-        for (rel, size) in clean_inputs {
+        for (rel, bytes) in staged_mem {
             let dest = inputs_dir.join(&rel);
             if let Some(parent) = dest.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let mut file = tokio::fs::File::create(&dest).await?;
-            let mut limited = stream.take(size);
-            let copied = tokio::time::timeout(
-                INPUT_STREAM_TIMEOUT,
-                tokio::io::copy(&mut limited, &mut file),
-            )
-            .await
-            .with_context(|| format!("timed out streaming input '{}'", rel.display()))??;
-            if copied != size {
-                bail!(
-                    "unexpected EOF while streaming input '{}' ({copied}/{size} bytes)",
-                    rel.display()
-                );
-            }
+            tokio::fs::write(&dest, bytes).await?;
             let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
         }
-
-        // Enforce per-user and global concurrency caps.
-        let _user_guard = state.acquire_user_slot(&req.user_id)?;
-        let _global_permit = tokio::time::timeout(
-            Duration::from_secs(15),
-            Arc::clone(&state.global_slots).acquire_owned(),
-        )
-        .await
-        .context("sandbox is busy (all execution slots are in use); try again in a few seconds")?
-        .context("sandbox semaphore closed")?;
-        state.active_jobs.fetch_add(1, Ordering::Relaxed);
-        let _active_guard = ActiveJobGuard {
-            state: Arc::clone(&state),
-        };
 
         // Serialize persistent workspace access against host-side `sandbox_workspace` ops.
         let _ws_guard = if let Some(ws_id) = &req.workspace_id {
@@ -1056,16 +2047,10 @@ async fn handle_run(
         };
 
         // Prepare persistent workspace (if requested), enforcing quota.
-        let workspace_mount = if let Some(ws_id) = &req.workspace_id {
+        let (workspace_mount, _ws_invalidation_guard) = if let Some(ws_id) = &req.workspace_id {
             let ws_dir = state.config.workspaces_dir().join(ws_id);
             ensure_dir_accessible(&ws_dir).await?;
-            let ws_for_size = ws_dir.clone();
-            let read_only = match tokio::task::spawn_blocking(move || {
-                dir_size_no_symlinks(&ws_for_size)
-            })
-            .await
-            .context("workspace quota task failed")?
-            {
+            let read_only = match state.get_or_measure_workspace_usage(ws_id, &ws_dir).await {
                 Ok(used) => {
                     let ro = used >= state.config.workspace_quota_bytes;
                     if ro {
@@ -1087,9 +2072,13 @@ async fn handle_run(
                     true
                 }
             };
-            Some((ws_dir, read_only))
+            let inv_guard = (!read_only).then(|| WorkspaceRunInvalidationGuard {
+                state: Arc::clone(&state),
+                ws_id: ws_id.clone(),
+            });
+            (Some((ws_dir, read_only)), inv_guard)
         } else {
-            None
+            (None, None)
         };
 
         // Write the script file into `/work/.vivy_run_script` (mode 0644).
@@ -1113,30 +2102,8 @@ async fn handle_run(
         let container_name = format!("vivy-sbx-{job_id}");
         let timeout_secs = req.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
 
-        let container_user = container_uid_gid();
         let mut cmd = Command::new("docker");
-        cmd.env("DOCKER_CONFIG", "/tmp")
-            .arg("run")
-            .arg("--rm")
-            .arg("--init")
-            .arg("-i")
-            .args(["--name", &container_name])
-            .args(["--runtime", &state.config.runtime])
-            .args(["--user", &container_user])
-            .arg("--read-only")
-            .args(["--cap-drop", "ALL"])
-            .args(["--security-opt", "no-new-privileges:true"])
-            .args(["--cpus", &state.config.cpus])
-            .args(["--memory", &state.config.memory])
-            .args(["--memory-swap", &state.config.memory])
-            .args(["--pids-limit", &state.config.pids_limit.to_string()])
-            .args(["--tmpfs", "/tmp:rw,nosuid,nodev,size=256m"])
-            .args(["--tmpfs", "/dev/shm:rw,nosuid,nodev,size=256m"])
-            .args([
-                "--mount",
-                &format!("type=bind,src={},dst=/work", run_dir.display()),
-            ])
-            .args(["--workdir", "/work"]);
+        apply_hardened_docker_base(&mut cmd, &state.config, &container_name, &run_dir, false);
 
         if let Some((ws_dir, read_only)) = &workspace_mount {
             let ro = if *read_only { ",readonly" } else { "" };
@@ -1163,16 +2130,8 @@ async fn handle_run(
             cmd.args(["--network", "none"]);
         }
 
-        cmd.args(["-e", "HOME=/tmp"])
-            .args(["-e", "TMPDIR=/tmp"])
-            .args(["-e", "PYTHONUTF8=1"])
-            .args(["-e", "PYTHONIOENCODING=utf-8"])
-            .args(["-e", "PYTHONDONTWRITEBYTECODE=1"])
-            .args(["-e", "MPLCONFIGDIR=/tmp/matplotlib"])
-            .args(["-e", "XDG_CACHE_HOME=/tmp/.cache"])
-            .args(["-e", "XDG_CONFIG_HOME=/tmp/.config"])
-            .args(["-e", "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright"])
-            .arg(&state.config.image);
+        apply_hardened_docker_env(&mut cmd);
+        cmd.arg(&state.config.image);
 
         let container_script = format!("/work/{script_name}");
         match req.language {
@@ -1223,20 +2182,7 @@ async fn handle_run(
                         timeout_secs,
                         "sandbox job timed out; force-removing container"
                     );
-                    let mut rm_cmd = Command::new("docker");
-                    rm_cmd
-                        .env("DOCKER_CONFIG", "/tmp")
-                        .args(["rm", "-f", &container_name])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .kill_on_drop(true);
-                    if tokio::time::timeout(DOCKER_CLEANUP_TIMEOUT, rm_cmd.status())
-                        .await
-                        .is_err()
-                    {
-                        warn!(container = %container_name, "timed out running `docker rm -f`");
-                    }
+                    docker_force_remove(&container_name).await;
                     let _ = child.kill().await;
                     if tokio::time::timeout(DOCKER_CHILD_REAP_TIMEOUT, child.wait())
                         .await
@@ -1256,33 +2202,7 @@ async fn handle_run(
 
         // Collect metadata of all regular non-symlink files in `/work/out`.
         let output_files = list_regular_files_no_symlinks(&out_dir)?;
-
-        // Open requested fetch_outputs safely via `openat` + `O_NOFOLLOW | O_NONBLOCK` + `fstat`
-        // (blocks symlink escapes and FIFO hangs without TOCTOU).
-        let mut fetched_files: Vec<(OutputFileMeta, std::fs::File)> = Vec::new();
-        let mut total_out: u64 = 0;
-        for rel in clean_fetch {
-            let (file, size) = open_file_no_follow_at(&out_dir, &rel).with_context(|| {
-                format!("output file '/work/out/{}' not accessible", rel.display())
-            })?;
-            if size > MAX_OUTPUT_FILE_BYTES {
-                bail!(
-                    "output '{}' is too large ({size} bytes, max {MAX_OUTPUT_FILE_BYTES})",
-                    rel.display()
-                );
-            }
-            total_out = total_out.saturating_add(size);
-            if total_out > MAX_TOTAL_OUTPUT_BYTES {
-                bail!("total fetched outputs exceed {MAX_TOTAL_OUTPUT_BYTES} bytes");
-            }
-            fetched_files.push((
-                OutputFileMeta {
-                    path: rel.to_string_lossy().into_owned(),
-                    size,
-                },
-                file,
-            ));
-        }
+        let fetched_files = collect_fetched_files_no_symlinks(&out_dir, &clean_fetch)?;
 
         // When `expect_page` was requested, safely collect all regular non-symlink files from
         // `/work/out/page/` (opened via `openat` + `O_NOFOLLOW | O_NONBLOCK`).
@@ -1330,24 +2250,163 @@ async fn handle_run(
             network_bytes,
         };
 
-        write_frame(stream, &DaemonResponse::Run(resp)).await?;
-        for (meta, std_file) in fetched_files.into_iter().chain(page_files) {
-            let file = tokio::fs::File::from_std(std_file);
-            let mut limited = file.take(meta.size);
-            let copied = tokio::io::copy(&mut limited, stream).await?;
-            if copied != meta.size {
-                bail!(
-                    "output '{}' changed size while streaming ({copied}/{})",
-                    meta.path,
-                    meta.size
-                );
-            }
-        }
-        stream.flush().await?;
-        Ok(())
+        let all_files = fetched_files.into_iter().chain(page_files).collect();
+        stream_run_response(stream, resp, all_files).await
     }
     .instrument(span)
     .await
+}
+
+async fn execute_in_warm_slot(
+    _state: &Arc<DaemonState>,
+    req: &RunRequest,
+    job_id: &str,
+    slot: &mut WarmPoolSlot,
+    staged_mem: &[(PathBuf, Vec<u8>)],
+    clean_fetch: &[PathBuf],
+    stream: &mut UnixStream,
+) -> Result<bool> {
+    let work_dir = slot.work_dir.clone();
+    tokio::task::spawn_blocking(move || wipe_host_work_dir_contents(&work_dir))
+        .await
+        .context("warm slot pre-wipe task failed")??;
+
+    let inputs_dir = slot.work_dir.join("inputs");
+    let out_dir = slot.work_dir.join("out");
+    for (rel, bytes) in staged_mem {
+        let dest = inputs_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(&dest, bytes).await?;
+        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
+    }
+
+    let script_name = ".vivy_run_script.py";
+    let script_host_path = slot.work_dir.join(script_name);
+    tokio::fs::write(&script_host_path, req.code.as_bytes()).await?;
+    std::fs::set_permissions(&script_host_path, std::fs::Permissions::from_mode(0o644))?;
+
+    let timeout_secs = req.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+    let mut cmd = Command::new("docker");
+    cmd.env("DOCKER_CONFIG", "/tmp")
+        .args([
+            "exec",
+            "-i",
+            &slot.container_name,
+            "/opt/venv/bin/python3",
+            "/work/.vivy_run_script.py",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .context("spawning docker exec inside warm sandbox container")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let text = req.stdin_text.clone();
+        tokio::spawn(async move {
+            if let Some(s) = text {
+                let _ = stdin.write_all(s.as_bytes()).await;
+            }
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let stdout_pipe = child.stdout.take().context("missing warm exec stdout")?;
+    let stderr_pipe = child.stderr.take().context("missing warm exec stderr")?;
+    let stdout_task = tokio::spawn(read_capped(stdout_pipe, MAX_STREAM_CAPTURE_BYTES));
+    let stderr_task = tokio::spawn(read_capped(stderr_pipe, MAX_STREAM_CAPTURE_BYTES));
+
+    let (exit_code, timed_out) =
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+            Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
+            Ok(Err(err)) => bail!("waiting on warm sandbox exec: {err:#}"),
+            Err(_) => {
+                warn!(
+                    container = %slot.container_name,
+                    user = %req.user_id,
+                    timeout_secs,
+                    "warm sandbox job timed out; recycling container"
+                );
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(DOCKER_CHILD_REAP_TIMEOUT, child.wait()).await;
+                (-1, true)
+            }
+        };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let (stdout_bytes, stdout_truncated) = stdout_task.await.unwrap_or_default();
+    let (stderr_bytes, stderr_truncated) = stderr_task.await.unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    let output_files = list_regular_files_no_symlinks(&out_dir)?;
+    let fetched_files = collect_fetched_files_no_symlinks(&out_dir, clean_fetch)?;
+
+    info!(
+        job_id,
+        warm_container = %slot.container_name,
+        user = %req.user_id,
+        lang = req.language.as_str(),
+        exit_code,
+        timed_out,
+        duration_ms,
+        outputs = output_files.len(),
+        fetched = fetched_files.len(),
+        "warm sandbox job finished"
+    );
+
+    let resp = RunResponse {
+        exit_code,
+        timed_out,
+        duration_ms,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        output_files,
+        fetched_files: fetched_files.iter().map(|(m, _)| m.clone()).collect(),
+        page_files: Vec::new(),
+        network_hosts: Vec::new(),
+        blocked_requests: 0,
+        network_bytes: 0,
+    };
+
+    stream_run_response(stream, resp, fetched_files).await?;
+    Ok(exit_code == 0 && !timed_out)
+}
+
+fn collect_fetched_files_no_symlinks(
+    out_dir: &Path,
+    clean_fetch: &[PathBuf],
+) -> Result<Vec<(OutputFileMeta, std::fs::File)>> {
+    let mut fetched_files: Vec<(OutputFileMeta, std::fs::File)> = Vec::new();
+    let mut total_out: u64 = 0;
+    for rel in clean_fetch {
+        let (file, size) = open_file_no_follow_at(out_dir, rel)
+            .with_context(|| format!("output file '/work/out/{}' not accessible", rel.display()))?;
+        if size > MAX_OUTPUT_FILE_BYTES {
+            bail!(
+                "output '{}' is too large ({size} bytes, max {MAX_OUTPUT_FILE_BYTES})",
+                rel.display()
+            );
+        }
+        total_out = total_out.saturating_add(size);
+        if total_out > MAX_TOTAL_OUTPUT_BYTES {
+            bail!("total fetched outputs exceed {MAX_TOTAL_OUTPUT_BYTES} bytes");
+        }
+        fetched_files.push((
+            OutputFileMeta {
+                path: rel.to_string_lossy().into_owned(),
+                size,
+            },
+            file,
+        ));
+    }
+    Ok(fetched_files)
 }
 
 /// Reads up to `limit` bytes from `reader`, draining any excess so the child process never
@@ -1902,7 +2961,69 @@ fn dir_size_no_symlinks(root: &Path) -> Result<u64> {
     Ok(total)
 }
 
+fn existing_regular_file_size_no_follow(root: &Path, rel: &Path) -> u64 {
+    let Ok(target) = resolve_no_symlinks(root, rel) else {
+        return 0;
+    };
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => meta.len(),
+        _ => 0,
+    }
+}
+
+fn measure_delete_target_no_symlinks(root: &Path, rel: &Path) -> Option<u64> {
+    let Ok((parent_dir, leaf)) = open_parent_dir_no_follow(root, rel) else {
+        return None;
+    };
+    // Inspect via openat(O_NOFOLLOW) or resolve_no_symlinks without following symlinks.
+    let fd = unsafe {
+        openat(
+            parent_dir.as_raw_fd(),
+            leaf.as_ptr(),
+            sys_flags::O_RDONLY
+                | sys_flags::O_NOFOLLOW
+                | sys_flags::O_NONBLOCK
+                | sys_flags::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        let f = unsafe { std::fs::File::from_raw_fd(fd) };
+        if let Ok(meta) = f.metadata() {
+            if meta.is_file() {
+                return Some(meta.len());
+            }
+            if meta.is_dir() {
+                drop(f);
+                if let Ok(target) = resolve_no_symlinks(root, rel) {
+                    return dir_size_no_symlinks(&target).ok();
+                }
+            }
+        }
+        return None;
+    }
+    // Check if leaf is a symlink (which contributes 0 bytes to `dir_size_no_symlinks`).
+    let mut parent_path = root.to_path_buf();
+    for comp in rel.components() {
+        parent_path.push(comp);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&parent_path)
+        && meta.file_type().is_symlink()
+    {
+        return Some(0);
+    }
+    None
+}
+
+#[cfg(test)]
 fn collect_workspace_entries(root: &Path, dir: &Path, out: &mut Vec<WorkspaceEntry>) -> Result<()> {
+    collect_workspace_entries_with_size(root, dir, out).map(|_| ())
+}
+
+fn collect_workspace_entries_with_size(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<WorkspaceEntry>,
+) -> Result<(u64, bool)> {
     let canonical_root = std::fs::canonicalize(root)
         .with_context(|| format!("canonicalizing workspace root {}", root.display()))?;
     let canonical_dir = std::fs::canonicalize(dir)
@@ -1910,10 +3031,13 @@ fn collect_workspace_entries(root: &Path, dir: &Path, out: &mut Vec<WorkspaceEnt
     if !canonical_dir.starts_with(&canonical_root) {
         bail!("directory {} is outside workspace root", dir.display());
     }
+    let mut total_bytes: u64 = 0;
+    let mut capped = false;
     let mut queue = VecDeque::new();
     queue.push_back((canonical_dir, 0usize));
     while let Some((cur, depth)) = queue.pop_front() {
         if out.len() > MAX_WORKSPACE_LIST_ENTRIES {
+            capped = true;
             break;
         }
         let rd = std::fs::read_dir(&cur)
@@ -1922,6 +3046,7 @@ fn collect_workspace_entries(root: &Path, dir: &Path, out: &mut Vec<WorkspaceEnt
         children.sort();
         for path in children {
             if out.len() > MAX_WORKSPACE_LIST_ENTRIES {
+                capped = true;
                 break;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -1951,16 +3076,18 @@ fn collect_workspace_entries(root: &Path, dir: &Path, out: &mut Vec<WorkspaceEnt
                     queue.push_back((path, depth + 1));
                 }
             } else if meta.is_file() {
+                let sz = meta.len();
+                total_bytes = total_bytes.saturating_add(sz);
                 out.push(WorkspaceEntry {
                     path: rel,
                     is_dir: false,
-                    size: meta.len(),
+                    size: sz,
                     modified_at,
                 });
             }
         }
     }
-    Ok(())
+    Ok((total_bytes, capped))
 }
 
 // ---------------------------------------------------------------------------
@@ -2701,5 +3828,278 @@ mod tests {
         make_tree_writable_no_symlinks(&ws);
         delete_no_follow_at(&ws, Path::new("locked_sub")).unwrap();
         assert!(!locked.exists());
+    }
+
+    fn test_daemon_state(state_dir: &Path) -> Arc<DaemonState> {
+        let cfg = DaemonConfig {
+            socket_path: state_dir.join("sandbox.sock"),
+            state_dir: state_dir.to_path_buf(),
+            image: "vivy-sandbox:latest".to_string(),
+            runtime: "runsc".to_string(),
+            internal_network: "vivy-sandbox-internal".to_string(),
+            proxy_bind: None,
+            proxy_url_host: None,
+            max_concurrent: 2,
+            max_per_user: 1,
+            cpus: "2".to_string(),
+            memory: "2g".to_string(),
+            pids_limit: 256,
+            workspace_quota_bytes: 1024 * 1024,
+            proxy_max_conns: 60,
+            proxy_max_bytes: 100 * 1024 * 1024,
+            warm_kokoro: true,
+            warm_pool_size: 1,
+            warm_idle_secs: 900,
+        };
+        std::fs::create_dir_all(cfg.runs_dir()).unwrap();
+        std::fs::create_dir_all(cfg.workspaces_dir()).unwrap();
+        Arc::new(DaemonState::new(cfg))
+    }
+
+    async fn run_ws_op(
+        state: &Arc<DaemonState>,
+        ws_id: &str,
+        action: WorkspaceAction,
+        write_payload: Option<&[u8]>,
+    ) -> (WorkspaceResponse, Vec<u8>) {
+        let expect_bytes = matches!(action, WorkspaceAction::ReadBytes { .. });
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let req = WorkspaceRequest {
+            workspace_id: ws_id.to_string(),
+            action,
+            request_id: Some("test-req".to_string()),
+        };
+        let st = Arc::clone(state);
+        let server_task =
+            tokio::spawn(async move { handle_workspace(&st, req, &mut server).await });
+
+        if let Some(bytes) = write_payload {
+            client.write_all(bytes).await.unwrap();
+            client.flush().await.unwrap();
+        }
+        let resp = match read_frame::<_, DaemonResponse>(&mut client).await.unwrap() {
+            DaemonResponse::Workspace(w) => w,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let extra = if expect_bytes && resp.byte_size > 0 {
+            let mut buf = vec![0u8; resp.byte_size as usize];
+            client.read_exact(&mut buf).await.unwrap();
+            buf
+        } else {
+            Vec::new()
+        };
+        server_task.await.unwrap().unwrap();
+        (resp, extra)
+    }
+
+    #[tokio::test]
+    async fn workspace_usage_cache_tracks_writes_overwrites_deletes_list_and_run_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_daemon_state(dir.path());
+        let ws = "guild_123";
+
+        // Initial usage is 0 and populates cache.
+        let (u0, _) = run_ws_op(&state, ws, WorkspaceAction::Usage, None).await;
+        assert_eq!(u0.used_bytes, 0);
+        assert_eq!(state.cached_workspace_usage(ws), Some(0));
+
+        // Write 100 bytes -> cache updates incrementally to 100.
+        let (w1, _) = run_ws_op(
+            &state,
+            ws,
+            WorkspaceAction::Write {
+                path: "notes/a.txt".into(),
+                size: 100,
+            },
+            Some(&[b'a'; 100]),
+        )
+        .await;
+        assert_eq!(w1.used_bytes, 100);
+        assert_eq!(state.cached_workspace_usage(ws), Some(100));
+
+        // Overwrite `notes/a.txt` with 40 bytes -> cache adjusts by (40 - 100) = 40.
+        let (w2, _) = run_ws_op(
+            &state,
+            ws,
+            WorkspaceAction::Write {
+                path: "notes/a.txt".into(),
+                size: 40,
+            },
+            Some(&[b'b'; 40]),
+        )
+        .await;
+        assert_eq!(w2.used_bytes, 40);
+        assert_eq!(state.cached_workspace_usage(ws), Some(40));
+
+        // Write another file 25 bytes -> 65.
+        let (w3, _) = run_ws_op(
+            &state,
+            ws,
+            WorkspaceAction::Write {
+                path: "data/b.bin".into(),
+                size: 25,
+            },
+            Some(&[1u8; 25]),
+        )
+        .await;
+        assert_eq!(w3.used_bytes, 65);
+        assert_eq!(state.cached_workspace_usage(ws), Some(65));
+
+        // Stat, Read, ReadBytes, Usage all match cached 65.
+        let (st_resp, _) = run_ws_op(
+            &state,
+            ws,
+            WorkspaceAction::Stat {
+                path: "notes/a.txt".into(),
+            },
+            None,
+        )
+        .await;
+        assert_eq!(st_resp.used_bytes, 65);
+        let (rd_resp, _) = run_ws_op(
+            &state,
+            ws,
+            WorkspaceAction::Read {
+                path: "notes/a.txt".into(),
+                max_bytes: None,
+            },
+            None,
+        )
+        .await;
+        assert_eq!(rd_resp.used_bytes, 65);
+        assert_eq!(rd_resp.content.as_deref(), Some(&"b".repeat(40)[..]));
+
+        // ReadBytes: wait, ReadBytes streams `byte_size` bytes after the response frame.
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let rb_req = WorkspaceRequest {
+            workspace_id: ws.to_string(),
+            action: WorkspaceAction::ReadBytes {
+                path: "data/b.bin".into(),
+                max_bytes: Some(1024),
+            },
+            request_id: None,
+        };
+        let st_clone = Arc::clone(&state);
+        let srv =
+            tokio::spawn(async move { handle_workspace(&st_clone, rb_req, &mut server).await });
+        let rb_resp = match read_frame::<_, DaemonResponse>(&mut client).await.unwrap() {
+            DaemonResponse::Workspace(w) => w,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let mut rb_buf = vec![0u8; rb_resp.byte_size as usize];
+        client.read_exact(&mut rb_buf).await.unwrap();
+        srv.await.unwrap().unwrap();
+        assert_eq!(rb_resp.used_bytes, 65);
+        assert_eq!(rb_buf, vec![1u8; 25]);
+
+        // List invalidates nothing and computes exact usage in single walk.
+        state.invalidate_workspace_usage(ws);
+        assert_eq!(state.cached_workspace_usage(ws), None);
+        let (list_resp, _) =
+            run_ws_op(&state, ws, WorkspaceAction::List { path: None }, None).await;
+        assert_eq!(list_resp.used_bytes, 65);
+        assert_eq!(state.cached_workspace_usage(ws), Some(65));
+
+        // Delete directory `notes` (40 bytes) -> cache decrements to 25.
+        let (del_resp, _) = run_ws_op(
+            &state,
+            ws,
+            WorkspaceAction::Delete {
+                path: "notes".into(),
+            },
+            None,
+        )
+        .await;
+        assert_eq!(del_resp.used_bytes, 25);
+        assert_eq!(state.cached_workspace_usage(ws), Some(25));
+
+        // Simulate external mutation during a container Run + WorkspaceRunInvalidationGuard drop.
+        std::fs::write(
+            state
+                .config
+                .workspaces_dir()
+                .join(ws)
+                .join("from_container.bin"),
+            vec![7u8; 100],
+        )
+        .unwrap();
+        {
+            let _guard = WorkspaceRunInvalidationGuard {
+                state: Arc::clone(&state),
+                ws_id: ws.to_string(),
+            };
+        }
+        assert_eq!(state.cached_workspace_usage(ws), None);
+        let (after_run, _) = run_ws_op(&state, ws, WorkspaceAction::Usage, None).await;
+        assert_eq!(after_run.used_bytes, 125);
+        assert_eq!(state.cached_workspace_usage(ws), Some(125));
+    }
+
+    #[test]
+    fn daemon_config_reads_sandbox_section_and_clamps_bounds() {
+        let parsed: FileConfigRoot = toml::from_str(
+            r#"
+            [sandbox]
+            warm_kokoro = false
+            warm_pool_size = 99
+            warm_idle_secs = 5
+            "#,
+        )
+        .unwrap();
+        let cfg = DaemonConfig::from_env_with_sandbox_section(&parsed.sandbox).unwrap();
+        assert!(!cfg.warm_kokoro);
+        assert_eq!(cfg.warm_pool_size, 4);
+        assert_eq!(cfg.warm_idle_secs, 60);
+
+        let defaults =
+            DaemonConfig::from_env_with_sandbox_section(&FileSandboxSection::default()).unwrap();
+        assert!(defaults.warm_kokoro);
+        assert_eq!(defaults.warm_pool_size, 1);
+        assert_eq!(defaults.warm_idle_secs, 900);
+    }
+
+    #[test]
+    fn warm_pool_eligibility_enforces_strict_isolation_boundaries() {
+        let base = RunRequest {
+            user_id: "1".to_string(),
+            workspace_id: None,
+            language: Language::Python,
+            code: "print(1)".to_string(),
+            stdin_text: None,
+            network: false,
+            timeout_secs: 30,
+            inputs: Vec::new(),
+            fetch_outputs: Vec::new(),
+            expect_page: false,
+            request_id: None,
+        };
+        assert!(is_warm_pool_eligible(&base));
+
+        let mut net = base.clone();
+        net.network = true;
+        assert!(!is_warm_pool_eligible(&net));
+
+        let mut ws = base.clone();
+        ws.workspace_id = Some("guild_1".to_string());
+        assert!(!is_warm_pool_eligible(&ws));
+
+        let mut page = base.clone();
+        page.expect_page = true;
+        assert!(!is_warm_pool_eligible(&page));
+
+        let mut bash = base.clone();
+        bash.language = Language::Bash;
+        assert!(!is_warm_pool_eligible(&bash));
+
+        let mut node = base;
+        node.language = Language::Node;
+        assert!(!is_warm_pool_eligible(&node));
+    }
+
+    #[test]
+    fn trusted_kokoro_loop_never_execs_arbitrary_code() {
+        assert!(!TRUSTED_KOKORO_LOOP.contains("exec("));
+        assert!(!TRUSTED_KOKORO_LOOP.contains("eval("));
+        assert!(TRUSTED_KOKORO_LOOP.contains("vivy_tts.speak("));
     }
 }

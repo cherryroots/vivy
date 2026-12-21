@@ -30,7 +30,7 @@ pub mod ui;
 use async_trait::async_trait;
 use tracing::warn;
 
-use crate::ai::ToolDef;
+use crate::ai::{ToolConcurrency, ToolDef};
 use crate::core::{
     Asker, BotCtx, Command, ComponentInteraction, DashboardCtx, DashboardGroup, DashboardSummary,
     DashboardTab, Feature, ModalInteraction, Result, Stat, user_error,
@@ -112,6 +112,14 @@ impl Feature for Wheel {
 
     fn tool_status(&self, _tool: &str, _args: &serde_json::Value) -> Option<&'static str> {
         Some("🎡 Checking the wheel…")
+    }
+
+    fn tool_concurrency(&self, tool: &str, _args: &serde_json::Value) -> ToolConcurrency {
+        if tool == "get_wheel_status" {
+            ToolConcurrency::ReadOnly
+        } else {
+            ToolConcurrency::Mutating
+        }
     }
 
     async fn run_tool(

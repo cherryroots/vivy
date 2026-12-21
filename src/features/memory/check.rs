@@ -15,7 +15,7 @@ use chrono::DateTime;
 use serde_json::{Value, json};
 
 use super::tool::FolderRunner;
-use crate::ai::{ToolCall, ToolDef, ToolReply, ToolRunner};
+use crate::ai::{ToolCall, ToolConcurrency, ToolDef, ToolReply, ToolRunner};
 use crate::core::BotCtx;
 use crate::util::discord::{ChannelId, GuildId, display_name, get_channel};
 use crate::util::search::{self, Search};
@@ -52,6 +52,14 @@ pub struct ReflectRunner {
 
 #[async_trait]
 impl ToolRunner for ReflectRunner {
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
+        if call.name == NAME {
+            ToolConcurrency::ReadOnly
+        } else {
+            self.folder.concurrency(call)
+        }
+    }
+
     async fn run(&self, call: &ToolCall) -> ToolReply {
         if call.name != NAME {
             return self.folder.run(call).await;
@@ -228,5 +236,78 @@ mod tests {
         assert!(parse_args(&json!({"from": "0", "query": "cats"})).is_err());
         assert!(parse_args(&json!({"from": true, "query": "cats"})).is_err());
         assert!(parse_args(&json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn reflect_runner_delegates_tool_concurrency() {
+        use crate::core::Timers;
+        use crate::core::config::Config;
+        use crate::core::db::Db;
+        use crate::core::gateway::Gateway;
+        use crate::util::discord::{Http, UserId};
+        use std::sync::Arc;
+        use tokio::sync::broadcast;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+        use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
+
+        let db = Db::open_in_memory().await.unwrap();
+        let (events, _) = broadcast::channel(4);
+        let ctx = BotCtx {
+            http: Arc::new(Http::new("Bot test".into())),
+            cache: Arc::new(
+                DefaultInMemoryCache::builder()
+                    .resource_types(ResourceType::empty())
+                    .build(),
+            ),
+            gateway: Arc::new(Gateway::new(Vec::new())),
+            application_id: UserId::new(1).cast(),
+            commands: Arc::new(Vec::new()),
+            db,
+            config: Arc::new(Config::default()),
+            ai: Default::default(),
+            web: reqwest::Client::new(),
+            events,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            timers: Timers::default(),
+            features: Arc::new(Vec::new()),
+            bot_id: UserId::new(1),
+            bot_name: "Vivy".into(),
+            app_owners: Arc::new(Vec::new()),
+            started_at: chrono::Utc::now(),
+        };
+        let runner = ReflectRunner {
+            folder: FolderRunner {
+                ctx,
+                scope: "server:1".into(),
+            },
+            guild: GuildId::new(1),
+            checks: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "1".into(),
+                name: NAME.into(),
+                args: json!({"query": "cats"}),
+            }),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "2".into(),
+                name: "memory".into(),
+                args: json!({"command": "view"}),
+            }),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            runner.concurrency(&ToolCall {
+                id: "3".into(),
+                name: "memory".into(),
+                args: json!({"command": "create"}),
+            }),
+            ToolConcurrency::Mutating
+        );
     }
 }

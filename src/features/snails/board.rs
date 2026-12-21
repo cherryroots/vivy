@@ -171,23 +171,17 @@ async fn load_tab_card(
                 0
             };
             if let Some(uid) = user_filter {
-                let all = ctx
+                let stats = ctx
                     .db
-                    .call(move |conn| Ok(store::top_snailers(conn, guild, since, 1000)?))
+                    .read(move |conn| Ok(store::author_snail_stats(conn, guild, uid, since)?))
                     .await?;
-                let total = all.len();
-                let found = all
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (u, _))| *u == uid)
-                    .map(|(idx, &(_, n))| (idx + 1, n));
                 let title = if tab == BoardTab::Week {
                     "## 🐌 Snail Stats — This Week"
                 } else {
                     "## 🐌 Snail Stats — All Time"
                 };
-                let body = match found {
-                    Some((rank, n)) => format!(
+                let body = match stats {
+                    Some((rank, n, total)) => format!(
                         "{title}\n<@{uid}>: **{}** (Rank **#{rank}** of {total})",
                         count(n as usize, "snail"),
                     ),
@@ -205,7 +199,7 @@ async fn load_tab_card(
                 let fetch = (page + 1).saturating_mul(TOP).saturating_add(1);
                 let rows = ctx
                     .db
-                    .call(move |conn| Ok(store::top_snailers(conn, guild, since, fetch)?))
+                    .read(move |conn| Ok(store::top_snailers(conn, guild, since, fetch)?))
                     .await?;
                 let start = page.saturating_mul(TOP);
                 let slice = if start < rows.len() {
@@ -228,10 +222,14 @@ async fn load_tab_card(
             let fetch = needed.saturating_mul(10).min(1000);
             let candidates = ctx
                 .db
-                .call(move |conn| {
-                    Ok(store::recent_caught_matching(conn, guild, fetch, |c| {
-                        user_filter.is_none_or(|uid| c.author == uid)
-                    })?)
+                .read(move |conn| {
+                    Ok(store::recent_caught_matching_author(
+                        conn,
+                        guild,
+                        user_filter,
+                        fetch,
+                        |_| true,
+                    )?)
                 })
                 .await?;
             let mut allowed_cache = std::collections::HashMap::<u64, bool>::new();
@@ -472,23 +470,17 @@ pub async fn run_leaderboard_tool(ctx: &BotCtx, guild: GuildId, args: &Value) ->
                 0
             };
             if let Some(uid) = user_filter {
-                let all = ctx
+                let stats = ctx
                     .db
-                    .call(move |conn| Ok(store::top_snailers(conn, g, since, 1000)?))
+                    .read(move |conn| Ok(store::author_snail_stats(conn, g, uid, since)?))
                     .await?;
-                let total = all.len();
-                let found = all
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (u, _))| *u == uid)
-                    .map(|(idx, &(_, n))| (idx + 1, n));
                 let scope = if tab == BoardTab::Week {
                     "this week"
                 } else {
                     "all time"
                 };
-                Ok(match found {
-                    Some((rank, n)) => format!(
+                Ok(match stats {
+                    Some((rank, n, total)) => format!(
                         "<@{uid}> has {} ({scope}, rank #{rank} of {total}).",
                         count(n as usize, "snail")
                     ),
@@ -497,7 +489,7 @@ pub async fn run_leaderboard_tool(ctx: &BotCtx, guild: GuildId, args: &Value) ->
             } else {
                 let rows = ctx
                     .db
-                    .call(move |conn| Ok(store::top_snailers(conn, g, since, limit)?))
+                    .read(move |conn| Ok(store::top_snailers(conn, g, since, limit)?))
                     .await?;
                 Ok(if tab == BoardTab::Week {
                     tab_body_week_page(&rows, 0)
@@ -510,10 +502,14 @@ pub async fn run_leaderboard_tool(ctx: &BotCtx, guild: GuildId, args: &Value) ->
             let fetch = limit.saturating_mul(10).min(500);
             let candidates = ctx
                 .db
-                .call(move |conn| {
-                    Ok(store::recent_caught_matching(conn, g, fetch, |c| {
-                        user_filter.is_none_or(|uid| c.author == uid)
-                    })?)
+                .read(move |conn| {
+                    Ok(store::recent_caught_matching_author(
+                        conn,
+                        g,
+                        user_filter,
+                        fetch,
+                        |_| true,
+                    )?)
                 })
                 .await?;
             let mut allowed_cache = std::collections::HashMap::<u64, bool>::new();

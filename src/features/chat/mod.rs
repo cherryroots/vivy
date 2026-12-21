@@ -54,7 +54,7 @@ use tracing::{error, info, warn};
 
 use self::answer::{End, Job};
 use self::store::{NewTurn, StoredPart};
-use crate::ai::{ChatProvider, Input, Part, Role, ToolDef, ToolReply};
+use crate::ai::{ChatProvider, Input, Part, Role, ToolConcurrency, ToolDef, ToolReply};
 use crate::core::feature::EventInterests;
 use crate::core::{
     Asker, BotCtx, Command, ComponentInteraction, Feature, Mention, Result, Stat, user_error,
@@ -238,6 +238,27 @@ impl Feature for Chat {
         }
     }
 
+    fn tool_concurrency(&self, tool: &str, args: &Value) -> ToolConcurrency {
+        match tool {
+            "get_current_time"
+            | "get_channel_info"
+            | "list_channels"
+            | "get_user_info"
+            | "get_pinned_messages"
+            | "list_server_events"
+            | "get_message"
+            | "list_server_emoji"
+            | avatar::TOOL
+            | look_back::TOOL
+            | "search_messages"
+            | "read_recent_messages" => ToolConcurrency::ReadOnly,
+            blocklist::TOOL if args.get("action").and_then(Value::as_str) == Some("list") => {
+                ToolConcurrency::ReadOnly
+            }
+            _ => ToolConcurrency::Mutating,
+        }
+    }
+
     async fn run_tool(
         &self,
         ctx: &BotCtx,
@@ -288,7 +309,12 @@ impl Feature for Chat {
         // previews, downloading pictures, reading video frames. Otherwise a question with a
         // few phone photos shows nothing for many seconds.
         let mut reply = LiveReply::new(msg.channel_id, Some(msg.id));
-        if let Err(err) = reply.show(&ctx.http, &answer::placeholder()).await {
+        let placeholder = answer::placeholder();
+        let (show_result, msg) = tokio::join!(
+            reply.show(&ctx.http, &placeholder),
+            media::with_previews(&ctx.http, msg)
+        );
+        if let Err(err) = show_result {
             warn!("couldn't start the reply: {err:#}");
         }
         // Register right away so ❌ on "💭 Thinking…" cancels before answering starts.
@@ -297,17 +323,9 @@ impl Feature for Chat {
         };
 
         let setup = async {
-            let msg = media::with_previews(&ctx.http, msg).await;
             if registered.cancel.is_cancelled() {
                 return Ok(None);
             }
-            // The message this one replies to, if any, is the conversation so far.
-            let parent_id = match &msg.referenced_message {
-                Some(referenced) => {
-                    Some(history::turn_for_reference(ctx, referenced, msg.guild_id).await?)
-                }
-                None => None,
-            };
             let asker = Asker {
                 user: msg.author.id,
                 guild: msg.guild_id,
@@ -316,9 +334,23 @@ impl Feature for Chat {
                 posted: Default::default(),
             };
             let owner = history::is_owner_command(ctx, &msg);
-            let mut parts = history::read_message(ctx, &msg, rest, false, owner).await;
+            let parent_fut = async {
+                match &msg.referenced_message {
+                    Some(referenced) => {
+                        Some(history::turn_for_reference(ctx, referenced, msg.guild_id).await)
+                            .transpose()
+                    }
+                    None => Ok(None),
+                }
+            };
+            let (parent_res, mut parts, linked) = tokio::join!(
+                parent_fut,
+                history::read_message(ctx, &msg, rest, false, owner),
+                history::linked_messages(ctx, &asker, rest)
+            );
+            let parent_id = parent_res?;
             // Messages the question links to come with it, so she reads them without asking.
-            parts.extend(history::linked_messages(ctx, &asker, rest).await);
+            parts.extend(linked);
             if registered.cancel.is_cancelled() {
                 return Ok(None);
             }
@@ -477,7 +509,6 @@ impl Chat {
                 .read(move |conn| store::chain(conn, question_id, turns))
                 .await?;
             let voice_available = answer::has_voice_tool(ctx, &asker);
-            let mut input = history::build_input(ctx, provider, &chain, voice_available).await;
             // The features' context is saved with the question the first time it's answered,
             // so a later request (🔁, or the rest of the conversation) sends the question
             // exactly as before.
@@ -487,22 +518,39 @@ impl Chat {
                     .iter()
                     .any(|p| matches!(p, StoredPart::Context { .. }))
             });
-            if !has_context {
-                let fresh = needs_self_context(&chain);
-                let texts = answer::context_for(ctx, &asker, fresh).await;
-                let parts: Vec<StoredPart> = texts
-                    .iter()
-                    .map(|text| StoredPart::Context { text: text.clone() })
-                    .collect();
-                let parts_for_chain = parts.clone();
-                ctx.db
-                    .call(move |conn| store::add_parts(conn, question_id, &parts))
-                    .await
-                    .context("saving the question's context")?;
-                if let Some(last) = chain.last_mut() {
-                    last.parts.extend(parts_for_chain);
+            let fresh = needs_self_context(&chain);
+            let (mut input, maybe_texts) = tokio::join!(
+                history::build_input(ctx, provider, &chain, voice_available),
+                async {
+                    if has_context {
+                        None
+                    } else {
+                        Some(answer::context_for(ctx, &asker, fresh).await)
+                    }
                 }
-                add_context(&mut input, &texts);
+            );
+            if let Some(raw_texts) = maybe_texts {
+                let texts = if fresh {
+                    raw_texts
+                } else {
+                    let prior = prior_context_tags(&chain);
+                    diff_follow_up_context(raw_texts, &prior)
+                };
+                if !texts.is_empty() {
+                    let parts: Vec<StoredPart> = texts
+                        .iter()
+                        .map(|text| StoredPart::Context { text: text.clone() })
+                        .collect();
+                    let parts_for_chain = parts.clone();
+                    ctx.db
+                        .call(move |conn| store::add_parts(conn, question_id, &parts))
+                        .await
+                        .context("saving the question's context")?;
+                    if let Some(last) = chain.last_mut() {
+                        last.parts.extend(parts_for_chain);
+                    }
+                    add_context(&mut input, &texts);
+                }
             }
             Ok::<_, anyhow::Error>((input, chain, voice_available))
         }
@@ -789,6 +837,75 @@ fn add_context(input: &mut Input, texts: &[String]) {
     }
 }
 
+const DIFFED_CONTEXT_TAGS: [&str; 3] = ["vivy_mood", "memory_files", "asker_about"];
+
+/// Extracts the full `<tag ...>...</tag>` substring from `text` if present.
+fn extract_tag_block<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open_plain = format!("<{tag}>");
+    let open_attr = format!("<{tag} ");
+    let start = match (text.find(&open_plain), text.find(&open_attr)) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let open_end = start + text[start..].find('>')? + 1;
+    let close_tag = format!("</{tag}>");
+    let close_rel = text[open_end..].find(&close_tag)?;
+    Some(&text[start..open_end + close_rel + close_tag.len()])
+}
+
+/// Collects the latest prior `<vivy_mood>`, `<memory_files>`, and `<asker_about>` block
+/// seen anywhere in `chain`'s `StoredPart::Context` parts.
+fn prior_context_tags(chain: &[store::Turn]) -> std::collections::HashMap<&'static str, String> {
+    let mut prior = std::collections::HashMap::new();
+    for turn in chain {
+        for part in &turn.parts {
+            if let StoredPart::Context { text } = part {
+                for tag in DIFFED_CONTEXT_TAGS {
+                    if let Some(block) = extract_tag_block(text, tag) {
+                        prior.insert(tag, block.to_string());
+                    }
+                }
+            }
+        }
+    }
+    prior
+}
+
+/// Omits any `<vivy_mood>`, `<memory_files>`, or `<asker_about>` block from `texts` that is
+/// byte-identical to the latest prior occurrence in `prior`, dropping entries that become
+/// empty so follow-up turns omit redundant context.
+fn diff_follow_up_context(
+    texts: Vec<String>,
+    prior: &std::collections::HashMap<&'static str, String>,
+) -> Vec<String> {
+    if prior.is_empty() {
+        return texts;
+    }
+    let mut out = Vec::with_capacity(texts.len());
+    for mut entry in texts {
+        for tag in DIFFED_CONTEXT_TAGS {
+            if let Some(prev) = prior.get(tag)
+                && let Some(cur) = extract_tag_block(&entry, tag)
+                && cur == prev.as_str()
+            {
+                let cur_owned = cur.to_string();
+                entry = entry.replacen(&cur_owned, "", 1);
+            }
+        }
+        let cleaned: Vec<&str> = entry
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            out.push(cleaned.join("\n"));
+        }
+    }
+    out
+}
+
 /// An answer and the question it answers, found from one of the answer's messages.
 struct FoundAnswer {
     question_id: i64,
@@ -986,5 +1103,99 @@ mod tests {
             }],
         )];
         assert!(!needs_self_context(&with_self_ctx));
+    }
+
+    #[test]
+    fn follow_up_context_diffing_omits_identical_tags_and_reemits_on_change() {
+        let make_turn = |text: &str| store::Turn {
+            id: 1,
+            parent_id: None,
+            role: Role::User,
+            author_id: 1,
+            parts: vec![StoredPart::Context {
+                text: text.to_string(),
+            }],
+            provider: None,
+            model: None,
+            continuation_id: None,
+            native_json: None,
+            channel_id: 1,
+            started_at: None,
+            error: None,
+            created_at: 0,
+        };
+        let t1 = "<vivy_self>curious</vivy_self>\n\
+                  <vivy_mood>cozy</vivy_mood>\n\
+                  <memory_files>\n/memories/a.md (1.0K)\n</memory_files>\n\
+                  <asker_about path=\"/memories/users/1/about.md\">\nCherry\n</asker_about>";
+        let chain = vec![make_turn(t1)];
+        let prior = prior_context_tags(&chain);
+
+        // Identical follow-up context omits all 3 tags completely.
+        let identical = "<vivy_mood>cozy</vivy_mood>\n\
+                         <memory_files>\n/memories/a.md (1.0K)\n</memory_files>\n\
+                         <asker_about path=\"/memories/users/1/about.md\">\nCherry\n</asker_about>";
+        assert!(diff_follow_up_context(vec![identical.to_string()], &prior).is_empty());
+
+        // When only mood changes, only <vivy_mood> is emitted.
+        let mood_changed = "<vivy_mood>sleepy</vivy_mood>\n\
+                            <memory_files>\n/memories/a.md (1.0K)\n</memory_files>\n\
+                            <asker_about path=\"/memories/users/1/about.md\">\nCherry\n</asker_about>";
+        assert_eq!(
+            diff_follow_up_context(vec![mood_changed.to_string()], &prior),
+            vec!["<vivy_mood>sleepy</vivy_mood>"]
+        );
+
+        // Different asker in the chain is never treated as identical.
+        let other_asker = "<vivy_mood>cozy</vivy_mood>\n\
+                           <memory_files>\n/memories/a.md (1.0K)\n</memory_files>\n\
+                           <asker_about path=\"/memories/users/2/about.md\">\nBob\n</asker_about>";
+        assert_eq!(
+            diff_follow_up_context(vec![other_asker.to_string()], &prior),
+            vec!["<asker_about path=\"/memories/users/2/about.md\">\nBob\n</asker_about>"]
+        );
+    }
+
+    #[test]
+    fn chat_tool_concurrency_classifies_read_only_and_mutating_tools() {
+        use serde_json::json;
+        let chat = Chat::default();
+        for ro in [
+            "get_current_time",
+            "get_channel_info",
+            "list_channels",
+            "get_user_info",
+            "get_pinned_messages",
+            "list_server_events",
+            "get_message",
+            "list_server_emoji",
+            avatar::TOOL,
+            look_back::TOOL,
+            "search_messages",
+            "read_recent_messages",
+        ] {
+            assert_eq!(
+                chat.tool_concurrency(ro, &json!({})),
+                ToolConcurrency::ReadOnly
+            );
+        }
+        assert_eq!(
+            chat.tool_concurrency(blocklist::TOOL, &json!({"action": "list"})),
+            ToolConcurrency::ReadOnly
+        );
+        assert_eq!(
+            chat.tool_concurrency(blocklist::TOOL, &json!({"action": "add"})),
+            ToolConcurrency::Mutating
+        );
+        assert_eq!(
+            chat.tool_concurrency(blocklist::TOOL, &json!({})),
+            ToolConcurrency::Mutating
+        );
+        for mutating in [react::TOOL, poll::TOOL, emoji::DESCRIBE_TOOL] {
+            assert_eq!(
+                chat.tool_concurrency(mutating, &json!({})),
+                ToolConcurrency::Mutating
+            );
+        }
     }
 }
