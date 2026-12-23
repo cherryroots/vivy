@@ -104,18 +104,27 @@ fn play(rules: Rules, rng: &mut Rng) -> Season {
                     chosen.into_iter().map(|o| (o, each)).collect()
                 }
                 Style::Favourite => {
-                    let best = *left.iter().max_by_key(|&&o| (total(o), o)).unwrap();
-                    let pick = if total(best) == 0 { random(rng) } else { best };
+                    let pick = if rules.sealed_bets() {
+                        random(rng)
+                    } else {
+                        let best = *left.iter().max_by_key(|&&o| (total(o), o)).unwrap();
+                        if total(best) == 0 { random(rng) } else { best }
+                    };
                     vec![(pick, money * 30 / 100)]
                 }
                 Style::LongShot => {
-                    let least = left.iter().map(|&o| total(o)).min().unwrap();
-                    let cands: Vec<u64> = left
-                        .iter()
-                        .copied()
-                        .filter(|&o| total(o) == least)
-                        .collect();
-                    vec![(cands[rng.below(cands.len())], money * 20 / 100)]
+                    let pick = if rules.sealed_bets() {
+                        random(rng)
+                    } else {
+                        let least = left.iter().map(|&o| total(o)).min().unwrap();
+                        let cands: Vec<u64> = left
+                            .iter()
+                            .copied()
+                            .filter(|&o| total(o) == least)
+                            .collect();
+                        cands[rng.below(cands.len())]
+                    };
+                    vec![(pick, money * 20 / 100)]
                 }
                 Style::Casual => {
                     let pct = 10 + rng.below(41) as i64;

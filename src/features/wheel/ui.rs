@@ -9,9 +9,10 @@ use twilight_model::channel::message::component::{ButtonStyle, Component};
 use crate::util::discord::{Modal, TextBox, button, buttons, emoji, menu, menu_option, menu_row};
 
 use super::ledger::{
-    BET_CAP, CLAIM, RoundLedger, Rules, Season, TAX_THRESHOLD, can_undo, check_bet,
+    BET_CAP, CLAIM, RoundLedger, Rules, STARTING_BALANCE, Season, TAX_THRESHOLD, can_undo,
+    check_bet, is_season_over,
 };
-use crate::util::shorten;
+use crate::util::{count, shorten};
 
 /// Display names by user ID, looked up before rendering.
 pub type Names = HashMap<u64, String>;
@@ -440,7 +441,10 @@ pub fn status_buttons(view: &View) -> Vec<Component> {
     }
 
     let round = view.season.rounds[view.index].id;
-    let first = if view.is_latest() {
+    let is_open = view.is_latest()
+        && view.season.rounds[view.index].winner.is_none()
+        && !is_season_over(view.season);
+    let first = if is_open {
         vec![
             make_btn(Action::Claim { round }, "Claim", "🪙", ButtonStyle::Primary),
             make_btn(Action::Bet { round }, "Bet", "💸", ButtonStyle::Secondary),
@@ -459,12 +463,15 @@ pub fn status_buttons(view: &View) -> Vec<Component> {
             make_btn(Action::OpenAdmin, "Admin", "⚙️", ButtonStyle::Secondary),
         ]
     } else {
-        let mut first = vec![make_btn(
-            Action::Current,
-            "View Current Round",
-            "🎯",
-            ButtonStyle::Primary,
-        )];
+        let mut first = Vec::new();
+        if !view.is_latest() {
+            first.push(make_btn(
+                Action::Current,
+                "View Current Round",
+                "🎯",
+                ButtonStyle::Primary,
+            ));
+        }
         if view.undoable() {
             first.push(make_btn(
                 Action::Undo { round },
@@ -553,10 +560,16 @@ pub fn winner_confirmation(
     on: u64,
     winner_label: &str,
     message: u64,
+    ends_season: bool,
 ) -> (String, Vec<Component>) {
+    let detail = if ends_season {
+        "This settles bets, updates balances, and ends the season (only 1 option will remain)."
+    } else {
+        "This settles bets, updates balances, and posts the next round."
+    };
     let text = format!(
         "Confirm **{winner_label}** as the winner of **Round {round_number}**?\n\
-         -# This settles bets, updates balances, and posts the next round."
+         -# {detail}"
     );
     let confirm = button(
         Action::ConfirmWinner { round, on, message }.custom_id(),
@@ -678,17 +691,13 @@ pub fn bet_slip(
     if let Some(note) = note {
         lines.push(note.to_string());
     }
-    lines.push(match (numbers.rules, numbers.odds(on)) {
-        (Rules::Pool, Some(odds)) => format!(
-            "{} is on it, which pays ×{odds:.1} right now. The pot is {}.",
-            numbers.total_on(on),
-            numbers.pot
+    lines.push(match numbers.rules {
+        Rules::Pool if numbers.carried > 0 => format!(
+            "🔒 Bets and odds are sealed until the winner is set. Carried pot: **{}**.",
+            numbers.carried
         ),
-        (Rules::Pool, None) => format!(
-            "Nobody has bet on {on_name} yet: a bet here would take the whole pot of {}.",
-            numbers.pot
-        ),
-        (Rules::Classic, _) => format!(
+        Rules::Pool => "🔒 Bets and odds are sealed until the winner is set.".to_string(),
+        Rules::Classic => format!(
             "A winning bet pays ×{}.",
             numbers.options_left.len().saturating_sub(1)
         ),
@@ -698,36 +707,65 @@ pub fn bet_slip(
     let cap = numbers
         .usable(user)
         .saturating_add(mine.map_or(0, |b| b.amount));
-    lines.push(format!(
-        "You have {money} this round and have bet {bet} of it. You can put up to {cap} on {on_name}."
-    ));
-    if let Some(mine) = mine {
-        let back = numbers.result(mine, on).saturating_add(mine.amount);
+    let betting_closed = is_season_over(season) || numbers.options_left.len() <= 1;
+    let user_bets_count = season
+        .rounds
+        .last()
+        .map_or(0, |r| r.bets.iter().filter(|b| b.by == user).count());
+    let at_max_bets = !betting_closed && mine.is_none() && user_bets_count >= numbers.max_bets();
+
+    if betting_closed || at_max_bets {
         lines.push(format!(
-            "Your bet on {on_name}: **{}**. If {on_name} won now, you'd get {back} back.",
-            mine.amount
+            "You have {money} this round and have bet {bet} of it."
+        ));
+    } else {
+        lines.push(format!(
+            "You have {money} this round and have bet {bet} of it. You can put up to {cap} on {on_name}."
         ));
     }
-    if standing.is_some_and(|s| s.under_threshold()) {
+    if let Some(mine) = mine {
+        if numbers.rules.sealed_bets() {
+            lines.push(format!(
+                "Your sealed bet on {on_name}: **{}**.",
+                mine.amount
+            ));
+        } else {
+            let back = numbers.result(mine, on).saturating_add(mine.amount);
+            lines.push(format!(
+                "Your bet on {on_name}: **{}**. If {on_name} won now, you'd get {back} back.",
+                mine.amount
+            ));
+        }
+    }
+    if !betting_closed && standing.is_some_and(|s| s.under_threshold()) {
         lines.push(format!(
             "-# Bet at least {} in total ({TAX_THRESHOLD}%) to avoid the tax.",
             standing.map_or(0, |s| s.safe_bet())
         ));
     }
-    if numbers.rules == Rules::Pool {
-        lines.push("-# The odds change as others bet, until the winner is set.".to_string());
+    if betting_closed {
+        lines.push(if is_season_over(season) {
+            "-# This season is complete — betting is closed.".to_string()
+        } else {
+            "-# Need at least 2 options on the wheel before betting.".to_string()
+        });
+    } else if numbers.rules == Rules::Pool {
+        lines.push(
+            "-# All bets are revealed and the pot is split once the winner is set.".to_string(),
+        );
     }
 
-    let user_bets_count = season
-        .rounds
-        .last()
-        .map_or(0, |r| r.bets.iter().filter(|b| b.by == user).count());
-    let at_max_bets = mine.is_none() && user_bets_count >= numbers.max_bets();
     if at_max_bets {
-        lines.push(format!(
-            "-# You've reached the max of {} bets this round — remove another bet first.",
-            numbers.max_bets()
-        ));
+        lines.push(match numbers.rules {
+            Rules::Pool => {
+                "-# You already have a sealed bet on another option this round — remove it first to switch."
+                    .to_string()
+            }
+            Rules::Classic => format!(
+                "-# You've reached the max of {} this round — remove another bet first.",
+                count(numbers.max_bets(), "bet")
+            ),
+        });
     }
 
     let percents: &[i64] = match numbers.rules {
@@ -788,7 +826,7 @@ pub fn bet_slip(
             "Other amount…",
             ButtonStyle::Secondary,
         )
-        .disabled(at_max_bets),
+        .disabled(betting_closed || at_max_bets),
     );
 
     let mut nav_row = vec![
@@ -797,7 +835,8 @@ pub fn bet_slip(
             "Another Option",
             ButtonStyle::Secondary,
         )
-        .emoji(emoji("🔀")),
+        .emoji(emoji("🔀"))
+        .disabled(betting_closed),
     ];
     if mine.is_some() {
         nav_row.push(
@@ -806,7 +845,8 @@ pub fn bet_slip(
                 "Remove Bet",
                 ButtonStyle::Danger,
             )
-            .emoji(emoji("↩️")),
+            .emoji(emoji("↩️"))
+            .disabled(betting_closed),
         );
     }
 
@@ -890,9 +930,21 @@ fn clean_text(input: &str, max: usize, what: &str, plural: &str) -> Result<Optio
 
 /// What the Help button says: how to play, under the season's rules.
 pub fn help_text(rules: Rules) -> String {
+    let claim_line = match rules {
+        Rules::Pool => format!(
+            "- **Starting balance & Claim**: you start the season with {STARTING_BALANCE} on your first round, and **Claim** gives you {CLAIM} once every round."
+        ),
+        Rules::Classic => format!("- **Claim** gives you {CLAIM} once every round."),
+    };
+    let bet_line = match rules {
+        Rules::Pool => format!(
+            "- **Bet** on 1 option per round: pick an option, then a share of your money, or type an amount like `50` under Other amount. Your bet can be at most {BET_CAP}% of your money. Bets and odds stay **sealed** until an admin sets the winner. Betting on the same option again changes that bet, and **Remove bet** takes it back while the round is open."
+        ),
+        Rules::Classic => "- **Bet** on the options you think will win: pick an option, then a share of your money, or type an amount like `50` under Other amount. The bet slip shows what the option pays right now. You can bet on up to half of the options left. Betting on the same option again changes that bet, and **Remove bet** takes it back while the round is open.".to_string(),
+    };
     let payouts = match rules {
         Rules::Pool => {
-            "- **The pot**: all bets of a round, and the taxes, go into one pot. When an admin sets the winner, everyone who bet on it shares the pot by how much they bet. The fewer people back an option, the more it pays: the picture shows each option's payout right now (×2.5 means a bet of 10 gets 25 back). If nobody bet on the winner, the pot carries over to the next round."
+            "- **The pot**: all bets of a round, and the taxes, go into one pot. When an admin sets the winner, all bets are revealed and everyone who bet on it shares the pot by how much they bet. The fewer people back an option, the more it pays. If nobody bet on the winner, the pot carries over to the next round."
         }
         Rules::Classic => {
             "- **Payouts**: a winning bet pays its amount × (options left − 1). A losing bet is lost."
@@ -902,15 +954,9 @@ pub fn help_text(rules: Rules) -> String {
         Rules::Pool => " That tax goes into the pot.",
         Rules::Classic => "",
     };
-    let cap = match rules {
-        Rules::Pool => {
-            format!(" Your bets in one round can add up to at most {BET_CAP}% of your money.")
-        }
-        Rules::Classic => String::new(),
-    };
     let short = match rules {
         Rules::Pool => format!(
-            "Each round: press **Claim**, then **Bet** {TAX_THRESHOLD}–{BET_CAP}% of your money on who you think wins. Winners share the pot."
+            "Each round: press **Claim**, then **Bet** {TAX_THRESHOLD}–{BET_CAP}% of your money on 1 option. Bets stay sealed until the winner is set, and winners share the pot."
         ),
         Rules::Classic => format!(
             "Each round: press **Claim**, then **Bet** at least {TAX_THRESHOLD}% of your money on who you think wins. Winning bets pay out, losing ones are lost."
@@ -920,12 +966,12 @@ pub fn help_text(rules: Rules) -> String {
         "**How the movie wheel works**
 {short}
 
-- **Claim** gives you {CLAIM} once every round.
-- **Bet** on the options you think will win: pick an option, then a share of your money, or type an amount like `50` under Other amount. The bet slip shows what the option pays right now. You can bet on up to half of the options left.{cap} Betting on the same option again changes that bet, and **Remove bet** takes it back while the round is open.
+{claim_line}
+{bet_line}
 - **Bet at least {TAX_THRESHOLD}%** of your money every round. Otherwise you lose 3% of your money for every missing percentage point when the round ends, up to 30%.{tax}
 {payouts}
 - **Change Name** sets the name the wheel shows for you; leave it empty to go back to your Discord name.
-- An option leaves the wheel once it has won. Admins manage players, movies, bets, and seasons in `/wheel admin` (or the ⚙️ Admin button)."
+- An option leaves the wheel once it has won. Once only 1 option remains, betting ends automatically and the season is complete. Admins manage players, movies, bets, and seasons in `/wheel admin` (or the ⚙️ Admin button)."
     )
 }
 
@@ -973,7 +1019,7 @@ mod tests {
             id: 1,
             number: 1,
             rules: Default::default(),
-            options: vec![1, 2],
+            options: vec![1, 2, 3],
             movies: Default::default(),
             rounds: vec![
                 Round {
@@ -1051,6 +1097,33 @@ mod tests {
                 "Help"
             ]
         );
+
+        // Final resolved round of a completed season (only 1 option remains, no next round):
+        // no Claim/Bet/Winner buttons, no View Current Round, and Undo Winner stays available.
+        let complete = Season {
+            id: 2,
+            number: 2,
+            rules: Rules::Pool,
+            options: vec![1, 2],
+            movies: Default::default(),
+            rounds: vec![Round {
+                id: 10,
+                number: 1,
+                winner: Some(2),
+                claims: vec![1, 2],
+                bets: vec![bet(1, 2, 60)],
+            }],
+        };
+        assert_eq!(
+            labels(&complete, 0, true),
+            [
+                "Undo Winner",
+                "Admin",
+                "Balance Graph",
+                "Change Name",
+                "Help"
+            ]
+        );
     }
 
     #[test]
@@ -1059,6 +1132,8 @@ mod tests {
             assert!(help_text(rules).len() < 2000);
         }
         assert!(help_text(Rules::Pool).contains("pot"));
+        assert!(help_text(Rules::Pool).contains("sealed"));
+        assert!(help_text(Rules::Pool).contains(&STARTING_BALANCE.to_string()));
         assert!(!help_text(Rules::Classic).contains("pot"));
     }
 
@@ -1214,8 +1289,9 @@ mod tests {
     }
 
     #[test]
-    fn bet_slip_shows_odds_and_limits() {
-        // Pool rules. Alice (1) has 200 and bet 40 on Bob (2); Charlie (3) bet 60 on Dana (4).
+    fn bet_slip_sealed_pool_hides_other_bets_and_enforces_one_option() {
+        // Pool rules: Alice (1) claimed (500 + 100 = 600) and bet 120 on Bob (2);
+        // Charlie (3) claimed (600) and bet 240 on Dana (4).
         let season = Season {
             id: 1,
             number: 2,
@@ -1225,19 +1301,24 @@ mod tests {
             rounds: vec![Round {
                 id: 5,
                 number: 1,
-                claims: vec![1, 1, 3],
-                bets: vec![bet(1, 2, 40), bet(3, 4, 60)],
+                claims: vec![1, 3],
+                bets: vec![bet(1, 2, 120), bet(3, 4, 240)],
                 ..Round::default()
             }],
         };
         let numbers = ledger(&season);
-        let (text, rows) = bet_slip(&season, &numbers[0], 1, 2, "Bob", 99, Some("✅ Bet 40."));
-        assert!(text.contains("✅ Bet 40."), "{text}");
-        assert!(text.contains("40 is on it, which pays ×2.5 right now. The pot is 100."));
+        let (text, rows) = bet_slip(&season, &numbers[0], 1, 2, "Bob", 99, Some("✅ Bet 120."));
+        assert!(text.contains("✅ Bet 120."), "{text}");
+        assert!(text.contains("sealed until the winner is set"), "{text}");
+        // Must NEVER leak live odds, other players' bets (240), or the live pot (360).
+        assert!(!text.contains("×"), "{text}");
+        assert!(!text.contains("240"), "{text}");
+        assert!(!text.contains("360"), "{text}");
+        assert!(!text.contains("you'd get"), "{text}");
         assert!(text.contains(
-            "You have 200 this round and have bet 40 of it. You can put up to 100 on Bob."
+            "You have 600 this round and have bet 120 of it. You can put up to 300 on Bob."
         ));
-        assert!(text.contains("Your bet on Bob: **40**. If Bob won now, you'd get 100 back."));
+        assert!(text.contains("Your sealed bet on Bob: **120**."), "{text}");
         let rows = serde_json::to_value(rows).unwrap();
         let buttons = rows[0]["components"].as_array().unwrap();
         let labels: Vec<&str> = buttons
@@ -1246,13 +1327,13 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["10% · 20", "25% · 50", "50% · 100", "Other amount…"]
+            ["10% · 60", "25% · 150", "50% · 300", "Other amount…"]
         );
         let disabled: Vec<bool> = buttons
             .iter()
             .map(|b| b["disabled"].as_bool().unwrap_or(false))
             .collect();
-        // Changing the bet on Bob frees its 40, so even 50% (100) fits under the cap.
+        // Changing the bet on Bob frees its 120, so even 50% (300) fits under the cap.
         assert_eq!(disabled, [false, false, false, false]);
         // Second row includes Another Option + Remove Bet since Alice has a bet on Bob.
         let nav_labels: Vec<&str> = rows[1]["components"]
@@ -1263,38 +1344,26 @@ mod tests {
             .collect();
         assert_eq!(nav_labels, ["Another Option", "Remove Bet"]);
 
-        // On Dana, Alice can add at most 60 more (50% = 100 is locked, so dynamic Max · 60 appears).
+        // On Dana, Alice already used her 1 sealed bet on Bob: all stake buttons & Other amount
+        // are locked, no contradictory "You can put up to" hint is shown, and Charlie's 240 bet
+        // on Dana is NOT revealed.
         let (text, rows) = bet_slip(&season, &numbers[0], 1, 4, "Dana", 99, None);
+        assert!(text.contains("already have a sealed bet"), "{text}");
         assert!(
-            text.contains("60 is on it, which pays ×1.7 right now."),
-            "{text}"
+            !text.contains("You can put up to"),
+            "bet_slip must not contradict at_max_bets lock: {text}"
         );
-        assert!(!text.contains("Your bet on"));
+        assert!(!text.contains("240"), "{text}");
+        assert!(!text.contains("×"), "{text}");
+        assert!(!text.contains("Your sealed bet on"), "{text}");
         let rows = serde_json::to_value(rows).unwrap();
-        let dana_labels: Vec<&str> = rows[0]["components"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|b| b["label"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            dana_labels,
-            [
-                "10% · 20",
-                "25% · 50",
-                "50% · 100",
-                "Max · 60",
-                "Other amount…"
-            ]
-        );
         let disabled: Vec<bool> = rows[0]["components"]
             .as_array()
             .unwrap()
             .iter()
             .map(|b| b["disabled"].as_bool().unwrap_or(false))
             .collect();
-        assert_eq!(disabled, [false, false, true, false, false]);
-        // Without a bet on Dana, second row has only Another Option.
+        assert_eq!(disabled, [true, true, true, true]);
         let nav_labels: Vec<&str> = rows[1]["components"]
             .as_array()
             .unwrap()
@@ -1303,12 +1372,104 @@ mod tests {
             .collect();
         assert_eq!(nav_labels, ["Another Option"]);
 
-        // Nobody bet on Alice yet.
+        // Unbacked option Alice also gives no "nobody has bet yet" hint.
         let (text, _) = bet_slip(&season, &numbers[0], 1, 1, "Alice", 99, None);
+        assert!(!text.contains("Nobody has bet"), "{text}");
+        assert!(!text.contains("whole pot"), "{text}");
+
+        // Closed / 1-option trailing round: must NOT falsely claim user already has a bet on
+        // another option, and must disable Other amount / Another Option / Remove Bet even when
+        // the user had a pre-existing bet on `on`.
+        let closed = Season {
+            id: 2,
+            number: 3,
+            rules: Rules::Pool,
+            options: vec![1, 2],
+            movies: Default::default(),
+            rounds: vec![
+                Round {
+                    id: 10,
+                    number: 1,
+                    winner: Some(1),
+                    claims: vec![1, 2],
+                    bets: vec![],
+                },
+                Round {
+                    id: 11,
+                    number: 2,
+                    winner: None,
+                    claims: vec![1, 2],
+                    bets: vec![bet(1, 2, 100)],
+                },
+            ],
+        };
+        let closed_ledgers = ledger(&closed);
+        // Bob has no bets on the closed round: must say season is complete, not "already have a sealed bet".
+        let (bob_text, bob_rows) = bet_slip(&closed, &closed_ledgers[1], 2, 2, "Bob", 99, None);
+        assert!(bob_text.contains("season is complete"), "{bob_text}");
         assert!(
-            text.contains("a bet here would take the whole pot of 100"),
+            !bob_text.contains("already have a sealed bet"),
+            "false at_max_bets on closed round: {bob_text}"
+        );
+        assert!(!bob_text.contains("You can put up to"), "{bob_text}");
+        let bob_rows = serde_json::to_value(bob_rows).unwrap();
+        for row in bob_rows.as_array().unwrap() {
+            for btn in row["components"].as_array().unwrap() {
+                assert!(
+                    btn["disabled"].as_bool().unwrap_or(false),
+                    "all buttons must be disabled on closed round: {btn}"
+                );
+            }
+        }
+        // Alice has an existing bet on Bob on the closed round: Other amount and Remove Bet are disabled too.
+        let (alice_text, alice_rows) = bet_slip(&closed, &closed_ledgers[1], 1, 2, "Bob", 99, None);
+        assert!(alice_text.contains("season is complete"), "{alice_text}");
+        let alice_rows = serde_json::to_value(alice_rows).unwrap();
+        for row in alice_rows.as_array().unwrap() {
+            for btn in row["components"].as_array().unwrap() {
+                assert!(
+                    btn["disabled"].as_bool().unwrap_or(false),
+                    "all buttons must be disabled when season is complete: {btn}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bet_slip_classic_shows_multiplier_and_multi_bet_max() {
+        let season = Season {
+            id: 1,
+            number: 1,
+            rules: Rules::Classic,
+            options: vec![1, 2, 3, 4],
+            movies: Default::default(),
+            rounds: vec![Round {
+                id: 5,
+                number: 1,
+                claims: vec![1, 1],
+                bets: vec![bet(1, 2, 120)],
+                ..Round::default()
+            }],
+        };
+        let numbers = ledger(&season);
+        let (text, _) = bet_slip(&season, &numbers[0], 1, 2, "Bob", 99, None);
+        assert!(text.contains("A winning bet pays ×3."), "{text}");
+        assert!(
+            text.contains("Your bet on Bob: **120**. If Bob won now, you'd get 480 back."),
             "{text}"
         );
+
+        // On Dana (2nd option), Alice has 80 remaining out of 200 -> 50% (100) and 100% (200)
+        // are locked, while 10% (20) and 25% (50) stay enabled.
+        let (_, rows) = bet_slip(&season, &numbers[0], 1, 4, "Dana", 99, None);
+        let rows = serde_json::to_value(rows).unwrap();
+        let disabled: Vec<bool> = rows[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["disabled"].as_bool().unwrap_or(false))
+            .collect();
+        assert_eq!(disabled, [false, false, true, true, false]);
     }
 
     #[test]

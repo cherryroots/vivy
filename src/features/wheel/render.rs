@@ -7,7 +7,9 @@
 //! round, which grows with every player and option, is therefore wide, in two columns. A
 //! resolved round is one table and stays narrow, which suits both.
 
-use super::ledger::{OutcomeKind, Rules, Standing, TAX_THRESHOLD, outcomes};
+use super::ledger::{
+    BET_CAP, OutcomeKind, Rules, Standing, TAX_THRESHOLD, is_sealed, is_season_over, outcomes,
+};
 use super::ui::View;
 use crate::util::count;
 use crate::util::svg::{
@@ -61,7 +63,7 @@ fn open(svg: &mut Svg, view: &View) {
         &mut right
     };
     // Who still has to play, while the round is open.
-    if view.active && view.is_latest() {
+    if view.active && view.is_latest() && !is_season_over(view.season) {
         waiting_on(shorter, view);
     }
     already_won(shorter, view);
@@ -79,34 +81,122 @@ fn side_by_side(svg: &mut Svg, left: Svg, right: Svg) {
 
 /// "Round 4  OPEN" with the options left, how many of them one may bet on, and the payouts.
 fn open_header(svg: &mut Svg, view: &View) {
+    let round = &view.season.rounds[view.index];
     let numbers = &view.ledger[view.index];
     let left = numbers.options_left.len();
-    let (state, color) = if view.active && view.is_latest() {
+    let over = is_season_over(view.season);
+    let (state, color) = if over {
+        if view.active {
+            ("COMPLETE", GREEN)
+        } else {
+            ("ENDED", DIM)
+        }
+    } else if view.active && view.is_latest() {
         ("OPEN", GREEN)
     } else {
         ("ENDED", DIM)
     };
-    let payouts = match numbers.rules {
-        Rules::Classic => format!("winning bets pay ×{}", left.saturating_sub(1)),
-        Rules::Pool if numbers.carried > 0 => {
-            format!("pot {} ({} carried over)", numbers.pot, numbers.carried)
-        }
-        Rules::Pool => format!("pot {}", numbers.pot),
+    let sub = if over {
+        format!("{} left  ·  season complete", count(left, "option"))
+    } else if left <= 1 {
+        format!(
+            "{} left  ·  add at least 2 options to start betting",
+            count(left, "option")
+        )
+    } else if is_sealed(numbers.rules, round) {
+        let placed = count(round.bets.len(), "bet");
+        let carried = if numbers.carried > 0 {
+            format!("  ·  {} carried over", numbers.carried)
+        } else {
+            String::new()
+        };
+        format!("{left} options left  ·  1 sealed pick each  ·  {placed} placed{carried}")
+    } else {
+        let payouts = match numbers.rules {
+            Rules::Classic => format!("winning bets pay ×{}", left.saturating_sub(1)),
+            Rules::Pool if numbers.carried > 0 => {
+                format!("pot {} ({} carried over)", numbers.pot, numbers.carried)
+            }
+            Rules::Pool => format!("pot {}", numbers.pot),
+        };
+        format!(
+            "{left} options left  ·  bet on up to {}  ·  {payouts}",
+            numbers.max_bets()
+        )
     };
-    let sub = format!(
-        "{left} options left  ·  bet on up to {}  ·  {payouts}",
-        numbers.max_bets()
-    );
     header(svg, view, state, color, &sub);
 }
 
 /// Everyone's money, bet and tax, richest first, with the tax rule under it.
+/// Under sealed Pool rules, individual bet amounts, percentages, and projected taxes stay
+/// hidden until the round resolves.
 fn standings_table(svg: &mut Svg, view: &View) {
+    let round = &view.season.rounds[view.index];
     let numbers = &view.ledger[view.index];
+    let sealed = is_sealed(numbers.rules, round);
     svg.section("Standings");
     let standings = sorted_by_money(view, &numbers.standings);
     if standings.is_empty() {
         svg.note("Nobody has played yet. Press Claim to get started.");
+    } else if sealed {
+        let (money, status) = (306.0, svg.width - 24.0);
+        svg.y += 6.0;
+        for (x, label) in [(money, "Money"), (status, "Status")] {
+            svg.text(
+                x,
+                svg.y + 8.0,
+                label,
+                Style::new(12.0, DIM).weight(500).end(),
+            );
+        }
+        svg.y += 16.0;
+        for (n, s) in standings.iter().enumerate() {
+            let y = svg.y;
+            svg.stripe(n, 32.0);
+            let rank = (n + 1).to_string();
+            svg.text(
+                36.0,
+                y + 21.0,
+                &rank,
+                Style::new(13.0, DIM).weight(600).middle(),
+            );
+            svg.text(
+                52.0,
+                y + 21.0,
+                &short(view.name(s.user)),
+                Style::new(16.0, TEXT).weight(600),
+            );
+            svg.text(
+                money,
+                y + 21.0,
+                &s.money.to_string(),
+                Style::new(16.0, TEXT).weight(600).end(),
+            );
+            let (status_text, status_color, status_weight) = if s.bet > 0 {
+                ("bet sealed", GREEN, 600)
+            } else if round.claims.contains(&s.user) {
+                ("no bet yet", AMBER, 600)
+            } else {
+                ("not claimed", DIM, 500)
+            };
+            svg.text(
+                status,
+                y + 21.0,
+                status_text,
+                Style::new(15.0, status_color).weight(status_weight).end(),
+            );
+            svg.y += 32.0;
+        }
+        svg.y += 18.0;
+        let footer = if is_season_over(view.season) {
+            "Season complete — betting and tax are closed.".to_string()
+        } else if numbers.options_left.len() <= 1 {
+            "Betting opens once at least 2 options are on the wheel.".to_string()
+        } else {
+            format!("Bet {TAX_THRESHOLD}–{BET_CAP}% on 1 option each round to avoid the tax.")
+        };
+        svg.text(24.0, svg.y, &footer, Style::new(13.0, DIM));
+        svg.y += 14.0;
     } else {
         // Shown small (a third of this size on a phone, about half on a computer), so the
         // text is big and there's no decoration: the numbers say it.
@@ -184,22 +274,28 @@ fn standings_table(svg: &mut Svg, view: &View) {
         }
         // The tax rule itself is in Help; one short line is enough here.
         svg.y += 18.0;
-        svg.text(
-            24.0,
-            svg.y,
-            &format!("Bet at least {TAX_THRESHOLD}% each round to avoid the tax."),
-            Style::new(13.0, DIM),
-        );
+        let footer = if is_season_over(view.season) {
+            "Season complete — betting and tax are closed.".to_string()
+        } else if numbers.options_left.len() <= 1 {
+            "Betting opens once at least 2 options are on the wheel.".to_string()
+        } else {
+            format!("Bet at least {TAX_THRESHOLD}% each round to avoid the tax.")
+        };
+        svg.text(24.0, svg.y, &footer, Style::new(13.0, DIM));
         svg.y += 14.0;
     }
 }
 
-/// The options still on the wheel, most bet on first, with who bet what on each. An
-/// option with bets takes two lines: its name and what is on it, then its movie and the
-/// bets. Options nobody bet on come last, two to a row.
+/// The options still on the wheel. Under sealed Pool rules, lists all remaining options
+/// alphabetically with their movies and hides every bet, total, and live odd. Under Classic
+/// rules, groups bets by option, most bet on first.
 fn bets_table(svg: &mut Svg, view: &View) {
     let round = &view.season.rounds[view.index];
     let numbers = &view.ledger[view.index];
+    if is_sealed(numbers.rules, round) {
+        sealed_options_table(svg, view);
+        return;
+    }
     let right = svg.width - 32.0;
     svg.section("Bets this round");
     if numbers.options_left.is_empty() {
@@ -432,7 +528,11 @@ fn resolved(svg: &mut Svg, view: &View) {
             numbers.options_left.len().saturating_sub(1)
         ),
         Rules::Pool if numbers.total_on(winner) == 0 => {
-            format!("nobody won the pot of {}, it carries over", numbers.pot)
+            if is_season_over(view.season) && view.is_latest() {
+                format!("nobody won the pot of {}", numbers.pot)
+            } else {
+                format!("nobody won the pot of {}, it carries over", numbers.pot)
+            }
         }
         Rules::Pool => format!("pot {}", numbers.pot),
     };
@@ -446,7 +546,155 @@ fn resolved(svg: &mut Svg, view: &View) {
     winner_box(svg, view, winner);
     svg.y += 14.0;
     results_table(svg, view);
+    if numbers.rules == Rules::Pool && !round.bets.is_empty() {
+        svg.y += 26.0;
+        bets_revealed(svg, view, winner);
+    }
     svg.y += 24.0;
+}
+
+/// Sealed Pool open round: lists all remaining options alphabetically with their movies,
+/// without leaking bet totals, odds, or which options have bets.
+fn sealed_options_table(svg: &mut Svg, view: &View) {
+    let numbers = &view.ledger[view.index];
+    svg.section("Options on the wheel");
+    if numbers.options_left.is_empty() {
+        svg.note("Nobody is on the wheel yet. Admins can add players in /wheel admin.");
+        return;
+    }
+    svg.y += 4.0;
+    let banner = if is_season_over(view.season) {
+        "Season complete — betting is closed.".to_string()
+    } else if numbers.options_left.len() <= 1 {
+        "Add at least 2 options to start betting.".to_string()
+    } else if numbers.carried > 0 {
+        format!(
+            "Bets sealed until resolved  ·  {} carried over",
+            numbers.carried
+        )
+    } else {
+        "Bets & odds are sealed until the winner is set.".to_string()
+    };
+    let banner_h = 34.0;
+    svg.rect(
+        [16.0, svg.y, svg.width - 32.0, banner_h],
+        BLUE,
+        6.0,
+        "fill-opacity=\"0.12\"",
+    );
+    svg.rect([16.0, svg.y, 4.0, banner_h], BLUE, 2.0, "");
+    svg.text(
+        30.0,
+        svg.y + 21.0,
+        &fit(&banner, svg.width - 54.0, 13.0),
+        Style::new(13.0, BLUE).weight(600),
+    );
+    svg.y += banner_h + 10.0;
+
+    // Sort purely by display name (and user ID tiebreaker) so order leaks nothing about bets.
+    let mut options = numbers.options_left.clone();
+    options.sort_by(|a, b| view.name(*a).cmp(view.name(*b)).then_with(|| a.cmp(b)));
+
+    let width = (svg.width - 40.0) / 2.0;
+    for pair in options.chunks(2) {
+        let height = if pair.iter().any(|&o| view.movie(o).is_some()) {
+            56.0
+        } else {
+            36.0
+        };
+        for (n, &option) in pair.iter().enumerate() {
+            let x = 16.0 + (width + 8.0) * n as f32;
+            svg.rect([x, svg.y, width, height], ROW, 6.0, "");
+            svg.text(
+                x + 14.0,
+                svg.y + 22.0,
+                &short(view.name(option)),
+                Style::new(16.0, TEXT).weight(600),
+            );
+            if let Some(movie) = view.movie(option) {
+                svg.text(
+                    x + 14.0,
+                    svg.y + 43.0,
+                    &fit(movie, width - 28.0, 13.0),
+                    Style::new(13.0, DIM).weight(500),
+                );
+            }
+        }
+        svg.y += height + 4.0;
+    }
+}
+
+/// Revealed sealed bets on a resolved Pool round: each backed option with its final odds
+/// and everyone who bet on it, winning option first.
+fn bets_revealed(svg: &mut Svg, view: &View, winner: u64) {
+    let round = &view.season.rounds[view.index];
+    let numbers = &view.ledger[view.index];
+    let right = svg.width - 32.0;
+    svg.section("Bets revealed");
+    svg.y += 4.0;
+
+    let mut backed: Vec<u64> = Vec::new();
+    for bet in &round.bets {
+        if !backed.contains(&bet.on) {
+            backed.push(bet.on);
+        }
+    }
+    backed.sort_by(|a, b| {
+        (*a != winner)
+            .cmp(&(*b != winner))
+            .then_with(|| numbers.total_on(*b).cmp(&numbers.total_on(*a)))
+            .then_with(|| view.name(*a).cmp(view.name(*b)))
+    });
+
+    for option in backed {
+        let bets: Vec<_> = round.bets.iter().filter(|b| b.on == option).collect();
+        let pieces: Vec<String> = bets
+            .iter()
+            .map(|b| {
+                format!(
+                    "{} <tspan fill=\"{TEXT}\" font-weight=\"600\">{}</tspan>",
+                    markup(&short(view.name(b.by))),
+                    b.amount
+                )
+            })
+            .collect();
+        let plain: Vec<String> = bets
+            .iter()
+            .map(|b| format!("{} {}", short(view.name(b.by)), b.amount))
+            .collect();
+        let lines = wrap_pieces(&pieces, &plain, svg.width - 64.0, 13.0);
+        let height = 56.0 + 18.0 * lines.len().saturating_sub(1) as f32;
+        let y = svg.y;
+        svg.rect([16.0, y, svg.width - 32.0, height], ROW, 6.0, "");
+
+        let shown = short(view.name(option));
+        svg.text(32.0, y + 22.0, &shown, Style::new(16.0, TEXT).weight(600));
+        if option == winner {
+            let x = 32.0 + text_width(&shown, 16.0) + 10.0;
+            svg.text(x, y + 22.0, "★", Style::new(15.0, GREEN).weight(700));
+        }
+
+        let odds_color = if option == winner { GREEN } else { BLUE };
+        let summary = match numbers.odds(option) {
+            Some(odds) => format!("{} on it  ·  ×{odds:.1}", numbers.total_on(option)),
+            None => format!("{} on it", numbers.total_on(option)),
+        };
+        svg.text(
+            right,
+            y + 22.0,
+            &summary,
+            Style::new(15.0, odds_color).weight(600).end(),
+        );
+        for (n, (line, _)) in lines.iter().enumerate() {
+            svg.raw_text(
+                32.0,
+                y + 43.0 + 18.0 * n as f32,
+                line,
+                Style::new(13.0, MUTED).weight(500),
+            );
+        }
+        svg.y += height + 4.0;
+    }
 }
 
 /// The winner, with their movie, and which round is open now.
@@ -480,7 +728,17 @@ fn winner_box(svg: &mut Svg, view: &View, winner: u64) {
         &short(view.name(winner)),
         Style::new(22.0, TEXT).weight(700),
     );
-    if view.active && view.index + 2 == view.season.rounds.len() {
+    if is_season_over(view.season) && view.is_latest() {
+        svg.text(
+            svg.width - 32.0,
+            svg.y + 35.0,
+            "season complete",
+            Style::new(14.0, GREEN).weight(600).end(),
+        );
+    } else if view.active
+        && view.index + 2 == view.season.rounds.len()
+        && !is_season_over(view.season)
+    {
         let next = format!("round {} is open", round.number + 1);
         svg.text(
             svg.width - 32.0,
@@ -982,16 +1240,16 @@ mod tests {
                     winner: Some(6),
                     claims: everyone.clone(),
                     bets: vec![
-                        bet(1, 6, 40),
-                        bet(2, 3, 25),
-                        bet(3, 6, 30),
-                        bet(4, 2, 50),
-                        bet(5, 4, 20),
-                        bet(7, 8, 35),
-                        bet(8, 7, 10),
-                        bet(9, 6, 15),
-                        bet(10, 11, 45),
-                        bet(12, 1, 20),
+                        bet(1, 6, 180),
+                        bet(2, 3, 120),
+                        bet(3, 6, 150),
+                        bet(4, 2, 240),
+                        bet(5, 4, 90),
+                        bet(7, 8, 150),
+                        bet(8, 7, 60),
+                        bet(9, 6, 75),
+                        bet(10, 11, 200),
+                        bet(12, 1, 100),
                     ],
                 },
                 Round {
@@ -1000,17 +1258,16 @@ mod tests {
                     winner: None,
                     claims: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12],
                     bets: vec![
-                        bet(1, 2, 60),
-                        bet(2, 4, 45),
-                        bet(3, 2, 30),
-                        bet(5, 3, 15),
-                        bet(7, 8, 40),
-                        bet(8, 2, 20),
-                        bet(9, 11, 25),
-                        bet(10, 8, 50),
-                        bet(12, 4, 30),
-                        bet(4, 7, 35),
-                        bet(1, 8, 10),
+                        bet(1, 2, 250),
+                        bet(2, 4, 150),
+                        bet(3, 2, 180),
+                        bet(5, 3, 80),
+                        bet(7, 8, 160),
+                        bet(8, 2, 90),
+                        bet(9, 11, 120),
+                        bet(10, 8, 200),
+                        bet(12, 4, 110),
+                        bet(4, 7, 130),
                     ],
                 },
             ],
@@ -1051,5 +1308,171 @@ mod tests {
         assert_eq!(signed(-5), "−5");
         assert_eq!(signed(0), "–");
         assert_eq!(signed(i64::MIN), format!("−{}", i64::MIN.unsigned_abs()));
+    }
+
+    #[test]
+    fn sealed_pool_open_round_hides_all_bets_odds_and_live_pot() {
+        let season = Season {
+            id: 1,
+            number: 2,
+            rules: Rules::Pool,
+            options: vec![1, 2, 3, 4],
+            movies: [(4, "Heat".to_string())].into(),
+            rounds: vec![Round {
+                id: 1,
+                number: 1,
+                winner: None,
+                claims: vec![1, 2, 3],
+                // Unique recognizable bet amounts that must NEVER appear in the open SVG.
+                bets: vec![bet(1, 4, 173), bet(2, 3, 289)],
+            }],
+        };
+        let svg = render(&season, 0);
+        assert!(
+            svg.contains("4 options left  ·  1 sealed pick each  ·  2 bets placed"),
+            "{svg}"
+        );
+        assert!(svg.contains("OPTIONS ON THE WHEEL"), "{svg}");
+        assert!(
+            svg.contains("Bets &amp; odds are sealed until the winner is set."),
+            "{svg}"
+        );
+        assert!(svg.contains(">bet sealed<"), "{svg}");
+        assert!(svg.contains(">no bet yet<"), "{svg}");
+        // ZERO leakage of bet amounts, live pot (173 + 289 + 180 = 642), projected tax (180), or odds.
+        for secret in ["173", "289", "642", "on it", "×", "taxed", "180"] {
+            assert!(
+                !svg.contains(secret),
+                "sealed SVG leaked {secret:?}:\n{svg}"
+            );
+        }
+        // Options in the sealed right column are sorted alphabetically (Alice < Bob < Charlie < Dana),
+        // NOT by bet volume (Dana had 173, Charlie had 289, Alice/Bob had 0).
+        let opts_start = svg.find("OPTIONS ON THE WHEEL").unwrap();
+        let right_col = &svg[opts_start..];
+        let a = right_col.find(">Alice<").unwrap();
+        let b = right_col.find(">Bob<").unwrap();
+        let c = right_col.find(">Charlie<").unwrap();
+        let d = right_col.find(">Dana &lt;&amp;&gt;<").unwrap();
+        assert!(
+            a < b && b < c && c < d,
+            "sealed options must stay alphabetical"
+        );
+    }
+
+    #[test]
+    fn resolved_pool_round_reveals_bets_and_marks_season_complete() {
+        let season = Season {
+            id: 1,
+            number: 2,
+            rules: Rules::Pool,
+            options: vec![1, 2],
+            movies: [(2, "Alien".to_string())].into(),
+            rounds: vec![Round {
+                id: 1,
+                number: 1,
+                winner: Some(2),
+                claims: vec![1, 2],
+                bets: vec![bet(1, 2, 173), bet(2, 1, 289)],
+            }],
+        };
+        let svg = render(&season, 0);
+        assert!(svg.contains(">RESOLVED<"), "{svg}");
+        assert!(svg.contains(">season complete<"), "{svg}");
+        assert!(!svg.contains("round 2 is open"), "{svg}");
+        assert!(svg.contains("BETS REVEALED"), "{svg}");
+        assert!(svg.contains("173 on it"), "{svg}");
+        assert!(svg.contains("289 on it"), "{svg}");
+        assert!(svg.contains("×2.7"), "{svg}");
+    }
+
+    #[test]
+    fn final_pool_round_with_no_winning_bets_omits_carries_over_and_closed_open_round_is_clear() {
+        // Final round (2 options -> 1 left): both players bet on Alice, Bob wins -> nobody won the pot.
+        let final_no_winner = Season {
+            id: 1,
+            number: 2,
+            rules: Rules::Pool,
+            options: vec![1, 2],
+            movies: Default::default(),
+            rounds: vec![Round {
+                id: 1,
+                number: 1,
+                winner: Some(2),
+                claims: vec![1, 2],
+                bets: vec![bet(1, 1, 100), bet(2, 1, 150)],
+            }],
+        };
+        let svg = render(&final_no_winner, 0);
+        assert!(svg.contains("nobody won the pot of 250"), "{svg}");
+        assert!(
+            !svg.contains("carries over"),
+            "final completed round must not say pot carries over:\n{svg}"
+        );
+        assert!(svg.contains(">season complete<"), "{svg}");
+
+        // Open trailing round after season is over (1 option left): clear closed banner & footer,
+        // still no bet leakage.
+        let closed_open = Season {
+            id: 2,
+            number: 3,
+            rules: Rules::Pool,
+            options: vec![1, 2],
+            movies: Default::default(),
+            rounds: vec![
+                Round {
+                    id: 1,
+                    number: 1,
+                    winner: Some(1),
+                    claims: vec![1, 2],
+                    bets: vec![],
+                },
+                Round {
+                    id: 2,
+                    number: 2,
+                    winner: None,
+                    claims: vec![1, 2],
+                    bets: vec![bet(1, 2, 173)],
+                },
+            ],
+        };
+        let svg = render(&closed_open, 1);
+        assert!(svg.contains(">COMPLETE<"), "{svg}");
+        assert!(
+            svg.contains("Season complete — betting and tax are closed."),
+            "{svg}"
+        );
+        assert!(
+            svg.contains("Season complete — betting is closed."),
+            "{svg}"
+        );
+        assert!(!svg.contains("until the winner is set"), "{svg}");
+        assert!(!svg.contains("173"), "{svg}");
+
+        // Fresh 1-option Pool season (not over yet, waiting for >= 2 options).
+        let fresh_one = Season {
+            id: 3,
+            number: 4,
+            rules: Rules::Pool,
+            options: vec![1],
+            movies: Default::default(),
+            rounds: vec![Round {
+                id: 1,
+                number: 1,
+                winner: None,
+                claims: vec![1],
+                bets: vec![],
+            }],
+        };
+        let svg = render(&fresh_one, 0);
+        assert!(svg.contains(">OPEN<"), "{svg}");
+        assert!(
+            svg.contains("Add at least 2 options to start betting."),
+            "{svg}"
+        );
+        assert!(
+            svg.contains("Betting opens once at least 2 options are on the wheel."),
+            "{svg}"
+        );
     }
 }

@@ -9,14 +9,18 @@ use std::collections::HashMap;
 
 use anyhow::Context as _;
 use chrono::Utc;
+use rusqlite::Connection;
 use tracing::info;
 use twilight_model::channel::message::component::{
     ButtonStyle, Component, Label, SelectMenuType, TextInput, TextInputStyle,
 };
 use twilight_util::builder::message::SelectMenuBuilder;
 
-use super::actions::{Game, active_game, redraw_last, remember_status, status_message};
-use super::ledger::{self, Bet, Rules, Season, ledger};
+use super::actions::{
+    Game, active_game, cleanup_resolved_followup, post_season_complete_history, redraw_last,
+    remember_status, status_message,
+};
+use super::ledger::{self, Bet, Rules, STARTING_BALANCE, Season, ledger};
 use super::{names, store, ui};
 use crate::core::{
     BotCtx, BotEvent, CommandCtx, ComponentInteraction, ModalInteraction, Respond as _, Response,
@@ -155,7 +159,15 @@ pub async fn on_component(
                 .parse()
                 .map_err(|_| user_error("Invalid round number."))?;
             i.defer(ctx).await?;
-            let draft = render_bets(ctx, guild, round_num, 0, None).await?;
+            let draft = render_bets(ctx, guild, round_num, 0, false, None).await?;
+            i.edit_response(ctx, draft).await?;
+        }
+        ["betsrev", round_str] => {
+            let round_num: i64 = round_str
+                .parse()
+                .map_err(|_| user_error("Invalid round number."))?;
+            i.defer(ctx).await?;
+            let draft = render_bets(ctx, guild, round_num, 0, true, None).await?;
             i.edit_response(ctx, draft).await?;
         }
         ["betpick", round_str] => {
@@ -164,7 +176,7 @@ pub async fn on_component(
                 .map_err(|_| user_error("Invalid round number."))?;
             if let Some(page) = parse_menu_page(&i.values) {
                 i.defer(ctx).await?;
-                let draft = render_bets(ctx, guild, round_num, page, None).await?;
+                let draft = render_bets(ctx, guild, round_num, page, true, None).await?;
                 i.edit_response(ctx, draft).await?;
             } else {
                 handle_bet_pick_existing(ctx, i, guild, round_num).await?;
@@ -466,7 +478,11 @@ fn build_home_draft(
     let latest_round = season.rounds.last();
     let round_num = latest_round.map_or(1, |r| r.number);
     let won_set: Vec<u64> = season.rounds.iter().filter_map(|r| r.winner).collect();
-    let remaining = current.map_or(0, |l| l.options_left.len());
+    let remaining = season
+        .options
+        .iter()
+        .filter(|uid| !won_set.contains(uid))
+        .count();
     let total_opts = season.options.len();
     let rules_label = match season.rules {
         Rules::Pool => "Pool",
@@ -476,9 +492,12 @@ fn build_home_draft(
         "Season complete"
     } else if total_opts == 0 {
         "Waiting for players"
+    } else if remaining <= 1 {
+        "Add at least 2 players to start"
     } else {
         "Open for bets"
     };
+    let sealed = latest_round.is_some_and(|r| ledger::is_sealed(season.rules, r));
 
     let mut lines = vec![format!(
         "## ⚙️ Movie Wheel Admin — Season {} · Round {round_num}",
@@ -488,6 +507,13 @@ fn build_home_draft(
         lines.push(n.to_string());
     }
     let pot_part = match current {
+        Some(led) if season.rules == Rules::Pool && sealed => {
+            if led.carried > 0 {
+                format!(" · 🔒 Sealed (carried pot: **{}**)", led.carried)
+            } else {
+                " · 🔒 Sealed".to_string()
+            }
+        }
         Some(led) if season.rules == Rules::Pool => format!(" · Pot: **{}**", led.pot),
         _ => String::new(),
     };
@@ -522,19 +548,26 @@ fn build_home_draft(
     }
 
     let round_bets = latest_round.map_or(0, |r| r.bets.len());
-    let round_bet_total: i64 = latest_round
-        .map(|r| {
-            r.bets
-                .iter()
-                .fold(0i64, |acc, b| acc.saturating_add(b.amount))
-        })
-        .unwrap_or(0);
-    lines.push(format!(
-        "\n**Round {round_num} Bets:** {} (total {round_bet_total})",
-        count(round_bets, "bet")
-    ));
+    if sealed {
+        lines.push(format!(
+            "\n**Round {round_num} Bets:** {} (sealed)",
+            count(round_bets, "bet")
+        ));
+    } else {
+        let round_bet_total: i64 = latest_round
+            .map(|r| {
+                r.bets
+                    .iter()
+                    .fold(0i64, |acc, b| acc.saturating_add(b.amount))
+            })
+            .unwrap_or(0);
+        lines.push(format!(
+            "\n**Round {round_num} Bets:** {} (total {round_bet_total})",
+            count(round_bets, "bet")
+        ));
+    }
 
-    let undo_ready = season.rounds.len() >= 2 && ledger::can_undo(season, season.rounds.len() - 2);
+    let undo_ready = ledger::undoable_round(season).is_some();
 
     let row = buttons([
         button("wheel:adm:players", "Players", ButtonStyle::Primary).emoji(emoji("👥")),
@@ -554,7 +587,7 @@ fn build_home_draft(
     let mut row2 = vec![
         button("wheel:adm:winpick", "Pick Winner", ButtonStyle::Primary)
             .emoji(emoji("✨"))
-            .disabled(remaining == 0 || ledger::is_season_over(season)),
+            .disabled(remaining <= 1 || ledger::is_season_over(season)),
         button("wheel:adm:undoask", "Undo Winner", ButtonStyle::Danger)
             .emoji(emoji("⏪"))
             .disabled(!undo_ready),
@@ -622,10 +655,19 @@ fn build_players_draft(
         }
     }
 
+    let locked = season.rounds.last().is_some_and(|r| r.winner.is_some());
+    if locked {
+        lines.push(
+            "\n-# Season complete — start a **New Season** (or **Undo Winner** first) to change players."
+                .to_string(),
+        );
+    }
+
     let add_select = SelectMenuBuilder::new("wheel:adm:addplayers", SelectMenuType::User)
         .placeholder("Add players to the wheel (pick up to 10)…")
         .min_values(1)
-        .max_values(MAX_ADD_PLAYERS);
+        .max_values(MAX_ADD_PLAYERS)
+        .disabled(locked);
 
     let mut children = vec![
         v2_text(lines.join("\n")),
@@ -652,7 +694,9 @@ fn build_players_draft(
             .collect();
         let (rm_options, placeholder) =
             paginate_menu_options(items, page, "Remove a player from the wheel…");
-        let rm_menu = menu("wheel:adm:rmplayer", rm_options).placeholder(placeholder);
+        let rm_menu = menu("wheel:adm:rmplayer", rm_options)
+            .placeholder(placeholder)
+            .disabled(locked);
         children.push(menu_row(rm_menu));
     }
 
@@ -765,6 +809,7 @@ async fn render_bets(
     guild: GuildId,
     requested_round: i64,
     page: usize,
+    revealed: bool,
     notice: Option<&str>,
 ) -> Result<Draft> {
     let season = ensure_loaded_season(ctx, guild).await?;
@@ -775,6 +820,7 @@ async fn render_bets(
         &names,
         requested_round,
         page,
+        revealed,
         notice,
     ))
 }
@@ -784,6 +830,7 @@ fn build_bets_draft(
     names: &ui::Names,
     requested_round: i64,
     page: usize,
+    revealed: bool,
     notice: Option<&str>,
 ) -> Draft {
     let total_rounds = season.rounds.len();
@@ -806,6 +853,8 @@ fn build_bets_draft(
     };
     let round = &season.rounds[idx];
     let round_num = round.number;
+    let sealed = ledger::is_sealed(season.rules, round);
+    let sealed_hidden = sealed && !revealed;
 
     let numbers = ledger(season);
     let round_ledger = numbers.get(idx);
@@ -816,6 +865,12 @@ fn build_bets_draft(
     )];
     if let Some(n) = notice {
         lines.push(n.to_string());
+    }
+    if sealed && !sealed_hidden {
+        lines.push(
+            "-# 🔒 This round is sealed — bets below are hidden from players until a winner is picked."
+                .to_string(),
+        );
     }
     if let Some(winner) = round.winner {
         lines.push(format!("**Winner:** 🏆 {}", ui::name(names, winner)));
@@ -833,6 +888,12 @@ fn build_bets_draft(
     }
     if round.bets.is_empty() {
         lines.push("No bets in this round yet.".to_string());
+    } else if sealed_hidden {
+        lines.push(format!(
+            "🔒 **{} sealed** in Round {round_num}.\n\
+             -# Hidden by default so playing admins don't accidentally see sealed picks. Use **◀ Prev** for past rounds, **Add / Set Bet** to set a bet, or tap **Reveal Sealed Bets** below to inspect/edit.",
+            count(round.bets.len(), "bet"),
+        ));
     } else {
         for b in round.bets.iter().take(20) {
             lines.push(format!(
@@ -850,23 +911,32 @@ fn build_bets_draft(
     let mut children = vec![v2_text(lines.join("\n")), v2_separator()];
 
     if !round.bets.is_empty() {
-        let items: Vec<(String, String, Option<String>)> = round
-            .bets
-            .iter()
-            .map(|b| {
-                let label = format!("{} → {}", ui::name(names, b.by), ui::name(names, b.on));
-                (
-                    label,
-                    format!("{}:{}", b.by, b.on),
-                    Some(format!("Current bet: {} (enter 0 to remove)", b.amount)),
-                )
-            })
-            .collect();
-        let (bet_opts, placeholder) =
-            paginate_menu_options(items, page, "Edit or remove an existing bet…");
-        let select =
-            menu(format!("wheel:adm:betpick:{round_num}"), bet_opts).placeholder(placeholder);
-        children.push(menu_row(select));
+        if sealed_hidden {
+            children.push(buttons([button(
+                format!("wheel:adm:betsrev:{round_num}"),
+                "Reveal Sealed Bets",
+                ButtonStyle::Danger,
+            )
+            .emoji(emoji("👁️"))]));
+        } else {
+            let items: Vec<(String, String, Option<String>)> = round
+                .bets
+                .iter()
+                .map(|b| {
+                    let label = format!("{} → {}", ui::name(names, b.by), ui::name(names, b.on));
+                    (
+                        label,
+                        format!("{}:{}", b.by, b.on),
+                        Some(format!("Current bet: {} (enter 0 to remove)", b.amount)),
+                    )
+                })
+                .collect();
+            let (bet_opts, placeholder) =
+                paginate_menu_options(items, page, "Edit or remove an existing bet…");
+            let select =
+                menu(format!("wheel:adm:betpick:{round_num}"), bet_opts).placeholder(placeholder);
+            children.push(menu_row(select));
+        }
     }
 
     let prev_id = if idx > 0 {
@@ -999,10 +1069,18 @@ async fn render_bet_add_on(
 
 async fn render_pick_winner(ctx: &BotCtx, guild: GuildId, page: usize) -> Result<Draft> {
     let season = ensure_loaded_season(ctx, guild).await?;
+    if ledger::is_season_over(&season) {
+        return Err(user_error("This season is already complete."));
+    }
     let numbers = ledger(&season);
     let current = numbers.last().context("a season has rounds")?;
     if current.options_left.is_empty() {
         return Err(user_error("No options are left on the wheel to pick."));
+    }
+    if current.options_left.len() <= 1 {
+        return Err(user_error(
+            "Need at least 2 options on the wheel before picking a winner.",
+        ));
     }
     let round_num = season.rounds.last().map_or(1, |r| r.number);
     let names = names::lookup(ctx, guild, &current.options_left).await;
@@ -1044,12 +1122,26 @@ async fn render_pick_winner(ctx: &BotCtx, guild: GuildId, page: usize) -> Result
 
 async fn render_pick_winner_confirm(ctx: &BotCtx, guild: GuildId, uid: u64) -> Result<Draft> {
     let season = ensure_loaded_season(ctx, guild).await?;
+    if ledger::is_season_over(&season) {
+        return Err(user_error("This season is already complete."));
+    }
     let numbers = ledger(&season);
     let current = numbers.last().context("a season has rounds")?;
+    if current.options_left.len() <= 1 {
+        return Err(user_error(
+            "Need at least 2 options on the wheel before picking a winner.",
+        ));
+    }
     if !current.options_left.contains(&uid) {
         return Err(user_error("That option is no longer left on the wheel."));
     }
     let latest = season.rounds.last().context("a season has rounds")?;
+    let ends_season = current.options_left.len() <= 2;
+    let detail = if ends_season {
+        "This settles bets, updates balances, logs the watched movie, and ends the season (only 1 option will remain)."
+    } else {
+        "This settles bets, updates balances, and logs the watched movie."
+    };
     let names = names::lookup(ctx, guild, &[uid]).await;
     let label = ui::with_movie(
         ui::name(&names, uid),
@@ -1063,7 +1155,7 @@ async fn render_pick_winner_confirm(ctx: &BotCtx, guild: GuildId, uid: u64) -> R
             Some(ACCENT),
             vec![
                 v2_text(format!(
-                    "## ✨ Confirm Winner — Round {}\nSet **{label}** as the winner of Round {}?\n-# This settles bets, updates balances, and logs the watched movie.",
+                    "## ✨ Confirm Winner — Round {}\nSet **{label}** as the winner of Round {}?\n-# {detail}",
                     latest.number, latest.number
                 )),
                 v2_separator(),
@@ -1081,6 +1173,45 @@ async fn render_pick_winner_confirm(ctx: &BotCtx, guild: GuildId, uid: u64) -> R
         )]))
 }
 
+fn admin_commit_winner_in_tx(
+    conn: &mut Connection,
+    guild: u64,
+    round_id: i64,
+    uid: u64,
+    now: i64,
+) -> Result<(Season, i64, Option<String>)> {
+    let tx = conn.transaction()?;
+    let game = active_game(&tx, guild)?;
+    if ledger::is_season_over(&game.season) {
+        return Err(user_error("This season is already complete."));
+    }
+    let latest = game.season.rounds.last().context("a season has rounds")?;
+    if latest.id != round_id || latest.winner.is_some() {
+        return Err(user_error("That round is no longer open."));
+    }
+    let numbers = ledger(&game.season);
+    let current = numbers.last().context("a season has rounds")?;
+    if current.options_left.len() <= 1 {
+        return Err(user_error(
+            "Need at least 2 options on the wheel before picking a winner.",
+        ));
+    }
+    if !current.options_left.contains(&uid) {
+        return Err(user_error("That option isn't on the wheel any more."));
+    }
+    let rnum = latest.number;
+    let movie = game.season.movies.get(&uid).cloned();
+    let remaining_after = current.options_left.iter().filter(|&&o| o != uid).count();
+    if remaining_after > 1 {
+        store::set_winner(&tx, round_id, uid, now)?;
+    } else {
+        store::resolve_round(&tx, round_id, uid, now)?;
+    }
+    let season = store::load_season(&tx, game.season.id)?;
+    tx.commit()?;
+    Ok((season, rnum, movie))
+}
+
 async fn handle_admin_commit_winner(
     ctx: &BotCtx,
     i: &ComponentInteraction,
@@ -1091,43 +1222,33 @@ async fn handle_admin_commit_winner(
     i.defer(ctx).await?;
     let g = guild.get();
     let now = Utc::now().timestamp();
-    let (season_num, round_num, movie) = ctx
+    let (season, round_num, movie) = ctx
         .db
-        .call(move |conn| {
-            let tx = conn.transaction()?;
-            let game = active_game(&tx, g)?;
-            let latest = game.season.rounds.last().context("a season has rounds")?;
-            if latest.id != round_id || latest.winner.is_some() {
-                return Err(user_error("That round is no longer open."));
-            }
-            let numbers = ledger(&game.season);
-            if !numbers
-                .last()
-                .is_some_and(|n| n.options_left.contains(&uid))
-            {
-                return Err(user_error("That option isn't on the wheel any more."));
-            }
-            let rnum = latest.number;
-            let snum = game.season.number;
-            let movie = game.season.movies.get(&uid).cloned();
-            store::set_winner(&tx, round_id, uid, now)?;
-            tx.commit()?;
-            Ok((snum, rnum, movie))
-        })
+        .call(move |conn| admin_commit_winner_in_tx(conn, g, round_id, uid, now))
         .await?;
     let names = names::lookup(ctx, guild, &[uid]).await;
     let winner_name = ui::name(&names, uid).to_string();
     ctx.publish(BotEvent::WheelRoundResolved {
         guild_id: guild,
-        season: season_num,
+        season: season.number,
         round: round_num,
         winner: UserId::new(uid),
         winner_name: winner_name.clone(),
         movie: movie.clone(),
     });
     let suffix = redraw_suffix(ctx, guild).await;
+    let season_over = ledger::is_season_over(&season);
+    if season_over && let Some(resolved_idx) = season.rounds.iter().position(|r| r.id == round_id) {
+        post_season_complete_history(ctx, i.channel_id, guild, &season, resolved_idx, round_id)
+            .await;
+    }
     let label = ui::with_movie(&winner_name, movie.as_deref());
-    let note = format!("✅ Set **{label}** as winner of Round {round_num}{suffix}.");
+    let done_tag = if season_over {
+        " — season complete!"
+    } else {
+        ""
+    };
+    let note = format!("✅ Set **{label}** as winner of Round {round_num}{done_tag}{suffix}.");
     let parent = ctx
         .resolve_thread_parent_async(Some(guild), i.channel_id, i.thread_parent_id)
         .await;
@@ -1139,14 +1260,11 @@ async fn handle_admin_commit_winner(
 
 async fn render_undo_winner_confirm(ctx: &BotCtx, guild: GuildId) -> Result<Draft> {
     let season = ensure_loaded_season(ctx, guild).await?;
-    let Some(prev_idx) = season.rounds.len().checked_sub(2) else {
-        return Err(user_error("There is no resolved round to undo."));
-    };
-    if !ledger::can_undo(&season, prev_idx) {
+    let Some(prev_idx) = ledger::undoable_round(&season) else {
         return Err(user_error(
             "Only the latest winner can be undone, and only while nobody has bet in the new round.",
         ));
-    }
+    };
     let prev = &season.rounds[prev_idx];
     let winner_id = prev.winner.unwrap_or(0);
     let names = names::lookup(ctx, guild, &[winner_id]).await;
@@ -1179,6 +1297,27 @@ async fn render_undo_winner_confirm(ctx: &BotCtx, guild: GuildId) -> Result<Draf
         )]))
 }
 
+fn admin_undo_winner_in_tx(conn: &mut Connection, guild: u64, round_id: i64) -> Result<(i64, i64)> {
+    let tx = conn.transaction()?;
+    let game = active_game(&tx, guild)?;
+    let idx = game
+        .season
+        .rounds
+        .iter()
+        .position(|r| r.id == round_id)
+        .ok_or_else(|| user_error("That round is no longer in the active season."))?;
+    if !ledger::can_undo(&game.season, idx) {
+        return Err(user_error(
+            "Only the latest winner can be undone, and only while nobody has bet in the new round.",
+        ));
+    }
+    let rnum = game.season.rounds[idx].number;
+    let snum = game.season.number;
+    store::undo_winner(&tx, round_id)?;
+    tx.commit()?;
+    Ok((snum, rnum))
+}
+
 async fn handle_admin_undo_winner(
     ctx: &BotCtx,
     i: &ComponentInteraction,
@@ -1189,32 +1328,14 @@ async fn handle_admin_undo_winner(
     let g = guild.get();
     let (season_num, round_num) = ctx
         .db
-        .call(move |conn| {
-            let tx = conn.transaction()?;
-            let game = active_game(&tx, g)?;
-            let idx = game
-                .season
-                .rounds
-                .iter()
-                .position(|r| r.id == round_id)
-                .ok_or_else(|| user_error("That round is no longer in the active season."))?;
-            if !ledger::can_undo(&game.season, idx) {
-                return Err(user_error(
-                    "Only the latest winner can be undone, and only while nobody has bet in the new round.",
-                ));
-            }
-            let rnum = game.season.rounds[idx].number;
-            let snum = game.season.number;
-            store::undo_winner(&tx, round_id)?;
-            tx.commit()?;
-            Ok((snum, rnum))
-        })
+        .call(move |conn| admin_undo_winner_in_tx(conn, g, round_id))
         .await?;
     ctx.publish(BotEvent::WheelRoundUndone {
         guild_id: guild,
         season: season_num,
         round: round_num,
     });
+    cleanup_resolved_followup(ctx, round_id, round_num, None).await;
     let suffix = redraw_suffix(ctx, guild).await;
     let note = format!("⏪ Undid winner of Round {round_num}{suffix}.");
     let parent = ctx
@@ -1251,7 +1372,7 @@ fn build_season_setup_draft(season: &Season, notice: Option<&str>) -> Draft {
         "• **Rounds resolved:** {resolved_rounds}\n\
          • **Current players on wheel:** {}\n\
          • **Unwatched movies that would carry over:** {unwatched_movies}\n\n\
-         Starting a new season archives **Season {}** (still viewable with `/wheel status season:{}`) and opens **Season {}** at Round 1 with pool betting.",
+         Starting a new season archives **Season {}** (still viewable with `/wheel status season:{}`) and opens **Season {}** at Round 1 with sealed pool betting ({STARTING_BALANCE} starting balance, 1 pick per round).",
         season.options.len(),
         season.number,
         season.number,
@@ -1351,6 +1472,30 @@ async fn render_new_season_confirm(
 // Mutations & modals
 // ---------------------------------------------------------------------------------------
 
+fn admin_add_players_in_tx(
+    conn: &mut Connection,
+    guild: u64,
+    now: i64,
+    ids: &[u64],
+) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let season_id = store::ensure_season(&tx, guild, now)?;
+    let loaded = store::load_season(&tx, season_id)?;
+    if loaded.rounds.last().is_some_and(|r| r.winner.is_some()) {
+        return Err(user_error(
+            "This season is already complete. Start a New Season (or Undo Winner first) to change players.",
+        ));
+    }
+    let mut added = 0usize;
+    for &uid in ids {
+        if store::add_option(&tx, season_id, uid)? {
+            added += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(added)
+}
+
 async fn handle_add_players(ctx: &BotCtx, i: &ComponentInteraction, guild: GuildId) -> Result<()> {
     let mut ids = Vec::new();
     for raw in &i.values {
@@ -1368,18 +1513,7 @@ async fn handle_add_players(ctx: &BotCtx, i: &ComponentInteraction, guild: Guild
     let list = ids.clone();
     let added_count = ctx
         .db
-        .call(move |conn| {
-            let tx = conn.transaction()?;
-            let season = store::ensure_season(&tx, g, now)?;
-            let mut added = 0usize;
-            for uid in list {
-                if store::add_option(&tx, season, uid)? {
-                    added += 1;
-                }
-            }
-            tx.commit()?;
-            Ok(added)
-        })
+        .call(move |conn| admin_add_players_in_tx(conn, g, now, &list))
         .await?;
     let note = if added_count > 0 {
         info!(
@@ -1400,6 +1534,25 @@ async fn handle_add_players(ctx: &BotCtx, i: &ComponentInteraction, guild: Guild
     Ok(())
 }
 
+fn admin_remove_player_in_tx(
+    conn: &mut Connection,
+    guild: u64,
+    now: i64,
+    uid: u64,
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let season_id = store::ensure_season(&tx, guild, now)?;
+    let loaded = store::load_season(&tx, season_id)?;
+    if loaded.rounds.last().is_some_and(|r| r.winner.is_some()) {
+        return Err(user_error(
+            "This season is already complete. Start a New Season (or Undo Winner first) to change players.",
+        ));
+    }
+    let ok = store::remove_option(&tx, season_id, uid)?;
+    tx.commit()?;
+    Ok(ok)
+}
+
 async fn handle_remove_player(
     ctx: &BotCtx,
     i: &ComponentInteraction,
@@ -1411,13 +1564,7 @@ async fn handle_remove_player(
     let now = Utc::now().timestamp();
     let removed = ctx
         .db
-        .call(move |conn| {
-            let tx = conn.transaction()?;
-            let season = store::ensure_season(&tx, g, now)?;
-            let ok = store::remove_option(&tx, season, uid)?;
-            tx.commit()?;
-            Ok(ok)
-        })
+        .call(move |conn| admin_remove_player_in_tx(conn, g, now, uid))
         .await?;
     let names = names::lookup(ctx, guild, &[uid]).await;
     let name = ui::name(&names, uid);
@@ -1882,9 +2029,51 @@ async fn handle_bet_set(
             )
         }
     };
-    let draft = render_bets(ctx, guild, round_num, 0, Some(&note)).await?;
+    let draft = render_bets(ctx, guild, round_num, 0, false, Some(&note)).await?;
     m.edit_response(ctx, draft).await?;
     Ok(())
+}
+
+fn new_season_commit_in_tx(
+    conn: &mut Connection,
+    guild: u64,
+    keep_options: bool,
+    season_id: i64,
+    now: i64,
+) -> Result<(usize, usize, usize)> {
+    let tx = conn.transaction()?;
+    let active = store::active_season(&tx, guild)?;
+    if active != Some(season_id) {
+        return Err(user_error(
+            "The season changed since this confirmation was opened. Try again.",
+        ));
+    }
+    let mut options = Vec::new();
+    let mut movies = Vec::new();
+    if let Some(old) = active {
+        if keep_options {
+            let old_season = store::load_season(&tx, old)?;
+            let won: Vec<u64> = old_season.rounds.iter().filter_map(|r| r.winner).collect();
+            movies = old_season
+                .movies
+                .into_iter()
+                .filter(|(uid, _)| !won.contains(uid))
+                .collect();
+            options = old_season.options;
+        }
+        store::end_season(&tx, old, now)?;
+    }
+    let new_id = store::start_season(&tx, guild, &options, now)?;
+    for (uid, movie) in &movies {
+        store::set_movie(&tx, new_id, *uid, Some(movie))?;
+    }
+    tx.execute(
+        "DELETE FROM wheel_status_messages WHERE guild_id = ?1",
+        [guild],
+    )?;
+    let number = store::seasons(&tx, guild)?.len();
+    tx.commit()?;
+    Ok((number, options.len(), movies.len()))
 }
 
 async fn handle_new_season_commit(
@@ -1899,38 +2088,7 @@ async fn handle_new_season_commit(
     let now = Utc::now().timestamp();
     let (new_number, kept_players, kept_movies) = ctx
         .db
-        .call(move |conn| {
-            let tx = conn.transaction()?;
-            let active = store::active_season(&tx, g)?;
-            if active != Some(season_id) {
-                return Err(user_error(
-                    "The season changed since this confirmation was opened. Try again.",
-                ));
-            }
-            let mut options = Vec::new();
-            let mut movies = Vec::new();
-            if let Some(old) = active {
-                if keep_options {
-                    let old_season = store::load_season(&tx, old)?;
-                    let won: Vec<u64> = old_season.rounds.iter().filter_map(|r| r.winner).collect();
-                    movies = old_season
-                        .movies
-                        .into_iter()
-                        .filter(|(uid, _)| !won.contains(uid))
-                        .collect();
-                    options = old_season.options;
-                }
-                store::end_season(&tx, old, now)?;
-            }
-            let new_id = store::start_season(&tx, g, &options, now)?;
-            for (uid, movie) in &movies {
-                store::set_movie(&tx, new_id, *uid, Some(movie))?;
-            }
-            tx.execute("DELETE FROM wheel_status_messages WHERE guild_id = ?1", [g])?;
-            let number = store::seasons(&tx, g)?.len();
-            tx.commit()?;
-            Ok((number, options.len(), movies.len()))
-        })
+        .call(move |conn| new_season_commit_in_tx(conn, g, keep_options, season_id, now))
         .await?;
 
     info!(
@@ -2106,7 +2264,8 @@ mod tests {
             build_home_draft(&season, &names, None, false),
             build_players_draft(&season, &names, 0, None),
             build_movies_draft(&season, &names, 0, None),
-            build_bets_draft(&season, &names, 1, 0, None),
+            build_bets_draft(&season, &names, 1, 0, false, None),
+            build_bets_draft(&season, &names, 1, 0, true, None),
             build_season_setup_draft(&season, None),
             render_bet_add_by(1),
         ] {
@@ -2133,5 +2292,235 @@ mod tests {
                 assert!(id.len() <= 100, "custom_id too long: {id}");
             }
         }
+    }
+
+    #[test]
+    fn admin_home_hides_sealed_pot_and_totals_and_supports_completed_season_undo() {
+        let mut season = sample_season();
+        season.rounds[0].bets = vec![Bet {
+            by: 1,
+            on: 2,
+            amount: 173,
+        }];
+        let names = HashMap::from([
+            (1, "Alice".into()),
+            (2, "Bob".into()),
+            (3, "Charlie".into()),
+        ]);
+        let home =
+            serde_json::to_string(&build_home_draft(&season, &names, None, false).components)
+                .unwrap();
+        assert!(home.contains("Sealed"), "{home}");
+        assert!(home.contains("1 bet (sealed)"), "{home}");
+        assert!(!home.contains("173"), "admin home leaked bet total: {home}");
+        assert!(
+            !home.contains("Pot: **173**"),
+            "admin home leaked live pot: {home}"
+        );
+
+        // Completed 2-option season after 1 winner (1 option left, no Round 2):
+        // Pick Winner disabled, Undo Winner enabled.
+        let complete = Season {
+            id: 11,
+            number: 3,
+            rules: Rules::Pool,
+            options: vec![1, 2],
+            movies: HashMap::new(),
+            rounds: vec![Round {
+                id: 200,
+                number: 1,
+                winner: Some(1),
+                claims: vec![1, 2],
+                bets: vec![Bet {
+                    by: 1,
+                    on: 1,
+                    amount: 100,
+                }],
+            }],
+        };
+        let done_json =
+            serde_json::to_value(build_home_draft(&complete, &names, None, false).components)
+                .unwrap();
+        let done_text = serde_json::to_string(&done_json).unwrap();
+        assert!(done_text.contains("Season complete"), "{done_text}");
+        assert!(done_text.contains("(1/2 left)"), "{done_text}");
+        // Find Pick Winner (disabled) and Undo Winner (enabled).
+        fn find_button<'a>(
+            val: &'a serde_json::Value,
+            custom_id: &str,
+        ) -> Option<&'a serde_json::Value> {
+            if val.get("custom_id").and_then(|v| v.as_str()) == Some(custom_id) {
+                return Some(val);
+            }
+            if let Some(arr) = val.get("components").and_then(|v| v.as_array()) {
+                for child in arr {
+                    if let Some(found) = find_button(child, custom_id) {
+                        return Some(found);
+                    }
+                }
+            }
+            if let Some(arr) = val.as_array() {
+                for child in arr {
+                    if let Some(found) = find_button(child, custom_id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        assert!(
+            find_button(&done_json, "wheel:adm:winpick")
+                .unwrap()
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
+        assert!(
+            !find_button(&done_json, "wheel:adm:undoask")
+                .unwrap()
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
+
+        // Players screen on a completed season disables Add / Remove select menus.
+        let players_done =
+            serde_json::to_value(build_players_draft(&complete, &names, 0, None).components)
+                .unwrap();
+        assert!(
+            find_button(&players_done, "wheel:adm:addplayers")
+                .unwrap()
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
+        assert!(
+            find_button(&players_done, "wheel:adm:rmplayer")
+                .unwrap()
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn admin_bets_gates_sealed_round_behind_explicit_reveal_button() {
+        let mut season = sample_season();
+        season.rounds[0].bets = vec![Bet {
+            by: 1,
+            on: 2,
+            amount: 173,
+        }];
+        let names = HashMap::from([
+            (1, "Alice".into()),
+            (2, "Bob".into()),
+            (3, "Charlie".into()),
+        ]);
+
+        // Unrevealed open sealed Pool round: hides Alice -> Bob and 173, shows Reveal button.
+        let hidden =
+            serde_json::to_string(&build_bets_draft(&season, &names, 1, 0, false, None).components)
+                .unwrap();
+        assert!(hidden.contains("wheel:adm:betsrev:1"), "{hidden}");
+        assert!(hidden.contains("Reveal Sealed Bets"), "{hidden}");
+        assert!(hidden.contains("1 bet sealed"), "{hidden}");
+        assert!(
+            !hidden.contains("173"),
+            "unrevealed bets leaked amount: {hidden}"
+        );
+        assert!(
+            !hidden.contains("Alice → Bob") && !hidden.contains("**Alice** → **Bob**"),
+            "unrevealed bets leaked pick: {hidden}"
+        );
+        assert!(
+            !hidden.contains("wheel:adm:betpick:1"),
+            "unrevealed bets must not render edit dropdown with picks: {hidden}"
+        );
+
+        // Explicitly revealed open sealed Pool round: shows bets and edit dropdown.
+        let shown =
+            serde_json::to_string(&build_bets_draft(&season, &names, 1, 0, true, None).components)
+                .unwrap();
+        assert!(shown.contains("173"), "{shown}");
+        assert!(shown.contains("wheel:adm:betpick:1"), "{shown}");
+        assert!(!shown.contains("wheel:adm:betsrev:1"), "{shown}");
+
+        // Resolved Pool round and Classic open round always show bets immediately (revealed=false).
+        let mut resolved = season.clone();
+        resolved.rounds[0].winner = Some(2);
+        let resolved_json = serde_json::to_string(
+            &build_bets_draft(&resolved, &names, 1, 0, false, None).components,
+        )
+        .unwrap();
+        assert!(resolved_json.contains("173"), "{resolved_json}");
+        assert!(
+            !resolved_json.contains("wheel:adm:betsrev:1"),
+            "{resolved_json}"
+        );
+
+        let mut classic = season;
+        classic.rules = Rules::Classic;
+        let classic_json = serde_json::to_string(
+            &build_bets_draft(&classic, &names, 1, 0, false, None).components,
+        )
+        .unwrap();
+        assert!(classic_json.contains("173"), "{classic_json}");
+        assert!(
+            !classic_json.contains("wheel:adm:betsrev:1"),
+            "{classic_json}"
+        );
+    }
+
+    #[test]
+    fn admin_tx_flows_commit_finale_lock_players_undo_and_start_new_season() {
+        use crate::core::db::test_connection;
+
+        const GUILD: u64 = 77;
+        const ALICE: u64 = 1;
+        const BOB: u64 = 2;
+        const CHARLIE: u64 = 3;
+
+        let mut conn = test_connection("wheel", store::MIGRATIONS);
+        assert_eq!(
+            admin_add_players_in_tx(&mut conn, GUILD, 100, &[ALICE, BOB]).unwrap(),
+            2
+        );
+        let s1_id = store::active_season(&conn, GUILD).unwrap().unwrap();
+        store::set_movie(&conn, s1_id, ALICE, Some("Alien")).unwrap();
+        store::set_movie(&conn, s1_id, BOB, Some("Heat")).unwrap();
+        let r1_id = store::load_season(&conn, s1_id).unwrap().rounds[0].id;
+
+        // Resolving 2-option Round 1 ends the season without opening Round 2.
+        let (done, rnum, movie) =
+            admin_commit_winner_in_tx(&mut conn, GUILD, r1_id, ALICE, 200).unwrap();
+        assert_eq!(rnum, 1);
+        assert_eq!(movie.as_deref(), Some("Alien"));
+        assert_eq!(done.rounds.len(), 1);
+        assert!(ledger::is_season_over(&done));
+
+        // Adding or removing players on a completed season is refused.
+        assert!(admin_add_players_in_tx(&mut conn, GUILD, 210, &[CHARLIE]).is_err());
+        assert!(admin_remove_player_in_tx(&mut conn, GUILD, 210, BOB).is_err());
+
+        // Admin Undo Winner reopens Round 1 and unblocks player edits.
+        let (snum, undone_round) = admin_undo_winner_in_tx(&mut conn, GUILD, r1_id).unwrap();
+        assert_eq!((snum, undone_round), (1, 1));
+        assert_eq!(
+            admin_add_players_in_tx(&mut conn, GUILD, 220, &[CHARLIE]).unwrap(),
+            1
+        );
+        assert!(admin_remove_player_in_tx(&mut conn, GUILD, 230, CHARLIE).unwrap());
+
+        // Resolve Round 1 again to finish Season 1, then start Season 2 keeping players & unwatched movie.
+        admin_commit_winner_in_tx(&mut conn, GUILD, r1_id, ALICE, 240).unwrap();
+        let (new_num, kept_players, kept_movies) =
+            new_season_commit_in_tx(&mut conn, GUILD, true, s1_id, 300).unwrap();
+        assert_eq!((new_num, kept_players, kept_movies), (2, 2, 1));
+        let s2_id = store::active_season(&conn, GUILD).unwrap().unwrap();
+        let s2 = store::load_season(&conn, s2_id).unwrap();
+        assert_eq!(s2.rules, Rules::Pool);
+        assert_eq!(s2.options, vec![ALICE, BOB]);
+        assert_eq!(s2.movies.get(&ALICE), None); // watched movie cleared
+        assert_eq!(s2.movies.get(&BOB).map(String::as_str), Some("Heat")); // unwatched movie kept
     }
 }

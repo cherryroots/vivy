@@ -27,8 +27,8 @@ use vivy::features::snails::fingerprint::{
 };
 use vivy::features::wheel::graph;
 use vivy::features::wheel::ledger::{
-    BET_CAP, Bet, CLAIM, Round, Rules, Season, TAX_THRESHOLD, balance_history, check_bet, ledger,
-    outcomes, parse_amount,
+    BET_CAP, Bet, CLAIM, Round, Rules, STARTING_BALANCE, Season, TAX_THRESHOLD, balance_history,
+    check_bet, first_round, is_sealed, is_season_over, ledger, outcomes, parse_amount,
 };
 use vivy::features::wheel::ui::Names;
 use vivy::util::http::check_public_url;
@@ -65,12 +65,16 @@ fn prop_wheel_pool_money_conservation_tax_and_outcomes() {
 
         let mut remaining = options.clone();
         let mut total_claims: i128 = 0;
+        let mut joined_users: HashSet<u64> = HashSet::new();
+        let mut prev_resolved_pots: Vec<i64> = Vec::new();
+        let mut prev_resolved_afters: Vec<HashMap<u64, i64>> = Vec::new();
 
         for r_idx in 0..n_rounds {
             let mut claims = Vec::new();
             for &u in &options {
                 if rng.bool() {
                     claims.push(u);
+                    joined_users.insert(u);
                     total_claims += 1;
                 }
             }
@@ -82,18 +86,28 @@ fn prop_wheel_pool_money_conservation_tax_and_outcomes() {
                 bets: Vec::new(),
             });
 
+            // Open Pool rounds are always sealed.
+            assert!(is_sealed(season.rules, season.rounds.last().unwrap()));
+
             // Place legal bets validated through `check_bet`.
-            let bet_attempts = rng.usize(0..=12);
+            let bet_attempts = rng.usize(0..=16);
             for _ in 0..bet_attempts {
                 let by = options[rng.usize(0..options.len())];
                 let on = remaining[rng.usize(0..remaining.len())];
                 let input = if rng.bool() {
                     format!("{}%", rng.u8(1..=100))
                 } else {
-                    rng.i64(1..=200).to_string()
+                    rng.i64(1..=400).to_string()
                 };
-                if let Ok(amt) = check_bet(&season, by, on, &input) {
+                let res = check_bet(&season, by, on, &input);
+                if remaining.len() <= 1 {
+                    assert!(
+                        res.is_err(),
+                        "betting must be rejected when <= 1 option remains"
+                    );
+                } else if let Ok(amt) = res {
                     assert!(amt > 0);
+                    joined_users.insert(by);
                     let r = season.rounds.last_mut().unwrap();
                     if let Some(existing) = r.bets.iter_mut().find(|b| b.by == by && b.on == on) {
                         existing.amount = amt;
@@ -107,13 +121,67 @@ fn prop_wheel_pool_money_conservation_tax_and_outcomes() {
                 }
             }
 
+            // Pool enforces at most 1 distinct bet option per player per round.
+            {
+                let r = season.rounds.last().unwrap();
+                for &u in &options {
+                    let count = r.bets.iter().filter(|b| b.by == u).count();
+                    assert!(
+                        count <= 1,
+                        "pool player {u} placed {count} bets in one round"
+                    );
+                }
+            }
+
             // Pick a winner from remaining options.
             let win_idx = rng.usize(0..remaining.len());
             let winner = remaining.remove(win_idx);
             season.rounds.last_mut().unwrap().winner = Some(winner);
 
+            // Resolved Pool rounds are unsealed.
+            assert!(!is_sealed(season.rules, season.rounds.last().unwrap()));
+            assert_eq!(is_season_over(&season), remaining.len() <= 1);
+
             let ledgers = ledger(&season);
             let latest = ledgers.last().unwrap();
+
+            // Adding late joiners in round r_idx must NEVER retroactively alter earlier
+            // resolved rounds' pots or existing players' balances!
+            for (past_idx, (&old_pot, old_after)) in prev_resolved_pots
+                .iter()
+                .zip(&prev_resolved_afters)
+                .enumerate()
+            {
+                assert_eq!(
+                    ledgers[past_idx].pot,
+                    old_pot,
+                    "late joiner altered past round {} pot",
+                    past_idx + 1
+                );
+                for (&uid, &bal) in old_after {
+                    assert_eq!(
+                        ledgers[past_idx].standing(uid).unwrap().after(),
+                        bal,
+                        "late joiner altered past round {} balance for {uid}",
+                        past_idx + 1
+                    );
+                }
+            }
+            prev_resolved_pots.push(latest.pot);
+            prev_resolved_afters.push(
+                latest
+                    .standings
+                    .iter()
+                    .map(|s| (s.user, s.after()))
+                    .collect(),
+            );
+
+            // On a 1-option round, nobody is ever taxed.
+            if latest.options_left.len() <= 1 {
+                for s in &latest.standings {
+                    assert_eq!(s.tax, 0, "tax must be 0 when <= 1 option remains");
+                }
+            }
 
             // Compute exact next carried pot by checking a hypothetical follow-up round.
             let mut probe = season.clone();
@@ -126,11 +194,14 @@ fn prop_wheel_pool_money_conservation_tax_and_outcomes() {
             });
             let next_carried = ledger(&probe).last().unwrap().carried;
 
-            // Money conservation in Pool mode: sum of all player balances + carried_pot == claims * CLAIM.
+            // Money conservation in Pool mode:
+            // sum(after) + carried_pot == joined * STARTING_BALANCE + claims * CLAIM.
             let total_after: i128 = latest.standings.iter().map(|s| i128::from(s.after())).sum();
+            let expected_money = (joined_users.len() as i128) * i128::from(STARTING_BALANCE)
+                + total_claims * i128::from(CLAIM);
             assert_eq!(
                 total_after + i128::from(next_carried),
-                total_claims * i128::from(CLAIM),
+                expected_money,
                 "pool money conservation broken at round {}",
                 r_idx + 1
             );
@@ -149,16 +220,104 @@ fn prop_wheel_pool_money_conservation_tax_and_outcomes() {
             }
         }
 
-        // Balance history agrees with ledger standings on every resolved round.
+        // Balance history agrees with ledger standings on every resolved round and starts
+        // at STARTING_BALANCE for Round 1 joiners (0 for later joiners).
         let hist = balance_history(&season);
+        let joined_map = first_round(&season);
         let ledgers = ledger(&season);
         assert_eq!(hist.rounds.len(), season.rounds.len());
+        for player in &hist.players {
+            let expected_start = if joined_map.get(&player.user) == Some(&0) {
+                STARTING_BALANCE
+            } else {
+                0
+            };
+            assert_eq!(player.balances[0], expected_start);
+        }
         for (idx, rl) in ledgers.iter().enumerate() {
             for s in &rl.standings {
                 if let Some(player) = hist.players.iter().find(|p| p.user == s.user) {
                     assert_eq!(player.balances[idx + 1], s.after());
                 }
             }
+        }
+    });
+}
+
+#[test]
+fn prop_wheel_classic_backwards_compatibility() {
+    run("wheel_classic_compat", |rng| {
+        let n_players = rng.usize(2..=6);
+        let options: Vec<u64> = (1..=n_players as u64).map(|i| 200 + i).collect();
+        let n_rounds = rng.usize(1..n_players); // stop while >= 2 options exist
+
+        let mut season = Season {
+            id: 1,
+            number: 1,
+            rules: Rules::Classic,
+            options: options.clone(),
+            movies: HashMap::new(),
+            rounds: Vec::new(),
+        };
+        let mut remaining = options.clone();
+
+        for r_idx in 0..n_rounds {
+            let claims: Vec<u64> = options.iter().copied().filter(|_| rng.bool()).collect();
+            season.rounds.push(Round {
+                id: (r_idx + 1) as i64,
+                number: (r_idx + 1) as i64,
+                winner: None,
+                claims,
+                bets: Vec::new(),
+            });
+            assert!(!is_sealed(season.rules, season.rounds.last().unwrap()));
+
+            let expected_max_bets = remaining.len().div_ceil(2);
+            assert_eq!(
+                ledger(&season).last().unwrap().max_bets(),
+                expected_max_bets
+            );
+
+            for _ in 0..rng.usize(0..=10) {
+                let by = options[rng.usize(0..options.len())];
+                let on = remaining[rng.usize(0..remaining.len())];
+                let input = format!("{}%", rng.u8(1..=100));
+                if let Ok(amt) = check_bet(&season, by, on, &input) {
+                    let r = season.rounds.last_mut().unwrap();
+                    if let Some(existing) = r.bets.iter_mut().find(|b| b.by == by && b.on == on) {
+                        existing.amount = amt;
+                    } else {
+                        r.bets.push(Bet {
+                            by,
+                            on,
+                            amount: amt,
+                        });
+                    }
+                }
+            }
+
+            let winner = remaining.remove(rng.usize(0..remaining.len()));
+            season.rounds.last_mut().unwrap().winner = Some(winner);
+
+            let ledgers = ledger(&season);
+            let latest = ledgers.last().unwrap();
+            assert_eq!(latest.pot, 0);
+            assert_eq!(latest.carried, 0);
+            let outs = outcomes(season.rounds.last().unwrap(), latest);
+            for s in &latest.standings {
+                let delta: i64 = outs
+                    .iter()
+                    .filter(|o| o.user == s.user)
+                    .map(|o| o.amount)
+                    .sum();
+                assert_eq!(delta, s.after() - s.money);
+            }
+        }
+
+        // Classic balance history always starts at 0.
+        let hist = balance_history(&season);
+        for player in &hist.players {
+            assert_eq!(player.balances[0], 0);
         }
     });
 }

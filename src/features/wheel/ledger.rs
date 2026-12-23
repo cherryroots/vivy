@@ -3,16 +3,20 @@
 //!
 //! The rules:
 //!
+//! - Under pool rules, every player starts with 500 in their first round of the season.
 //! - Every round a player can claim 100.
-//! - When a round is over, a player who bet less than 10% of their money loses 3% of it per
-//!   missing percentage point (up to 30%).
-//! - A player can bet on at most half of the options left, rounded up.
-//! - Under pool rules a player's bets in one round add up to at most half of their money,
-//!   rounded up.
+//! - When a round with at least 2 options left is over, a player who bet less than 10% of
+//!   their money loses 3% of it per missing percentage point (up to 30%).
+//! - Under pool rules, a player can bet on at most 1 option per round, up to 50% of their
+//!   money (rounded up), and bets stay sealed until a winner is set. Under classic rules, a
+//!   player can bet on up to half of the options left (rounded up), with public bets and no
+//!   50% cap.
 //! - Payouts depend on the season's [`Rules`]. Classic (voltgpt's): a winning bet pays
 //!   `amount × (options − 1)`, where options are the wheel options left in that round.
 //!   Pool: every bet and tax of the round goes into a pot, which the bets on the winner
 //!   share by stake. Either way a losing bet loses its amount.
+//! - Once only 1 option remains on the wheel (after at least one resolved round), betting
+//!   and tax end automatically.
 //! - Integer division truncates, as in Go.
 //!
 //! Balances are never stored. [`ledger`] folds over the rounds once and returns everything
@@ -22,6 +26,8 @@ use std::collections::HashMap;
 
 /// What a player gets for claiming.
 pub const CLAIM: i64 = 100;
+/// Pool rules: starting balance granted once, on the first round a player joins a season.
+pub const STARTING_BALANCE: i64 = 500;
 /// Players who bet less than this percentage of their money are taxed.
 pub const TAX_THRESHOLD: i64 = 10;
 /// Pool rules: a player's bets in one round add up to at most this percentage of their
@@ -76,6 +82,25 @@ impl Rules {
             _ => None,
         }
     }
+
+    /// Balance granted to a player on the first round they participate in a season.
+    pub fn starting_balance(self) -> i64 {
+        match self {
+            Rules::Classic => 0,
+            Rules::Pool => STARTING_BALANCE,
+        }
+    }
+
+    /// Whether bets, per-option totals, and live pot/odds stay hidden while a round is open.
+    pub fn sealed_bets(self) -> bool {
+        matches!(self, Rules::Pool)
+    }
+}
+
+/// Whether bets and live pot/odds for `round` are hidden from players.
+/// Under Pool rules, bets stay sealed until a winner is set.
+pub fn is_sealed(rules: Rules, round: &Round) -> bool {
+    rules.sealed_bets() && round.winner.is_none()
 }
 
 /// A season: the wheel options and the rounds so far, oldest first.
@@ -216,9 +241,19 @@ impl RoundLedger {
         limit.saturating_sub(s.bet).max(0)
     }
 
-    /// How many options one player may bet on: half of those left, rounded up.
+    /// How many options one player may bet on this round.
+    ///
+    /// Returns 0 when fewer than 2 options remain (not a betting round). Under Pool rules,
+    /// players place 1 sealed pick per round; under Classic rules, up to half of the options
+    /// left rounded up.
     pub fn max_bets(&self) -> usize {
-        self.options_left.len().div_ceil(2)
+        if self.options_left.len() <= 1 {
+            return 0;
+        }
+        match self.rules {
+            Rules::Classic => self.options_left.len().div_ceil(2),
+            Rules::Pool => 1,
+        }
     }
 }
 
@@ -235,6 +270,17 @@ pub fn players(season: &Season) -> Vec<u64> {
     players
 }
 
+/// For each player, the first round index in which they claimed or bet.
+pub fn first_round(season: &Season) -> HashMap<u64, usize> {
+    let mut joined = HashMap::new();
+    for (index, round) in season.rounds.iter().enumerate() {
+        for &user in round.claims.iter().chain(round.bets.iter().map(|b| &b.by)) {
+            joined.entry(user).or_insert(index);
+        }
+    }
+    joined
+}
+
 /// Every user the season mentions: options, players and winners, each once.
 pub fn users(season: &Season) -> Vec<u64> {
     let mut users = season.options.clone();
@@ -249,11 +295,37 @@ pub fn users(season: &Season) -> Vec<u64> {
     users
 }
 
-/// Whether the winner of round `index` can be undone: it's the round before the latest one,
-/// and nobody has bet in the latest round yet.
+/// Whether the winner of round `index` can be undone: either it is the round before the
+/// latest open round (and nobody has bet in the latest round yet), or it is the final
+/// resolved round of a completed season (no next round was opened).
 pub fn can_undo(season: &Season, index: usize) -> bool {
     let rounds = &season.rounds;
-    index + 2 == rounds.len() && rounds[index].winner.is_some() && rounds[index + 1].bets.is_empty()
+    let Some(round) = rounds.get(index) else {
+        return false;
+    };
+    if round.winner.is_none() {
+        return false;
+    }
+    match rounds.get(index + 1) {
+        Some(next) => index + 2 == rounds.len() && next.winner.is_none() && next.bets.is_empty(),
+        None => true,
+    }
+}
+
+/// Index of the round whose winner can currently be undone, if any.
+pub fn undoable_round(season: &Season) -> Option<usize> {
+    let len = season.rounds.len();
+    if let Some(last) = len.checked_sub(1)
+        && can_undo(season, last)
+    {
+        return Some(last);
+    }
+    if let Some(prev) = len.checked_sub(2)
+        && can_undo(season, prev)
+    {
+        return Some(prev);
+    }
+    None
 }
 
 /// The options that hadn't won before round `index`.
@@ -273,6 +345,8 @@ fn options_left(season: &Season, index: usize) -> Vec<u64> {
 /// The numbers of every round of the season, oldest first.
 pub fn ledger(season: &Season) -> Vec<RoundLedger> {
     let players = players(season);
+    let joined = first_round(season);
+    let starting = season.rules.starting_balance();
     let mut carried: HashMap<u64, i64> = HashMap::new();
     // Pool rules: what is left in the pot for the next round.
     let mut carried_pot = 0;
@@ -283,10 +357,12 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
             let entry = totals.entry(bet.on).or_default();
             *entry = entry.saturating_add(bet.amount);
         }
+        let left = options_left(season, index);
+        let betting_open = left.len() > 1;
         let mut numbers = RoundLedger {
             number: round.number,
             rules: season.rules,
-            options_left: options_left(season, index),
+            options_left: left,
             standings: Vec::new(),
             totals,
             carried: 0,
@@ -296,11 +372,12 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
         // Money, bets and tax first: under pool rules the payouts depend on everyone's tax.
         for &user in &players {
             let claims = round.claims.iter().filter(|&&c| c == user).count() as i64;
-            let money = carried
-                .get(&user)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(CLAIM.saturating_mul(claims));
+            let base = if joined.get(&user) == Some(&index) {
+                starting
+            } else {
+                carried.get(&user).copied().unwrap_or(0)
+            };
+            let money = base.saturating_add(CLAIM.saturating_mul(claims));
             let bet: i64 = round
                 .bets
                 .iter()
@@ -312,7 +389,8 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
             } else {
                 0
             };
-            let tax = if money > 0 && bet_percent < TAX_THRESHOLD {
+            // No tax when fewer than 2 options remain (not a betting round).
+            let tax = if betting_open && money > 0 && bet_percent < TAX_THRESHOLD {
                 let raw =
                     i128::from(money) * 3 * (i128::from(TAX_THRESHOLD) - i128::from(bet_percent))
                         / 100;
@@ -386,12 +464,14 @@ pub fn ledger(season: &Season) -> Vec<RoundLedger> {
     result
 }
 
-/// One player's balance at the start of the season (0) and after each resolved round.
+/// One player's balance at the start of the season (`STARTING_BALANCE` for Round 1 Pool
+/// joiners, `0` otherwise) and after each resolved round.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerHistory {
     pub user: u64,
-    /// `balances[0]` is 0 (before round 1); `balances[i + 1]` is the balance after
-    /// `rounds[i]` resolved.
+    /// `balances[0]` is the starting balance before round 1 (`STARTING_BALANCE` for Round 1
+    /// Pool joiners, `0` otherwise); `balances[i + 1]` is the balance after `rounds[i]`
+    /// resolved.
     pub balances: Vec<i64>,
 }
 
@@ -404,13 +484,26 @@ pub struct BalanceHistory {
     pub players: Vec<PlayerHistory>,
 }
 
-/// Computes each player's balance at Round 0 (0) and after every resolved round in the
-/// season, using [`ledger`] so the numbers match the wheel's standings exactly.
+/// Computes each player's balance at Round 0 (`STARTING_BALANCE` for Round 1 joiners under
+/// Pool rules, `0` otherwise) and after every resolved round in the season, using [`ledger`]
+/// so the numbers match the wheel's standings exactly.
 pub fn balance_history(season: &Season) -> BalanceHistory {
     let all_players = players(season);
+    let joined = first_round(season);
+    let starting = season.rules.starting_balance();
     let numbers = ledger(season);
     let mut rounds = Vec::new();
-    let mut series: Vec<Vec<i64>> = all_players.iter().map(|_| vec![0]).collect();
+    let mut series: Vec<Vec<i64>> = all_players
+        .iter()
+        .map(|u| {
+            let initial = if joined.get(u) == Some(&0) {
+                starting
+            } else {
+                0
+            };
+            vec![initial]
+        })
+        .collect();
 
     for (round, round_ledger) in season.rounds.iter().zip(&numbers) {
         if round.winner.is_none() {
@@ -432,13 +525,18 @@ pub fn balance_history(season: &Season) -> BalanceHistory {
     BalanceHistory { rounds, players }
 }
 
-/// Whether every option on the wheel has won (at least one option exists and none remain).
+/// Whether betting for the season is complete: at least one round has resolved and at most
+/// 1 option remains on the wheel (with 0 or 1 option left, there is no gamble left).
 pub fn is_season_over(season: &Season) -> bool {
     if season.options.is_empty() {
         return false;
     }
     let won: Vec<u64> = season.rounds.iter().filter_map(|r| r.winner).collect();
-    season.options.iter().all(|option| won.contains(option))
+    if won.is_empty() {
+        return false;
+    }
+    let remaining = season.options.iter().filter(|o| !won.contains(o)).count();
+    remaining <= 1
 }
 
 /// One line of a resolved round's outcome.
@@ -528,8 +626,14 @@ pub fn check_bet(season: &Season, by: u64, on: u64, input: &str) -> Result<i64, 
         Some(round) if round.winner.is_none() => round,
         _ => return Err("This round is over.".to_string()),
     };
+    if is_season_over(season) {
+        return Err("This season is complete — betting is closed.".to_string());
+    }
     let rounds = ledger(season);
     let numbers = rounds.last().expect("one ledger entry per round");
+    if numbers.options_left.len() <= 1 {
+        return Err("Need at least 2 options on the wheel before betting.".to_string());
+    }
     if !numbers.options_left.contains(&on) {
         return Err("That option isn't on the wheel.".to_string());
     }
@@ -546,10 +650,16 @@ pub fn check_bet(season: &Season, by: u64, on: u64, input: &str) -> Result<i64, 
 
     let bets = round.bets.iter().filter(|b| b.by == by).count();
     if existing == 0 && bets >= numbers.max_bets() {
-        return Err(format!(
-            "You can only bet on half of the options ({}).",
-            numbers.max_bets()
-        ));
+        return Err(match season.rules {
+            Rules::Pool => {
+                "You can only bet on 1 option per round. Remove your other bet first to switch."
+                    .to_string()
+            }
+            Rules::Classic => format!(
+                "You can only bet on half of the options ({}).",
+                numbers.max_bets()
+            ),
+        });
     }
     if amount > max {
         return Err(match season.rules {
@@ -670,37 +780,51 @@ mod tests {
     }
 
     #[test]
-    fn pool_bets_are_capped_at_half_the_money() {
+    fn pool_bets_are_capped_at_half_the_money_and_one_option() {
+        // Alice claims in round 1: 500 starting balance + 100 claim = 600, so 50% cap is 300.
         let mut s = season(
             &[ALICE, BOB, CHARLIE, DANA],
-            vec![round(1, None, &[ALICE], vec![bet(ALICE, BOB, 30)])],
+            vec![round(1, None, &[ALICE], vec![bet(ALICE, BOB, 100)])],
         );
         s.rules = Rules::Pool;
-        assert_eq!(ledger(&s)[0].usable(ALICE), 20);
-        assert_eq!(check_bet(&s, ALICE, CHARLIE, "20"), Ok(20));
-        assert!(check_bet(&s, ALICE, CHARLIE, "21").is_err());
-        // Changing a bet frees its old amount first.
-        assert_eq!(check_bet(&s, ALICE, BOB, "50"), Ok(50));
-        assert!(check_bet(&s, ALICE, BOB, "51").is_err());
-        assert_eq!(check_bet(&s, ALICE, CHARLIE, "10%"), Ok(10));
-        assert!(check_bet(&s, ALICE, CHARLIE, "21%").is_err());
+        assert_eq!(ledger(&s)[0].money(ALICE), 600);
+        assert_eq!(ledger(&s)[0].usable(ALICE), 200);
+        assert_eq!(ledger(&s)[0].max_bets(), 1);
+        // Pool rules allow only 1 option per round, so a second option is refused.
+        let second_err = check_bet(&s, ALICE, CHARLIE, "60").unwrap_err();
+        assert!(second_err.contains("1 option"), "{second_err}");
+        // Changing the existing bet on Bob frees its old amount first.
+        assert_eq!(check_bet(&s, ALICE, BOB, "300"), Ok(300));
+        assert!(check_bet(&s, ALICE, BOB, "301").is_err());
+        assert_eq!(check_bet(&s, ALICE, BOB, "50%"), Ok(300));
+        assert!(check_bet(&s, ALICE, BOB, "51%").is_err());
+
+        // Without an existing bet, Alice can pick any option up to 50%.
+        let empty = pool(
+            &[ALICE, BOB, CHARLIE, DANA],
+            vec![round(1, None, &[ALICE], vec![])],
+        );
+        assert_eq!(check_bet(&empty, ALICE, CHARLIE, "10%"), Ok(60));
+        assert_eq!(check_bet(&empty, ALICE, CHARLIE, "50%"), Ok(300));
+        assert!(check_bet(&empty, ALICE, CHARLIE, "51%").is_err());
     }
 
     #[test]
     fn pool_cap_allows_fifty_percent_of_odd_money() {
-        // Alice loses 11 of 100, so she starts round 2 with 89: 50% is 44.5, rounded up.
+        // Alice starts with 600, bets 61 (>= 10%, so no tax) and loses, starting round 2
+        // with 539: 50% is 269.5, rounded up to 270.
         let mut s = season(
             &[ALICE, BOB, CHARLIE, DANA],
             vec![
-                round(1, Some(CHARLIE), &[ALICE], vec![bet(ALICE, BOB, 11)]),
+                round(1, Some(CHARLIE), &[ALICE], vec![bet(ALICE, BOB, 61)]),
                 round(2, None, &[], vec![]),
             ],
         );
         s.rules = Rules::Pool;
-        assert_eq!(ledger(&s)[1].money(ALICE), 89);
-        assert_eq!(ledger(&s)[1].usable(ALICE), 45);
-        assert_eq!(check_bet(&s, ALICE, BOB, "50%"), Ok(45));
-        assert!(check_bet(&s, ALICE, BOB, "46").is_err());
+        assert_eq!(ledger(&s)[1].money(ALICE), 539);
+        assert_eq!(ledger(&s)[1].usable(ALICE), 270);
+        assert_eq!(check_bet(&s, ALICE, BOB, "50%"), Ok(270));
+        assert!(check_bet(&s, ALICE, BOB, "271").is_err());
     }
 
     #[test]
@@ -779,35 +903,40 @@ mod tests {
 
     #[test]
     fn pool_split_by_stake() {
-        // Bets 45 and Charlie's tax 30 make a pot of 75. Alice and Dana bet 20 and 10 on
-        // Bob, so they get 50 and 25 of it back.
+        // Everyone starts at 500 + 100 claim = 600.
+        // Bets 120 + 60 + 90 = 270 and Charlie's tax 180 make a pot of 450.
+        // Alice (120) and Dana (60) bet on Bob, so they get 300 (+180) and 150 (+90) back.
         let r = round(
             1,
             Some(BOB),
             &[ALICE, BOB, CHARLIE, DANA],
-            vec![bet(ALICE, BOB, 20), bet(DANA, BOB, 10), bet(BOB, ALICE, 15)],
+            vec![
+                bet(ALICE, BOB, 120),
+                bet(DANA, BOB, 60),
+                bet(BOB, ALICE, 90),
+            ],
         );
         let s = pool(&[ALICE, BOB, CHARLIE, DANA], vec![r.clone()]);
         let numbers = &ledger(&s)[0];
-        assert_eq!(numbers.pot, 75);
+        assert_eq!(numbers.pot, 450);
         assert_eq!(numbers.odds(BOB), Some(2.5));
         assert_eq!(numbers.odds(CHARLIE), None);
         let after: Vec<i64> = [ALICE, BOB, CHARLIE, DANA]
             .iter()
             .map(|&u| numbers.standing(u).unwrap().after())
             .collect();
-        assert_eq!(after, [130, 85, 70, 115]);
+        assert_eq!(after, [780, 510, 420, 690]);
         let won: Vec<(u64, i64)> = outcomes(&r, numbers)
             .iter()
             .filter(|o| o.kind == OutcomeKind::Won)
             .map(|o| (o.user, o.amount))
             .collect();
-        assert_eq!(won, [(ALICE, 30), (DANA, 15)]);
+        assert_eq!(won, [(ALICE, 180), (DANA, 90)]);
     }
 
     #[test]
     fn pool_nobody_won_carries_over() {
-        // Nobody bet on Charlie, so round 2 starts with round 1's pot of 75.
+        // Nobody bet on Charlie, so round 2 starts with round 1's pot of 450.
         let s = pool(
             &[ALICE, BOB, CHARLIE, DANA],
             vec![
@@ -815,26 +944,30 @@ mod tests {
                     1,
                     Some(CHARLIE),
                     &[ALICE, BOB, CHARLIE, DANA],
-                    vec![bet(ALICE, BOB, 20), bet(DANA, BOB, 10), bet(BOB, ALICE, 15)],
+                    vec![
+                        bet(ALICE, BOB, 120),
+                        bet(DANA, BOB, 60),
+                        bet(BOB, ALICE, 90),
+                    ],
                 ),
-                round(2, Some(BOB), &[ALICE], vec![bet(ALICE, BOB, 18)]),
+                round(2, Some(BOB), &[ALICE], vec![bet(ALICE, BOB, 58)]),
             ],
         );
         let rounds = ledger(&s);
-        assert_eq!(rounds[1].carried, 75);
-        assert_eq!(rounds[1].money(ALICE), 180);
-        // 75 carried, Alice's 18, and the others' taxes: 25 + 27 + 21.
-        assert_eq!(rounds[1].pot, 166);
-        assert_eq!(rounds[1].standing(ALICE).unwrap().payout, 148);
+        assert_eq!(rounds[1].carried, 450);
+        assert_eq!(rounds[1].money(ALICE), 580);
+        // 450 carried, Alice's 58, and the others' taxes: 153 + 126 + 162.
+        assert_eq!(rounds[1].pot, 949);
+        assert_eq!(rounds[1].standing(ALICE).unwrap().payout, 891);
         // Money only moves between players and the pot.
         let total = |n: &RoundLedger| n.standings.iter().map(|s| s.after()).sum::<i64>();
-        assert_eq!(total(&rounds[0]) + 75, 400);
-        assert_eq!(total(&rounds[1]), 400 + 100);
+        assert_eq!(total(&rounds[0]) + 450, 4 * (STARTING_BALANCE + CLAIM));
+        assert_eq!(total(&rounds[1]), 4 * (STARTING_BALANCE + CLAIM) + CLAIM);
     }
 
     #[test]
     fn pool_rounding_stays_in_the_pot() {
-        // A pot of 61 shared 10 : 20 is 20.33 and 40.67, so 1 is left for round 2.
+        // A pot of 241 shared 60 : 120 is 80.33 and 160.67, so 1 is left for round 2.
         let s = pool(
             &[ALICE, BOB, CHARLIE],
             vec![
@@ -843,18 +976,64 @@ mod tests {
                     Some(BOB),
                     &[ALICE, BOB, CHARLIE],
                     vec![
-                        bet(ALICE, BOB, 10),
-                        bet(BOB, BOB, 20),
-                        bet(CHARLIE, ALICE, 31),
+                        bet(ALICE, BOB, 60),
+                        bet(BOB, BOB, 120),
+                        bet(CHARLIE, ALICE, 61),
                     ],
                 ),
                 round(2, None, &[], vec![]),
             ],
         );
         let rounds = ledger(&s);
-        assert_eq!(rounds[0].standing(ALICE).unwrap().payout, 10);
-        assert_eq!(rounds[0].standing(BOB).unwrap().payout, 20);
+        assert_eq!(rounds[0].standing(ALICE).unwrap().payout, 20);
+        assert_eq!(rounds[0].standing(BOB).unwrap().payout, 40);
         assert_eq!(rounds[1].carried, 1);
+    }
+
+    #[test]
+    fn pool_late_joiner_gets_starting_balance_without_altering_earlier_rounds() {
+        let base = pool(
+            &[ALICE, BOB, CHARLIE, DANA],
+            vec![
+                round(
+                    1,
+                    Some(BOB),
+                    &[ALICE, BOB],
+                    vec![bet(ALICE, BOB, 100), bet(BOB, ALICE, 100)],
+                ),
+                round(2, None, &[ALICE], vec![]),
+            ],
+        );
+        let before_join = ledger(&base);
+
+        // Charlie joins for the first time in round 2.
+        let mut with_late = base.clone();
+        with_late.rounds[1].claims.push(CHARLIE);
+        let after_join = ledger(&with_late);
+
+        // Round 1 pot, taxes, and Alice/Bob outcomes are completely unchanged.
+        assert_eq!(after_join[0].pot, before_join[0].pot);
+        assert_eq!(
+            after_join[0].standing(ALICE),
+            before_join[0].standing(ALICE)
+        );
+        assert_eq!(after_join[0].standing(BOB), before_join[0].standing(BOB));
+        let charlie_r1 = after_join[0].standing(CHARLIE).unwrap();
+        assert_eq!(
+            (charlie_r1.money, charlie_r1.tax, charlie_r1.after()),
+            (0, 0, 0)
+        );
+
+        // In round 2, Charlie receives STARTING_BALANCE + CLAIM = 600.
+        assert_eq!(after_join[1].money(CHARLIE), STARTING_BALANCE + CLAIM);
+
+        // In round 3, Charlie does NOT receive STARTING_BALANCE a second time.
+        let mut r3 = with_late.clone();
+        r3.rounds[1].winner = Some(CHARLIE);
+        r3.rounds.push(round(3, None, &[CHARLIE], vec![]));
+        let rounds3 = ledger(&r3);
+        let charlie_r2_after = rounds3[1].standing(CHARLIE).unwrap().after();
+        assert_eq!(rounds3[2].money(CHARLIE), charlie_r2_after + CLAIM);
     }
 
     #[test]
@@ -881,9 +1060,9 @@ mod tests {
 
     #[test]
     fn negative_balance_never_produces_negative_tax_or_drains_pot() {
-        // Admin /wheel bet gave Alice a 200 bet in round 1 with only 100, so she loses 200
-        // and carries -100 into round 2. She must not get a negative tax that adds money or
-        // drains the Pool pot.
+        // Admin bet gave Alice a 700 bet in round 1 with 600 (500 start + 100 claim), so
+        // she loses 700 and carries -100 into round 2. She must not get a negative tax that
+        // adds money or drains the Pool pot.
         let s = pool(
             &[ALICE, BOB, CHARLIE],
             vec![
@@ -891,7 +1070,7 @@ mod tests {
                     1,
                     Some(BOB),
                     &[ALICE, CHARLIE],
-                    vec![bet(ALICE, CHARLIE, 200), bet(CHARLIE, BOB, 50)],
+                    vec![bet(ALICE, CHARLIE, 700), bet(CHARLIE, BOB, 100)],
                 ),
                 round(2, None, &[CHARLIE], vec![]),
             ],
@@ -955,33 +1134,35 @@ mod tests {
     }
 
     #[test]
-    fn balance_history_starts_at_zero_and_matches_ledger() {
-        // Round 1 (Pool): Alice, Bob, Charlie claim 100.
-        // Alice bets 20 on Bob, Bob bets 15 on Alice, Charlie doesn't bet (tax 30).
-        // Pot = 20 + 15 + 30 = 65. Bob wins: Alice gets whole pot 65 (payout +45 -> 145).
-        // Bob loses 15 (-> 85). Charlie loses 30 tax (-> 70).
-        // Round 2 (Pool): Alice and Bob claim 100 (Alice 245, Bob 185, Charlie 70).
-        // Alice bets 25 on Charlie, Bob bets 25 on Alice, Charlie bets 10 on Charlie.
-        // Pot = 25 + 25 + 10 = 60. Charlie wins: Alice (25/35 of 60 = 42, payout +17 -> 262),
-        // Charlie (10/35 of 60 = 17, payout +7 -> 77), Bob (-25 -> 160).
+    fn balance_history_starts_at_starting_balance_and_matches_ledger() {
+        // Round 1 (Pool): Alice, Bob, Charlie claim 100 (+ 500 starting = 600 each).
+        // Alice bets 120 on Bob, Bob bets 90 on Alice, Charlie doesn't bet (tax 180).
+        // Pot = 120 + 90 + 180 = 390. Bob wins: Alice gets whole pot 390 (payout +270 -> 870).
+        // Bob loses 90 (-> 510). Charlie loses 180 tax (-> 420).
+        // Round 2 (Pool): Alice and Bob claim 100 (Alice 970, Bob 610, Charlie 420); Dana joins
+        // late (500 + 100 = 600) and bets 60 on Alice.
+        // Alice bets 100 on Charlie, Bob bets 100 on Alice, Charlie bets 50 on Charlie.
+        // Pot = 100 + 100 + 50 + 60 = 310. Charlie wins: Alice (100/150 of 310 = 206, +106 -> 1076),
+        // Charlie (50/150 of 310 = 103, +53 -> 473), Bob (-100 -> 510), Dana (-60 -> 540).
         // Round 3 is open and must not appear in history yet.
         let s = pool(
-            &[ALICE, BOB, CHARLIE],
+            &[ALICE, BOB, CHARLIE, DANA],
             vec![
                 round(
                     1,
                     Some(BOB),
                     &[ALICE, BOB, CHARLIE],
-                    vec![bet(ALICE, BOB, 20), bet(BOB, ALICE, 15)],
+                    vec![bet(ALICE, BOB, 120), bet(BOB, ALICE, 90)],
                 ),
                 round(
                     2,
                     Some(CHARLIE),
-                    &[ALICE, BOB],
+                    &[ALICE, BOB, DANA],
                     vec![
-                        bet(ALICE, CHARLIE, 25),
-                        bet(BOB, ALICE, 25),
-                        bet(CHARLIE, CHARLIE, 10),
+                        bet(ALICE, CHARLIE, 100),
+                        bet(BOB, ALICE, 100),
+                        bet(CHARLIE, CHARLIE, 50),
+                        bet(DANA, ALICE, 60),
                     ],
                 ),
                 round(3, None, &[ALICE], vec![]),
@@ -995,22 +1176,25 @@ mod tests {
             [
                 PlayerHistory {
                     user: ALICE,
-                    balances: vec![0, 145, 262],
+                    balances: vec![STARTING_BALANCE, 870, 1076],
                 },
                 PlayerHistory {
                     user: BOB,
-                    balances: vec![0, 85, 160],
+                    balances: vec![STARTING_BALANCE, 510, 510],
                 },
                 PlayerHistory {
                     user: CHARLIE,
-                    balances: vec![0, 70, 77],
+                    balances: vec![STARTING_BALANCE, 420, 473],
+                },
+                PlayerHistory {
+                    user: DANA,
+                    balances: vec![0, 0, 540],
                 },
             ]
         );
         // Verify exact agreement with ledger standings after each resolved round.
         let rounds = ledger(&s);
         for player in &history.players {
-            assert_eq!(player.balances[0], 0);
             assert_eq!(
                 player.balances[1],
                 rounds[0].standing(player.user).unwrap().after()
@@ -1020,13 +1204,20 @@ mod tests {
                 rounds[1].standing(player.user).unwrap().after()
             );
         }
+
+        // Classic seasons still start at 0.
+        let classic = season(
+            &[ALICE, BOB, CHARLIE],
+            vec![round(1, Some(BOB), &[ALICE], vec![bet(ALICE, BOB, 20)])],
+        );
+        assert_eq!(balance_history(&classic).players[0].balances, vec![0, 140]);
     }
 
     #[test]
     fn balance_history_with_no_resolved_rounds() {
         let s = pool(
             &[ALICE, BOB],
-            vec![round(1, None, &[ALICE], vec![bet(ALICE, BOB, 20)])],
+            vec![round(1, None, &[ALICE], vec![bet(ALICE, BOB, 60)])],
         );
         let history = balance_history(&s);
         assert!(history.rounds.is_empty());
@@ -1034,28 +1225,68 @@ mod tests {
             history.players,
             [PlayerHistory {
                 user: ALICE,
-                balances: vec![0],
+                balances: vec![STARTING_BALANCE],
             }]
         );
     }
 
     #[test]
-    fn season_end_detection() {
+    fn season_end_detection_and_one_option_finale() {
         // Empty wheel is never "over".
         let empty = pool(&[], vec![round(1, None, &[], vec![])]);
         assert!(!is_season_over(&empty));
 
-        // 2 options, 1 resolved -> still 1 option left.
+        // Fresh season with 1 option added so far (no resolved rounds yet) is NOT over.
+        let setup_one = pool(&[ALICE], vec![round(1, None, &[ALICE], vec![])]);
+        assert!(!is_season_over(&setup_one));
+        // But betting and tax are disabled until at least 2 options are on the wheel.
+        assert_eq!(ledger(&setup_one)[0].max_bets(), 0);
+        assert_eq!(ledger(&setup_one)[0].standing(ALICE).unwrap().tax, 0);
+        assert!(check_bet(&setup_one, ALICE, ALICE, "60").is_err());
+
+        // 3 options, 1 resolved -> 2 options left -> still running.
         let mid = pool(
-            &[ALICE, BOB],
+            &[ALICE, BOB, CHARLIE],
             vec![
                 round(1, Some(ALICE), &[ALICE], vec![]),
                 round(2, None, &[], vec![]),
             ],
         );
         assert!(!is_season_over(&mid));
+        assert_eq!(ledger(&mid)[1].max_bets(), 1);
 
-        // Both options won -> season is over (even with the new empty round appended).
+        // 2 options, 1 resolved -> only 1 option remains -> season is over!
+        let one_left_no_r2 = pool(
+            &[ALICE, BOB],
+            vec![round(1, Some(ALICE), &[ALICE, BOB], vec![])],
+        );
+        assert!(is_season_over(&one_left_no_r2));
+        // Final resolved round without a trailing open round is still undoable.
+        assert!(can_undo(&one_left_no_r2, 0));
+        assert_eq!(undoable_round(&one_left_no_r2), Some(0));
+
+        // Even with a trailing empty round (e.g. legacy state), 1 option left is over,
+        // carries zero tax, and rejects bets.
+        let one_left_with_r2 = pool(
+            &[ALICE, BOB],
+            vec![
+                round(1, Some(ALICE), &[ALICE, BOB], vec![]),
+                round(2, None, &[], vec![]),
+            ],
+        );
+        assert!(is_season_over(&one_left_with_r2));
+        assert_eq!(ledger(&one_left_with_r2)[1].max_bets(), 0);
+        assert_eq!(ledger(&one_left_with_r2)[1].standing(ALICE).unwrap().tax, 0);
+        assert!(check_bet(&one_left_with_r2, ALICE, BOB, "60").is_err());
+
+        // Classic seasons also end cleanly when 1 option remains.
+        let classic_done = season(
+            &[ALICE, BOB],
+            vec![round(1, Some(ALICE), &[ALICE, BOB], vec![])],
+        );
+        assert!(is_season_over(&classic_done));
+
+        // Both options won -> season is over.
         let done = pool(
             &[ALICE, BOB],
             vec![
@@ -1065,6 +1296,18 @@ mod tests {
             ],
         );
         assert!(is_season_over(&done));
+        assert_eq!(undoable_round(&done), Some(1));
+        assert!(!can_undo(&done, 0));
+    }
+
+    #[test]
+    fn sealed_bets_only_for_open_pool_rounds() {
+        let open = round(1, None, &[ALICE], vec![bet(ALICE, BOB, 60)]);
+        let resolved = round(1, Some(BOB), &[ALICE], vec![bet(ALICE, BOB, 60)]);
+        assert!(is_sealed(Rules::Pool, &open));
+        assert!(!is_sealed(Rules::Pool, &resolved));
+        assert!(!is_sealed(Rules::Classic, &open));
+        assert!(!is_sealed(Rules::Classic, &resolved));
     }
 
     #[test]

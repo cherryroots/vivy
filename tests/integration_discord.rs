@@ -820,6 +820,178 @@ async fn wheel_undo_retracts_movies_watched_and_game_finished_logs_highlights() 
 }
 
 #[tokio::test]
+async fn wheel_tool_and_dashboard_enforce_sealed_pool_rules_and_classic_backwards_compat() {
+    use vivy::core::DashboardCtx;
+    use vivy::features::wheel::{Wheel, ledger::Bet, store as wheel_store};
+
+    let admin = UserId::new(10);
+    let guild = GuildId::new(888);
+    let bot = build_test_bot("admins = [10]\n", None, None, vec![]).await;
+
+    // Seed chosen names so `names::lookup` resolves cleanly from SQLite with zero network I/O.
+    let (classic_id, pool_id, pool_r1_id) = bot
+        .db
+        .call(move |conn| {
+            let g = guild.get();
+            wheel_store::set_name(conn, g, 1, Some("Alice"))?;
+            wheel_store::set_name(conn, g, 2, Some("Bob"))?;
+            wheel_store::set_name(conn, g, 3, Some("Charlie"))?;
+
+            // Season 1: archived Classic season (0 start balance, public bets, multi-bet payouts).
+            let s1 = wheel_store::start_season(conn, g, &[1, 2, 3], 100)?;
+            conn.execute(
+                "UPDATE wheel_seasons SET rules = 'classic' WHERE id = ?1",
+                [s1],
+            )?;
+            let s1_r1 = wheel_store::load_season(conn, s1)?.rounds[0].id;
+            wheel_store::claim(conn, s1_r1, 1)?;
+            wheel_store::claim(conn, s1_r1, 2)?;
+            wheel_store::place_bet(
+                conn,
+                s1_r1,
+                &Bet {
+                    by: 1,
+                    on: 2,
+                    amount: 40,
+                },
+            )?;
+            wheel_store::resolve_round(conn, s1_r1, 2, 150)?;
+            wheel_store::end_season(conn, s1, 160)?;
+
+            // Season 2: active sealed Pool season with 2 options (so resolving R1 ends the season).
+            let s2 = wheel_store::start_season(conn, g, &[1, 2], 200)?;
+            wheel_store::set_movie(conn, s2, 1, Some("Alien"))?;
+            wheel_store::set_movie(conn, s2, 2, Some("Heat"))?;
+            let s2_r1 = wheel_store::load_season(conn, s2)?.rounds[0].id;
+            wheel_store::claim(conn, s2_r1, 1)?;
+            wheel_store::claim(conn, s2_r1, 2)?;
+            wheel_store::place_bet(
+                conn,
+                s2_r1,
+                &Bet {
+                    by: 1,
+                    on: 2,
+                    amount: 173,
+                },
+            )?;
+            wheel_store::place_bet(
+                conn,
+                s2_r1,
+                &Bet {
+                    by: 2,
+                    on: 1,
+                    amount: 289,
+                },
+            )?;
+            Ok((s1, s2, s2_r1))
+        })
+        .await
+        .unwrap();
+    assert!(classic_id < pool_id);
+
+    let asker = Asker {
+        user: UserId::new(1),
+        guild: Some(guild),
+        channel: ChannelId::new(55),
+        message: MessageId::new(1),
+        posted: Default::default(),
+    };
+
+    // 1. Open sealed Pool round: chat tool MUST hide picks, amounts, live pot (462), and odds.
+    let open_pool = Wheel
+        .run_tool(&bot, &asker, "get_wheel_status", &json!({}))
+        .await
+        .unwrap();
+    assert!(open_pool.contains("Season 2 of 2 (active)."), "{open_pool}");
+    assert!(
+        open_pool.contains("- Alice: 600, bet sealed (the asker)"),
+        "{open_pool}"
+    );
+    assert!(open_pool.contains("- Bob: 600, bet sealed"), "{open_pool}");
+    for secret in [
+        "173",
+        "289",
+        "462",
+        "Alice on Bob",
+        "Bob on Alice",
+        "pays ×",
+    ] {
+        assert!(
+            !open_pool.contains(secret),
+            "get_wheel_status leaked {secret:?} during sealed round:\n{open_pool}"
+        );
+    }
+
+    // 2. Dashboard summary and Wheel Admin tab also hide sealed bet amounts.
+    let dash_req = DashboardCtx {
+        user: admin,
+        guild: Some(guild),
+        channel: ChannelId::new(55),
+        thread_parent: None,
+    };
+    let summaries = Wheel.dashboard_summaries(&bot, &dash_req).await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert!(
+        summaries[0].detail.contains("Season 2 · Round 1"),
+        "{summaries:?}"
+    );
+    assert!(!summaries[0].detail.contains("173"));
+    let admin_tab = Wheel
+        .render_dashboard_tab(&bot, &dash_req, "wheel_admin")
+        .await
+        .unwrap()
+        .expect("admin tab");
+    let admin_json = serde_json::to_string(&admin_tab.components).unwrap();
+    assert!(admin_json.contains("Sealed"), "{admin_json}");
+    assert!(
+        !admin_json.contains("173"),
+        "dashboard admin tab leaked sealed bet: {admin_json}"
+    );
+
+    // 3. Archived Classic season (season: 1) stays backwards-compatible (0 start balance, public bets).
+    let classic_out = Wheel
+        .run_tool(&bot, &asker, "get_wheel_status", &json!({ "season": 1 }))
+        .await
+        .unwrap();
+    assert!(
+        classic_out.contains("Season 1 of 2 (archived)."),
+        "{classic_out}"
+    );
+    assert!(
+        classic_out.contains("- Alice: 100, bet 40 (40%) (the asker)"),
+        "{classic_out}"
+    );
+    assert!(classic_out.contains("- Alice on Bob: 40"), "{classic_out}");
+    assert!(
+        classic_out.contains("- Alice won 80 (100 → 180)"),
+        "{classic_out}"
+    );
+
+    // 4. Resolving Season 2 Round 1 (leaving 1 option) ends Season 2 and reveals bets!
+    bot.db
+        .call(move |conn| Ok(wheel_store::resolve_round(conn, pool_r1_id, 2, 250)?))
+        .await
+        .unwrap();
+    let resolved_pool = Wheel
+        .run_tool(&bot, &asker, "get_wheel_status", &json!({}))
+        .await
+        .unwrap();
+    assert!(
+        resolved_pool.contains("resolved, won by Bob; season complete"),
+        "{resolved_pool}"
+    );
+    assert!(resolved_pool.contains("The pot is 462."), "{resolved_pool}");
+    assert!(
+        resolved_pool.contains("- Alice on Bob: 173"),
+        "{resolved_pool}"
+    );
+    assert!(
+        resolved_pool.contains("- Bob on Alice: 289"),
+        "{resolved_pool}"
+    );
+}
+
+#[tokio::test]
 async fn cards_cross_channel_close_reopen_list_and_multiselect_percentage() {
     use vivy::features::cards::{store as card_store, ui as card_ui};
 
