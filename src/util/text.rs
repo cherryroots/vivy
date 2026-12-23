@@ -26,6 +26,7 @@ const BOUNDARY_TAGS: &[&str] = &[
     "recent_messages",
     "file",
     "routine_prompt",
+    "redo_guidance",
     "watch_update",
     "previous_snapshot",
     "current_snapshot",

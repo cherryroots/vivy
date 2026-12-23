@@ -450,8 +450,8 @@ mod tests {
                 number: 1,
                 winner: Some(2),
                 claims: vec![1, 2, 3],
-                // Admin-inserted oversized bet pushes Alice negative.
-                bets: vec![bet(1, 3, 200), bet(2, 2, 40)],
+                // Admin-inserted oversized bet (700 vs 600 balance) pushes Alice to −100.
+                bets: vec![bet(1, 3, 700), bet(2, 2, 60)],
             }],
         };
         let names = make_names(&[(1, "Alice"), (2, "Bob"), (3, "Charlie")]);

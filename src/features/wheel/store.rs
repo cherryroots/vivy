@@ -394,6 +394,15 @@ pub fn remove_bet(conn: &Connection, round: i64, by: u64, on: u64) -> rusqlite::
     Ok(removed > 0)
 }
 
+/// Sets the winner of a round without opening a new round (used when the season is complete).
+pub fn resolve_round(conn: &Connection, round: i64, winner: u64, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE wheel_rounds SET winner_id = ?2, resolved_at = ?3 WHERE id = ?1",
+        params![round, winner, now],
+    )?;
+    Ok(())
+}
+
 /// Sets the winner of a round and starts the next one. Returns the new round's ID.
 pub fn set_winner(conn: &Connection, round: i64, winner: u64, now: i64) -> rusqlite::Result<i64> {
     let (season, number): (i64, i64) = conn.query_row(
@@ -401,10 +410,7 @@ pub fn set_winner(conn: &Connection, round: i64, winner: u64, now: i64) -> rusql
         [round],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    conn.execute(
-        "UPDATE wheel_rounds SET winner_id = ?2, resolved_at = ?3 WHERE id = ?1",
-        params![round, winner, now],
-    )?;
+    resolve_round(conn, round, winner, now)?;
     add_round(conn, season, number + 1)
 }
 
@@ -604,6 +610,23 @@ mod tests {
             .query_row("SELECT count(*) FROM wheel_claims", [], |r| r.get(0))
             .unwrap();
         assert_eq!(claims, 0);
+    }
+
+    #[test]
+    fn resolve_final_round_without_next_and_undo() {
+        let conn = db();
+        let season = start_season(&conn, GUILD, &[7, 8], 100).unwrap();
+        let round = load_season(&conn, season).unwrap().rounds[0].id;
+
+        resolve_round(&conn, round, 7, 200).unwrap();
+        let loaded = load_season(&conn, season).unwrap();
+        assert_eq!(loaded.rounds.len(), 1);
+        assert_eq!(loaded.rounds[0].winner, Some(7));
+
+        undo_winner(&conn, round).unwrap();
+        let reopened = load_season(&conn, season).unwrap();
+        assert_eq!(reopened.rounds.len(), 1);
+        assert_eq!(reopened.rounds[0].winner, None);
     }
 
     #[test]
