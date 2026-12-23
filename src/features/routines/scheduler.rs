@@ -1222,6 +1222,7 @@ mod tests {
             "simulate_physics",
             "roll_physics_dice",
             "react_to_message",
+            "edit_message",
             "create_poll",
             "set_mood",
             "memory",

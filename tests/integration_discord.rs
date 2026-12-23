@@ -2380,3 +2380,647 @@ async fn owner_bot_status_v2_card_renders_gpu_worker_within_v2_limits() {
         "{serialized}"
     );
 }
+
+#[tokio::test]
+async fn chat_edit_message_enforces_requester_auth_and_edits_with_no_pings() {
+    use vivy::features::chat::Chat as ChatFeature;
+
+    let server = MockHttpServer::start().await;
+    let guild_id: u64 = 10;
+    let ch_id: u64 = 2020;
+    let denied_ch_id: u64 = 3030;
+    let alice: u64 = 101;
+    let bob: u64 = 202;
+    let q_alice_msg: u64 = 7001;
+    let a_alice_msg: u64 = 7002;
+    let alice_reply_msg: u64 = 7003;
+    let bob_reply_msg: u64 = 7004;
+
+    let cfg = format!("[features.chat]\ndeny_channels = [{denied_ch_id}]\n");
+    let bot = build_test_bot(&cfg, Some(server.proxy_addr()), None, vec![]).await;
+    let bot_id = bot.bot_id.get();
+
+    // Mock GET + PATCH for Vivy's message `7002`, plus GET for denied channel metadata.
+    server.set_fallback(move |req| {
+        if req.method == "GET" && req.path == format!("/api/v10/channels/{denied_ch_id}") {
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "id": denied_ch_id.to_string(),
+                    "type": 0,
+                    "guild_id": guild_id.to_string(),
+                    "name": "denied"
+                }),
+            ))
+        } else if req.method == "GET"
+            && req.path == format!("/api/v10/channels/{ch_id}/messages/{a_alice_msg}")
+        {
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "id": a_alice_msg.to_string(),
+                    "channel_id": ch_id.to_string(),
+                    "author": {"id": bot_id.to_string(), "username": "VivyTest", "discriminator": "0", "bot": true},
+                    "content": "The butler did it!",
+                    "timestamp": "2026-12-23T19:00:00.000000+00:00",
+                    "tts": false,
+                    "mention_everyone": false,
+                    "mentions": [],
+                    "mention_roles": [],
+                    "attachments": [],
+                    "embeds": [],
+                    "pinned": false,
+                    "type": 0
+                }),
+            ))
+        } else if req.method == "PATCH" && req.path == format!("/api/v10/channels/{ch_id}/messages/{a_alice_msg}") {
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "id": a_alice_msg.to_string(),
+                    "channel_id": ch_id.to_string(),
+                    "author": {"id": bot_id.to_string(), "username": "VivyTest", "discriminator": "0", "bot": true},
+                    "content": "||The butler did it!||",
+                    "timestamp": "2026-12-23T19:00:00.000000+00:00",
+                    "tts": false,
+                    "mention_everyone": false,
+                    "mentions": [],
+                    "mention_roles": [],
+                    "attachments": [],
+                    "embeds": [],
+                    "flags": 4,
+                    "pinned": false,
+                    "type": 0
+                }),
+            ))
+        } else {
+            Some(MockResponse::json(404, json!({"message": "not found"})))
+        }
+    });
+
+    // Seed Alice's question, Vivy's answer (with continuation_id + native_json), Alice's follow-up
+    // reply, and Bob's reply to Alice's answer.
+    let answer_turn_id = bot
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (NULL, 'user', ?1, ?2, '[{\"type\":\"text\",\"text\":\"who did it?\"}]', 100)",
+                rusqlite::params![alice, ch_id],
+            )?;
+            let q_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![q_alice_msg, q_id],
+            )?;
+
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json,
+                                         provider, model, continuation_id, native_json, created_at)
+                 VALUES (?1, 'assistant', ?2, ?3, '[{\"type\":\"text\",\"text\":\"The butler did it!\"}]',
+                         'gemini', 'gemini-4-neon', 'cont_old', '[]', 101)",
+                rusqlite::params![q_id, bot_id, ch_id],
+            )?;
+            let a_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![a_alice_msg, a_id],
+            )?;
+
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (?1, 'user', ?2, ?3, '[{\"type\":\"text\",\"text\":\"spoiler that\"}]', 102)",
+                rusqlite::params![a_id, alice, ch_id],
+            )?;
+            let alice_followup_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![alice_reply_msg, alice_followup_id],
+            )?;
+
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (?1, 'user', ?2, ?3, '[{\"type\":\"text\",\"text\":\"edit alice reply\"}]', 103)",
+                rusqlite::params![a_id, bob, ch_id],
+            )?;
+            let bob_followup_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![bob_reply_msg, bob_followup_id],
+            )?;
+            Ok(a_id)
+        })
+        .await
+        .unwrap();
+
+    let chat = ChatFeature::default();
+    let msg_link = format!("https://discord.com/channels/{guild_id}/{ch_id}/{a_alice_msg}");
+
+    // 1. Bob replying to Alice's answer is rejected (both default and explicit link) with 0 PATCHes.
+    let bob_asker = Asker {
+        user: UserId::new(bob),
+        guild: Some(GuildId::new(guild_id)),
+        channel: ChannelId::new(ch_id),
+        message: MessageId::new(bob_reply_msg),
+        posted: Default::default(),
+    };
+    let err_default = chat
+        .run_tool(
+            &bot,
+            &bob_asker,
+            "edit_message",
+            &json!({"content": "hijacked"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_default.to_string().contains("person who prompted"),
+        "{err_default:#}"
+    );
+    let err_linked = chat
+        .run_tool(
+            &bot,
+            &bob_asker,
+            "edit_message",
+            &json!({"link": msg_link, "content": "hijacked"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_linked.to_string().contains("person who prompted"),
+        "{err_linked:#}"
+    );
+    assert!(
+        server.recorded().is_empty(),
+        "unauthorized edits must not call Discord HTTP"
+    );
+
+    // 2. Cross-server link and deny_channels link are refused before DB/HTTP access.
+    let alice_asker = Asker {
+        user: UserId::new(alice),
+        guild: Some(GuildId::new(guild_id)),
+        channel: ChannelId::new(ch_id),
+        message: MessageId::new(alice_reply_msg),
+        posted: Default::default(),
+    };
+    assert!(
+        chat.run_tool(
+            &bot,
+            &alice_asker,
+            "edit_message",
+            &json!({
+                "link": format!("https://discord.com/channels/99999/{ch_id}/{a_alice_msg}"),
+                "content": "nope"
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        chat.run_tool(
+            &bot,
+            &alice_asker,
+            "edit_message",
+            &json!({
+                "link": format!("https://discord.com/channels/{guild_id}/{denied_ch_id}/{a_alice_msg}"),
+                "content": "nope"
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Alice (original requester) edits her replied-to Vivy message with spoiler + suppress_embeds.
+    let result = chat
+        .run_tool(
+            &bot,
+            &alice_asker,
+            "edit_message",
+            &json!({
+                "content": "||The butler did it!||",
+                "suppress_embeds": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.contains("updated text"), "{result}");
+    assert!(result.contains("suppressed link previews"), "{result}");
+    assert!(result.contains(&msg_link), "{result}");
+
+    let reqs = server.recorded();
+    let patch = reqs
+        .iter()
+        .find(|r| r.method == "PATCH")
+        .expect("expected PATCH request");
+    let patch_json: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+    assert_eq!(patch_json["content"], "||The butler did it!||");
+    assert_eq!(patch_json["flags"], 4);
+    assert_eq!(patch_json["allowed_mentions"]["parse"], json!([]));
+
+    // 4. Verify chat_turns synced the edited text and cleared stale continuation_id / native_json.
+    let (content_json, cont_id, native_json): (String, Option<String>, Option<String>) = bot
+        .db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT content_json, continuation_id, native_json FROM chat_turns WHERE id = ?1",
+                [answer_turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        content_json.contains("||The butler did it!||"),
+        "{content_json}"
+    );
+    assert!(cont_id.is_none(), "continuation_id should be cleared");
+    assert!(native_json.is_none(), "native_json should be cleared");
+}
+
+#[tokio::test]
+async fn chat_edit_message_supports_delete_and_redo_with_guidance_and_recursion_guard() {
+    use vivy::ai::{ChatEvent, Done, Input, Part, ToolCall};
+    use vivy::features::chat::Chat as ChatFeature;
+
+    let server = MockHttpServer::start().await;
+    let guild_id: u64 = 10;
+    let ch_id: u64 = 2020;
+    let alice: u64 = 101;
+    let bob: u64 = 202;
+    let q1_msg: u64 = 8001;
+    let a1_msg: u64 = 8002;
+    let alice_redo_req: u64 = 8003;
+    let bob_req: u64 = 8004;
+    let q2_msg: u64 = 8010;
+    let a2_msg_1: u64 = 8011;
+    let a2_msg_2: u64 = 8012;
+    let alice_del_req: u64 = 8013;
+
+    let provider = Arc::new(FakeChatProvider::new("fake-chat"));
+    // Round 1 of redo tries to call `edit_message(action="redo")` recursively; IN_REDO must block
+    // it with an error tool result, then Round 2 returns the final regenerated haiku!
+    provider.push_events(vec![Ok(ChatEvent::Done(Done {
+        tool_calls: vec![ToolCall {
+            id: "call_nested_redo".into(),
+            name: "edit_message".into(),
+            args: json!({"action": "redo"}),
+        }],
+        model: Some("fake-chat".into()),
+        ..Done::default()
+    }))]);
+    provider.push_text("Autumn leaves drift down\nQuiet spoiler in the wind\nDone in five-seven");
+
+    let bot = build_test_bot(
+        "",
+        Some(server.proxy_addr()),
+        Some(provider.clone()),
+        vec![],
+    )
+    .await;
+    let bot_id = bot.bot_id.get();
+
+    server.set_fallback(move |req| {
+        if req.method == "GET" && req.path == format!("/api/v10/channels/{ch_id}/messages/{a1_msg}") {
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "id": a1_msg.to_string(),
+                    "channel_id": ch_id.to_string(),
+                    "author": {"id": bot_id.to_string(), "username": "VivyTest", "discriminator": "0", "bot": true},
+                    "content": "Old prose answer.",
+                    "timestamp": "2026-12-23T19:00:00.000000+00:00",
+                    "tts": false,
+                    "mention_everyone": false,
+                    "mentions": [],
+                    "mention_roles": [],
+                    "attachments": [],
+                    "embeds": [],
+                    "pinned": false,
+                    "type": 0
+                }),
+            ))
+        } else if req.method == "PATCH" && req.path == format!("/api/v10/channels/{ch_id}/messages/{a1_msg}") {
+            let content = serde_json::from_slice::<serde_json::Value>(&req.body)
+                .ok()
+                .and_then(|v| v["content"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "id": a1_msg.to_string(),
+                    "channel_id": ch_id.to_string(),
+                    "author": {"id": bot_id.to_string(), "username": "VivyTest", "discriminator": "0", "bot": true},
+                    "content": content,
+                    "timestamp": "2026-12-23T19:00:01.000000+00:00",
+                    "tts": false,
+                    "mention_everyone": false,
+                    "mentions": [],
+                    "mention_roles": [],
+                    "attachments": [],
+                    "embeds": [],
+                    "pinned": false,
+                    "type": 0
+                }),
+            ))
+        } else if req.method == "DELETE"
+            && (req.path == format!("/api/v10/channels/{ch_id}/messages/{a2_msg_1}")
+                || req.path == format!("/api/v10/channels/{ch_id}/messages/{a2_msg_2}"))
+        {
+            Some(MockResponse::empty(204))
+        } else {
+            Some(MockResponse::json(404, json!({"message": "not found"})))
+        }
+    });
+
+    // Seed:
+    // 1. Q1 -> A1 (single message `8002`), plus Alice's redo request & Bob's unauthorized request.
+    // 2. Q2 -> A2 (2-message answer `8011`, `8012`), plus Alice's delete request.
+    let (q1_id, a1_id, a2_id) = bot
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (NULL, 'user', ?1, ?2, '[{\"type\":\"text\",\"text\":\"write about autumn\"}]', 100)",
+                rusqlite::params![alice, ch_id],
+            )?;
+            let q1_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![q1_msg, q1_id],
+            )?;
+
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (?1, 'assistant', ?2, ?3, '[{\"type\":\"text\",\"text\":\"Old prose answer.\"}]', 101)",
+                rusqlite::params![q1_id, bot_id, ch_id],
+            )?;
+            let a1_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![a1_msg, a1_id],
+            )?;
+
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (?1, 'user', ?2, ?3, '[{\"type\":\"text\",\"text\":\"redo as haiku\"}]', 102)",
+                rusqlite::params![a1_id, alice, ch_id],
+            )?;
+            let r_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![alice_redo_req, r_id],
+            )?;
+
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (?1, 'user', ?2, ?3, '[{\"type\":\"text\",\"text\":\"delete or redo alice\"}]', 103)",
+                rusqlite::params![a1_id, bob, ch_id],
+            )?;
+            let b_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![bob_req, b_id],
+            )?;
+
+            // Q2 -> A2 spanning two Discord messages.
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (NULL, 'user', ?1, ?2, '[{\"type\":\"text\",\"text\":\"long story\"}]', 200)",
+                rusqlite::params![alice, ch_id],
+            )?;
+            let q2_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![q2_msg, q2_id],
+            )?;
+
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (?1, 'assistant', ?2, ?3, '[{\"type\":\"text\",\"text\":\"part1\\npart2\"}]', 201)",
+                rusqlite::params![q2_id, bot_id, ch_id],
+            )?;
+            let a2_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![a2_msg_1, a2_id],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![a2_msg_2, a2_id],
+            )?;
+
+            conn.execute(
+                "INSERT INTO chat_turns (parent_id, role, author_id, channel_id, content_json, created_at)
+                 VALUES (?1, 'user', ?2, ?3, '[{\"type\":\"text\",\"text\":\"delete that\"}]', 202)",
+                rusqlite::params![a2_id, alice, ch_id],
+            )?;
+            let d_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, turn_id) VALUES (?1, ?2)",
+                rusqlite::params![alice_del_req, d_id],
+            )?;
+
+            Ok((q1_id, a1_id, a2_id))
+        })
+        .await
+        .unwrap();
+
+    let chat = ChatFeature::default();
+
+    // 1. Bob cannot delete or redo Alice's answer.
+    let bob_asker = Asker {
+        user: UserId::new(bob),
+        guild: Some(GuildId::new(guild_id)),
+        channel: ChannelId::new(ch_id),
+        message: MessageId::new(bob_req),
+        posted: Default::default(),
+    };
+    assert!(
+        chat.run_tool(
+            &bot,
+            &bob_asker,
+            "edit_message",
+            &json!({"action": "delete"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        chat.run_tool(&bot, &bob_asker, "edit_message", &json!({"action": "redo"}))
+            .await
+            .is_err()
+    );
+    assert!(server.recorded().is_empty());
+
+    // 2. Alice redoes A1 with guidance; nested redo tool call is blocked by IN_REDO and haiku lands.
+    let alice_redo_asker = Asker {
+        user: UserId::new(alice),
+        guild: Some(GuildId::new(guild_id)),
+        channel: ChannelId::new(ch_id),
+        message: MessageId::new(alice_redo_req),
+        posted: Default::default(),
+    };
+    let redo_reply = chat
+        .run_tool(
+            &bot,
+            &alice_redo_asker,
+            "edit_message",
+            &json!({"action": "redo", "instructions": "make it a haiku"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        redo_reply.contains(&format!(
+            "https://discord.com/channels/{guild_id}/{ch_id}/{a1_msg}"
+        )),
+        "{redo_reply}"
+    );
+
+    // Provider input received transient `<redo_guidance>` without modifying Q1 in SQLite.
+    let inputs = provider.inputs.lock().unwrap().clone();
+    assert_eq!(
+        inputs.len(),
+        2,
+        "expected 2 rounds (blocked nested redo + final haiku)"
+    );
+    let Input::Full(turns_r1) = &inputs[0] else {
+        panic!("expected Input::Full for redo");
+    };
+    let has_guidance = turns_r1.last().unwrap().parts.iter().any(|p| {
+        matches!(p, Part::System(s) if s.contains("<redo_guidance>") && s.contains("make it a haiku"))
+    });
+    assert!(has_guidance, "redo input must carry <redo_guidance>");
+
+    // Round 2 tool result proves recursive redo was rejected cleanly.
+    let Input::Full(turns_r2) = &inputs[1] else {
+        panic!("expected Input::Full for round 2");
+    };
+    let saw_recursion_guard = turns_r2.iter().flat_map(|t| &t.parts).any(
+        |p| matches!(p, Part::ToolResult { output, .. } if output.contains("already redoing")),
+    );
+    assert!(
+        saw_recursion_guard,
+        "recursive redo must be blocked by IN_REDO"
+    );
+
+    // Verify Q1's stored DB parts do NOT contain `<redo_guidance>`, and `a1_msg` now points to a
+    // brand-new assistant turn (> a1_id) with the regenerated haiku.
+    let (q1_json, new_a1_turn_id, new_a1_json): (String, i64, String) = bot
+        .db
+        .read(move |conn| {
+            let q1_json: String = conn.query_row(
+                "SELECT content_json FROM chat_turns WHERE id = ?1",
+                [q1_id],
+                |r| r.get(0),
+            )?;
+            let (tid, a_json): (i64, String) = conn.query_row(
+                "SELECT t.id, t.content_json
+                 FROM chat_messages m JOIN chat_turns t ON t.id = m.turn_id
+                 WHERE m.message_id = ?1",
+                [a1_msg],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((q1_json, tid, a_json))
+        })
+        .await
+        .unwrap();
+    assert!(
+        !q1_json.contains("redo_guidance"),
+        "Q1 DB row must stay clean: {q1_json}"
+    );
+    assert!(
+        new_a1_turn_id > a1_id,
+        "redo should save a fresh assistant turn"
+    );
+    assert!(
+        new_a1_json.contains("Autumn leaves drift down"),
+        "{new_a1_json}"
+    );
+
+    // Verify the final Discord PATCH on `8002` carried the haiku text.
+    let patched_haiku = server.recorded().into_iter().any(|r| {
+        r.method == "PATCH"
+            && r.path == format!("/api/v10/channels/{ch_id}/messages/{a1_msg}")
+            && String::from_utf8_lossy(&r.body).contains("Autumn leaves drift down")
+    });
+    assert!(
+        patched_haiku,
+        "expected PATCH with regenerated haiku on {a1_msg}"
+    );
+
+    // 3. Alice deletes her 2-message reply A2 (`8011` and `8012`); both DELETEs fire and
+    //    `chat_messages` rows are unlinked while `chat_turns` stays intact.
+    let alice_del_asker = Asker {
+        user: UserId::new(alice),
+        guild: Some(GuildId::new(guild_id)),
+        channel: ChannelId::new(ch_id),
+        message: MessageId::new(alice_del_req),
+        posted: Default::default(),
+    };
+    let del_reply = chat
+        .run_tool(
+            &bot,
+            &alice_del_asker,
+            "edit_message",
+            &json!({"action": "delete"}),
+        )
+        .await
+        .unwrap();
+    assert!(del_reply.contains("2 messages"), "{del_reply}");
+
+    let deleted_paths: Vec<String> = server
+        .recorded()
+        .into_iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.path)
+        .collect();
+    assert!(
+        deleted_paths.contains(&format!("/api/v10/channels/{ch_id}/messages/{a2_msg_1}")),
+        "{deleted_paths:?}"
+    );
+    assert!(
+        deleted_paths.contains(&format!("/api/v10/channels/{ch_id}/messages/{a2_msg_2}")),
+        "{deleted_paths:?}"
+    );
+
+    let (remaining_msgs, turn_exists): (i64, i64) = bot
+        .db
+        .read(move |conn| {
+            let msgs: i64 = conn.query_row(
+                "SELECT count(*) FROM chat_messages WHERE turn_id = ?1",
+                [a2_id],
+                |r| r.get(0),
+            )?;
+            let turn: i64 = conn.query_row(
+                "SELECT count(*) FROM chat_turns WHERE id = ?1",
+                [a2_id],
+                |r| r.get(0),
+            )?;
+            Ok((msgs, turn))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining_msgs, 0,
+        "deleted messages must be unlinked from chat_messages"
+    );
+    assert_eq!(
+        turn_exists, 1,
+        "chat_turns row must stay intact for look_back_at_answers"
+    );
+
+    // Trying to delete A2 again via link now fails cleanly.
+    assert!(
+        chat.run_tool(
+            &bot,
+            &alice_del_asker,
+            "edit_message",
+            &json!({
+                "action": "delete",
+                "link": format!("https://discord.com/channels/{guild_id}/{ch_id}/{a2_msg_1}")
+            }),
+        )
+        .await
+        .is_err()
+    );
+}

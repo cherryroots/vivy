@@ -562,6 +562,9 @@ mod tests {
             "edit_reminder",
             "cancel_reminder",
             "list_reminders",
+            "edit_message",
+            "react_to_message",
+            "create_poll",
         ] {
             assert!(!UNPROMPTED_TOOLS.contains(&name), "{name}");
         }
@@ -620,6 +623,7 @@ mod tests {
             def("list_server_emoji"),
             def("describe_server_emoji"),
             def("react_to_message"),
+            def("edit_message"),
             def("tinyfish_search"),
         ];
         let filtered = chime_tools(all);

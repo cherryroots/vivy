@@ -15,6 +15,7 @@
 //! - `emoji.rs`: the server's custom emoji, described once from their pictures
 //! - `poll.rs`: the `create_poll` tool, a Discord poll when someone asks for one
 //! - `react.rs`: the `react_to_message` tool, her own reactions while she answers
+//! - `edit.rs`: the `edit_message` tool, editing her own replies when the requester asks
 //! - `prompt.md`: the system prompt
 //!
 //! Reactions on an answer, from the person who asked: ❌ stops it while it's being written
@@ -26,6 +27,7 @@ mod avatar;
 mod blocklist;
 mod channels;
 pub(super) mod chime;
+mod edit;
 mod emoji;
 pub mod history;
 mod look_back;
@@ -46,9 +48,10 @@ use serde_json::Value;
 use twilight_model::channel::message::{EmojiReactionType, MessageFlags};
 
 use crate::util::discord::{
-    ChannelId, Draft, GatewayReaction, Message, MessageId, UserId, get_message, ping_replied,
-    remove_reaction,
+    ChannelId, Draft, GatewayReaction, GuildId, Message, MessageId, UserId, error_code,
+    error_status, get_message, ping_replied, remove_reaction,
 };
+use crate::util::text::break_boundary_tags;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -119,6 +122,7 @@ impl Feature for Chat {
         defs.push(emoji::describe_def());
         defs.push(look_back::def());
         defs.push(react::def());
+        defs.push(edit::def());
         defs.push(poll::def());
         defs.push(blocklist::def());
         defs
@@ -145,6 +149,7 @@ impl Feature for Chat {
             emoji::DESCRIBE_TOOL => "😀 Checking an emoji…",
             look_back::TOOL => "🪞 Looking back at what I did…",
             react::TOOL => "✨ Reacting…",
+            edit::TOOL => "✏️ Editing my message…",
             poll::TOOL => "📊 Making a poll…",
             blocklist::TOOL => "🚫 Checking my blocklist…",
             _ => return None,
@@ -228,6 +233,19 @@ impl Feature for Chat {
                     Some("✨ Reacting…".to_string())
                 }
             }
+            edit::TOOL => match args.get("action").and_then(Value::as_str) {
+                Some("delete") => Some("🗑️ Deleting my message…".to_string()),
+                Some("redo") => Some("🔄 Redoing my message…".to_string()),
+                _ if args
+                    .get("spoiler_attachments")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && args.get("content").is_none() =>
+                {
+                    Some("🫣 Spoilering attachment…".to_string())
+                }
+                _ => Some("✏️ Editing my message…".to_string()),
+            },
             blocklist::TOOL => Some(match args.get("action").and_then(Value::as_str) {
                 Some("add") => "🚫 Adding to my blocklist…".to_string(),
                 Some("remove") => "🚫 Removing from my blocklist…".to_string(),
@@ -271,6 +289,7 @@ impl Feature for Chat {
             emoji::DESCRIBE_TOOL => emoji::describe_one(ctx, asker, args).await,
             look_back::TOOL => look_back::run(ctx, asker, args).await,
             react::TOOL => react::run(ctx, asker, args).await,
+            edit::TOOL => edit::run(self, ctx, asker, args).await,
             poll::TOOL => poll::run(ctx, asker, args).await,
             blocklist::TOOL => blocklist::run(ctx, asker, args).await,
             _ => tools::run(ctx, asker, name, args).await,
@@ -397,6 +416,7 @@ impl Feature for Chat {
             reply,
             registered,
             true,
+            None,
         )
         .await?;
         Ok(Mention::Handled)
@@ -487,6 +507,7 @@ impl Chat {
     }
 
     /// Answers the question turn `question_id` into `reply`, and saves the answer.
+    /// Returns the final answer outcome (`End` status and posted/edited message IDs).
     #[allow(clippy::too_many_arguments)]
     async fn answer(
         &self,
@@ -497,7 +518,8 @@ impl Chat {
         reply: LiveReply,
         registered: Registered<'_>,
         cleanup_placeholder_on_error: bool,
-    ) -> Result<()> {
+        redo_guidance: Option<String>,
+    ) -> Result<(End, Vec<MessageId>)> {
         let cancel = registered.cancel.clone();
         let message_ids = registered.message_ids.clone();
         let _registered = registered;
@@ -552,6 +574,18 @@ impl Chat {
                     add_context(&mut input, &texts);
                 }
             }
+            // Transient redo instructions (never persisted onto the original question turn in DB).
+            if let Some(note) = redo_guidance
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let block = format_redo_guidance(note);
+                append_system_part(&mut input, block.clone());
+                if let Some(last) = chain.last_mut() {
+                    last.parts.push(StoredPart::Context { text: block });
+                }
+            }
             Ok::<_, anyhow::Error>((input, chain, voice_available))
         }
         .await;
@@ -584,7 +618,7 @@ impl Chat {
             End::Failed(err) => error!("answering failed: {err:#}"),
         }
         if outcome.message_ids.is_empty() {
-            return Ok(());
+            return Ok((outcome.end, outcome.message_ids));
         }
         // Kept so she can look back at what went wrong (`look_back_at_answers`).
         let error = match &outcome.end {
@@ -608,7 +642,7 @@ impl Chat {
             .call(move |conn| store::add_turn(conn, &answer_turn, &ids))
             .await
             .context("saving the answer")?;
-        Ok(())
+        Ok((outcome.end, outcome.message_ids))
     }
 
     /// ❌: stops the answer that `message` belongs to, if `user` asked for it. Returns
@@ -675,20 +709,90 @@ impl Chat {
         };
         // Take the reaction away again, so it can be used for the next try.
         let _ = remove_reaction(&ctx.http, reaction).await;
+        info!("writing an answer again for 🔁");
+        let _ = self
+            .run_regenerate(
+                ctx,
+                provider.as_ref(),
+                reaction.guild_id,
+                reaction.channel_id,
+                user,
+                found,
+                registered,
+                None,
+            )
+            .await?;
+        Ok(())
+    }
 
+    /// Rewrites an earlier answer in place for `edit_message(action="redo")`, returning the
+    /// resulting message IDs or a user-facing error if busy, cancelled, or failed.
+    pub(super) async fn redo_answer(
+        &self,
+        ctx: &BotCtx,
+        guild: Option<GuildId>,
+        channel: ChannelId,
+        user: UserId,
+        found: FoundAnswer,
+        guidance: Option<String>,
+    ) -> Result<Vec<MessageId>> {
+        let provider = provider(ctx)?;
+        let Some(registered) =
+            self.try_register(user, Some(found.question_id), found.answer_messages.clone())
+        else {
+            return Err(user_error(
+                "That message is currently being updated or deleted — wait a moment and try again.",
+            ));
+        };
+        let (end, ids) = self
+            .run_regenerate(
+                ctx,
+                provider.as_ref(),
+                guild,
+                channel,
+                user,
+                found,
+                registered,
+                guidance,
+            )
+            .await?;
+        match end {
+            End::Finished => Ok(ids),
+            End::Stopped => Err(user_error("Redoing that reply was stopped with ❌.")),
+            End::Failed(err) => Err(user_error(format!("Couldn't redo that reply: {err:#}"))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_regenerate(
+        &self,
+        ctx: &BotCtx,
+        provider: &dyn ChatProvider,
+        guild: Option<GuildId>,
+        channel: ChannelId,
+        user: UserId,
+        found: FoundAnswer,
+        registered: Registered<'_>,
+        guidance: Option<String>,
+    ) -> Result<(End, Vec<MessageId>)> {
         let question_message = found.question_messages.first().copied();
+        let fallback_msg = found
+            .answer_messages
+            .first()
+            .copied()
+            .unwrap_or(MessageId::new(1));
         let asker = Asker {
             user,
-            guild: reaction.guild_id,
-            channel: reaction.channel_id,
-            message: question_message.unwrap_or(reaction.message_id),
+            guild,
+            channel,
+            message: question_message.unwrap_or(fallback_msg),
             posted: Default::default(),
         };
         // Voice messages can't be edited into text: they go, and the new answer may send
         // new ones.
         let mut text_messages = Vec::new();
         for id in found.answer_messages {
-            let voice = match get_message(&ctx.http, reaction.channel_id, id).await {
+            let voice = match get_message(&ctx.http, channel, id).await {
                 Ok(message) => message
                     .flags
                     .is_some_and(|flags| flags.contains(MessageFlags::IS_VOICE_MESSAGE)),
@@ -696,7 +800,7 @@ impl Chat {
                 Err(_) => continue,
             };
             if voice {
-                let _ = ctx.http.delete_message(reaction.channel_id, id).await;
+                let _ = ctx.http.delete_message(channel, id).await;
             } else {
                 text_messages.push(id);
             }
@@ -707,7 +811,7 @@ impl Chat {
             .unwrap_or_else(|e| e.into_inner()) = text_messages.clone();
         if registered.cancel.is_cancelled() {
             info!("answer stopped with ❌");
-            return Ok(());
+            return Ok((End::Stopped, Vec::new()));
         }
         // Show immediate retry feedback on the first message before `prepare` reloads history.
         // If the previous answer was voice-only (so `text_messages` is empty), post a fresh
@@ -718,14 +822,14 @@ impl Chat {
                 .allowed_mentions(ping_replied())
                 .remove_all_files()
                 .components(Vec::new())
-                .edit(&ctx.http, reaction.channel_id, first_id)
+                .edit(&ctx.http, channel, first_id)
                 .await;
             (
-                LiveReply::resume(reaction.channel_id, question_message, &text_messages),
+                LiveReply::resume(channel, question_message, &text_messages),
                 false,
             )
         } else {
-            let mut fresh = LiveReply::new(reaction.channel_id, question_message);
+            let mut fresh = LiveReply::new(channel, question_message);
             if let Err(err) = fresh.show(&ctx.http, &[RETRYING_STATUS.to_string()]).await {
                 warn!("couldn't start retry placeholder for voice reply: {err:#}");
             }
@@ -735,15 +839,15 @@ impl Chat {
                 .unwrap_or_else(|e| e.into_inner()) = fresh.message_ids();
             (fresh, true)
         };
-        info!("writing an answer again for 🔁");
         self.answer(
             ctx,
-            provider.as_ref(),
+            provider,
             asker,
             found.question_id,
             reply,
             registered,
             cleanup_placeholder,
+            guidance,
         )
         .await
     }
@@ -764,14 +868,90 @@ impl Chat {
             }
             return Ok(());
         };
+        let mut unlinked = Vec::new();
         for message in found.answer_messages {
             // A part someone already deleted is fine.
-            if let Err(err) = ctx.http.delete_message(reaction.channel_id, message).await {
-                warn!("couldn't delete an answer message: {err}");
+            match ctx
+                .http
+                .delete_message(reaction.channel_id, message)
+                .await
+                .map_err(anyhow::Error::from)
+            {
+                Ok(_) => unlinked.push(message.get()),
+                Err(err) if error_status(&err) == Some(404) || error_code(&err) == Some(10008) => {
+                    unlinked.push(message.get());
+                }
+                Err(err) => warn!("couldn't delete an answer message: {err}"),
             }
+        }
+        if !unlinked.is_empty() {
+            let _ = ctx
+                .db
+                .call(move |conn| {
+                    store::unlink_messages(conn, &unlinked)?;
+                    Ok(())
+                })
+                .await;
         }
         info!("answer deleted with ❌");
         Ok(())
+    }
+
+    /// Deletes all messages of a finished answer for `edit_message(action="delete")`,
+    /// returning how many messages were deleted (or already absent).
+    pub(super) async fn delete_answer(
+        &self,
+        ctx: &BotCtx,
+        channel: ChannelId,
+        user: UserId,
+        found: FoundAnswer,
+    ) -> Result<usize> {
+        let Some(_registered) =
+            self.try_register(user, Some(found.question_id), found.answer_messages.clone())
+        else {
+            return Err(user_error(
+                "That message is currently being updated or deleted — wait a moment and try again.",
+            ));
+        };
+        let mut unlinked = Vec::new();
+        let mut last_err = None;
+        for message in found.answer_messages {
+            match ctx
+                .http
+                .delete_message(channel, message)
+                .await
+                .map_err(anyhow::Error::from)
+            {
+                Ok(_) => unlinked.push(message.get()),
+                Err(err) if error_status(&err) == Some(404) || error_code(&err) == Some(10008) => {
+                    unlinked.push(message.get());
+                }
+                Err(err) => {
+                    warn!(%channel, %message, "couldn't delete own chat message: {err}");
+                    last_err = Some(err);
+                }
+            }
+        }
+        let deleted = unlinked.len();
+        if !unlinked.is_empty()
+            && let Err(err) = ctx
+                .db
+                .call(move |conn| {
+                    store::unlink_messages(conn, &unlinked)?;
+                    Ok(())
+                })
+                .await
+        {
+            warn!("deleted Discord messages but couldn't unlink chat_messages: {err:#}");
+        }
+        if deleted == 0
+            && let Some(err) = last_err
+        {
+            return Err(user_error(format!(
+                "Discord didn't let me delete that message: {err:#}"
+            )));
+        }
+        Ok(deleted)
     }
 }
 
@@ -835,6 +1015,25 @@ fn add_context(input: &mut Input, texts: &[String]) {
     if let (Some(question), Some(block)) = (turns.last_mut(), history::context_block(texts)) {
         question.parts.insert(0, Part::System(block));
     }
+}
+
+/// Appends a transient system instruction to the latest turn of `input`.
+fn append_system_part(input: &mut Input, text: String) {
+    let turns = match input {
+        Input::Full(turns) => turns,
+        Input::After { new, .. } => new,
+    };
+    if let Some(question) = turns.last_mut() {
+        question.parts.push(Part::System(text));
+    }
+}
+
+/// Wraps optional redo guidance from the requester in a boundary-safe `<redo_guidance>` tag.
+fn format_redo_guidance(note: &str) -> String {
+    format!(
+        "<redo_guidance>\nThe requester asked you to redo your answer to this message with the following guidance:\n{}\nWrite the replacement answer directly without acknowledging the redo request itself.\n</redo_guidance>",
+        break_boundary_tags(note)
+    )
 }
 
 const DIFFED_CONTEXT_TAGS: [&str; 3] = ["vivy_mood", "memory_files", "asker_about"];
@@ -907,10 +1106,10 @@ fn diff_follow_up_context(
 }
 
 /// An answer and the question it answers, found from one of the answer's messages.
-struct FoundAnswer {
-    question_id: i64,
-    question_messages: Vec<MessageId>,
-    answer_messages: Vec<MessageId>,
+pub(super) struct FoundAnswer {
+    pub(super) question_id: i64,
+    pub(super) question_messages: Vec<MessageId>,
+    pub(super) answer_messages: Vec<MessageId>,
 }
 
 /// The answer that `message` is part of, if it is an answer and `user` asked the question.
@@ -1191,11 +1390,27 @@ mod tests {
             chat.tool_concurrency(blocklist::TOOL, &json!({})),
             ToolConcurrency::Mutating
         );
-        for mutating in [react::TOOL, poll::TOOL, emoji::DESCRIBE_TOOL] {
+        for mutating in [react::TOOL, edit::TOOL, poll::TOOL, emoji::DESCRIBE_TOOL] {
             assert_eq!(
                 chat.tool_concurrency(mutating, &json!({})),
                 ToolConcurrency::Mutating
             );
         }
+        assert_eq!(
+            chat.dynamic_tool_status(edit::TOOL, &json!({"action": "delete"})),
+            Some("🗑️ Deleting my message…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status(edit::TOOL, &json!({"action": "redo"})),
+            Some("🔄 Redoing my message…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status(edit::TOOL, &json!({"spoiler_attachments": true})),
+            Some("🫣 Spoilering attachment…".to_string())
+        );
+        assert_eq!(
+            chat.dynamic_tool_status(edit::TOOL, &json!({"content": "||spoiler||"})),
+            Some("✏️ Editing my message…".to_string())
+        );
     }
 }

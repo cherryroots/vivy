@@ -37,6 +37,7 @@ All under `src/features/chat/`, in a good reading order:
 | `look_back.rs` | The `look_back_at_answers` tool: her own earlier answers, listed or step by step, read from `chat_turns` |
 | `poll.rs` | The `create_poll` tool: a Discord poll when someone asks for one |
 | `react.rs` | The `react_to_message` tool: her own emoji reactions while she answers |
+| `edit.rs` | The `edit_message` tool: editing, deleting, or redoing her own earlier chat replies when the original requester asks |
 | `chime.rs` | Reading along without being mentioned, and maybe reacting to the last message |
 | `chime_prompt.md` | Lean system prompt for chime-ins: Vivy's identity, personality, mood, adult-topics and no-sycophancy rules without chat-only formatting, owner mode, progress notes or code sandbox instructions |
 | `avatar.rs` | The `look_at_profile_picture` tool, which shows the model a profile picture |
@@ -195,6 +196,7 @@ Chat's own tools:
 | `look_back_at_answers` | `look_back.rs` | Her own earlier answers, so she can see what really happened (see below) |
 | `create_poll` | `poll.rs` | Posts a real Discord poll in the channel, as its own message, when someone asks for one: a question (300 characters), 2 to 10 answers (55 characters each, each with an optional plain or server emoji), `hours` (1 to 768, default 24) and `multiple` (pick more than one). Twilight's `Poll` has an `expiry` but creating one takes a `duration`, so it's sent as JSON with `send_raw`; `payload` builds it and checks the limits (tested). Returns the poll's link. Not in chime-ins. Needs the Create Polls permission |
 | `react_to_message` | `react.rs` | Adds up to 3 emoji reactions (plain or the server's own) to the message she's answering, or to another message in the same server by its link (any channel `can_read` allows, or the same DM in a DM); `remove` takes her own back off |
+| `edit_message` | `edit.rs` | Edits, deletes, or redoes (regenerates) one of Vivy's own recorded chat replies when the person who prompted that reply asks her to (`action`: `"edit"` default, `"delete"`, or `"redo"`), defaulting to the replied-to message or her latest reply to the asker in this channel (or a `link` in any readable channel of the server / same DM). `"edit"` updates `content`, `spoiler_attachments`, and/or `suppress_embeds` with `no_pings` and syncs `chat_turns`; `"delete"` deletes all messages of the reply and unlinks `chat_messages`; `"redo"` regenerates the reply in place (like 🔁) with optional transient `instructions` and a recursion guard. Strictly requester-only; not in chime-ins or routines |
 | `ai_blocklist` | `blocklist.rs` | Adds, updates, removes or lists people on Vivy's own blocklist, picking which features each person loses (`chime`, `chat`, `explain`, `translate`) |
 
 Tools from other features:
@@ -249,9 +251,9 @@ A tool that posts its own message (like the voice tool) records it in `Asker::po
 | `migrations` | `store::MIGRATIONS` (eight migrations, see below) |
 | `mention_prefixes` | `[""]`: every mention no other feature claimed |
 | `stats` | "Answers" (answer turns so far) for the status message |
-| `tools` | Chat's tools (`tools::defs`, plus `avatar::def`, `emoji::def`, `emoji::describe_def`, `look_back::def`, `react::def`, `poll::def` and `blocklist::def`) |
+| `tools` | Chat's tools (`tools::defs`, plus `avatar::def`, `emoji::def`, `emoji::describe_def`, `look_back::def`, `react::def`, `edit::def`, `poll::def` and `blocklist::def`) |
 | `tool_concurrency` | Marks chat's read-only lookups (`get_current_time`, `get_channel_info`, `list_channels`, `get_user_info`, `get_pinned_messages`, `list_server_events`, `get_message`, `list_server_emoji`, `look_at_profile_picture`, `look_back_at_answers`, `search_messages`, `read_recent_messages`, and `ai_blocklist` with `action == "list"`) as `ReadOnly` |
-| `run_tool` | Runs them: `list_server_emoji`, `describe_server_emoji`, `look_back_at_answers`, `react_to_message`, `create_poll` and `ai_blocklist` directly, the rest through `tools::run` |
+| `run_tool` | Runs them: `list_server_emoji`, `describe_server_emoji`, `look_back_at_answers`, `react_to_message`, `edit_message`, `create_poll` and `ai_blocklist` directly, the rest through `tools::run` |
 | `run_tool_with_pictures` | `look_at_profile_picture` and `get_message`, which answer with pictures; every other tool goes to `run_tool`. Chat always calls this one, answers and chime-ins alike |
 | `tool_status` / `dynamic_tool_status` | A status line for each of them, like "🔍 Searching messages…" (`get_user_info` reads `"users"` array with `"user"` fallback) |
 | `start` | Reads the chime settings (so typos are warned about at startup), starts the emoji task |

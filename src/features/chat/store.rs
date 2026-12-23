@@ -529,6 +529,114 @@ pub fn answer_to(conn: &Connection, question_id: i64) -> anyhow::Result<Option<T
     row.map(into_turn).transpose()
 }
 
+/// The newest assistant turn in `channel_id` that answered a question by `author_id` and
+/// still has at least one recorded Discord message, together with its message IDs in order.
+pub fn latest_answer_for_user(
+    conn: &Connection,
+    channel_id: u64,
+    author_id: u64,
+    bot_id: u64,
+) -> anyhow::Result<Option<(Turn, Vec<u64>)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id, a.parent_id, a.role, a.author_id, a.content_json, a.provider, a.model,
+                a.continuation_id, a.native_json, a.channel_id, a.started_at, a.error, a.created_at
+         FROM chat_turns a
+         JOIN chat_turns q ON q.id = a.parent_id
+         WHERE a.channel_id = ?1
+           AND a.role = 'assistant'
+           AND a.author_id = ?2
+           AND q.author_id = ?3
+           AND EXISTS (SELECT 1 FROM chat_messages m WHERE m.turn_id = a.id)
+         ORDER BY a.id DESC
+         LIMIT 1",
+    )?;
+    let row = stmt
+        .query_row(params![channel_id, bot_id, author_id], read_row)
+        .optional()?;
+    let Some(turn) = row.map(into_turn).transpose()? else {
+        return Ok(None);
+    };
+    let ids = messages_of(conn, turn.id)?;
+    Ok(Some((turn, ids)))
+}
+
+/// Updates the stored text of an edited assistant turn and clears any provider
+/// `continuation_id` and `native_json` so future replies see the edited text rather than
+/// stale pre-edit output.
+///
+/// For single-message answers, replaces the text part directly. For multi-message answers,
+/// replaces `old_chunk` only when it occurs uniquely inside a text part (otherwise leaves
+/// the stored text untouched while still clearing stale continuation state).
+pub fn update_turn_text(
+    conn: &Connection,
+    turn_id: i64,
+    old_chunk: &str,
+    new_chunk: &str,
+    single_message: bool,
+) -> anyhow::Result<bool> {
+    let content: Option<String> = conn
+        .query_row(
+            "SELECT content_json FROM chat_turns WHERE id = ?1",
+            [turn_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(content) = content else {
+        return Ok(false);
+    };
+    let mut stored: Vec<StoredPart> = serde_json::from_str(&content)?;
+    let mut replaced = false;
+    if single_message {
+        if let Some(StoredPart::Text { text }) = stored
+            .iter_mut()
+            .find(|p| matches!(p, StoredPart::Text { .. }))
+        {
+            *text = new_chunk.to_string();
+            replaced = true;
+        } else {
+            stored.push(StoredPart::Text {
+                text: new_chunk.to_string(),
+            });
+            replaced = true;
+        }
+    } else if !old_chunk.is_empty() {
+        let total_matches: usize = stored
+            .iter()
+            .filter_map(|p| match p {
+                StoredPart::Text { text } => Some(text.matches(old_chunk).count()),
+                _ => None,
+            })
+            .sum();
+        if total_matches == 1 {
+            for part in &mut stored {
+                if let StoredPart::Text { text } = part
+                    && text.contains(old_chunk)
+                {
+                    *text = text.replacen(old_chunk, new_chunk, 1);
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+    }
+    if replaced {
+        conn.execute(
+            "UPDATE chat_turns
+             SET content_json = ?1, continuation_id = NULL, native_json = NULL
+             WHERE id = ?2",
+            params![serde_json::to_string(&stored)?, turn_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE chat_turns
+             SET continuation_id = NULL, native_json = NULL
+             WHERE id = ?1",
+            [turn_id],
+        )?;
+    }
+    Ok(replaced)
+}
+
 /// The Discord messages of a turn, in order.
 pub fn messages_of(conn: &Connection, turn_id: i64) -> anyhow::Result<Vec<u64>> {
     let mut stmt = conn.prepare_cached(
@@ -538,6 +646,21 @@ pub fn messages_of(conn: &Connection, turn_id: i64) -> anyhow::Result<Vec<u64>> 
         .query_map([turn_id], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     Ok(ids)
+}
+
+/// Removes deleted Discord message IDs from `chat_messages` while keeping `chat_turns`
+/// intact (so `look_back_at_answers` and parent links stay valid, and lookups for the
+/// latest live reply skip already-deleted messages).
+pub fn unlink_messages(conn: &Connection, message_ids: &[u64]) -> rusqlite::Result<usize> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    let mut stmt = conn.prepare_cached("DELETE FROM chat_messages WHERE message_id = ?1")?;
+    for &id in message_ids {
+        removed += stmt.execute([id])?;
+    }
+    Ok(removed)
 }
 
 /// A turn and the turns above it, oldest first, at most `limit` long.
