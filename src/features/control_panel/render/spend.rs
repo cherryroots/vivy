@@ -58,7 +58,7 @@ pub(super) fn spend(svg: &mut Svg, d: &Dashboard) {
     let elapsed = (d.now - start).num_seconds() as f64;
     let length = (end - start).num_seconds() as f64;
     // Only guess at the month's end after a day of it.
-    let pace_of = |usd: f64| (elapsed >= 86_400.0).then(|| usd * length / elapsed);
+    let pace_of = |usd: f64| (elapsed >= 86_400.0).then_some(usd * length / elapsed);
 
     // The cards, all as tall as the one with the most jobs and the longest summary.
     let count = d.spends.len() as f32;
@@ -224,7 +224,7 @@ fn spend_card(
         let at = inner + text_width(&total, 26.0) + 8.0;
         svg.text(at, y + 60.0, &of, Style::new(13.0, MUTED).weight(500));
     }
-    let share = (spend.budget > 0.0).then(|| spend.usd / spend.budget);
+    let share = (spend.budget > 0.0).then_some(spend.usd / spend.budget);
     let pace_over = pace.is_some_and(|p| spend.budget > 0.0 && p > spend.budget);
     let bar_color = match share {
         Some(s) if s >= 1.0 => RED,

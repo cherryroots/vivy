@@ -208,7 +208,7 @@ impl RoundLedger {
     /// stake included. `None` under classic rules or when nobody bet on it yet.
     pub fn odds(&self, option: u64) -> Option<f64> {
         let total = self.total_on(option);
-        (self.rules == Rules::Pool && total > 0).then(|| self.pot as f64 / total as f64)
+        (self.rules == Rules::Pool && total > 0).then_some(self.pot as f64 / total as f64)
     }
 
     pub fn standing(&self, user: u64) -> Option<&Standing> {

@@ -361,7 +361,7 @@ fn read_month(conn: &rusqlite::Connection, month: &str, provider: &str) -> rusql
     Ok(Month {
         usd,
         jobs,
-        cache_hits: (input > 0).then(|| read as f64 / input as f64),
+        cache_hits: (input > 0).then_some(read as f64 / input as f64),
     })
 }
 
