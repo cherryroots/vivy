@@ -3024,3 +3024,489 @@ async fn chat_edit_message_supports_delete_and_redo_with_guidance_and_recursion_
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn snails_does_not_snail_reply_containing_same_link_as_parent() {
+    use chrono::Utc;
+    use vivy::features::snails::{Snails, store as snail_store};
+
+    let server = MockHttpServer::start().await;
+    let guild_id = 1010u64;
+    let ch_id = 2020u64;
+    let now = Utc::now().to_rfc3339();
+
+    let msg_1_json = json!({
+        "id": "1001",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "100", "username": "alice", "discriminator": "0", "avatar": null},
+        "content": "https://x.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [{"type": "rich", "url": "https://x.com/user/status/1844012345678901234"}],
+        "pinned": false,
+        "type": 0
+    });
+    let msg_yt_json = json!({
+        "id": "1002",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "100", "username": "alice", "discriminator": "0", "avatar": null},
+        "content": "https://youtu.be/dQw4w9WgXcQ",
+        "timestamp": now,
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [{"type": "video", "url": "https://youtu.be/dQw4w9WgXcQ"}],
+        "pinned": false,
+        "type": 0
+    });
+    let unindexed_remote_parent_json = json!({
+        "id": "1009",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "100", "username": "alice", "discriminator": "0", "avatar": null},
+        "content": "https://x.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": false,
+        "type": 0
+    });
+    // `still_there` and the unindexed-parent fallback fetch messages from Discord.
+    let m1 = msg_1_json.clone();
+    let m2 = msg_yt_json.clone();
+    let m9 = unindexed_remote_parent_json.clone();
+    server.set_fallback(move |req| {
+        if req.method != "GET" {
+            return None;
+        }
+        if req.path == format!("/api/v10/channels/{ch_id}/messages/1001") {
+            Some(MockResponse::json(200, m1.clone()))
+        } else if req.path == format!("/api/v10/channels/{ch_id}/messages/1002") {
+            Some(MockResponse::json(200, m2.clone()))
+        } else if req.path == format!("/api/v10/channels/{ch_id}/messages/1009") {
+            Some(MockResponse::json(200, m9.clone()))
+        } else {
+            None
+        }
+    });
+
+    let bot = build_test_bot("", Some(server.proxy_addr()), None, vec![]).await;
+    let snails = Snails::default();
+
+    // 1. Original tweet & YouTube post.
+    let msg_1 = test_message(msg_1_json.clone());
+    let msg_yt = test_message(msg_yt_json.clone());
+    snails.on_message(&bot, &msg_1).await.unwrap();
+    snails.on_message(&bot, &msg_yt).await.unwrap();
+
+    // 2. Link-fixing reply to msg_1 with fxtwitter mirror -> must NOT be counted as a snail.
+    let fix_reply = test_message(json!({
+        "id": "1003",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "200", "username": "linkfixer", "discriminator": "0", "avatar": null},
+        "content": "https://fxtwitter.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "embeds": [{"type": "rich", "url": "https://fxtwitter.com/user/status/1844012345678901234"}],
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "1001",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        },
+        "referenced_message": msg_1_json
+    }));
+    snails.on_message(&bot, &fix_reply).await.unwrap();
+
+    // 3. Non-reply repost of the same tweet -> MUST be counted as a snail.
+    let repost_json = json!({
+        "id": "1004",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "300", "username": "bob", "discriminator": "0", "avatar": null},
+        "content": "https://x.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [{"type": "rich", "url": "https://x.com/user/status/1844012345678901234"}],
+        "pinned": false,
+        "type": 0
+    });
+    let repost = test_message(repost_json.clone());
+    snails.on_message(&bot, &repost).await.unwrap();
+
+    // 4. Link-fixing reply to Bob's repost (even though msg_1 also exists earlier!) -> must NOT be snailed.
+    let fix_repost_reply = test_message(json!({
+        "id": "1005",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "200", "username": "linkfixer", "discriminator": "0", "avatar": null},
+        "content": "https://vxtwitter.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "embeds": [{"type": "rich", "url": "https://vxtwitter.com/user/status/1844012345678901234"}],
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "1004",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        },
+        "referenced_message": repost_json
+    }));
+    snails.on_message(&bot, &fix_repost_reply).await.unwrap();
+
+    // 5. Reply to msg_1 that posts a DIFFERENT already-seen link -> MUST be counted as a snail.
+    let unrelated_reply = test_message(json!({
+        "id": "1006",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "400", "username": "charlie", "discriminator": "0", "avatar": null},
+        "content": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "timestamp": now,
+        "embeds": [{"type": "video", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}],
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "1001",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        },
+        "referenced_message": msg_1_json
+    }));
+    snails.on_message(&bot, &unrelated_reply).await.unwrap();
+
+    // 6. Reply to an unindexed parent (simulating a race before parent commits to SQLite) ->
+    //    must still see the link in `referenced_message` and NOT be snailed.
+    let unindexed_parent = json!({
+        "id": "1007",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "100", "username": "alice", "discriminator": "0", "avatar": null},
+        "content": "https://x.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": false,
+        "type": 0
+    });
+    let race_fix_reply = test_message(json!({
+        "id": "1008",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "200", "username": "linkfixer", "discriminator": "0", "avatar": null},
+        "content": "https://fixupx.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "embeds": [{"type": "rich", "url": "https://fixupx.com/user/status/1844012345678901234"}],
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "1007",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        },
+        "referenced_message": unindexed_parent
+    }));
+    snails.on_message(&bot, &race_fix_reply).await.unwrap();
+
+    // 7. Reply edit where Discord omits `referenced_message` and parent isn't in SQLite ->
+    //    fetches parent via Discord API and still does NOT snail the reply.
+    let edit_without_referenced = test_message(json!({
+        "id": "1010",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "200", "username": "linkfixer", "discriminator": "0", "avatar": null},
+        "content": "https://fxtwitter.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "embeds": [{"type": "rich", "url": "https://fxtwitter.com/user/status/1844012345678901234"}],
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "1009",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        }
+    }));
+    snails
+        .on_message_edit(&bot, &edit_without_referenced)
+        .await
+        .unwrap();
+
+    let caught = bot
+        .db
+        .read(|conn| {
+            Ok((
+                snail_store::is_caught(conn, 1001)?,
+                snail_store::is_caught(conn, 1002)?,
+                snail_store::is_caught(conn, 1003)?,
+                snail_store::is_caught(conn, 1004)?,
+                snail_store::is_caught(conn, 1005)?,
+                snail_store::is_caught(conn, 1006)?,
+                snail_store::is_caught(conn, 1008)?,
+                snail_store::is_caught(conn, 1010)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        caught,
+        (false, false, false, true, false, true, false, false)
+    );
+}
+
+#[tokio::test]
+async fn snails_migration_11_cleans_up_old_reply_link_catches() {
+    use chrono::Utc;
+    use vivy::features::snails::{ReplyCleanupReport, run_reply_cleanup, store as snail_store};
+
+    let server = MockHttpServer::start().await;
+    let guild_id = 1010u64;
+    let ch_id = 2020u64;
+    let now = Utc::now().to_rfc3339();
+    let now_ts = Utc::now().timestamp();
+
+    let mk_msg = |id: u64,
+                  author: u64,
+                  content: &str,
+                  reply_to: Option<(u64, Option<serde_json::Value>)>| {
+        let mut obj = json!({
+            "id": id.to_string(),
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string(),
+            "author": {"id": author.to_string(), "username": "u", "discriminator": "0", "avatar": null},
+            "content": content,
+            "timestamp": now,
+            "edited_timestamp": null,
+            "tts": false,
+            "mention_everyone": false,
+            "mentions": [],
+            "mention_roles": [],
+            "attachments": [],
+            "embeds": [],
+            "pinned": false,
+            "type": if reply_to.is_some() { 19 } else { 0 }
+        });
+        if let Some((pid, parent_json)) = reply_to {
+            obj["message_reference"] = json!({
+                "type": 0,
+                "message_id": pid.to_string(),
+                "channel_id": ch_id.to_string(),
+                "guild_id": guild_id.to_string()
+            });
+            if let Some(pj) = parent_json {
+                obj["referenced_message"] = pj;
+            }
+        }
+        obj
+    };
+
+    let msg_2001 = mk_msg(
+        2001,
+        100,
+        "https://x.com/user/status/1844012345678901234",
+        None,
+    );
+    let msg_2002 = mk_msg(2002, 100, "https://youtu.be/dQw4w9WgXcQ", None);
+    let msg_2003 = mk_msg(
+        2003,
+        200,
+        "https://fxtwitter.com/user/status/1844012345678901234",
+        Some((2001, Some(msg_2001.clone()))),
+    );
+    let msg_2004 = mk_msg(
+        2004,
+        300,
+        "https://x.com/user/status/1844012345678901234",
+        None,
+    );
+    let msg_2005 = mk_msg(
+        2005,
+        200,
+        "https://vxtwitter.com/user/status/1844012345678901234",
+        Some((2004, Some(msg_2004.clone()))),
+    );
+    let msg_2006 = mk_msg(
+        2006,
+        400,
+        "https://fxtwitter.com/user/status/1844012345678901234 https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        Some((2001, Some(msg_2001.clone()))),
+    );
+    // Reply to a deleted parent (2000 -> 404 on Discord, not in snail_links).
+    let msg_2007 = mk_msg(
+        2007,
+        200,
+        "https://fxtwitter.com/user/status/9999999999999999999",
+        Some((2000, None)),
+    );
+    // Reply with fixed link + brand-new unseen link -> should still be removed.
+    let msg_2008 = mk_msg(
+        2008,
+        200,
+        "https://fxtwitter.com/user/status/1844012345678901234 https://youtu.be/brandNewVid",
+        Some((2001, Some(msg_2001.clone()))),
+    );
+
+    let responses: std::collections::HashMap<String, MockResponse> = [
+        (2001, msg_2001),
+        (2002, msg_2002),
+        (2003, msg_2003),
+        (2004, msg_2004),
+        (2005, msg_2005),
+        (2006, msg_2006),
+        (2007, msg_2007),
+        (2008, msg_2008),
+    ]
+    .into_iter()
+    .map(|(id, body)| {
+        (
+            format!("/api/v10/channels/{ch_id}/messages/{id}"),
+            MockResponse::json(200, body),
+        )
+    })
+    .chain([(
+        format!("/api/v10/channels/{ch_id}/messages/2000"),
+        MockResponse::json(404, json!({"code": 10008, "message": "Unknown Message"})),
+    )])
+    .collect();
+    server.set_fallback(move |req| {
+        if req.method == "GET" {
+            responses.get(&req.path).cloned()
+        } else {
+            None
+        }
+    });
+
+    let bot = build_test_bot("", Some(server.proxy_addr()), None, vec![]).await;
+
+    // Seed historical pre-deploy rows in snail_messages / snail_links / snail_caught.
+    bot.db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let index_one =
+                |tx: &rusqlite::Transaction<'_>, id: u64, author: u64, links: &[&str]| {
+                    snail_store::save(
+                        tx,
+                        &snail_store::Indexed {
+                            guild: guild_id,
+                            channel: ch_id,
+                            message: id,
+                            author,
+                            links: links.iter().map(|s| s.to_string()).collect(),
+                            pictures: Vec::new(),
+                            failed: Vec::new(),
+                            waiting: Vec::new(),
+                        },
+                        now_ts,
+                    )
+                };
+            index_one(&tx, 2001, 100, &["x:1844012345678901234"])?;
+            index_one(&tx, 2002, 100, &["youtube:dQw4w9WgXcQ"])?;
+            index_one(&tx, 2003, 200, &["x:1844012345678901234"])?;
+            index_one(&tx, 2004, 300, &["x:1844012345678901234"])?;
+            index_one(&tx, 2005, 200, &["x:1844012345678901234"])?;
+            index_one(
+                &tx,
+                2006,
+                400,
+                &["x:1844012345678901234", "youtube:dQw4w9WgXcQ"],
+            )?;
+            index_one(&tx, 2007, 200, &["x:9999999999999999999"])?;
+            index_one(
+                &tx,
+                2008,
+                200,
+                &["x:1844012345678901234", "youtube:brandNewVid"],
+            )?;
+            for (msg_id, author, orig_id) in [
+                (2003, 200, 2001),
+                (2004, 300, 2001),
+                (2005, 200, 2001),
+                (2006, 400, 2001),
+                (2007, 200, 2000),
+                (2008, 200, 2001),
+            ] {
+                snail_store::record_caught(
+                    &tx,
+                    &snail_store::Catch {
+                        guild: guild_id,
+                        message: msg_id,
+                        channel: ch_id,
+                        author,
+                        at: now_ts,
+                        original: snail_store::Posted {
+                            message: orig_id,
+                            channel: ch_id,
+                            author: 100,
+                        },
+                    },
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let report = run_reply_cleanup(&bot).await.unwrap();
+    assert_eq!(
+        report,
+        ReplyCleanupReport {
+            checked: 6,
+            removed: 4,
+            updated: 1,
+        }
+    );
+
+    let (remaining, recent, cursor) = bot
+        .db
+        .read(move |conn| {
+            let remaining = (
+                snail_store::is_caught(conn, 2003)?,
+                snail_store::is_caught(conn, 2004)?,
+                snail_store::is_caught(conn, 2005)?,
+                snail_store::is_caught(conn, 2006)?,
+                snail_store::is_caught(conn, 2007)?,
+                snail_store::is_caught(conn, 2008)?,
+            );
+            let recent =
+                snail_store::recent_caught_matching_author(conn, guild_id, None, 10, |_| true)?;
+            let cursor = snail_store::reply_cleanup_cursor(conn)?;
+            Ok((remaining, recent, cursor))
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining, (false, true, false, true, false, false));
+    let row_2006 = recent.iter().find(|r| r.message == 2006).unwrap();
+    assert_eq!(row_2006.original, Some((ch_id, 2002)));
+    assert_eq!(cursor, None);
+
+    // Second run must be an instant no-op with zero extra HTTP requests.
+    let before_reqs = server.recorded().len();
+    let second = run_reply_cleanup(&bot).await.unwrap();
+    assert_eq!(second, ReplyCleanupReport::default());
+    assert_eq!(server.recorded().len(), before_reqs);
+}

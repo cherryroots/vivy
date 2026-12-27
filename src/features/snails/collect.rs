@@ -17,6 +17,8 @@ pub struct Picture {
     pub url: String,
     /// The full file, for when the proxy can't serve it.
     pub original: String,
+    /// The link preview URL this picture came from, or `None` for an uploaded attachment.
+    pub embed_url: Option<String>,
 }
 
 impl Picture {
@@ -92,7 +94,7 @@ pub fn pictures(msg: &Message) -> Vec<Picture> {
             continue;
         }
         let small = small_url(&a.proxy_url, w as u32, h as u32);
-        push(&mut found, small, &a.url);
+        push(&mut found, small, &a.url, None);
     }
     for embed in &msg.embeds {
         let kind = embed.kind.as_str();
@@ -113,7 +115,12 @@ pub fn pictures(msg: &Message) -> Vec<Picture> {
             }
             let proxy = image.proxy_url.as_deref().unwrap_or(&image.url);
             if let (Some(w), Some(h)) = (image.width, image.height) {
-                push(&mut found, small_url(proxy, w as u32, h as u32), &image.url);
+                push(
+                    &mut found,
+                    small_url(proxy, w as u32, h as u32),
+                    &image.url,
+                    embed.url.clone(),
+                );
             }
         } else if let Some(thumb) = &embed.thumbnail
             && kind == "image"
@@ -128,18 +135,24 @@ pub fn pictures(msg: &Message) -> Vec<Picture> {
             // subreddit's icon.
             let proxy = thumb.proxy_url.as_deref().unwrap_or(&thumb.url);
             if let (Some(w), Some(h)) = (thumb.width, thumb.height) {
-                push(&mut found, small_url(proxy, w as u32, h as u32), &thumb.url);
+                push(
+                    &mut found,
+                    small_url(proxy, w as u32, h as u32),
+                    &thumb.url,
+                    embed.url.clone(),
+                );
             }
         }
     }
     found
 }
 
-fn push(found: &mut Vec<Picture>, url: String, original: &str) {
+fn push(found: &mut Vec<Picture>, url: String, original: &str, embed_url: Option<String>) {
     if !found.iter().any(|p| p.url == url) {
         found.push(Picture {
             url,
             original: original.to_string(),
+            embed_url,
         });
     }
 }
@@ -278,13 +291,23 @@ mod tests {
         );
         assert!(has_content(&msg));
         assert!(!has_content(&message(json!({"content": "just text"}))));
-        let found: Vec<String> = pictures(&msg).into_iter().map(|p| p.original).collect();
+        let pics = pictures(&msg);
+        let found: Vec<String> = pics.iter().map(|p| p.original.clone()).collect();
         assert_eq!(
             found,
             [
                 "https://cdn.discordapp.com/attachments/2/10/cat.png",
                 "https://pbs.twimg.com/media/A.jpg",
                 "https://example.com/meme.png",
+            ]
+        );
+        let embed_urls: Vec<Option<&str>> = pics.iter().map(|p| p.embed_url.as_deref()).collect();
+        assert_eq!(
+            embed_urls,
+            [
+                None,
+                Some("https://fxtwitter.com/a/status/1"),
+                Some("https://example.com/meme.png"),
             ]
         );
     }
@@ -294,6 +317,7 @@ mod tests {
         let picture = Picture {
             url: String::new(),
             original: "https://cdn.discordapp.com/attachments/2/10/cat.png?ex=1&hm=2".into(),
+            embed_url: None,
         };
         assert_eq!(
             picture.source(),

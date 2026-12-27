@@ -32,6 +32,8 @@ pub mod links;
 mod retry;
 pub mod store;
 
+pub use check::{ReplyCleanupReport, run_reply_cleanup};
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -233,6 +235,7 @@ impl Feature for Snails {
             .filter(|&guild| gate.allows_guild(guild))
             .collect();
         backfill::spawn_catch_up(ctx, crawled);
+        check::spawn_reply_cleanup(ctx);
         retry::spawn(ctx);
         Ok(())
     }

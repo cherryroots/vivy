@@ -49,6 +49,42 @@ pub async fn link_keys(msg: &Message) -> Vec<String> {
     keys
 }
 
+/// Resolves a short link if needed and turns one URL into its canonical link key (known
+/// site key first, falling back to an article key for other sites).
+pub async fn resolve_link_key(link: &str) -> Option<String> {
+    let resolved = if links::needs_resolving(link) {
+        resolve(link).await
+    } else {
+        None
+    };
+    let target = resolved.as_deref().unwrap_or(link);
+    links::link_key(target).or_else(|| links::article_key(target))
+}
+
+/// All link keys that appear in `msg`'s text or embed URLs (resolving short links as
+/// needed). Used to detect when a reply repeats a link that is already in the message it
+/// replies to (such as a link-fixing bot replying with a mirror URL), even if the replied-to
+/// message has not finished indexing or its article preview has not arrived yet.
+pub async fn message_all_link_keys(msg: &Message) -> Vec<String> {
+    let mut urls = collect::message_links(msg);
+    for embed in &msg.embeds {
+        if let Some(url) = &embed.url
+            && !urls.contains(url)
+        {
+            urls.push(url.clone());
+        }
+    }
+    let mut keys = Vec::new();
+    for url in urls {
+        if let Some(key) = resolve_link_key(&url).await
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 /// Where a short link leads. Goes through the download client that refuses local and
 /// private addresses, at every redirect too.
 async fn resolve(link: &str) -> Option<String> {
@@ -97,6 +133,7 @@ pub async fn load_picture(picture: &Picture) -> anyhow::Result<DynamicImage> {
 pub struct LoadedPicture {
     pub position: usize,
     pub source: String,
+    pub embed_url: Option<String>,
     pub image: DynamicImage,
     pub fp: Fingerprint,
 }
@@ -132,6 +169,7 @@ pub async fn load_one(position: usize, picture: &Picture) -> Result<LoadedPictur
     Ok(LoadedPicture {
         position,
         source: picture.source(),
+        embed_url: picture.embed_url.clone(),
         image,
         fp,
     })
@@ -139,7 +177,7 @@ pub async fn load_one(position: usize, picture: &Picture) -> Result<LoadedPictur
 
 /// Loads several pictures at once, splitting them into the ones that loaded and the ones
 /// that failed.
-async fn load_all(
+pub async fn load_all(
     msg: &Message,
     pictures: &[(usize, Picture)],
 ) -> (Vec<LoadedPicture>, Vec<Failure>) {
@@ -534,5 +572,26 @@ mod tests {
             .unwrap()
         );
         assert_eq!(store::message_links(&conn, 50).unwrap(), ["x:new"]);
+    }
+
+    #[tokio::test]
+    async fn message_all_link_keys_reads_text_and_embeds() {
+        use serde_json::json;
+
+        let msg = crate::util::discord::test_message(json!({
+            "content": "https://x.com/user/status/123 https://news.example.com/2026/big-story",
+            "embeds": [
+                {"type": "rich", "url": "https://www.instagram.com/reel/C1a2B3c4D5e/"}
+            ]
+        }));
+        let keys = message_all_link_keys(&msg).await;
+        assert_eq!(
+            keys,
+            [
+                "x:123",
+                "news.example.com/2026/big-story",
+                "instagram:C1a2B3c4D5e"
+            ]
+        );
     }
 }

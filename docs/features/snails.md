@@ -82,7 +82,7 @@ Hashing and the detail check are CPU work, so they run in `tokio::task::spawn_bl
 
 ### Finding earlier posts (`check.rs`, `store/matches.rs`)
 
-`check::earlier_posts` does the search for both Check Snail and the quiet count. "Earlier" means a smaller message ID: Discord IDs grow with time.
+`check::earlier_posts` does the search for both Check Snail and the quiet count. "Earlier" means a smaller message ID: Discord IDs grow with time. Links (and their link-preview pictures) that already appear in the message being replied to are skipped before searching, so replying to a link with an embed-fixed/mirror version of the same link is not snailed.
 
 1. **Same link:** `store::same_links` finds older messages in the server with one of the keys via `ctx.db.read`.
 2. **Same picture (lossless two-pass scan):** `fingerprint::aspect_bounds` and `merge_aspect_intervals` compute exact `[min_aspect, max_aspect]` intervals (`SHAPE_TOLERANCE`) across the checked pictures instead of scanning one wide min-to-max envelope. For each interval, `store::hash0_after` and `store::crops_after` scan `snail_pictures` and `snail_picture_crops` via `ctx.db.read` using keyset pagination on `(aspect, message_id, position)` (backed by `snail_pictures_guild_aspect` and `snail_picture_crops_guild_aspect`, without joining `snail_messages`), returning `SCAN_CHUNK` (5,000) rows per database call:
@@ -142,7 +142,7 @@ On every start, `spawn_catch_up` reads what was posted while the bot was offline
 | `dashboard_tabs` / `dashboard_summaries` / `render_dashboard_tab` | Admin-only `🐌 Snails Backfill` tab inside `/dashboard` (synchronous tab discovery for autocomplete, backfill status, Start/Pause/Check New Channels, unreadable channels, Retry Dropped, and Leaderboard Reset). |
 | `tools` / `tool_concurrency` / `run_tool` | Read-only `get_snails_leaderboard` chat & routine tool (`ToolConcurrency::ReadOnly`, `tab`, optional `user_id`, `limit`). |
 | `migrations` | `store::MIGRATIONS` |
-| `start` | Resumes crawls that were running (in servers the gate allows), starts the catch-up, and starts the retry loop. Never starts a new crawl. |
+| `start` | Resumes crawls that were running (in servers the gate allows), starts the catch-up, runs the one-time reply-link catch cleanup (Migration 11), and starts the retry loop. Never starts a new crawl. |
 | `on_message` | Saves and checks a new message, then reads it again after 12 seconds for late previews, unless every link already has one or an edit was read first. |
 | `on_message_edit` | Reads an edited message again and syncs its rows. |
 | `on_messages_deleted` | Forgets the deleted messages. |
@@ -189,6 +189,8 @@ All created by `store::MIGRATIONS`.
 **Migration 9** adds `snail_pictures_guild_aspect` on `snail_pictures (guild_id, aspect, message_id, position)` for keyset aspect-interval scans, `snail_crawl_guild` on `snail_crawl (guild_id)`, and `snail_failures_guild` on `snail_failures (guild_id)`.
 
 **Migration 10** drops the redundant `snail_pictures_guild` index, creates `snail_picture_crops` (`crops` stored as `0x01 || zstd(crops, level 3)`) with `snail_picture_crops_guild_aspect`, and adds `hash0` to `snail_pictures`. On startup, `store::migrate_picture_crops` runs a re-entrant, crash-safe backfill in 2,000-row transactions (`INSERT OR IGNORE` + `UPDATE`) and then rebuilds `snail_pictures` without the 2,592-byte `hashes` column. After an existing database runs Migration 10, run `vivy --compact-db` (offline `VACUUM` + `auto_vacuum = INCREMENTAL`) to immediately reclaim the freed pages on disk.
+
+**Migration 11** adds `snail_reply_cleanup` (`after_message_id`) to trigger a one-time resumable background pass on startup (`check::spawn_reply_cleanup`) that inspects historical `snail_caught` rows against Discord and removes old false-positive catches from replies repeating a link already present in the message they replied to (updating `original_id` if the reply also had another reposted link/picture). Once complete, `snail_reply_cleanup` is emptied so later restarts skip it.
 
 ## Background loops
 

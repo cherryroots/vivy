@@ -555,6 +555,102 @@ pub fn reset_caught(conn: &Connection, guild: u64) -> rusqlite::Result<usize> {
         .execute([guild])
 }
 
+/// One row from `snail_caught` to check during the one-time reply-link cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaughtCandidate {
+    pub message: u64,
+    pub guild: u64,
+    pub channel: u64,
+    pub original: Option<u64>,
+}
+
+/// What to do with a checked `snail_caught` row while advancing the reply-link cleanup cursor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplyCleanupAction {
+    Keep,
+    Remove,
+    UpdateOriginal(Posted),
+}
+
+/// Current cursor of the one-time reply-link cleanup (`Some(after_message_id)` while
+/// pending, `None` once finished).
+pub fn reply_cleanup_cursor(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    match conn
+        .prepare_cached("SELECT after_message_id FROM snail_reply_cleanup LIMIT 1")?
+        .query_row([], |row| row.get::<_, u64>(0))
+    {
+        Ok(cursor) => Ok(Some(cursor)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Next batch of caught snails with `message_id > after` that have a known channel and
+/// saved links or pictures (deleted messages are no longer in `snail_links`/`snail_pictures`
+/// and would 404 on Discord).
+pub fn caught_for_reply_cleanup(
+    conn: &Connection,
+    after: u64,
+    limit: usize,
+) -> rusqlite::Result<Vec<CaughtCandidate>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.message_id, c.guild_id, COALESCE(c.channel_id, m.channel_id), c.original_id
+         FROM snail_caught c
+         LEFT JOIN snail_messages m USING (message_id)
+         WHERE c.message_id > ?1
+           AND COALESCE(c.channel_id, m.channel_id) IS NOT NULL
+           AND (
+               EXISTS (SELECT 1 FROM snail_links l WHERE l.message_id = c.message_id)
+               OR EXISTS (SELECT 1 FROM snail_pictures p WHERE p.message_id = c.message_id)
+           )
+         ORDER BY c.message_id
+         LIMIT ?2",
+    )?;
+    stmt.query_map(params![after, limit as i64], |row| {
+        Ok(CaughtCandidate {
+            message: row.get(0)?,
+            guild: row.get(1)?,
+            channel: row.get(2)?,
+            original: row.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// Applies `action` to `snail_caught` for `message` and advances the reply-link cleanup
+/// cursor in a single transaction.
+pub fn advance_reply_cleanup(
+    conn: &mut Connection,
+    message: u64,
+    action: ReplyCleanupAction,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    match action {
+        ReplyCleanupAction::Keep => {}
+        ReplyCleanupAction::Remove => {
+            tx.prepare_cached("DELETE FROM snail_caught WHERE message_id = ?1")?
+                .execute([message])?;
+        }
+        ReplyCleanupAction::UpdateOriginal(orig) => {
+            tx.prepare_cached(
+                "UPDATE snail_caught
+                 SET original_id = ?2, original_channel_id = ?3
+                 WHERE message_id = ?1",
+            )?
+            .execute(params![message, orig.message, orig.channel])?;
+        }
+    }
+    tx.prepare_cached("UPDATE snail_reply_cleanup SET after_message_id = ?1")?
+        .execute([message])?;
+    tx.commit()
+}
+
+/// Marks the one-time reply-link cleanup finished so later restarts skip it.
+pub fn finish_reply_cleanup(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM snail_reply_cleanup", [])?;
+    Ok(())
+}
+
 /// Whether a message was already counted as a snail.
 pub fn is_caught(conn: &Connection, message: u64) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM snail_caught WHERE message_id = ?1)")?
@@ -991,5 +1087,80 @@ mod tests {
         );
         assert_eq!((recent[1].channel, recent[1].original), (Some(10), None));
         assert_eq!(recent_caught(&conn, 1, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reply_cleanup_cursor_advances_removes_updates_and_finishes() {
+        let mut conn = test_connection("snails", MIGRATIONS);
+        assert_eq!(reply_cleanup_cursor(&conn).unwrap(), Some(0));
+
+        // 10: indexed with link, caught (channel from snail_messages fallback)
+        save_now(&mut conn, &indexed(10, &["x:1"], vec![]), 0);
+        conn.execute(
+            "INSERT INTO snail_caught (message_id, guild_id, author_id, caught_at)
+             VALUES (10, 1, 110, 1000)",
+            [],
+        )
+        .unwrap();
+        // 11: indexed with link, caught with explicit channel & original
+        save_now(&mut conn, &indexed(11, &["x:1"], vec![]), 0);
+        record_caught(&conn, &catch(1, 11, 111, 2000)).unwrap();
+        // 12: indexed with picture only, caught
+        save_now(&mut conn, &indexed(12, &[], vec![fp(1)]), 0);
+        record_caught(&conn, &catch(1, 12, 112, 3000)).unwrap();
+        // 13: deleted from snail_messages/snail_links/snail_pictures -> skipped by query
+        record_caught(&conn, &catch(1, 13, 113, 4000)).unwrap();
+
+        let batch = caught_for_reply_cleanup(&conn, 0, 10).unwrap();
+        assert_eq!(
+            batch,
+            [
+                CaughtCandidate {
+                    message: 10,
+                    guild: 1,
+                    channel: 10,
+                    original: None,
+                },
+                CaughtCandidate {
+                    message: 11,
+                    guild: 1,
+                    channel: 20,
+                    original: Some(1),
+                },
+                CaughtCandidate {
+                    message: 12,
+                    guild: 1,
+                    channel: 20,
+                    original: Some(1),
+                },
+            ]
+        );
+
+        advance_reply_cleanup(&mut conn, 10, ReplyCleanupAction::Keep).unwrap();
+        assert_eq!(reply_cleanup_cursor(&conn).unwrap(), Some(10));
+        assert!(is_caught(&conn, 10).unwrap());
+
+        advance_reply_cleanup(&mut conn, 11, ReplyCleanupAction::Remove).unwrap();
+        assert_eq!(reply_cleanup_cursor(&conn).unwrap(), Some(11));
+        assert!(!is_caught(&conn, 11).unwrap());
+
+        advance_reply_cleanup(
+            &mut conn,
+            12,
+            ReplyCleanupAction::UpdateOriginal(Posted {
+                message: 99,
+                channel: 77,
+                author: 500,
+            }),
+        )
+        .unwrap();
+        assert_eq!(reply_cleanup_cursor(&conn).unwrap(), Some(12));
+        let recent = recent_caught(&conn, 1, 10).unwrap();
+        let row12 = recent.iter().find(|r| r.message == 12).unwrap();
+        assert_eq!(row12.original, Some((77, 99)));
+
+        assert!(caught_for_reply_cleanup(&conn, 12, 10).unwrap().is_empty());
+        finish_reply_cleanup(&conn).unwrap();
+        assert_eq!(reply_cleanup_cursor(&conn).unwrap(), None);
     }
 }

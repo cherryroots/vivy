@@ -1,18 +1,23 @@
 //! "Check Snail": has this message's link or picture been posted in the server before?
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use image::DynamicImage;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use twilight_model::channel::message::component::ButtonStyle;
+use twilight_model::channel::message::{MessageReferenceType, MessageType};
 
 use super::fingerprint::{self, Fingerprint};
 use super::index::{self, LoadedPicture};
-use super::store::{self, Candidate, CandidateMatch, Catch, Failure, Indexed, Posted};
+use super::store::{
+    self, Candidate, CandidateMatch, Catch, CaughtCandidate, Failure, Indexed, Posted,
+    ReplyCleanupAction,
+};
 use super::{backfill, collect};
 use crate::core::{
     BotCtx, Command, CommandCtx, ComponentInteraction, Respond as _, Result, user_error,
@@ -371,10 +376,122 @@ fn recent(at: i64, now: i64, within: i64) -> bool {
     now - at <= within
 }
 
+/// The message `msg` is replying to within `guild`, if `msg` is a reply (not a forward).
+fn reply_target(msg: &Message, guild: GuildId) -> Option<(ChannelId, MessageId)> {
+    if let Some(reference) = &msg.reference {
+        if reference.kind == MessageReferenceType::Forward {
+            return None;
+        }
+        if reference.guild_id.is_some_and(|g| g != guild) {
+            return None;
+        }
+        if let Some(message_id) = reference.message_id
+            && (msg.kind == MessageType::Reply || msg.referenced_message.is_some())
+        {
+            let channel_id = reference.channel_id.unwrap_or(msg.channel_id);
+            return Some((channel_id, message_id));
+        }
+    }
+    msg.referenced_message.as_deref().and_then(|parent| {
+        if parent.guild_id.is_some_and(|g| g != guild) {
+            return None;
+        }
+        Some((parent.channel_id, parent.id))
+    })
+}
+
+/// Drops link keys and link-preview pictures whose canonical link key already appears in the
+/// message being replied to (so replying with a fixed/mirror link isn't counted as a snail).
+/// Uploaded attachments (`embed_url: None`) and unrelated links in the reply are kept.
+fn filter_replied_items<'a>(
+    keys: &[String],
+    pictures: &'a [LoadedPicture],
+    pic_keys: &[Option<String>],
+    replied_keys: &HashSet<String>,
+) -> (Vec<String>, Vec<&'a LoadedPicture>) {
+    if replied_keys.is_empty() {
+        return (keys.to_vec(), pictures.iter().collect());
+    }
+    let kept_keys = keys
+        .iter()
+        .filter(|k| !replied_keys.contains(*k))
+        .cloned()
+        .collect();
+    let kept_pictures = pictures
+        .iter()
+        .zip(pic_keys.iter())
+        .filter(|(_, key)| !key.as_deref().is_some_and(|k| replied_keys.contains(k)))
+        .map(|(pic, _)| pic)
+        .collect();
+    (kept_keys, kept_pictures)
+}
+
+/// Canonical link keys contained in the message `msg` is replying to, when `msg` is a reply
+/// and has at least one candidate key in `checked_keys`.
+async fn replied_link_keys(
+    ctx: &BotCtx,
+    guild: GuildId,
+    msg: &Message,
+    checked_keys: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    let (replied, _) = replied_link_keys_inner(ctx, guild, msg, checked_keys, false).await?;
+    Ok(replied)
+}
+
+/// Shared lookup for [`replied_link_keys`] and [`classify_caught_reply`].
+/// Returns `(keys, parent_deleted)`. When `propagate_transient_err` is true, non-4xx errors
+/// fetching the replied-to message are returned so background cleanup can retry later.
+async fn replied_link_keys_inner(
+    ctx: &BotCtx,
+    guild: GuildId,
+    msg: &Message,
+    checked_keys: &HashSet<String>,
+    propagate_transient_err: bool,
+) -> Result<(HashSet<String>, bool)> {
+    if checked_keys.is_empty() {
+        return Ok((HashSet::new(), false));
+    }
+    let Some((parent_channel, parent_id)) = reply_target(msg, guild) else {
+        return Ok((HashSet::new(), false));
+    };
+    let pid = parent_id.get();
+    let mut replied: HashSet<String> = ctx
+        .db
+        .read(move |conn| Ok(store::message_links(conn, pid)?))
+        .await?
+        .into_iter()
+        .collect();
+    if checked_keys.iter().all(|k| replied.contains(k)) {
+        return Ok((replied, false));
+    }
+    if let Some(parent) = msg.referenced_message.as_deref() {
+        replied.extend(index::message_all_link_keys(parent).await);
+        return Ok((replied, false));
+    }
+    match get_message(&ctx.http, parent_channel, parent_id).await {
+        Ok(parent) => {
+            replied.extend(index::message_all_link_keys(&parent).await);
+            Ok((replied, false))
+        }
+        Err(err) if is_not_found(&err) => Ok((replied, true)),
+        Err(err) if backfill::is_no_access(&err) || !propagate_transient_err => {
+            debug!(
+                message = pid,
+                "couldn't read replied-to message for snail check: {err}"
+            );
+            Ok((replied, false))
+        }
+        Err(err) => Err(err).context("reading replied-to message for snail cleanup"),
+    }
+}
+
 /// Earlier posts of the same links or pictures, oldest first. Each one is checked before it
 /// counts (read again from Discord, and a picture downloaded for the detail check), so this
 /// stops once `limit` are confirmed. Also returns how many earlier posts of the same link
 /// were left unchecked then; close pictures aren't looked for at all once the limit is hit.
+///
+/// Links (and their link-preview pictures) that already appear in the message `msg` is
+/// replying to are skipped, so replying to a link with a fixed/mirror link isn't snailed.
 async fn earlier_posts(
     ctx: &BotCtx,
     guild: GuildId,
@@ -383,13 +500,50 @@ async fn earlier_posts(
     pictures: &[LoadedPicture],
     limit: usize,
 ) -> Result<(Vec<Snail>, usize)> {
+    let (keys, pictures): (Vec<String>, Vec<&LoadedPicture>) = if reply_target(msg, guild).is_some()
+        && (!keys.is_empty() || pictures.iter().any(|p| p.embed_url.is_some()))
+    {
+        let mut pic_keys = Vec::with_capacity(pictures.len());
+        for pic in pictures {
+            let key = match &pic.embed_url {
+                Some(url) => index::resolve_link_key(url).await,
+                None => None,
+            };
+            pic_keys.push(key);
+        }
+        let mut checked_keys: HashSet<String> = keys.iter().cloned().collect();
+        checked_keys.extend(pic_keys.iter().flatten().cloned());
+        let replied = replied_link_keys(ctx, guild, msg, &checked_keys).await?;
+        filter_replied_items(keys, pictures, &pic_keys, &replied)
+    } else {
+        (keys.to_vec(), pictures.iter().collect())
+    };
+    earlier_posts_filtered(ctx, guild, msg, &keys, &pictures, limit).await
+}
+
+/// Core earlier-post search on an already-filtered list of link keys and pictures.
+async fn earlier_posts_filtered(
+    ctx: &BotCtx,
+    guild: GuildId,
+    msg: &Message,
+    keys: &[String],
+    pictures: &[&LoadedPicture],
+    limit: usize,
+) -> Result<(Vec<Snail>, usize)> {
+    if keys.is_empty() && pictures.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
     let mut snails = Vec::new();
     let (g, before) = (guild.get(), msg.id.get());
     let keys = keys.to_vec();
-    let same_links = ctx
-        .db
-        .read(move |conn| Ok(store::same_links(conn, g, &keys, before)?))
-        .await?;
+    let same_links = if keys.is_empty() {
+        Vec::new()
+    } else {
+        ctx.db
+            .read(move |conn| Ok(store::same_links(conn, g, &keys, before)?))
+            .await?
+    };
     let mut allowed_cache = HashMap::<u64, bool>::new();
     for posted in &same_links {
         if let std::collections::hash_map::Entry::Vacant(e) = allowed_cache.entry(posted.channel) {
@@ -700,6 +854,249 @@ fn is_not_found(err: &anyhow::Error) -> bool {
     error_status(err) == Some(404)
 }
 
+// ---- One-time cleanup of old reply-link catches (Migration 11) ----
+
+/// Caught rows read per batch during the one-time reply-link cleanup.
+const CLEANUP_BATCH: usize = 50;
+/// Wait after a transient Discord error before retrying the same message.
+const CLEANUP_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Summary returned by [`run_reply_cleanup`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReplyCleanupReport {
+    pub checked: usize,
+    pub removed: usize,
+    pub updated: usize,
+}
+
+/// Spawns the one-time resumable cleanup of old `snail_caught` rows caused by replies
+/// repeating a link already in the message they replied to. No-op once finished.
+pub fn spawn_reply_cleanup(ctx: &BotCtx) {
+    let ctx = ctx.clone();
+    ctx.tasks.clone().spawn(async move {
+        if let Err(err) = run_reply_cleanup(&ctx).await {
+            warn!("snails reply cleanup stopped: {err:#}");
+        }
+    });
+}
+
+/// Runs the one-time resumable cleanup of old `snail_caught` rows. Resumes from the saved
+/// `after_message_id` cursor if interrupted by shutdown and clears `snail_reply_cleanup`
+/// once every row has been checked.
+pub async fn run_reply_cleanup(ctx: &BotCtx) -> Result<ReplyCleanupReport> {
+    let Some(mut cursor) = ctx
+        .db
+        .read(|conn| Ok(store::reply_cleanup_cursor(conn)?))
+        .await?
+    else {
+        return Ok(ReplyCleanupReport::default());
+    };
+    let gate = ctx.gate("snails");
+    let mut report = ReplyCleanupReport::default();
+    loop {
+        if ctx.shutdown.is_cancelled() {
+            return Ok(report);
+        }
+        let batch = ctx
+            .db
+            .read(move |conn| {
+                Ok(store::caught_for_reply_cleanup(
+                    conn,
+                    cursor,
+                    CLEANUP_BATCH,
+                )?)
+            })
+            .await?;
+        if batch.is_empty() {
+            ctx.db
+                .call(|conn| Ok(store::finish_reply_cleanup(conn)?))
+                .await?;
+            if report.checked > 0 || report.removed > 0 || report.updated > 0 {
+                info!(
+                    checked = report.checked,
+                    removed = report.removed,
+                    updated = report.updated,
+                    "snails: cleaned up old reply-link catches"
+                );
+            }
+            return Ok(report);
+        }
+        for candidate in batch {
+            if ctx.shutdown.is_cancelled() {
+                return Ok(report);
+            }
+            let guild = GuildId::new(candidate.guild);
+            let action = if !gate.allows_guild(guild) {
+                ReplyCleanupAction::Keep
+            } else {
+                loop {
+                    if ctx.shutdown.is_cancelled() {
+                        return Ok(report);
+                    }
+                    match inspect_caught_candidate(ctx, guild, &candidate).await {
+                        Ok(action) => break action,
+                        Err(err) => {
+                            warn!(
+                                message = candidate.message,
+                                "snails reply cleanup failed transiently, retrying in a minute: {err:#}"
+                            );
+                            tokio::select! {
+                                _ = ctx.shutdown.cancelled() => return Ok(report),
+                                _ = tokio::time::sleep(CLEANUP_RETRY_AFTER) => {}
+                            }
+                        }
+                    }
+                }
+            };
+            report.checked += 1;
+            match &action {
+                ReplyCleanupAction::Keep => {}
+                ReplyCleanupAction::Remove => report.removed += 1,
+                ReplyCleanupAction::UpdateOriginal(_) => report.updated += 1,
+            }
+            let msg_id = candidate.message;
+            ctx.db
+                .call(move |conn| Ok(store::advance_reply_cleanup(conn, msg_id, action)?))
+                .await?;
+            cursor = msg_id;
+        }
+    }
+}
+
+/// Fetches one caught message from Discord and decides whether it should stay in
+/// `snail_caught`, update its `original_id`, or be removed as a reply-link false positive.
+async fn inspect_caught_candidate(
+    ctx: &BotCtx,
+    guild: GuildId,
+    candidate: &CaughtCandidate,
+) -> Result<ReplyCleanupAction> {
+    let msg = match get_message(
+        &ctx.http,
+        ChannelId::new(candidate.channel),
+        MessageId::new(candidate.message),
+    )
+    .await
+    {
+        Ok(msg) => msg,
+        // Deleted or no access: can't inspect reply metadata, leave the historical catch alone.
+        Err(err) if backfill::is_no_access(&err) => {
+            debug!(
+                message = candidate.message,
+                "snails reply cleanup skipping unreadable caught message: {err}"
+            );
+            return Ok(ReplyCleanupAction::Keep);
+        }
+        Err(err) => return Err(err).context("fetching caught snail message"),
+    };
+    classify_caught_reply(ctx, guild, candidate, &msg).await
+}
+
+/// Classifies a fetched `snail_caught` message under the reply-link exclusion rule.
+async fn classify_caught_reply(
+    ctx: &BotCtx,
+    guild: GuildId,
+    candidate: &CaughtCandidate,
+    msg: &Message,
+) -> Result<ReplyCleanupAction> {
+    let Some((_, parent_id)) = reply_target(msg, guild) else {
+        return Ok(ReplyCleanupAction::Keep);
+    };
+    let id = candidate.message;
+    let mut keys = ctx
+        .db
+        .read(move |conn| Ok(store::message_links(conn, id)?))
+        .await?;
+    for key in index::link_keys(msg).await {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let pictures = collect::pictures(msg);
+    if keys.is_empty() && !pictures.iter().any(|p| p.embed_url.is_some()) {
+        return Ok(ReplyCleanupAction::Keep);
+    }
+
+    let mut pic_keys = Vec::with_capacity(pictures.len());
+    for pic in &pictures {
+        let key = match &pic.embed_url {
+            Some(url) => index::resolve_link_key(url).await,
+            None => None,
+        };
+        pic_keys.push(key);
+    }
+    let mut checked_keys: HashSet<String> = keys.iter().cloned().collect();
+    checked_keys.extend(pic_keys.iter().flatten().cloned());
+
+    let (replied, parent_deleted) =
+        replied_link_keys_inner(ctx, guild, msg, &checked_keys, true).await?;
+    if replied.is_empty() {
+        // If the replied-to message was deleted after the link-fixer replied, `snail_links`
+        // no longer has it and Discord returns 404. When the catch's original post was that
+        // exact parent and this reply only had links (no uploaded attachments), it was a
+        // reply-link catch.
+        if parent_deleted
+            && candidate.original == Some(parent_id.get())
+            && !keys.is_empty()
+            && msg.attachments.is_empty()
+        {
+            return Ok(ReplyCleanupAction::Remove);
+        }
+        return Ok(ReplyCleanupAction::Keep);
+    }
+
+    let remaining_keys: Vec<String> = keys
+        .iter()
+        .filter(|k| !replied.contains(*k))
+        .cloned()
+        .collect();
+    let remaining_pics: Vec<(usize, collect::Picture)> = pictures
+        .into_iter()
+        .enumerate()
+        .zip(pic_keys.iter())
+        .filter(|(_, key)| !key.as_deref().is_some_and(|k| replied.contains(k)))
+        .map(|(indexed_pic, _)| indexed_pic)
+        .collect();
+
+    let dropped_anything =
+        remaining_keys.len() < keys.len() || remaining_pics.len() < pic_keys.len();
+    if !dropped_anything {
+        return Ok(ReplyCleanupAction::Keep);
+    }
+    if remaining_keys.is_empty() && remaining_pics.is_empty() {
+        return Ok(ReplyCleanupAction::Remove);
+    }
+
+    // The reply also had unrelated links or uploaded attachments: keep the catch if any of
+    // those are still a snail on their own.
+    if !remaining_keys.is_empty() {
+        let (earlier, _) = earlier_posts_filtered(ctx, guild, msg, &remaining_keys, &[], 1).await?;
+        if let Some(hit) = earlier.into_iter().next() {
+            return Ok(if candidate.original == Some(hit.posted.message) {
+                ReplyCleanupAction::Keep
+            } else {
+                ReplyCleanupAction::UpdateOriginal(hit.posted)
+            });
+        }
+    }
+    if !remaining_pics.is_empty() {
+        let (loaded, failed) = index::load_all(msg, &remaining_pics).await;
+        let loaded_refs: Vec<&LoadedPicture> = loaded.iter().collect();
+        let (earlier, _) = earlier_posts_filtered(ctx, guild, msg, &[], &loaded_refs, 1).await?;
+        if let Some(hit) = earlier.into_iter().next() {
+            return Ok(if candidate.original == Some(hit.posted.message) {
+                ReplyCleanupAction::Keep
+            } else {
+                ReplyCleanupAction::UpdateOriginal(hit.posted)
+            });
+        }
+        // Conservatively keep if a non-replied picture couldn't be downloaded to re-verify.
+        if !failed.is_empty() {
+            return Ok(ReplyCleanupAction::Keep);
+        }
+    }
+    Ok(ReplyCleanupAction::Remove)
+}
+
 /// The reply listing `snails`, plus a line for the `unchecked` ones not listed.
 /// Flags self-reposts with `(self-snail!)` and includes relative `<t:{when}:R>` timestamps.
 /// Enforces a strict character budget so the reply (plus any callout/failed footer) never
@@ -826,5 +1223,89 @@ mod tests {
         let rows = serde_json::to_value(callout_buttons(7, false)).unwrap();
         assert_eq!(rows[0]["components"][0]["custom_id"], "snails:callout:7");
         assert_eq!(rows[0]["components"][0]["label"], "Call Out in Channel");
+    }
+
+    #[test]
+    fn reply_target_recognizes_replies_and_ignores_forwards() {
+        use serde_json::json;
+
+        let guild = GuildId::new(10);
+
+        let plain = crate::util::discord::test_message(json!({
+            "id": "100",
+            "channel_id": "20",
+            "content": "https://fxtwitter.com/u/status/1"
+        }));
+        assert_eq!(reply_target(&plain, guild), None);
+
+        let reply = crate::util::discord::test_message(json!({
+            "id": "101",
+            "channel_id": "20",
+            "type": 19,
+            "message_reference": {
+                "type": 0,
+                "message_id": "99",
+                "channel_id": "20",
+                "guild_id": "10"
+            },
+            "content": "https://fxtwitter.com/u/status/1"
+        }));
+        assert_eq!(
+            reply_target(&reply, guild),
+            Some((ChannelId::new(20), MessageId::new(99)))
+        );
+
+        let cross_guild = crate::util::discord::test_message(json!({
+            "id": "102",
+            "channel_id": "20",
+            "type": 19,
+            "message_reference": {
+                "type": 0,
+                "message_id": "99",
+                "channel_id": "20",
+                "guild_id": "999"
+            }
+        }));
+        assert_eq!(reply_target(&cross_guild, guild), None);
+
+        let forward = crate::util::discord::test_message(json!({
+            "id": "103",
+            "channel_id": "20",
+            "type": 0,
+            "message_reference": {
+                "type": 1,
+                "message_id": "99",
+                "channel_id": "20",
+                "guild_id": "10"
+            }
+        }));
+        assert_eq!(reply_target(&forward, guild), None);
+    }
+
+    #[test]
+    fn filter_replied_items_drops_only_matching_links_and_embed_pictures() {
+        let blank_pic = |position: usize, embed_url: Option<&str>| LoadedPicture {
+            position,
+            source: format!("src/{position}.png"),
+            embed_url: embed_url.map(str::to_string),
+            image: DynamicImage::new_rgb8(1, 1),
+            fp: Fingerprint {
+                aspect: 1.0,
+                hashes: vec![0; fingerprint::HASHES * fingerprint::HASH_BYTES],
+            },
+        };
+        let keys = vec!["x:123".to_string(), "youtube:abc".to_string()];
+        let pictures = vec![
+            blank_pic(0, None),
+            blank_pic(1, Some("https://fxtwitter.com/u/status/123")),
+            blank_pic(2, Some("https://x.com/u/status/999")),
+        ];
+        let pic_keys = vec![None, Some("x:123".to_string()), Some("x:999".to_string())];
+        let replied: HashSet<String> = ["x:123".to_string()].into_iter().collect();
+
+        let (kept_keys, kept_pics) = filter_replied_items(&keys, &pictures, &pic_keys, &replied);
+        assert_eq!(kept_keys, ["youtube:abc"]);
+        let kept_positions: Vec<usize> = kept_pics.iter().map(|p| p.position).collect();
+        assert_eq!(kept_positions, [0, 2]);
     }
 }

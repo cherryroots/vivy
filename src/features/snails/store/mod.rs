@@ -137,6 +137,10 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX snail_picture_crops_guild_aspect
         ON snail_picture_crops (guild_id, aspect, message_id, position);
     ALTER TABLE snail_pictures ADD COLUMN hash0 BLOB;",
+    // 11: one-time resumable cleanup of old `snail_caught` rows from replies that repeated
+    // a link already in the message they replied to (such as a link-fixing bot).
+    "CREATE TABLE snail_reply_cleanup (after_message_id INTEGER NOT NULL);
+    INSERT INTO snail_reply_cleanup VALUES (0);",
 ];
 
 /// Format version byte for `snail_picture_crops.crops` (`0x01 || zstd(crops, level 3)`).
