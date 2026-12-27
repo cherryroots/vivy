@@ -126,21 +126,21 @@ async fn run(ctx: CommandCtx) -> Result<()> {
             "This message has no links or pictures to check.".to_string(),
             None,
         ),
-        Some((snails, unchecked, failed)) => {
-            let public_text = match (snails.is_empty(), failed) {
+        Some(res) => {
+            let public_text = match (res.snails.is_empty(), res.failed) {
                 (true, 0) => "No snails: this hasn't been posted here before.".to_string(),
                 (true, _) => "No snails among what could be checked.".to_string(),
-                (false, _) => describe(guild, msg.author.id.get(), &snails, unchecked),
+                (false, _) => describe(guild, res.author, &res.snails, res.unchecked),
             };
             let mut text = public_text.clone();
-            if failed > 0 {
+            if res.failed > 0 {
                 text.push_str(&format!(
                     "\n-# {} couldn't be downloaded, so {} not checked. Try again in a few minutes.",
-                    count(failed, "picture"),
-                    if failed == 1 { "it was" } else { "they were" }
+                    count(res.failed, "picture"),
+                    if res.failed == 1 { "it was" } else { "they were" }
                 ));
             }
-            let tok = if !snails.is_empty() {
+            let tok = if !res.snails.is_empty() {
                 let mut cache = CALLOUTS.lock().unwrap_or_else(|e| e.into_inner());
                 Some(cache.insert(
                     ctx.author_id(),
@@ -278,27 +278,210 @@ fn rollback_callout(token: u32) {
 
 /// An earlier post of the same thing.
 #[derive(Debug)]
-struct Snail {
-    posted: Posted,
-    same_link: bool,
+pub struct Snail {
+    pub posted: Posted,
+    pub same_link: bool,
+}
+
+/// Output of **Check Snail** on a message.
+#[derive(Debug)]
+pub struct CheckResult {
+    pub snails: Vec<Snail>,
+    pub unchecked: usize,
+    pub failed: usize,
+    /// Effective author for `*(self-snail!)*`: the fixed post's author when checking a
+    /// link-fix bot's reply, otherwise `msg.author.id`.
+    pub author: u64,
+}
+
+/// Loads all canonical link keys (and the author, when available) of the message `msg` is
+/// replying to. Used when **Check Snail** links a bot's embed-fix reply to the original post.
+async fn parent_links_and_author(
+    ctx: &BotCtx,
+    parent_channel: ChannelId,
+    parent_id: MessageId,
+    referenced: Option<&Message>,
+) -> Result<(Vec<String>, Option<u64>)> {
+    let pid = parent_id.get();
+    let (mut keys, mut author) = ctx
+        .db
+        .read(move |conn| {
+            let links = store::message_links(conn, pid)?;
+            let author = store::resolve_posts(conn, &[pid])?
+                .get(&pid)
+                .map(|p| p.author);
+            Ok((links, author))
+        })
+        .await?;
+    if let Some(parent) = referenced {
+        if author.is_none() {
+            author = Some(parent.author.id.get());
+        }
+        for key in index::message_all_link_keys(parent).await {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        return Ok((keys, author));
+    }
+    if keys.is_empty() || author.is_none() {
+        match get_message(&ctx.http, parent_channel, parent_id).await {
+            Ok(parent) => {
+                if author.is_none() {
+                    author = Some(parent.author.id.get());
+                }
+                for key in index::message_all_link_keys(&parent).await {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            Err(err) => debug!(
+                message = pid,
+                "couldn't read replied-to message for Check Snail: {err}"
+            ),
+        }
+    }
+    Ok((keys, author))
 }
 
 /// The earlier posts (oldest first, at most [`MAX_LISTED`]), how many more weren't checked,
 /// and how many pictures failed to load. None when the message has nothing to check.
-async fn find_snails(
+///
+/// Link-fix replies are linked to the message they reply to: links (and their embed pictures)
+/// matching the replied-to message — as well as a bot's reply to a message containing a link
+/// — are checked strictly **before** the replied-to message so the fixed post itself is never
+/// reported as the earlier post, while genuinely older posts (e.g. from months ago) still are.
+pub async fn find_snails(
     ctx: &BotCtx,
     guild: GuildId,
     msg: &Message,
-) -> Result<Option<(Vec<Snail>, usize, usize)>> {
+) -> Result<Option<CheckResult>> {
     let keys = index::link_keys(msg).await;
     let (pictures, failed) = index::load_pictures(msg).await;
+    let failed_count = failed.len();
+    let reply = reply_target(msg, guild);
+
+    // Bot reply (e.g. EmbedBabe proxy link or direct media attachment) to a message with links:
+    // treat the reply and the fixed post as linked, checking both strictly before `parent_id`.
+    if msg.author.bot
+        && let Some((parent_channel, parent_id)) = reply
+    {
+        let (parent_keys, parent_author) = parent_links_and_author(
+            ctx,
+            parent_channel,
+            parent_id,
+            msg.referenced_message.as_deref(),
+        )
+        .await?;
+        if !parent_keys.is_empty() {
+            let mut linked_keys = keys;
+            for key in parent_keys {
+                if !linked_keys.contains(&key) {
+                    linked_keys.push(key);
+                }
+            }
+            let pic_refs: Vec<&LoadedPicture> = pictures.iter().collect();
+            let (snails, unchecked) = earlier_posts_filtered(
+                ctx,
+                guild,
+                parent_id.get(),
+                &linked_keys,
+                &pic_refs,
+                MAX_LISTED,
+            )
+            .await?;
+            return Ok(Some(CheckResult {
+                snails,
+                unchecked,
+                failed: failed_count,
+                author: parent_author.unwrap_or(msg.author.id.get()),
+            }));
+        }
+    }
+
     if keys.is_empty() && pictures.is_empty() && failed.is_empty() {
         return Ok(None);
     }
-    let failed_count = failed.len();
-    save_if_new(ctx, guild, msg, &keys, &pictures, failed).await?;
-    let (snails, unchecked) = earlier_posts(ctx, guild, msg, &keys, &pictures, MAX_LISTED).await?;
-    Ok(Some((snails, unchecked, failed_count)))
+    if !msg.author.bot {
+        save_if_new(ctx, guild, msg, &keys, &pictures, failed).await?;
+    }
+
+    // Non-bot reply: items matching a link in the replied-to message are linked to `parent_id`
+    // (searched strictly before `parent_id`), while unrelated links/attachments search before `msg.id`.
+    if let Some((_, parent_id)) = reply
+        && (!keys.is_empty() || pictures.iter().any(|p| p.embed_url.is_some()))
+    {
+        let mut pic_keys = Vec::with_capacity(pictures.len());
+        for pic in &pictures {
+            let key = match &pic.embed_url {
+                Some(url) => index::resolve_link_key(url).await,
+                None => None,
+            };
+            pic_keys.push(key);
+        }
+        let mut checked_keys: HashSet<String> = keys.iter().cloned().collect();
+        checked_keys.extend(pic_keys.iter().flatten().cloned());
+        let replied = replied_link_keys(ctx, guild, msg, &checked_keys).await?;
+        if !replied.is_empty() {
+            let (linked_keys, own_keys): (Vec<String>, Vec<String>) =
+                keys.iter().cloned().partition(|k| replied.contains(k));
+            let mut linked_pics = Vec::new();
+            let mut own_pics = Vec::new();
+            for (pic, key) in pictures.iter().zip(pic_keys.iter()) {
+                if key.as_deref().is_some_and(|k| replied.contains(k)) {
+                    linked_pics.push(pic);
+                } else {
+                    own_pics.push(pic);
+                }
+            }
+            if !linked_keys.is_empty() || !linked_pics.is_empty() {
+                let (mut snails, mut unchecked) = earlier_posts_filtered(
+                    ctx,
+                    guild,
+                    parent_id.get(),
+                    &linked_keys,
+                    &linked_pics,
+                    MAX_LISTED,
+                )
+                .await?;
+                if (!own_keys.is_empty() || !own_pics.is_empty()) && snails.len() < MAX_LISTED {
+                    let (extra, extra_unchecked) = earlier_posts_filtered(
+                        ctx,
+                        guild,
+                        msg.id.get(),
+                        &own_keys,
+                        &own_pics,
+                        MAX_LISTED - snails.len(),
+                    )
+                    .await?;
+                    unchecked = unchecked.saturating_add(extra_unchecked);
+                    for s in extra {
+                        if !snails.iter().any(|existing| existing.posted == s.posted) {
+                            snails.push(s);
+                        }
+                    }
+                    snails.sort_by_key(|s| s.posted.message);
+                }
+                return Ok(Some(CheckResult {
+                    snails,
+                    unchecked,
+                    failed: failed_count,
+                    author: msg.author.id.get(),
+                }));
+            }
+        }
+    }
+
+    let pic_refs: Vec<&LoadedPicture> = pictures.iter().collect();
+    let (snails, unchecked) =
+        earlier_posts_filtered(ctx, guild, msg.id.get(), &keys, &pic_refs, MAX_LISTED).await?;
+    Ok(Some(CheckResult {
+        snails,
+        unchecked,
+        failed: failed_count,
+        author: msg.author.id.get(),
+    }))
 }
 
 /// A new message, or one that changed (an edit, a late link preview, or a message read by
@@ -518,14 +701,15 @@ async fn earlier_posts(
     } else {
         (keys.to_vec(), pictures.iter().collect())
     };
-    earlier_posts_filtered(ctx, guild, msg, &keys, &pictures, limit).await
+    earlier_posts_filtered(ctx, guild, msg.id.get(), &keys, &pictures, limit).await
 }
 
-/// Core earlier-post search on an already-filtered list of link keys and pictures.
+/// Core earlier-post search on an already-filtered list of link keys and pictures,
+/// matching only stored posts strictly older than `before`.
 async fn earlier_posts_filtered(
     ctx: &BotCtx,
     guild: GuildId,
-    msg: &Message,
+    before: u64,
     keys: &[String],
     pictures: &[&LoadedPicture],
     limit: usize,
@@ -535,7 +719,7 @@ async fn earlier_posts_filtered(
     }
 
     let mut snails = Vec::new();
-    let (g, before) = (guild.get(), msg.id.get());
+    let g = guild.get();
     let keys = keys.to_vec();
     let same_links = if keys.is_empty() {
         Vec::new()
@@ -1069,7 +1253,8 @@ async fn classify_caught_reply(
     // The reply also had unrelated links or uploaded attachments: keep the catch if any of
     // those are still a snail on their own.
     if !remaining_keys.is_empty() {
-        let (earlier, _) = earlier_posts_filtered(ctx, guild, msg, &remaining_keys, &[], 1).await?;
+        let (earlier, _) =
+            earlier_posts_filtered(ctx, guild, msg.id.get(), &remaining_keys, &[], 1).await?;
         if let Some(hit) = earlier.into_iter().next() {
             return Ok(if candidate.original == Some(hit.posted.message) {
                 ReplyCleanupAction::Keep
@@ -1081,7 +1266,8 @@ async fn classify_caught_reply(
     if !remaining_pics.is_empty() {
         let (loaded, failed) = index::load_all(msg, &remaining_pics).await;
         let loaded_refs: Vec<&LoadedPicture> = loaded.iter().collect();
-        let (earlier, _) = earlier_posts_filtered(ctx, guild, msg, &[], &loaded_refs, 1).await?;
+        let (earlier, _) =
+            earlier_posts_filtered(ctx, guild, msg.id.get(), &[], &loaded_refs, 1).await?;
         if let Some(hit) = earlier.into_iter().next() {
             return Ok(if candidate.original == Some(hit.posted.message) {
                 ReplyCleanupAction::Keep

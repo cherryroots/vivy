@@ -52,10 +52,16 @@ const MIRRORS: &[&str] = &[
     "uuinstagram.com",
     "vxinstagram.com",
     "instagramez.com",
+    "oginstagram.com",
+    "eeinstagram.com",
+    "kirkstagram.com",
     "vxtiktok.com",
     "rxddit.com",
     "vxreddit.com",
+    "fxreddit.seria.moe",
+    "fzthreads.com",
     "phixiv.net",
+    "txtumblr.com",
 ];
 
 /// Which site a host belongs to. Embed-fixer mirrors count as the site they mirror.
@@ -70,20 +76,32 @@ fn site_of_host(host: &str) -> Option<&'static str> {
         | "fixvx.com" | "twittpr.com" | "girlcockx.com" | "nitter.net" | "xcancel.com"
         | "nitter.poast.org" | "mobile.twitter.com" | "mobile.x.com" => "x",
         "bsky.app" | "fxbsky.app" | "vxbsky.app" | "bskx.app" | "bskyx.app" | "bsyy.app" => "bsky",
-        "threads.net" | "threads.com" | "fixthreads.net" | "vxthreads.net" => "threads",
+        "threads.net"
+        | "threads.com"
+        | "fixthreads.net"
+        | "vxthreads.net"
+        | "fzthreads.com"
+        | "fixthreads.seria.moe"
+        | "th.embeds.now" => "threads",
         "instagram.com" | "ddinstagram.com" | "instagramez.com" | "kkinstagram.com"
-        | "uuinstagram.com" | "vxinstagram.com" | "kirkstagram.com" => "instagram",
+        | "uuinstagram.com" | "vxinstagram.com" | "kirkstagram.com" | "oginstagram.com"
+        | "eeinstagram.com" => "instagram",
         "tiktok.com" | "vxtiktok.com" | "tnktok.com" | "tfxktok.com" | "tiktxk.com" => "tiktok",
-        "youtube.com" | "music.youtube.com" | "youtube-nocookie.com" | "youtu.be" => "youtube",
+        "youtube.com"
+        | "music.youtube.com"
+        | "youtube-nocookie.com"
+        | "youtu.be"
+        | "koutube.com" => "youtube",
         "reddit.com" | "old.reddit.com" | "new.reddit.com" | "np.reddit.com" | "sh.reddit.com"
-        | "rxddit.com" | "vxreddit.com" | "redditez.com" | "redd.it" => "reddit",
+        | "rxddit.com" | "vxreddit.com" | "redditez.com" | "redd.it" | "fxreddit.seria.moe"
+        | "r.embeds.now" => "reddit",
         "facebook.com" | "fb.com" | "facebookez.com" => "facebook",
         "pixiv.net" | "phixiv.net" | "ppxiv.net" => "pixiv",
-        "tumblr.com" | "tpmblr.com" => "tumblr",
-        "twitch.tv" | "clips.twitch.tv" => "twitch",
+        "tumblr.com" | "tpmblr.com" | "txtumblr.com" => "tumblr",
+        "twitch.tv" | "clips.twitch.tv" | "fxtwitch.seria.moe" => "twitch",
         "imgur.com" | "i.imgur.com" => "imgur",
         "streamable.com" => "streamable",
-        "open.spotify.com" => "spotify",
+        "open.spotify.com" | "fxspotify.com" => "spotify",
         "soundcloud.com" => "soundcloud",
         "pinterest.com" => "pinterest",
         "discord.com" | "ptb.discord.com" | "canary.discord.com" | "discordapp.com" => "discord",
@@ -193,7 +211,7 @@ fn post_id(site: &str, host: &str, segs: &[&str], url: &Url) -> Option<String> {
         // <blog>.tumblr.com/post/<id> or tumblr.com/<blog>/<id>. Post ids are global numbers.
         // Anything else (tumblr.com/tagged/cats, the media CDN...) isn't one post.
         "tumblr" => {
-            let id = if host == "tumblr.com" || host == "tpmblr.com" {
+            let id = if matches!(host, "tumblr.com" | "tpmblr.com" | "txtumblr.com") {
                 segs.get(1).copied()
             } else {
                 after(segs, "post")
@@ -208,6 +226,7 @@ fn post_id(site: &str, host: &str, segs: &[&str], url: &Url) -> Option<String> {
         "twitch" => match (after(segs, "clip"), after(segs, "videos")) {
             (Some(clip), _) => format!("clip/{clip}"),
             (None, Some(video)) => format!("video/{video}"),
+            _ if host == "fxtwitch.seria.moe" && segs.len() == 1 => format!("clip/{}", segs[0]),
             _ => return None,
         },
         // i.imgur.com/<id>.jpg and imgur.com/<id> are the same picture. Longer paths
@@ -490,6 +509,7 @@ pub fn needs_resolving(link: &str) -> bool {
             | "vt.tiktok.com"
             | "vm.vxtiktok.com"
             | "vt.vxtiktok.com"
+            | "tt.site"
             | "pin.it"
             | "fb.watch"
             | "t.co"
@@ -499,10 +519,17 @@ pub fn needs_resolving(link: &str) -> bool {
     ) || ((host == "tiktok.com" || is_host_or_subdomain(&host, "vxtiktok.com"))
         && segs.first() == Some(&"t"))
         || ((is_host_or_subdomain(&host, "reddit.com")
-            || is_host_or_subdomain(&host, "rxddit.com"))
+            || is_host_or_subdomain(&host, "rxddit.com")
+            || is_host_or_subdomain(&host, "vxreddit.com")
+            || is_host_or_subdomain(&host, "fxreddit.seria.moe")
+            || host == "r.embeds.now")
             && segs.get(2) == Some(&"s"))
         || (host == "facebook.com" && segs.first() == Some(&"share"))
-        || ((host == "instagram.com" || is_host_or_subdomain(&host, "ddinstagram.com"))
+        || ((host == "instagram.com"
+            || is_host_or_subdomain(&host, "ddinstagram.com")
+            || is_host_or_subdomain(&host, "oginstagram.com")
+            || is_host_or_subdomain(&host, "eeinstagram.com")
+            || is_host_or_subdomain(&host, "kirkstagram.com"))
             && segs.first() == Some(&"share"))
 }
 
@@ -552,6 +579,38 @@ mod tests {
             (
                 "https://kirkstagram.com/p/C1a2B3c4D5e/",
                 "https://www.instagram.com/p/C1a2B3c4D5e/",
+            ),
+            (
+                "https://oginstagram.com/reel/C1a2B3c4D5e/",
+                "https://eeinstagram.com/p/C1a2B3c4D5e/",
+            ),
+            (
+                "https://fzthreads.com/@user/post/C9xYz12AbCd",
+                "https://www.threads.net/@user/post/C9xYz12AbCd",
+            ),
+            (
+                "https://fixthreads.seria.moe/@user/post/C9xYz12AbCd",
+                "https://th.embeds.now/@user/post/C9xYz12AbCd",
+            ),
+            (
+                "https://fxreddit.seria.moe/r/memes/comments/1abcde/title/",
+                "https://r.embeds.now/r/memes/comments/1abcde/",
+            ),
+            (
+                "https://txtumblr.com/someblog/7012345678",
+                "https://www.tumblr.com/someblog/7012345678",
+            ),
+            (
+                "https://fxtwitch.seria.moe/FunnyClipSlug-abc",
+                "https://clips.twitch.tv/FunnyClipSlug-abc",
+            ),
+            (
+                "https://koutube.com/watch?v=dQw4w9WgXcQ",
+                "https://youtu.be/dQw4w9WgXcQ",
+            ),
+            (
+                "https://fxspotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+                "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
             ),
             (
                 "https://www.tiktok.com/@user/video/7412345678901234567?is_from_webapp=1",

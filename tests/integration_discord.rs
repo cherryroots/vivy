@@ -3510,3 +3510,245 @@ async fn snails_migration_11_cleans_up_old_reply_link_catches() {
     assert_eq!(second, ReplyCleanupReport::default());
     assert_eq!(server.recorded().len(), before_reqs);
 }
+
+#[tokio::test]
+async fn snails_check_snail_links_reply_fix_to_parent_post() {
+    use chrono::Utc;
+    use vivy::features::snails::{find_snails, store as snail_store};
+
+    let server = MockHttpServer::start().await;
+    let guild_id = 1010u64;
+    let ch_id = 2020u64;
+    let now = Utc::now().to_rfc3339();
+    let now_ts = Utc::now().timestamp();
+
+    let msg_3000 = json!({
+        "id": "3000",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "100", "username": "bob", "discriminator": "0", "avatar": null},
+        "content": "https://x.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": false,
+        "type": 0
+    });
+    let msg_3001 = json!({
+        "id": "3001",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "200", "username": "alice", "discriminator": "0", "avatar": null},
+        "content": "https://www.instagram.com/reel/BrandNew123/",
+        "timestamp": now,
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": false,
+        "type": 0
+    });
+    let msg_3003 = json!({
+        "id": "3003",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "200", "username": "alice", "discriminator": "0", "avatar": null},
+        "content": "https://x.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": false,
+        "type": 0
+    });
+
+    let responses: std::collections::HashMap<String, MockResponse> = [
+        (3000, msg_3000.clone()),
+        (3001, msg_3001.clone()),
+        (3003, msg_3003.clone()),
+    ]
+    .into_iter()
+    .map(|(id, body)| {
+        (
+            format!("/api/v10/channels/{ch_id}/messages/{id}"),
+            MockResponse::json(200, body),
+        )
+    })
+    .collect();
+    server.set_fallback(move |req| {
+        if req.method == "GET" {
+            responses.get(&req.path).cloned()
+        } else {
+            None
+        }
+    });
+
+    let bot = build_test_bot("", Some(server.proxy_addr()), None, vec![]).await;
+    bot.db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            for (id, author, key) in [
+                (3000u64, 100u64, "x:1844012345678901234"),
+                (3001u64, 200u64, "instagram:BrandNew123"),
+                (3003u64, 200u64, "x:1844012345678901234"),
+            ] {
+                snail_store::save(
+                    &tx,
+                    &snail_store::Indexed {
+                        guild: guild_id,
+                        channel: ch_id,
+                        message: id,
+                        author,
+                        links: vec![key.to_string()],
+                        pictures: Vec::new(),
+                        failed: Vec::new(),
+                        waiting: Vec::new(),
+                    },
+                    now_ts,
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Fresh post (3001) + EmbedBabe reply (3002, oginstagram.com) -> NO snail, not indexed.
+    let bot_fresh_fix = test_message(json!({
+        "id": "3002",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "999", "username": "EmbedBabe", "discriminator": "0", "avatar": null, "bot": true},
+        "content": "https://oginstagram.com/reel/BrandNew123/",
+        "timestamp": now,
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "3001",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        },
+        "referenced_message": msg_3001
+    }));
+    let res_fresh = find_snails(&bot, GuildId::new(guild_id), &bot_fresh_fix)
+        .await
+        .unwrap()
+        .expect("checkable");
+    assert!(res_fresh.snails.is_empty(), "{res_fresh:?}");
+    let bot_indexed = bot
+        .db
+        .read(|conn| Ok(snail_store::is_indexed(conn, 3002)?))
+        .await
+        .unwrap();
+    assert!(
+        !bot_indexed,
+        "bot messages must not be saved by Check Snail"
+    );
+
+    // 2. Old post (3000 by Bob) -> Alice reposts (3003) -> EmbedBabe fixes (3004) ->
+    //    Check Snail on 3004 finds Bob's 3000 (NOT Alice's 3003), and links author to Alice (200).
+    let bot_repost_fix = test_message(json!({
+        "id": "3004",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "999", "username": "EmbedBabe", "discriminator": "0", "avatar": null, "bot": true},
+        "content": "https://vxtwitter.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "3003",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        },
+        "referenced_message": msg_3003
+    }));
+    let res_repost = find_snails(&bot, GuildId::new(guild_id), &bot_repost_fix)
+        .await
+        .unwrap()
+        .expect("checkable");
+    assert_eq!(res_repost.author, 200);
+    assert_eq!(
+        res_repost
+            .snails
+            .iter()
+            .map(|s| s.posted.message)
+            .collect::<Vec<_>>(),
+        vec![3000]
+    );
+
+    // 3. EmbedBabe direct-media reply (no link in content) to Alice's repost (3003) ->
+    //    still linked to 3003's link and finds Bob's older 3000!
+    let bot_direct_media_fix = test_message(json!({
+        "id": "3005",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "999", "username": "EmbedBabe", "discriminator": "0", "avatar": null, "bot": true},
+        "content": "",
+        "timestamp": now,
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "3003",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        },
+        "referenced_message": msg_3003
+    }));
+    let res_direct = find_snails(&bot, GuildId::new(guild_id), &bot_direct_media_fix)
+        .await
+        .unwrap()
+        .expect("checkable via parent link");
+    assert_eq!(res_direct.author, 200);
+    assert_eq!(
+        res_direct
+            .snails
+            .iter()
+            .map(|s| s.posted.message)
+            .collect::<Vec<_>>(),
+        vec![3000]
+    );
+
+    // 4. Non-bot human link-fix reply (3006) to Alice's repost (3003) ->
+    //    Check Snail finds Bob's 3000 (NOT Alice's 3003).
+    let human_fix = test_message(json!({
+        "id": "3006",
+        "channel_id": ch_id.to_string(),
+        "guild_id": guild_id.to_string(),
+        "author": {"id": "400", "username": "charlie", "discriminator": "0", "avatar": null},
+        "content": "https://fxtwitter.com/user/status/1844012345678901234",
+        "timestamp": now,
+        "type": 19,
+        "message_reference": {
+            "type": 0,
+            "message_id": "3003",
+            "channel_id": ch_id.to_string(),
+            "guild_id": guild_id.to_string()
+        },
+        "referenced_message": msg_3003
+    }));
+    let res_human = find_snails(&bot, GuildId::new(guild_id), &human_fix)
+        .await
+        .unwrap()
+        .expect("checkable");
+    assert_eq!(
+        res_human
+            .snails
+            .iter()
+            .map(|s| s.posted.message)
+            .collect::<Vec<_>>(),
+        vec![3000]
+    );
+}

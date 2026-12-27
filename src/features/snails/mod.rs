@@ -32,7 +32,7 @@ pub mod links;
 mod retry;
 pub mod store;
 
-pub use check::{ReplyCleanupReport, run_reply_cleanup};
+pub use check::{CheckResult, ReplyCleanupReport, Snail, find_snails, run_reply_cleanup};
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
