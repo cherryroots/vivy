@@ -425,7 +425,7 @@ count_within_days = 7
 [features.ai_detect]
 # Right-click `Apps → Detect AI` on any message with images to inspect C2PA/EXIF/PNG
 # provenance metadata locally, run Sightengine's pixel classifier (when configured in .env),
-# and check Google Vertex AI Verify AI / SynthID (when allowlisted & configured in .env).
+# and optionally query Google Cloud Vertex AI Verify AI / SynthID (hidden unless configured).
 enabled = true
 # Maximum number of images inspected per message.
 max_images = 4

@@ -66,7 +66,7 @@ Links and pictures are remembered as they're posted. Right-click a message, then
 
 ### AI image detection
 
-Right-click any message with images, then Apps, then **Detect AI** (`[features.ai_detect]`) to inspect raw image bytes for local C2PA/EXIF/PNG provenance metadata, optional Sightengine pixel-level AI scores (`SIGHTENGINE_API_USER` / `SIGHTENGINE_API_SECRET`), and optional Google Vertex AI Verify AI / SynthID checks (`VERTEX_VERIFY_AI_URL` / `VERTEX_VERIFY_AI_TOKEN`). Results are private with a requester-only **📢 Share to Channel** button.
+Right-click any message with images, then Apps, then **Detect AI** (`[features.ai_detect]`) to inspect raw image bytes for local C2PA/EXIF/PNG provenance metadata, optional Sightengine pixel-level AI scores (`SIGHTENGINE_API_USER` / `SIGHTENGINE_API_SECRET`), and optional Google Cloud Vertex AI Verify AI (`ai-content-detection:detectContent`, via `VERTEX_VERIFY_AI_PROJECT` or `VERTEX_VERIFY_AI_URL` + `VERTEX_VERIFY_AI_TOKEN`, allowlist-gated and hidden from messages unless configured). Results are private with a requester-only **📢 Share to Channel** button.
 
 ### Games (`/games`)
 
@@ -125,7 +125,7 @@ sudo chmod 600 /opt/vivy/.env
 
 Then fill in the two files:
 
-- `.env` holds the secrets and optional runtime overrides: `DISCORD_TOKEN`, plus `ANTHROPIC_API_KEY`, `OPENAI_TOKEN` and/or `GEMINI_API_KEY` for whichever providers `[ai]` names (`OPENAI_TOKEN` also turns on drawing; `GEMINI_API_KEY` also turns on Lyria 4 music generation), and optionally `ELEVENLABS_API_KEY`, `TINYFISH_API_KEY`, `SIGHTENGINE_API_USER` / `SIGHTENGINE_API_SECRET`, `VERTEX_VERIFY_AI_URL` / `VERTEX_VERIFY_AI_TOKEN`, the two admin keys, `OPENAI_BASE`, `LOG_FORMAT`, `SENTRY_DSN` / `SENTRY_ENVIRONMENT` / `SENTRY_TRACES_SAMPLE_RATE`, `VIVY_MUJOCO_PYTHON` / `VIVY_MUJOCO_REMOTE_URL` / `VIVY_MUJOCO_REMOTE_TOKEN`, and `VIVY_AGY_TOKEN` (see `.env.example`).
+- `.env` holds the secrets and optional runtime overrides: `DISCORD_TOKEN`, plus `ANTHROPIC_API_KEY`, `OPENAI_TOKEN` and/or `GEMINI_API_KEY` for whichever providers `[ai]` names (`OPENAI_TOKEN` also turns on drawing; `GEMINI_API_KEY` also turns on Lyria 4 music generation), and optionally `ELEVENLABS_API_KEY`, `TINYFISH_API_KEY`, `SIGHTENGINE_API_USER` / `SIGHTENGINE_API_SECRET`, `VERTEX_VERIFY_AI_PROJECT` / `VERTEX_VERIFY_AI_URL` / `VERTEX_VERIFY_AI_TOKEN`, the two admin keys, `OPENAI_BASE`, `LOG_FORMAT`, `SENTRY_DSN` / `SENTRY_ENVIRONMENT` / `SENTRY_TRACES_SAMPLE_RATE`, `VIVY_MUJOCO_PYTHON` / `VIVY_MUJOCO_REMOTE_URL` / `VIVY_MUJOCO_REMOTE_TOKEN`, and `VIVY_AGY_TOKEN` (see `.env.example`).
 - `config.toml` holds everything else: your user ID in `admins`, the log and status channel IDs, and per-feature settings.
 
 ### 4. Run with systemd

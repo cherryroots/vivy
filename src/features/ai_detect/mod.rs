@@ -459,7 +459,7 @@ pub fn verdict_label(analysis: &ImageAnalysis) -> String {
         return "🤖 Confirmed AI".to_string();
     }
     if let SynthIdOutcome::Checked(ref synth) = analysis.synthid
-        && synth.detected == Some(true)
+        && synth.c2pa_genai
     {
         return "🤖 Confirmed AI".to_string();
     }
@@ -473,10 +473,23 @@ pub fn verdict_label(analysis: &ImageAnalysis) -> String {
         if score >= 0.70 {
             return format!("🤖 Likely AI ({pct}%)");
         }
+        if let SynthIdOutcome::Checked(ref synth) = analysis.synthid
+            && synth.detected == Some(true)
+        {
+            return "🤖 Likely AI (Verify AI)".to_string();
+        }
         if score >= 0.35 {
             return format!("❔ Inconclusive ({pct}%)");
         }
         return format!("✅ Likely real ({pct}%)");
+    }
+
+    if let SynthIdOutcome::Checked(ref synth) = analysis.synthid {
+        return match synth.detected {
+            Some(true) => "🤖 Likely AI (Verify AI)".to_string(),
+            Some(false) => "✅ Likely real (Verify AI)".to_string(),
+            None => "❔ Inconclusive (Verify AI)".to_string(),
+        };
     }
 
     if matches!(&analysis.metadata.verdict, ProvenanceVerdict::CameraCapture) {
@@ -573,18 +586,13 @@ fn format_sightengine_checked(se: &SightengineReport) -> String {
     }
 }
 
-fn format_synthid_line(outcome: &SynthIdOutcome) -> String {
+fn format_synthid_line(outcome: &SynthIdOutcome) -> Option<String> {
     match outcome {
-        SynthIdOutcome::Checked(report) => format_synthid_checked(report),
-        SynthIdOutcome::Unavailable => {
-            "• **SynthID:** Not checked via API (Google allowlist-only) — [synthid.com](https://synthid.com)"
-                .to_string()
-        }
+        SynthIdOutcome::Unavailable => None,
+        SynthIdOutcome::Checked(report) => Some(format_synthid_checked(report)),
         SynthIdOutcome::Error(err) => {
             let clean = sanitize_inline(err, MAX_ERROR_CHARS);
-            format!(
-                "• **SynthID:** Unavailable ({clean}) — [synthid.com](https://synthid.com)"
-            )
+            Some(format!("• **Verify AI (SynthID):** Unavailable ({clean})"))
         }
     }
 }
@@ -593,17 +601,23 @@ fn format_synthid_checked(report: &SynthIdReport) -> String {
     let clean_label = sanitize_inline(&report.label, MAX_SIGNAL_CHARS);
     let base = if clean_label.is_empty() {
         match report.detected {
-            Some(true) => "Watermark detected".to_string(),
-            Some(false) => "No SynthID watermark detected".to_string(),
+            Some(true) => "High AI likelihood".to_string(),
+            Some(false) => "Low AI likelihood".to_string(),
             None => "Inconclusive".to_string(),
         }
     } else {
         clean_label
     };
+    if let Some(ref c2pa_summary) = report.c2pa_summary {
+        let clean_c2pa = sanitize_inline(c2pa_summary, MAX_SIGNAL_CHARS);
+        if !clean_c2pa.is_empty() {
+            return format!("• **Verify AI (SynthID):** {base} · {clean_c2pa}");
+        }
+    }
     if report.c2pa_present == Some(true) && !base.to_ascii_lowercase().contains("c2pa") {
-        format!("• **SynthID:** {base} · C2PA verified")
+        format!("• **Verify AI (SynthID):** {base} · C2PA valid")
     } else {
-        format!("• **SynthID:** {base}")
+        format!("• **Verify AI (SynthID):** {base}")
     }
 }
 
@@ -613,10 +627,16 @@ pub fn format_image_report(analysis: &ImageAnalysis) -> String {
     let name = sanitize_filename(&analysis.filename);
     let verdict = verdict_label(analysis);
     let mut out = format!(
-        "**AI Image Check** — `{name}`\nVerdict: **{verdict}**\n{}\n{}\n{}\n-# Estimates aren't proof — platforms often strip metadata, and pixel classifiers can be wrong.",
+        "**AI Image Check** — `{name}`\nVerdict: **{verdict}**\n{}\n{}",
         format_metadata_line(&analysis.metadata),
         format_sightengine_line(&analysis.sightengine),
-        format_synthid_line(&analysis.synthid),
+    );
+    if let Some(synth_line) = format_synthid_line(&analysis.synthid) {
+        out.push('\n');
+        out.push_str(&synth_line);
+    }
+    out.push_str(
+        "\n-# Estimates aren't proof — platforms often strip metadata, and pixel classifiers can be wrong.",
     );
     clamp_report(&mut out, REPORT_CHAR_BUDGET);
     out
@@ -627,7 +647,8 @@ pub fn format_image_report(analysis: &ImageAnalysis) -> String {
 pub fn format_message_report(analysis: &MessageAnalysis) -> String {
     if analysis.results.is_empty() {
         if analysis.has_non_image_media {
-            return "Only images are supported right now (videos, audio, and other files aren't checked yet).\nFor video or audio made with Google AI, you can check SynthID manually at [synthid.com](https://synthid.com).".to_string();
+            return "Only images are supported right now (videos, audio, and other files aren't checked yet)."
+                .to_string();
         }
         return "This message has no images to check.".to_string();
     }
@@ -667,8 +688,10 @@ pub fn format_message_report(analysis: &MessageAnalysis) -> String {
                 out.push('\n');
                 out.push_str(&format_sightengine_line(&img.sightengine));
                 out.push('\n');
-                out.push_str(&format_synthid_line(&img.synthid));
-                out.push('\n');
+                if let Some(synth_line) = format_synthid_line(&img.synthid) {
+                    out.push_str(&synth_line);
+                    out.push('\n');
+                }
             }
             ImageCheckResult::DownloadError { filename, error } => {
                 let name = sanitize_filename(filename);
@@ -1148,7 +1171,7 @@ mod tests {
 
     #[test]
     fn format_reports_cover_all_verdicts_and_stay_within_budget() {
-        // Non-image media fallback mentions synthid.com.
+        // Non-image media fallback stays compact and omits SynthID / Verify AI text.
         let video_only = MessageAnalysis {
             results: Vec::new(),
             skipped_extra: 0,
@@ -1156,9 +1179,11 @@ mod tests {
         };
         let video_text = format_message_report(&video_only);
         assert!(video_text.contains("Only images are supported"));
-        assert!(video_text.contains("synthid.com"));
+        assert!(!video_text.contains("SynthID"));
+        assert!(!video_text.contains("synthid.com"));
+        assert!(!video_text.contains("Verify AI"));
 
-        // Confirmed AI via metadata + Sightengine breakdown + unconfigured SynthID.
+        // Confirmed AI via metadata + Sightengine breakdown + unconfigured Verify AI (hidden!).
         let confirmed = ImageAnalysis {
             filename: "gen.png".into(),
             metadata: MetadataReport {
@@ -1179,8 +1204,57 @@ mod tests {
         assert!(txt.contains("C2PA present"));
         assert!(txt.contains("Stable Diffusion"));
         assert!(txt.contains("96% AI-generated (Midjourney 89%, Flux 6%)"));
-        assert!(txt.contains("synthid.com"));
+        assert!(!txt.contains("SynthID"));
+        assert!(!txt.contains("synthid.com"));
+        assert!(!txt.contains("Verify AI"));
         assert!(txt.chars().count() <= REPORT_CHAR_BUDGET);
+
+        // When Verify AI is configured and Checked, it renders cleanly and factors into verdicts.
+        let verify_checked = ImageAnalysis {
+            filename: "gemini.png".into(),
+            metadata: MetadataReport {
+                verdict: ProvenanceVerdict::None,
+                generator: None,
+                has_c2pa: false,
+                signals: Vec::new(),
+            },
+            sightengine: SightengineOutcome::NotConfigured,
+            synthid: SynthIdOutcome::Checked(SynthIdReport {
+                detected: Some(true),
+                label: "Very high AI likelihood".into(),
+                c2pa_present: Some(true),
+                c2pa_genai: true,
+                c2pa_summary: Some("C2PA valid (Google LLC, fully GenAI)".into()),
+            }),
+        };
+        assert_eq!(verdict_label(&verify_checked), "🤖 Confirmed AI");
+        let verify_txt = format_image_report(&verify_checked);
+        assert!(verify_txt.contains(
+            "• **Verify AI (SynthID):** Very high AI likelihood · C2PA valid (Google LLC, fully GenAI)"
+        ));
+        assert!(!verify_txt.contains("synthid.com"));
+
+        let verify_high_no_c2pa = ImageAnalysis {
+            filename: "maybe_ai.png".into(),
+            metadata: MetadataReport {
+                verdict: ProvenanceVerdict::None,
+                generator: None,
+                has_c2pa: false,
+                signals: Vec::new(),
+            },
+            sightengine: SightengineOutcome::NotConfigured,
+            synthid: SynthIdOutcome::Checked(SynthIdReport {
+                detected: Some(true),
+                label: "High AI likelihood".into(),
+                c2pa_present: Some(false),
+                c2pa_genai: false,
+                c2pa_summary: None,
+            }),
+        };
+        assert_eq!(
+            verdict_label(&verify_high_no_c2pa),
+            "🤖 Likely AI (Verify AI)"
+        );
 
         // Likely AI / Inconclusive / Likely real / Metadata check only.
         let make_se = |score: f64| ImageAnalysis {
@@ -1217,6 +1291,21 @@ mod tests {
         let meta_only_text = format_image_report(&meta_only);
         assert!(meta_only_text.contains("None found (absent or stripped)"));
         assert!(meta_only_text.contains("SIGHTENGINE_API_USER"));
+        assert!(!meta_only_text.contains("SynthID"));
+        assert!(!meta_only_text.contains("Verify AI"));
+
+        // Multi-image report with unconfigured Verify AI also omits SynthID / Verify AI completely.
+        let multi_unconfigured = format_message_report(&MessageAnalysis {
+            results: vec![
+                ImageCheckResult::Analyzed(make_se(0.90)),
+                ImageCheckResult::Analyzed(make_se(0.10)),
+            ],
+            skipped_extra: 0,
+            has_non_image_media: false,
+        });
+        assert!(!multi_unconfigured.contains("SynthID"));
+        assert!(!multi_unconfigured.contains("Verify AI"));
+        assert!(!multi_unconfigured.contains("synthid.com"));
 
         // Worst-case 4 verbose images still stay strictly <= REPORT_CHAR_BUDGET.
         let verbose_results = (0..4)

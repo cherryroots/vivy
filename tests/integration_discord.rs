@@ -3812,7 +3812,8 @@ async fn ai_detect_combines_local_metadata_and_sightengine_mock() {
     ai_png.extend_from_slice(&base_png[iend_pos..]);
 
     let server = MockHttpServer::start().await;
-    server.set_fallback(|req| {
+    let detect_path = "/v1/projects/demo-proj/locations/global/publishers/google/models/ai-content-detection:detectContent";
+    server.set_fallback(move |req| {
         if req.method == "POST" && req.path == "/1.0/check.json" {
             Some(MockResponse::json(
                 200,
@@ -3828,17 +3829,20 @@ async fn ai_detect_combines_local_metadata_and_sightengine_mock() {
                     }
                 }),
             ))
-        } else if req.method == "POST" && req.path == "/v1/verify" {
+        } else if req.method == "POST" && req.path == detect_path {
             Some(MockResponse::json(
                 200,
                 json!({
-                    "synthIdResult": {
-                        "detected": true,
-                        "label": "SynthID watermark detected"
-                    },
-                    "c2paResult": {
-                        "present": true
-                    }
+                    "aiGeneratedLikelihood": "VERY_HIGH",
+                    "c2pa": [
+                        {
+                            "outcome": "VALID_MANIFEST",
+                            "manifest": {
+                                "signerOrganization": "Google LLC",
+                                "creationTypes": ["FULLY_GENAI_CREATION"]
+                            }
+                        }
+                    ]
                 }),
             ))
         } else {
@@ -3846,16 +3850,56 @@ async fn ai_detect_combines_local_metadata_and_sightengine_mock() {
         }
     });
 
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // (a) Unconfigured Verify AI: compact report with NO SynthID / Verify AI text or API call.
+    let unconfigured_cfg = ProviderConfig {
+        sightengine_user: Some("test-user".to_string()),
+        sightengine_secret: Some("test-secret".to_string()),
+        sightengine_base: server.url(),
+        vertex_verify_project: None,
+        vertex_verify_url: None,
+        vertex_verify_token: None,
+    };
+    let unconfigured_analysis = analyze_bytes(
+        &client,
+        &unconfigured_cfg,
+        ai_png.clone(),
+        "render.png",
+        "image/png",
+    )
+    .await;
+    assert_eq!(unconfigured_analysis.synthid, SynthIdOutcome::Unavailable);
+    let compact_report = format_image_report(&unconfigured_analysis);
+    assert!(
+        compact_report.contains("🤖 Confirmed AI"),
+        "{compact_report}"
+    );
+    assert!(compact_report.contains("C2PA present"), "{compact_report}");
+    assert!(
+        compact_report.contains("96% AI-generated"),
+        "{compact_report}"
+    );
+    assert!(!compact_report.contains("SynthID"), "{compact_report}");
+    assert!(!compact_report.contains("Verify AI"), "{compact_report}");
+    assert!(!compact_report.contains("synthid.com"), "{compact_report}");
+    assert!(
+        !server.recorded().iter().any(|r| r.path == detect_path),
+        "unconfigured Verify AI must not issue HTTP requests"
+    );
+
+    // (b) Configured Verify AI: sends real `:detectContent` `content.parts[0].inlineData`
+    //     payload and parses `DetectContentResponse` (`aiGeneratedLikelihood` + `c2pa`).
     let cfg = ProviderConfig {
         sightengine_user: Some("test-user".to_string()),
         sightengine_secret: Some("test-secret".to_string()),
         sightengine_base: server.url(),
-        vertex_verify_url: Some(format!("{}/v1/verify", server.url())),
+        vertex_verify_project: Some("demo-proj".to_string()),
+        vertex_verify_url: Some(format!("{}{}", server.url(), detect_path)),
         vertex_verify_token: Some("test-bearer-token".to_string()),
     };
 
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let analysis = analyze_bytes(&client, &cfg, ai_png, "render.png", "image/png").await;
+    let analysis = analyze_bytes(&client, &cfg, ai_png.clone(), "render.png", "image/png").await;
 
     assert_eq!(analysis.metadata.verdict, ProvenanceVerdict::AiGenerated);
     assert!(analysis.metadata.has_c2pa);
@@ -3875,6 +3919,13 @@ async fn ai_detect_combines_local_metadata_and_sightengine_mock() {
     match &analysis.synthid {
         SynthIdOutcome::Checked(synth) => {
             assert_eq!(synth.detected, Some(true));
+            assert_eq!(synth.label, "Very high AI likelihood");
+            assert_eq!(synth.c2pa_present, Some(true));
+            assert!(synth.c2pa_genai);
+            assert_eq!(
+                synth.c2pa_summary.as_deref(),
+                Some("C2PA valid (Google LLC, fully GenAI)")
+            );
         }
         other => panic!("expected SynthIdOutcome::Checked, got {other:?}"),
     }
@@ -3884,6 +3935,13 @@ async fn ai_detect_combines_local_metadata_and_sightengine_mock() {
     assert!(report.contains("C2PA present"), "{report}");
     assert!(report.contains("96% AI-generated"), "{report}");
     assert!(report.contains("Midjourney 89%"), "{report}");
+    assert!(
+        report.contains(
+            "• **Verify AI (SynthID):** Very high AI likelihood · C2PA valid (Google LLC, fully GenAI)"
+        ),
+        "{report}"
+    );
+    assert!(!report.contains("synthid.com"), "{report}");
     assert!(report.chars().count() <= REPORT_CHAR_BUDGET);
 
     let recorded = server.recorded();
@@ -3893,16 +3951,32 @@ async fn ai_detect_combines_local_metadata_and_sightengine_mock() {
             .any(|r| r.method == "POST" && r.path == "/1.0/check.json"),
         "expected POST /1.0/check.json"
     );
-    assert!(
-        recorded.iter().any(|r| {
+    let verify_req = recorded
+        .iter()
+        .find(|r| {
             r.method == "POST"
-                && r.path == "/v1/verify"
+                && r.path == detect_path
                 && r.headers
                     .get("authorization")
                     .is_some_and(|v| v == "Bearer test-bearer-token")
-        }),
-        "expected POST /v1/verify with Bearer token"
+        })
+        .expect("expected POST :detectContent with Bearer token");
+    let verify_body: serde_json::Value =
+        serde_json::from_slice(&verify_req.body).expect("valid JSON request body");
+    assert_eq!(
+        verify_body
+            .pointer("/content/parts/0/inlineData/mimeType")
+            .and_then(|v| v.as_str()),
+        Some("image/png"),
+        "unexpected :detectContent payload: {verify_body}"
     );
+    let b64 = verify_body
+        .pointer("/content/parts/0/inlineData/data")
+        .and_then(|v| v.as_str())
+        .expect("expected base64 inlineData.data");
+    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+        .expect("valid base64 data");
+    assert_eq!(decoded, ai_png);
 
     // SSRF guard: `analyze_image` downloads via `util::media::download`, which blocks loopback.
     let loopback_target = ImageTarget {
