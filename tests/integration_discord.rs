@@ -3752,3 +3752,168 @@ async fn snails_check_snail_links_reply_fix_to_parent_post() {
         vec![3000]
     );
 }
+
+#[tokio::test]
+async fn ai_detect_combines_local_metadata_and_sightengine_mock() {
+    use vivy::features::ai_detect::metadata::ProvenanceVerdict;
+    use vivy::features::ai_detect::providers::{
+        ProviderConfig, SightengineOutcome, SynthIdOutcome,
+    };
+    use vivy::features::ai_detect::{
+        ImageTarget, REPORT_CHAR_BUDGET, analyze_bytes, analyze_image, format_image_report,
+    };
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(&kind);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    // Build a valid 2x2 PNG, then inject Stable Diffusion `tEXt` + C2PA `caBX` chunks before `IEND`.
+    let mut base_png = Vec::new();
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(
+            &mut std::io::Cursor::new(&mut base_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let iend_pos = base_png.len() - 12;
+    let mut ai_png = Vec::with_capacity(base_png.len() + 256);
+    ai_png.extend_from_slice(&base_png[..iend_pos]);
+    ai_png.extend_from_slice(&png_chunk(
+        *b"tEXt",
+        b"parameters\0masterpiece, cybernetic cat\nNegative prompt: blurry\nSteps: 20, Sampler: Euler a, CFG scale: 7, Seed: 12345, Model: sd_xl_base_1.0",
+    ));
+    ai_png.extend_from_slice(&png_chunk(
+        *b"caBX",
+        b"jumb\0\0c2pa\0trainedAlgorithmicMedia\0Stable Diffusion",
+    ));
+    ai_png.extend_from_slice(&base_png[iend_pos..]);
+
+    let server = MockHttpServer::start().await;
+    server.set_fallback(|req| {
+        if req.method == "POST" && req.path == "/1.0/check.json" {
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "status": "success",
+                    "type": { "ai_generated": 0.96 },
+                    "genai": {
+                        "confidence": 0.94,
+                        "details": {
+                            "midjourney": 0.89,
+                            "flux": 0.06
+                        }
+                    }
+                }),
+            ))
+        } else if req.method == "POST" && req.path == "/v1/verify" {
+            Some(MockResponse::json(
+                200,
+                json!({
+                    "synthIdResult": {
+                        "detected": true,
+                        "label": "SynthID watermark detected"
+                    },
+                    "c2paResult": {
+                        "present": true
+                    }
+                }),
+            ))
+        } else {
+            Some(MockResponse::empty(404))
+        }
+    });
+
+    let cfg = ProviderConfig {
+        sightengine_user: Some("test-user".to_string()),
+        sightengine_secret: Some("test-secret".to_string()),
+        sightengine_base: server.url(),
+        vertex_verify_url: Some(format!("{}/v1/verify", server.url())),
+        vertex_verify_token: Some("test-bearer-token".to_string()),
+    };
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let analysis = analyze_bytes(&client, &cfg, ai_png, "render.png", "image/png").await;
+
+    assert_eq!(analysis.metadata.verdict, ProvenanceVerdict::AiGenerated);
+    assert!(analysis.metadata.has_c2pa);
+    match &analysis.sightengine {
+        SightengineOutcome::Checked(se) => {
+            assert!((se.ai_generated - 0.96).abs() < 1e-6);
+            assert!(
+                se.generators
+                    .iter()
+                    .any(|(name, score)| name == "Midjourney" && (*score - 0.89).abs() < 1e-6),
+                "expected Midjourney in generators: {:?}",
+                se.generators
+            );
+        }
+        other => panic!("expected SightengineOutcome::Checked, got {other:?}"),
+    }
+    match &analysis.synthid {
+        SynthIdOutcome::Checked(synth) => {
+            assert_eq!(synth.detected, Some(true));
+        }
+        other => panic!("expected SynthIdOutcome::Checked, got {other:?}"),
+    }
+
+    let report = format_image_report(&analysis);
+    assert!(report.contains("🤖 Confirmed AI"), "{report}");
+    assert!(report.contains("C2PA present"), "{report}");
+    assert!(report.contains("96% AI-generated"), "{report}");
+    assert!(report.contains("Midjourney 89%"), "{report}");
+    assert!(report.chars().count() <= REPORT_CHAR_BUDGET);
+
+    let recorded = server.recorded();
+    assert!(
+        recorded
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/1.0/check.json"),
+        "expected POST /1.0/check.json"
+    );
+    assert!(
+        recorded.iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/v1/verify"
+                && r.headers
+                    .get("authorization")
+                    .is_some_and(|v| v == "Bearer test-bearer-token")
+        }),
+        "expected POST /v1/verify with Bearer token"
+    );
+
+    // SSRF guard: `analyze_image` downloads via `util::media::download`, which blocks loopback.
+    let loopback_target = ImageTarget {
+        url: format!("{}/image.png", server.url()),
+        filename: "image.png".to_string(),
+        content_type: "image/png".to_string(),
+    };
+    assert!(
+        analyze_image(&client, &cfg, &loopback_target, 1024 * 1024)
+            .await
+            .is_err(),
+        "loopback URLs must be rejected by SSRF-safe media::download"
+    );
+}

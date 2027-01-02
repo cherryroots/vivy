@@ -501,12 +501,7 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
             if k_low == "authorization" {
                 auth_header = Some(v_trim.to_string());
             } else if k_low == "x-request-id" {
-                let sanitized: String = v_trim
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                    .take(64)
-                    .collect();
-                if !sanitized.is_empty() {
+                if let Some(sanitized) = sanitize_request_id(v_trim) {
                     http_request_id = Some(sanitized);
                 }
             } else if k_low == "content-length" {
@@ -597,14 +592,12 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
                     return Ok(());
                 }
             };
-            if req
+            req.request_id = req
                 .request_id
                 .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                req.request_id = http_request_id.clone();
-            }
-            let echo_req_id = req.request_id.clone().or(http_request_id);
+                .and_then(sanitize_request_id)
+                .or_else(|| http_request_id.clone());
+            let echo_req_id = req.request_id.clone();
 
             let run_result = execute_run(&state, &mut limited, req).await;
             let mut stream = limited.into_inner().into_inner();
@@ -617,7 +610,6 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
                         + page_payloads.iter().map(Vec::len).sum::<usize>();
                     let req_id_hdr = echo_req_id
                         .as_deref()
-                        .filter(|s| !s.is_empty())
                         .map(|id| format!("X-Request-Id: {id}\r\n"))
                         .unwrap_or_default();
                     let head = format!(
@@ -646,11 +638,12 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
                         },
                     )
                     .await?;
-                    write_http_bytes(
+                    write_http_bytes_with_request_id(
                         &mut stream,
                         200,
                         "OK",
                         "application/octet-stream",
+                        echo_req_id.as_deref(),
                         &frame_buf,
                     )
                     .await?;
@@ -662,6 +655,16 @@ async fn handle_http_connection(state: Arc<DaemonState>, stream: TcpStream) -> R
         }
     }
     Ok(())
+}
+
+fn sanitize_request_id(raw: &str) -> Option<String> {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 async fn write_http_text(
@@ -687,8 +690,23 @@ async fn write_http_bytes(
     content_type: &str,
     body: &[u8],
 ) -> Result<()> {
+    write_http_bytes_with_request_id(stream, code, reason, content_type, None, body).await
+}
+
+async fn write_http_bytes_with_request_id(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    request_id: Option<&str>,
+    body: &[u8],
+) -> Result<()> {
+    let req_id_hdr = request_id
+        .and_then(sanitize_request_id)
+        .map(|id| format!("X-Request-Id: {id}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{req_id_hdr}Connection: close\r\n\r\n",
         body.len()
     );
     tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
@@ -1649,5 +1667,20 @@ mod tests {
             1,
             "semaphore permit must be released after job"
         );
+    }
+
+    #[test]
+    fn sanitize_request_id_strips_header_injection_and_caps_length() {
+        assert_eq!(
+            sanitize_request_id("  req_123-abc  "),
+            Some("req_123-abc".to_string())
+        );
+        assert_eq!(
+            sanitize_request_id("ok\r\nX-Evil: 1"),
+            Some("okX-Evil1".to_string())
+        );
+        assert_eq!(sanitize_request_id(" \r\n:; "), None);
+        let long = "a".repeat(80);
+        assert_eq!(sanitize_request_id(&long), Some("a".repeat(64)));
     }
 }

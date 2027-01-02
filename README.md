@@ -21,17 +21,17 @@ Every feature has a section in `config.toml` and can be turned off or limited to
 - **Tools:** web search and web pages, code in a sandbox that keeps its files per channel (on Claude, with Anthropic's skills for spreadsheets, documents, slides and PDFs), attached files (on Gemini also videos, YouTube links, and Word, PowerPoint and Excel files), message search, pins and server events. Ask for a poll ("@Vivy make a poll for movie night, Friday or Saturday") and she posts a real Discord poll.
 - **Gemini:** Gemini 4 Neon answers (thinking at `high`), and the cheaper Gemini Helium does chime-ins, emoji descriptions and the Apps menu helpers. A stored starter conversation keeps the system prompt and tools in Gemini's cache, and all her tools but `memory` are sent as names only until she needs one (`defer_tools`), which keeps each request small.
 - **Controls:** ❌ under an answer stops or deletes it, 🔁 asks again. Only the person who asked can use them.
-- **Apps menu:** right-click a message, then Apps: **Explain this**, **Translate this** (into your Discord language), **Check Snail**, and **Media Studio**. Only you see the answer (with a button to share if you want).
+- **Apps menu:** right-click a message, then Apps: **Explain this**, **Translate this** (into your Discord language), **Check Snail**, **Media Studio**, and **Detect AI**. Only you see the answer (with a button to share if you want).
 - **Chime-ins:** now and then (5% of messages, then a half-hour cooldown per channel) she reads the last 15 messages to learn from them, and 40% of those times she reacts to the last one with an emoji. She never posts a message nobody asked for.
 - **Her blocklist:** she decides herself who she's cold to (mostly people who ask her to leave them alone), and picks what each loses: chime-ins on their messages, real answers (a mention gets a curt reply from the cheap model instead), or the Apps menu helpers. Admins can add people for good with `ai_blocklist` in `config.toml`. Games and reminders still work for them.
-- **Her owner:** whoever owns the bot's Discord application can tell her what to do, even her mood and personality, which nobody else can, while owner mode is on (the 👑 button on the status message, which only the owner can press). Ask her who her owner is and she checks.
+- **Her owner:** whoever owns the bot's Discord application (or accepted team members if team-owned) gets live `owner="true"` authority on mentions, including editing/deleting `/memories/vivy/*`, accessing owner-only `/dashboard` controls, and invoking `antigravity_task`.
 - **Cost:** each provider's spend (Claude, OpenAI, Gemini) is tracked per month and per job, against its own `monthly_budget`, with warnings in the log channel at 80% and 100%. Optional Admin keys (Anthropic's and OpenAI's) read the real bills; read the caution in `.env.example` first. Gemini's is estimated from its list prices. Jobs nobody waits on (her mood, the daily reflection, the diary) run at half price: Claude's Message Batches API, the flex tier on OpenAI and Gemini.
 
 ### Memory and personality
 
 Vivy keeps notes between conversations in a folder per server (and a private one per person in DMs): a file per person and topic under `/memories/users/<id>/`, server notes like `channels.md` and `culture.md`, and notes about herself under `/memories/vivy/`, so she grows her own personality with each server. A person's own word about themselves overrules what others said.
 
-- Open `/dashboard` (Memory tab) to browse, edit, download, or delete what she saved about you, or forget everything about you; admins can edit or delete any file there.
+- Open `/dashboard` (Memory tab) to browse, edit, download, or delete what she saved about you, or forget everything about you; admins can edit or delete server and user notes there, while `/memories/vivy/*` and the memory root stay owner-only in guilds.
 - Once a day she tidies each server's notes (the ones that changed, plus a slice of older ones she rereads, checking doubtful notes against what people really wrote) and updates her notes about herself. Once a week she writes a diary entry and posts it in `diary_channels`.
 - Her mood sets her Discord status, and optionally her avatar (`faces_dir`), her nickname emoji (`nickname`) and the tone of her answers. Her banner follows the time of day (`banners_dir`).
 - She learns the server's custom emoji and uses them like a regular.
@@ -58,19 +58,33 @@ With `GEMINI_API_KEY` set (paid tier), Vivy can compose and iteratively edit 48 
 
 ### Movie wheel
 
-voltgpt's betting game for movie night. `/wheel status` shows the round as a picture with buttons to claim, bet, set the winner, and open the admin panel. Bets and taxes go into a pot that the bets on the winner share by stake, and a player can bet at most half their money per round. Admins use `/wheel admin` (or the ⚙️ Admin button) to manage players, edit movies (individually or in bulk), edit round bets, and start a new season. The Help button explains the rules.
+voltgpt's betting game for movie night. `/wheel status` shows the round as a picture with buttons to claim, bet, set the winner, and open the admin panel, and `/wheel history` plots season balances. New seasons default to **Pool** rules (sealed single-pick bets capped at half a player's money per round, with bets and taxes pooled and split by stake among winners), while **Classic** seasons allow open bets up to 100% across `ceil(options / 2)` options paying `amount × (options - 1)`. Admins use `/wheel admin` (or the ⚙️ Admin button / `/dashboard`) to manage players, edit movies (individually or in bulk), edit round bets, and start a new season. The Help button explains the rules.
 
 ### Snail detection
 
-Links and pictures are remembered as they're posted. Right-click a message, then Apps, then **Check Snail** to see who posted it first. `/snails` shows the server's top snailers (This Week / All Time / Recent) with an admin-only Reset button right on the card; admins can start or pause history backfill in `/dashboard`.
+Links and pictures are remembered as they're posted. Right-click a message, then Apps, then **Check Snail** to see who posted it first. `/snails` shows the server's top snailers (This Week / All Time / Recent); admins can start or pause history backfill, retry failed downloads, and reset the leaderboard in `/dashboard` (Snails Backfill tab).
 
-### Who said it?
+### AI image detection
 
-`/games whosaidit` digs up old messages from the channel (or another one, or the whole server), and everyone races to press the button of who wrote each one. Faster right answers score more, and Vivy posts the scores at the end.
+Right-click any message with images, then Apps, then **Detect AI** (`[features.ai_detect]`) to inspect raw image bytes for local C2PA/EXIF/PNG provenance metadata, optional Sightengine pixel-level AI scores (`SIGHTENGINE_API_USER` / `SIGHTENGINE_API_SECRET`), and optional Google Vertex AI Verify AI / SynthID checks (`VERTEX_VERIFY_AI_URL` / `VERTEX_VERIFY_AI_TOKEN`). Results are private with a requester-only **📢 Share to Channel** button.
 
-### Hunger Games
+### Games (`/games`)
 
-`/games hungergames` opens the Reaping: the host picks tributes from a menu and anyone can volunteer. Then Vivy, as the Gamemaker, writes each round (with OpenAI by default, on its free daily tokens, whichever provider chats) of a battle royale set in the server's own channels (the Scatter from the Octagon, days and nights, the boldest fighting for a prize in the Octagon, the last two wandering the burning arena until the final showdown), where weapons are found in the places themed to them and alliances form and break until one tribute wins. The fallen get last words (a real message of theirs), the host can let her work in fun things she remembers about the tributes, and with an ElevenLabs key her Gamemaker announcements are also voice messages in a Gamemaker voice of their own. The host can also have her draw a map of the arena with every round, with the tributes as sprites where the action is, and the victor surrounded by everyone they killed. Each round follows the last by itself, and `/games leaderboard` keeps the server's wins, kills and Octagons won (admins can reset right from the card). The victor message names the cowards who never dared to step into the Octagon.
+- **Who said it?** (`/games whosaidit`): digs up old messages from the channel (or another one, or the whole server), and everyone races to press the button of who wrote each one. Faster right answers score more, and Vivy posts the scores at the end.
+- **Hunger Games** (`/games hungergames`): opens the Reaping where the host picks tributes and anyone can volunteer. Vivy, as the Gamemaker, writes each round (with OpenAI by default, on its free daily tokens, whichever provider chats) of a battle royale set in the server's own channels, with real past messages as fallen tributes' last words, optional memory callbacks, Gamemaker voice messages, and arena maps/victory art.
+- **Connect 4** (`/games connect4`): 7×6 Components V2 board game against Vivy's alpha-beta AI (Easy / Medium / Hard) or 1v1 PvP.
+- **3D Physics Jenga** (`/games jenga`): 12-layer MuJoCo 3D wooden tower played solo or 1v1 with row/slot controls, camera rotation, and MP4 pull/collapse replays.
+- **Unified Leaderboard** (`/games leaderboard`): 5-tab Components V2 leaderboard covering Hunger Games, Connect 4, Jenga, Who Said It?, and personal My Stats (with admin reset).
+
+### Routines, Cards, Physics, Media Studio, Sandbox, Dashboard & Help
+
+- **Routines (`[features.routines]`)**: proactive scheduled one-off or recurring agent tasks with SSRF-guarded HTTP/RSS/Atom change watching, quiet `NO_NOTIFY` mode, daily budgets, and `/dashboard` management.
+- **Interactive Cards (`[features.cards]`)**: persistent Discord Components V2 polls, RSVPs, checklists, counters, reveal/paged cards, and team lobbies managed via chat tools and `/dashboard`.
+- **Physics (`[features.physics]`)**: headless 3D MuJoCo simulations (`simulate_physics`) and 3D physics dice tray (`/roll`, `roll_physics_dice`), running locally or offloaded to `vivy-worker`.
+- **Media Studio (`[features.media_studio]`)**: right-click `Apps → Media Studio` for private GIF, trim, speed, caption, audio DSP, visualizer, Kokoro TTS read-aloud, transcription, and auto-subtitle edits.
+- **Sandbox & Static Pages (`[features.sandbox]`, `[sandbox]`, `[pages]`)**: hardened gVisor execution (`sandbox_run`), persistent `/workspace` browsing (`sandbox_workspace` + admin `/dashboard` tab), and `pages.kirei.moe` static publishing (`publish_page` + Pages `/dashboard` tab).
+- **Antigravity Worker (`[features.antigravity]`)**: owner-only `antigravity_task` delegation to `vivy-agyd` for multi-step coding, research, and static page builds.
+- **Dashboard & Help (`/dashboard`, `/help`)**: unified ephemeral Components V2 hub aggregating personal, admin, and owner tabs across enabled features, plus an interactive channel- and role-aware command/tool directory.
 
 ### Control panel
 
@@ -92,8 +106,10 @@ You need [Rust](https://rustup.rs) (stable) and `ffmpeg`. For emoji and unusual 
 ```bash
 git clone https://github.com/cherryroots/Vivy.git
 cd Vivy
-cargo build --release
+cargo build --release                 # production binary (use `--profile fast-test` for fast incremental dev builds)
 ```
+
+To compact `vivy.db` offline (`page_size = 16384`, `auto_vacuum = INCREMENTAL`, zero freelist), stop the bot and run `./target/release/vivy --compact-db`.
 
 ### 3. Install
 
@@ -109,7 +125,7 @@ sudo chmod 600 /opt/vivy/.env
 
 Then fill in the two files:
 
-- `.env` holds the secrets: `DISCORD_TOKEN`, plus `ANTHROPIC_API_KEY`, `OPENAI_TOKEN` and/or `GEMINI_API_KEY` for whichever providers `[ai]` names (`OPENAI_TOKEN` also turns on drawing; `GEMINI_API_KEY` also turns on Lyria 4 music generation), and optionally `ELEVENLABS_API_KEY`, `TINYFISH_API_KEY` and the two admin keys.
+- `.env` holds the secrets and optional runtime overrides: `DISCORD_TOKEN`, plus `ANTHROPIC_API_KEY`, `OPENAI_TOKEN` and/or `GEMINI_API_KEY` for whichever providers `[ai]` names (`OPENAI_TOKEN` also turns on drawing; `GEMINI_API_KEY` also turns on Lyria 4 music generation), and optionally `ELEVENLABS_API_KEY`, `TINYFISH_API_KEY`, `SIGHTENGINE_API_USER` / `SIGHTENGINE_API_SECRET`, `VERTEX_VERIFY_AI_URL` / `VERTEX_VERIFY_AI_TOKEN`, the two admin keys, `OPENAI_BASE`, `LOG_FORMAT`, `SENTRY_DSN` / `SENTRY_ENVIRONMENT` / `SENTRY_TRACES_SAMPLE_RATE`, `VIVY_MUJOCO_PYTHON` / `VIVY_MUJOCO_REMOTE_URL` / `VIVY_MUJOCO_REMOTE_TOKEN`, and `VIVY_AGY_TOKEN` (see `.env.example`).
 - `config.toml` holds everything else: your user ID in `admins`, the log and status channel IDs, and per-feature settings.
 
 ### 4. Run with systemd
@@ -120,7 +136,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now vivy
 ```
 
-`systemctl status vivy` shows whether it's running and `journalctl -u vivy -f` follows the logs. Set `RUST_LOG` in the service file to change the log level, for example `RUST_LOG=info,vivy::features::chat=debug`. The database, `vivy.db`, is created on the first start, and migrations run automatically. `deploy/vivy.service` runs with `UMask=0077` (so `vivy.db` stays private to the `vivy` user) and standard systemd sandboxing while keeping `/opt/vivy` writable for the database, `faces/`, and `banners/`; `/opt/vivy/vivy` and `/opt/vivy/config.toml` can stay `root:vivy` read-only or `vivy:vivy`.
+`systemctl status vivy` shows whether it's running and `journalctl -u vivy -f` follows the logs. Set `RUST_LOG` in the service file to change the log level, for example `RUST_LOG=info,vivy::features::chat=debug`. The database, `vivy.db`, is created on the first start, and migrations run automatically. `deploy/vivy.service` runs with `UMask=0077` (so `vivy.db` stays private to the `vivy` user), `TimeoutStopSec=20`, and standard systemd sandboxing while keeping `/opt/vivy` (plus optional `-/run/vivy-sandbox`, `-/run/vivy-agy`, and `-/var/www/vivy-pages`) writable; `/opt/vivy/vivy` and `/opt/vivy/config.toml` can stay `root:vivy` read-only or `vivy:vivy`.
 
 **Any other way works too.** Every file the bot uses (`.env`, `config.toml`, `vivy.db`, `faces_dir`, `banners_dir`) is found relative to the folder it runs in, so you can also skip the install and run `./target/release/vivy` straight from the repo folder, in `tmux`, or however you like. `VIVY_CONFIG` points at a config file somewhere else.
 

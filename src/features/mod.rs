@@ -3,6 +3,7 @@
 //! To add a feature: create a folder here with a struct that implements
 //! [`crate::core::Feature`], then add one line to [`all`].
 
+pub mod ai_detect;
 pub mod antigravity;
 pub mod cards;
 pub mod chat;
@@ -47,6 +48,7 @@ pub fn all() -> Vec<Arc<dyn Feature>> {
         Arc::new(help::Help),
         Arc::new(dashboard::Dashboard),
         Arc::new(tinyfish::TinyFish),
+        Arc::new(ai_detect::AiDetect),
         Arc::new(chat::Chat::default()),
     ]
 }
@@ -58,6 +60,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
     struct GateOnly {}
 
     let checked = [
+        "ai_detect",
         "antigravity",
         "cards",
         "chat",
@@ -85,6 +88,7 @@ pub fn check_all_settings(config: &crate::core::config::Config) -> anyhow::Resul
         "update features::check_all_settings when adding or removing a feature"
     );
 
+    config.feature::<ai_detect::Settings>("ai_detect")?;
     config.feature::<antigravity::Settings>("antigravity")?;
     config.feature::<GateOnly>("cards")?;
     config.feature::<chat::chime::Settings>("chat")?;

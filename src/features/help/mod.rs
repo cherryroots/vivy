@@ -334,6 +334,16 @@ const KNOWN_CATEGORIES: &[CategoryMeta] = &[
             "Right-click any message → **Apps → Check Snail**, reset via `/snails`, or manage history backfill in `/dashboard`.",
         ),
     },
+    CategoryMeta {
+        key: "ai_detect",
+        emoji: "🔎",
+        title: "AI Detection",
+        summary: "Inspect images for C2PA/AI metadata, Sightengine pixel scores, and SynthID",
+        tip: Some(
+            "Right-click any message with images → **Apps → Detect AI** for a private breakdown with an optional Share button.",
+        ),
+        admin_tip: None,
+    },
 ];
 
 fn message_app_description(name: &str) -> &'static str {
@@ -344,6 +354,7 @@ fn message_app_description(name: &str) -> &'static str {
         "Media Studio" => {
             "Quick-edit a message's video, audio, or image (Make GIF, Meme Caption, Trim/Speed, Mute, Rotate, Collage, or Transcribe)"
         }
+        "Detect AI" => "Check a message's images for AI metadata/C2PA, pixel scores, and SynthID",
         _ => "Right-click message App command",
     }
 }

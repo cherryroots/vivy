@@ -356,14 +356,11 @@ pub async fn on_component(bot: &BotCtx, i: &ComponentInteraction, action: &str) 
         if user != owner {
             return Err(user_error("Only the person who asked can press this."));
         }
-        if !is_admin {
-            return Err(user_error(
-                "Only admins can delete other people's memory files.",
-            ));
-        }
         let path = decode_path_ref(path_ref).ok_or_else(|| {
             user_error("That confirmation expired. Reopen Memory in `/dashboard`.")
         })?;
+        authorize_legacy_delete(guild, user, owner, is_admin, is_owner, &path)
+            .map_err(user_error)?;
         let removed = remove_in(bot, guild, user, &path).await?;
         let text = match removed {
             0 => format!("There's nothing at {path}."),
@@ -1181,6 +1178,26 @@ fn can_edit_path(
     path == area || path.starts_with(&format!("{area}/"))
 }
 
+fn authorize_legacy_delete(
+    guild: Option<u64>,
+    user: u64,
+    owner: u64,
+    is_admin: bool,
+    is_owner: bool,
+    path: &str,
+) -> std::result::Result<(), &'static str> {
+    if user != owner {
+        return Err("Only the person who asked can press this.");
+    }
+    if !is_admin {
+        return Err("Only admins can delete other people's memory files.");
+    }
+    if !can_edit_path(guild, user, is_admin, is_owner, path) {
+        return Err(delete_permission_error(path));
+    }
+    Ok(())
+}
+
 async fn load_in(bot: &BotCtx, guild: Option<u64>, user: u64) -> Result<Folder> {
     let scope = store::scope(guild, user);
     bot.db
@@ -1409,5 +1426,40 @@ mod tests {
             .map(|b| b["label"].as_str().unwrap())
             .collect();
         assert_eq!(labels, ["Confirm Delete (3 files)", "Cancel"]);
+    }
+
+    #[test]
+    fn legacy_delok_blocks_non_owner_admin_from_vivy_protected_paths() {
+        // Non-owner admin cannot delete Vivy's own notes or root in a guild.
+        for protected in [ROOT, "/memories/vivy", "/memories/vivy/mood.md"] {
+            assert_eq!(
+                authorize_legacy_delete(Some(10), 42, 42, true, false, protected),
+                Err(delete_permission_error(protected))
+            );
+            // Bot owner is allowed.
+            assert!(authorize_legacy_delete(Some(10), 42, 42, true, true, protected).is_ok());
+        }
+        // Non-owner admin can still delete server and user notes.
+        assert!(
+            authorize_legacy_delete(Some(10), 42, 42, true, false, "/memories/server/culture.md")
+                .is_ok()
+        );
+        // Non-admin user is rejected.
+        assert!(
+            authorize_legacy_delete(
+                Some(10),
+                42,
+                42,
+                false,
+                false,
+                "/memories/users/42/about.md"
+            )
+            .is_err()
+        );
+        // Different clicking user is rejected.
+        assert!(
+            authorize_legacy_delete(Some(10), 99, 42, true, true, "/memories/server/culture.md")
+                .is_err()
+        );
     }
 }

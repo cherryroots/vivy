@@ -422,6 +422,16 @@ enabled = true
 # backfill and its catch-up reach old messages, and reposting is about now.
 count_within_days = 7
 
+[features.ai_detect]
+# Right-click `Apps → Detect AI` on any message with images to inspect C2PA/EXIF/PNG
+# provenance metadata locally, run Sightengine's pixel classifier (when configured in .env),
+# and check Google Vertex AI Verify AI / SynthID (when allowlisted & configured in .env).
+enabled = true
+# Maximum number of images inspected per message.
+max_images = 4
+# Maximum bytes downloaded per image (default 20 MiB).
+max_bytes = 20971520
+
 [features.games]
 # /games: the games below share this section's gate (enabled, guilds, channels...).
 enabled = true

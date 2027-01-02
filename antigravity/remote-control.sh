@@ -10,13 +10,29 @@
 #   sudo bash antigravity/remote-control.sh session   # one-off interactive session (stops on exit)
 set -euo pipefail
 
+usage() {
+  echo "Usage: sudo bash antigravity/remote-control.sh [start [--name <name>] | status | stop | session | -h | --help]"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+  esac
+done
+
 if [[ $EUID -ne 0 ]]; then
   echo "Run as root: sudo bash antigravity/remote-control.sh [start|status|stop|session]" >&2
   exit 1
 fi
 
-ACTION="${1:-start}"
-shift || true
+ACTION="start"
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  ACTION="$1"
+  shift
+fi
 
 INSTANCE_NAME="vivy-agy"
 while [[ $# -gt 0 ]]; do
@@ -26,7 +42,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: sudo bash antigravity/remote-control.sh [start [--name <name>] | status | stop | session]"
+      usage
       exit 0
       ;;
     *)
